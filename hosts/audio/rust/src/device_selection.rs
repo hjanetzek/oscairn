@@ -64,13 +64,17 @@ pub fn device_candidates(
     settings: &DeviceSettings,
     choice: &AudioSetting,
 ) -> Vec<DeviceCandidate> {
-    let has_inputs = !config.inputs.is_empty();
+    let inputs = if config.inputs.is_empty() {
+        0
+    } else {
+        ChannelMap::required(&config.inputs).max(config.device_channels)
+    };
     let fixed = device_fixed(config, settings);
     let mut candidates = Vec::new();
-    if choice.output.is_some() || (choice.input.is_some() && has_inputs) {
+    if choice.output.is_some() || (choice.input.is_some() && inputs != 0) {
         candidates.push(DeviceCandidate {
             output: choice.output.clone().unwrap_or_else(|| settings.output_device.clone()),
-            input: if has_inputs {
+            input: if inputs != 0 {
                 choice.input.clone().unwrap_or_else(|| settings.input_device.clone())
             } else {
                 String::new()
@@ -91,7 +95,7 @@ pub fn device_candidates(
     if settings.null_device {
         candidates = vec![DeviceCandidate {
             output: "null".to_string(),
-            input: if has_inputs { "null".to_string() } else { String::new() },
+            input: if inputs != 0 { "null".to_string() } else { String::new() },
             source: "null".to_string(),
         }];
     }

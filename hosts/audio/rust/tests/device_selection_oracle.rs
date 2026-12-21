@@ -206,6 +206,14 @@ fn startup_candidates_match_the_cpp() {
     check_candidates(fixed.clone(), profile.clone(), AudioSetting::default());
     check_candidates(fixed, DeviceSettings::default(), AudioSetting::default());
     let null = DeviceSettings { null_device: true, ..DeviceSettings::default() };
+    let wrapped_inputs = AudioConfiguration { inputs: vec![u32::MAX], ..AudioConfiguration::default() };
+    let input_choice = AudioSetting { input: Some("Mic".into()), ..AudioSetting::default() };
+    let candidates = device_candidates(&wrapped_inputs, &profile, &input_choice);
+    assert_eq!(candidates.iter().map(|candidate| candidate.source.as_str()).collect::<Vec<_>>(), ["profile", "default"]);
+    check_candidates(wrapped_inputs.clone(), profile.clone(), input_choice);
+    let candidates = device_candidates(&wrapped_inputs, &null, &AudioSetting::default());
+    assert_eq!(candidates[0].input, "");
+    check_candidates(wrapped_inputs, null.clone(), AudioSetting::default());
     check_candidates(plain.clone(), null.clone(), choice);
     let inputs = AudioConfiguration { inputs: vec![0, 1], ..AudioConfiguration::default() };
     check_candidates(inputs, null, AudioSetting::default());

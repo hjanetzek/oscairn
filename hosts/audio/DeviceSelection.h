@@ -32,7 +32,7 @@ namespace oscairn::host
     // null profile replaces the list with its one device.
     inline std::vector<DeviceCandidate> deviceCandidates( const AudioConfiguration& config, const Control::AudioSetting& choice )
     {
-        const bool inputs = !config.inputs.empty();
+        const auto inputs = config.inputs.empty() ? 0 : std::max( ChannelMap::required( config.inputs ), config.deviceChannels );
         const bool fixed = deviceFixed( config );
         std::vector<DeviceCandidate> candidates;
         if( choice.output || ( choice.input && inputs ) )
