@@ -1716,7 +1716,7 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
             (false, Ok(l)) => {
                 // What version 2 added is empty in every file the old reader drew (no nested pages, no tabs block, no widgets, no
                 // selections).
-                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", widgets: []", "").replace(", places: [-1, -1, -1]", "").replace(", selections: []", "").replace(" }, None)", " })");
+                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", widgets: []", "").replace(", places: [-1, -1, -1]", "").replace(", selections: []", "").replace(", pickers: []", "").replace(" }, None)", " })");
                 if new == old {
                     continue;
                 }

@@ -271,39 +271,10 @@ namespace oscairn
             return out;
         }
         using Pickers = std::map<std::string, std::string>; // picker ID -> item type
-        void findPickers(V v, Pickers& out)
-        {
-            if(!v) return;
-            if(v->type == json_type_object)
-            {
-                if(text(detail::member(v, "element")) == "item-picker")
-                {
-                    const auto id = text(detail::member(v, "id")), type = text(detail::member(v, "type"));
-                    if(!id.empty() && !type.empty()) out[id] = type;
-                }
-                const auto* object = static_cast<const json_object_s*>(v->payload);
-                for(auto* entry = object->start; entry; entry = entry->next) findPickers(entry->value, out);
-            }
-            else if(v->type == json_type_array)
-            {
-                const auto* array = static_cast<const json_array_s*>(v->payload);
-                for(auto* entry = array->start; entry; entry = entry->next) findPickers(entry->value, out);
-            }
-        }
-        Pickers layoutPickers(const fs::path& build, const std::string& plugin)
+        Pickers pickerTypes(const fs::path& build, const std::string& plugin)
         {
             Pickers out;
-            std::error_code e;
-            const auto folder = layoutFolder(build, plugin);
-            if(!fs::is_directory(folder, e) || e) return out;
-            for(fs::directory_iterator it(folder, e), end; !e && it != end; it.increment(e))
-            {
-                std::error_code statusError;
-                const auto status = it->symlink_status(statusError);
-                if(statusError || status.type() != fs::file_type::regular || it->path().extension() != ".json") continue;
-                findPickers(parse(slurp(it->path())).get(), out);
-            }
-            if(e) throw std::runtime_error("cannot read the plugin's layouts: " + e.message());
+            for(const auto& p : layoutPickers(build, plugin)) out[p.id] = p.type;
             return out;
         }
         void compareModels(const PluginHost& older, const PluginHost& newer, const std::string& node,
@@ -371,8 +342,8 @@ namespace oscairn
                 out.was = readInfo(std::string_view(source), type->format).revision;
                 const auto base = t.move ? copy : folder;
                 if(t.move) fs::copy(folder, copy, fs::copy_options::recursive);
-                const auto newPickers = t.old.empty() ? Pickers{} : layoutPickers(t.build, t.plugin.id);
-                const auto oldPickers = t.old.empty() ? Pickers{} : layoutPickers(t.old, t.plugin.id);
+                const auto newPickers = t.old.empty() ? Pickers{} : pickerTypes(t.build, t.plugin.id);
+                const auto oldPickers = t.old.empty() ? Pickers{} : pickerTypes(t.old, t.plugin.id);
                 std::map<V, std::string> with;
                 // RFC 0052: the pickers the new version's layouts still have, whose itemChoices the move keeps.
                 const auto pickers = t.move ? layoutPickers(t.build, t.plugin.id) : std::vector<LayoutPicker>{};
