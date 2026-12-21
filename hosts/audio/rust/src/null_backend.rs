@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `hosts/audio/NullBackend.h`: deterministic audio and MIDI devices for tests.
+//!
+//! The stream buffers are allocated when a stream opens. `render` only fills those buffers, calls the
+//! sink and increments an atomic counter; it never allocates or takes a lock. A paced stream moves its
+//! buffers to its own thread, so there is no shared mutable audio buffer and no `unsafe`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// What a device offers in one direction (`AudioBackend.h`'s `AudioCaps`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioCaps {
+    pub channels: u32,
+    pub rates: Vec<f64>,
+    pub buffer_sizes: Vec<u32>,
+}
+
+/// A request to open a stream (`AudioBackend.h`'s `StreamRequest`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamRequest {
+    pub output: String,
+    pub input: String,
+    pub output_channels: u32,
+    pub input_channels: u32,
+    pub exact_channels: bool,
+    pub rate: f64,
+    pub frames: u32,
+}
+
+/// What was opened (`AudioBackend.h`'s `StreamInfo`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamInfo {
+    pub output: String,
+    pub input: String,
+    pub output_channels: u32,
+    pub input_channels: u32,
+    pub rate: f64,
+    pub frames: u32,
+}
+
+/// Stream counters (`AudioBackend.h`'s `StreamStats`). The null backend reports no xruns or latency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamStats {
+    pub callbacks: u64,
+    pub xruns: i64,
+    pub errors: u64,
+    pub latency_ms: f64,
+    pub lost: bool,
+}
+
+impl Default for StreamStats {
+    fn default() -> Self {
+        StreamStats { callbacks: 0, xruns: -1, errors: 0, latency_ms: 0.0, lost: false }
+    }
+}
+
+/// A listed MIDI port (`AudioBackend.h`'s `MidiPortInfo`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MidiPortInfo {
+    pub identifier: String,
+    pub name: String,
+}
+
+/// A device's name, rates, block sizes and channel count (`NullBackend::Device`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub rates: Vec<f64>,
+    pub sizes: Vec<u32>,
+    pub channels: u32,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Device { name: String::new(), rates: vec![48000.0], sizes: vec![128], channels: 2 }
+    }
+}
+
+/// The engine-side audio callback. Each vector is one preallocated channel of `frames` samples.
+/// Implementations must not resize the vectors; this keeps the null stream's render path allocation-free.
+pub trait AudioSink: Send + Sync + 'static {
+    fn process(&self, inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], frames: u32);
+}
+
+pub type MidiReceive = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;
+pub type Refuse = Arc<dyn Fn(&str) -> String + Send + Sync + 'static>;
+
+/// A sent MIDI message (`NullBackend::Sent`). The timestamp is the receipt time, not a wire timestamp.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub identifier: String,
+    pub bytes: Vec<u8>,
+    pub at: Instant,
+}
+
+/// A cloneable handle to the null backend's devices and MIDI ports.
+#[derive(Clone)]
+pub struct NullBackend {
+    inner: Arc<BackendInner>,
+}
+
+struct BackendInner {
+    state: Mutex<BackendState>,
+    playing: Mutex<Option<Weak<StreamControl>>>,
+    generation: AtomicU64,
+    midi_generation: AtomicU64,
+    paced: bool,
+}
+
+struct BackendState {
+    outputs: Vec<Device>,
+    inputs: Vec<Device>,
+    refuse: Option<Refuse>,
+    midi_inputs: Vec<MidiPortInfo>,
+    midi_outputs: Vec<MidiPortInfo>,
+    receivers: HashMap<String, MidiReceive>,
+    sent: Vec<Sent>,
+}
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn find_device<'a>(devices: &'a [Device], name: &str) -> Option<&'a Device> {
+    if devices.is_empty() {
+        return None;
+    }
+    if name.is_empty() {
+        return devices.first();
+    }
+    devices.iter().find(|device| device.name == name)
+}
+
+impl Default for NullBackend {
+    fn default() -> Self {
+        NullBackend::new(Vec::new(), Vec::new(), false)
+    }
+}
+
+impl NullBackend {
+    /// Creates a backend. The first rate and size of each device are its defaults.
+    pub fn new(outputs: Vec<Device>, inputs: Vec<Device>, paced: bool) -> Self {
+        NullBackend {
+            inner: Arc::new(BackendInner {
+                state: Mutex::new(BackendState {
+                    outputs,
+                    inputs,
+                    refuse: None,
+                    midi_inputs: Vec::new(),
+                    midi_outputs: Vec::new(),
+                    receivers: HashMap::new(),
+                    sent: Vec::new(),
+                }),
+                playing: Mutex::new(None),
+                generation: AtomicU64::new(1),
+                midi_generation: AtomicU64::new(1),
+                paced,
+            }),
+        }
+    }
+
+    /// Tests: a device that refuses to open says why here, by its output name.
+    pub fn set_refuse<F>(&self, refuse: F)
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        lock_unpoison(&self.inner.state).refuse = Some(Arc::new(refuse));
+    }
+
+    pub fn clear_refuse(&self) {
+        lock_unpoison(&self.inner.state).refuse = None;
+    }
+
+    /// Replaces output devices and advances the device generation.
+    pub fn change(&self, outputs: Vec<Device>) {
+        lock_unpoison(&self.inner.state).outputs = outputs;
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Replaces MIDI ports and advances the MIDI generation.
+    pub fn set_midi(&self, inputs: Vec<MidiPortInfo>, outputs: Vec<MidiPortInfo>) {
+        let mut state = lock_unpoison(&self.inner.state);
+        state.midi_inputs = inputs;
+        state.midi_outputs = outputs;
+        drop(state);
+        self.inner.midi_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn list(&self, input: bool) -> Vec<String> {
+        let state = lock_unpoison(&self.inner.state);
+        let devices = if input { &state.inputs } else { &state.outputs };
+        devices.iter().map(|device| device.name.clone()).collect()
+    }
+
+    pub fn describe(&self, name: &str, input: bool) -> Option<AudioCaps> {
+        let state = lock_unpoison(&self.inner.state);
+        let devices = if input { &state.inputs } else { &state.outputs };
+        find_device(devices, name).map(|device| AudioCaps { channels: device.channels, rates: device.rates.clone(), buffer_sizes: device.sizes.clone() })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn midi_ports(&self, input: bool) -> Vec<MidiPortInfo> {
+        let state = lock_unpoison(&self.inner.state);
+        if input {
+            state.midi_inputs.clone()
+        } else {
+            state.midi_outputs.clone()
+        }
+    }
+
+    pub fn midi_generation(&self) -> u64 {
+        self.inner.midi_generation.load(Ordering::SeqCst)
+    }
+
+    /// Feeds a registered input after releasing the backend lock, as the C++ backend does.
+    pub fn feed(&self, identifier: &str, bytes: &[u8]) {
+        let receive = lock_unpoison(&self.inner.state).receivers.get(identifier).cloned();
+        if let Some(receive) = receive {
+            receive(bytes);
+        }
+    }
+
+    pub fn sent(&self) -> Vec<Sent> {
+        lock_unpoison(&self.inner.state).sent.clone()
+    }
+
+    /// The started stream's control handle, or `None` after its stream is dropped.
+    pub fn playing(&self) -> Option<PlayingStream> {
+        let control = lock_unpoison(&self.inner.playing).as_ref().and_then(Weak::upgrade);
+        control.map(|control| PlayingStream { control })
+    }
+
+    /// Opens a stream, returning the C++ backend's error text on failure.
+    pub fn open(&self, request: &StreamRequest, sink: Arc<dyn AudioSink>) -> Result<NullStream, String> {
+        let (out, input, refuse) = {
+            let state = lock_unpoison(&self.inner.state);
+            let Some(out) = find_device(&state.outputs, &request.output).cloned() else {
+                return Err(format!("no audio output device is named {}", request.output));
+            };
+            let input = if request.input_channels != 0 {
+                let Some(input) = find_device(&state.inputs, &request.input).cloned() else {
+                    return Err(format!("no audio input device is named {}", request.input));
+                };
+                input
+            } else {
+                Device::default()
+            };
+            (out, input, state.refuse.clone())
+        };
+        if let Some(refuse) = refuse {
+            let why = refuse(&out.name);
+            if !why.is_empty() {
+                return Err(why);
+            }
+        }
+        if request.exact_channels && (request.output_channels > out.channels || request.input_channels > input.channels) {
+            return Err("it lacks the channels asked for".to_string());
+        }
+        let info = StreamInfo {
+            output: out.name.clone(),
+            input: if request.input_channels != 0 { input.name.clone() } else { String::new() },
+            output_channels: out.channels,
+            input_channels: input.channels.min(request.input_channels),
+            rate: if request.rate > 0.0 { request.rate } else { out.rates.first().copied().unwrap_or(0.0) },
+            frames: if request.frames > 0 { request.frames } else { out.sizes.first().copied().unwrap_or(0) },
+        };
+        NullStream::new(self.clone(), info, self.inner.paced, sink)
+    }
+
+    pub fn open_midi_input(&self, identifier: &str, receive: MidiReceive) -> MidiInputPort {
+        lock_unpoison(&self.inner.state).receivers.insert(identifier.to_string(), receive);
+        MidiInputPort { backend: self.clone(), identifier: identifier.to_string() }
+    }
+
+    pub fn open_midi_output(&self, identifier: &str) -> MidiOutputPort {
+        MidiOutputPort { backend: self.clone(), identifier: identifier.to_string() }
+    }
+
+    fn clear_playing(&self, control: &Arc<StreamControl>) {
+        let downgrade = Arc::downgrade(control);
+        let mut playing = lock_unpoison(&self.inner.playing);
+        if playing.as_ref().is_some_and(|current| current.ptr_eq(&downgrade)) {
+            *playing = None;
+        }
+    }
+}
+
+/// Immutable stream information and atomic control shared with the test's playing handle.
+struct StreamControl {
+    info: StreamInfo,
+    callbacks: AtomicU64,
+    stopping: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl StreamControl {
+    fn new(info: StreamInfo) -> Self {
+        StreamControl { info, callbacks: AtomicU64::new(0), stopping: AtomicBool::new(false), thread: Mutex::new(None) }
+    }
+
+    fn stats(&self) -> StreamStats {
+        StreamStats { callbacks: self.callbacks.load(Ordering::SeqCst), ..StreamStats::default() }
+    }
+
+    fn freeze(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let handle = lock_unpoison(&self.thread).take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Owns all audio buffers. It is exclusive to the unpaced caller or the paced thread.
+struct StreamData {
+    inputs: Vec<Vec<f32>>,
+    outputs: Vec<Vec<f32>>,
+    sink: Arc<dyn AudioSink>,
+    frames: u32,
+}
+
+impl StreamData {
+    fn new(info: &StreamInfo, sink: Arc<dyn AudioSink>) -> Result<Self, String> {
+        let frames = usize::try_from(info.frames).map_err(|_| "audio stream buffer is too large".to_string())?;
+        let output_channels = usize::try_from(info.output_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
+        let input_channels = usize::try_from(info.input_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
+        let channels = output_channels.checked_add(input_channels).ok_or_else(|| "audio stream buffer is too large".to_string())?;
+        channels
+            .checked_mul(frames)
+            .and_then(|samples| samples.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "audio stream buffer is too large".to_string())?;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        inputs.try_reserve_exact(input_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
+        outputs.try_reserve_exact(output_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
+        for _ in 0..input_channels {
+            inputs.push(allocate_channel(frames)?);
+        }
+        for _ in 0..output_channels {
+            outputs.push(allocate_channel(frames)?);
+        }
+        Ok(StreamData { inputs, outputs, sink, frames: info.frames })
+    }
+
+    fn render(&mut self, control: &StreamControl) -> &[f32] {
+        for output in &mut self.outputs {
+            output.fill(0.0);
+        }
+        self.sink.process(&self.inputs, &mut self.outputs, self.frames);
+        control.callbacks.fetch_add(1, Ordering::Relaxed);
+        match self.outputs.first() {
+            Some(output) => output.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+fn allocate_channel(frames: usize) -> Result<Vec<f32>, String> {
+    let mut channel = Vec::new();
+    channel.try_reserve_exact(frames).map_err(|_| "audio stream buffer is too large".to_string())?;
+    channel.resize(frames, 0.0);
+    Ok(channel)
+}
+
+/// An opened null audio stream. Unpaced callers render through this value; a paced stream's buffers
+/// move to its thread when `start` is called.
+pub struct NullStream {
+    backend: NullBackend,
+    control: Arc<StreamControl>,
+    data: Option<StreamData>,
+    paced: bool,
+}
+
+impl NullStream {
+    fn new(backend: NullBackend, info: StreamInfo, paced: bool, sink: Arc<dyn AudioSink>) -> Result<Self, String> {
+        let data = StreamData::new(&info, sink)?;
+        Ok(NullStream { backend, control: Arc::new(StreamControl::new(info)), data: Some(data), paced })
+    }
+
+    pub fn info(&self) -> StreamInfo {
+        self.control.info.clone()
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        self.control.stats()
+    }
+
+    /// Starts callbacks. The returned string is empty on success, like `AudioStream::start`.
+    pub fn start(&mut self) -> String {
+        *lock_unpoison(&self.backend.inner.playing) = Some(Arc::downgrade(&self.control));
+        if !self.paced {
+            return String::new();
+        }
+        let Some(data) = self.data.take() else {
+            return "stream is already started".to_string();
+        };
+        let control = self.control.clone();
+        let thread_control = control.clone();
+        let spawned = thread::Builder::new().name("oscairn-null-audio".to_string()).spawn(move || {
+            let mut data = data;
+            run_paced(&mut data, &thread_control);
+        });
+        match spawned {
+            Ok(handle) => {
+                *lock_unpoison(&control.thread) = Some(handle);
+                String::new()
+            }
+            Err(error) => {
+                self.backend.clear_playing(&self.control);
+                format!("could not start null audio thread: {error}")
+            }
+        }
+    }
+
+    /// Plays one unpaced callback. A paced stream has transferred its buffers to its thread; calling
+    /// this after that returns an empty slice rather than panicking or accessing them concurrently.
+    pub fn render(&mut self) -> &[f32] {
+        match self.data.as_mut() {
+            Some(data) => data.render(&self.control),
+            None => &[],
+        }
+    }
+
+    /// An output channel of the last callback, or `None` for an invalid channel or transferred stream.
+    pub fn output(&self, channel: u32) -> Option<&[f32]> {
+        let channel = usize::try_from(channel).ok()?;
+        self.data.as_ref()?.outputs.get(channel).map(Vec::as_slice)
+    }
+
+    /// Stops a paced thread and waits for it, unless called from that thread itself.
+    pub fn freeze(&self) {
+        self.control.freeze();
+    }
+}
+
+impl Drop for NullStream {
+    fn drop(&mut self) {
+        self.control.freeze();
+        self.backend.clear_playing(&self.control);
+    }
+}
+
+/// A safe handle to the stream currently announced by `NullBackend::playing`.
+pub struct PlayingStream {
+    control: Arc<StreamControl>,
+}
+
+impl PlayingStream {
+    pub fn info(&self) -> StreamInfo {
+        self.control.info.clone()
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        self.control.stats()
+    }
+
+    pub fn freeze(&self) {
+        self.control.freeze();
+    }
+}
+
+/// A registered MIDI input. Dropping it unregisters its receiver.
+pub struct MidiInputPort {
+    backend: NullBackend,
+    identifier: String,
+}
+
+impl Drop for MidiInputPort {
+    fn drop(&mut self) {
+        lock_unpoison(&self.backend.inner.state).receivers.remove(&self.identifier);
+    }
+}
+
+/// A MIDI output which records every message in the backend's `sent` list.
+pub struct MidiOutputPort {
+    backend: NullBackend,
+    identifier: String,
+}
+
+impl MidiOutputPort {
+    pub fn send(&self, bytes: &[u8]) {
+        lock_unpoison(&self.backend.inner.state).sent.push(Sent { identifier: self.identifier.clone(), bytes: bytes.to_vec(), at: Instant::now() });
+    }
+}
+
+fn run_paced(data: &mut StreamData, control: &Arc<StreamControl>) {
+    let period = paced_period(control.info.frames, control.info.rate);
+    let mut next = Instant::now();
+    while !control.stopping.load(Ordering::SeqCst) {
+        data.render(control);
+        next = next.checked_add(period).unwrap_or_else(Instant::now);
+        let now = Instant::now();
+        let behind = now.checked_duration_since(next).unwrap_or(Duration::ZERO);
+        let threshold = period.checked_mul(4).unwrap_or(Duration::MAX);
+        if behind > threshold {
+            next = now;
+        }
+        sleep_until(next, period.is_zero());
+    }
+}
+
+fn paced_period(frames: u32, rate: f64) -> Duration {
+    if frames == 0 || !rate.is_finite() || rate <= 0.0 {
+        return Duration::ZERO;
+    }
+    let seconds = f64::from(frames) / rate;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
+}
+
+fn sleep_until(next: Instant, degenerate: bool) {
+    let now = Instant::now();
+    match next.checked_duration_since(now) {
+        Some(remaining) if !remaining.is_zero() => thread::sleep(remaining),
+        _ if degenerate => thread::yield_now(),
+        _ => {}
+    }
+}
