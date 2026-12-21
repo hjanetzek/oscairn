@@ -117,33 +117,84 @@ pub struct InstalledLibrary {
     pub items: u32,
 }
 
-fn record_type_owners(doc: Option<&Value>, id: &str, out: &mut HashMap<String, BTreeSet<String>>) {
+fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !id.ends_with('.')
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+// The bytes a package listed are the bytes installed under Types/. Hashing the actual manifests
+// also handles install_type's rename from an archive name to <type ID>.json.
+fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for owner in entries(&home.join("Types")) {
+        let owner_id = name_of(&owner);
+        for file in entries(&owner) {
+            if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
+                continue;
+            }
+            let Ok(bytes) = read_bounded(&file, 64 * 1024) else { continue };
+            let Ok(t) = read_declared_type(types, &bytes, &owner_id) else { continue };
+            if !types.iter().any(|known| known.id == t.id && known.owner == t.owner) {
+                continue;
+            }
+            out.insert(sha256(&bytes), t.id);
+        }
+    }
+    out
+}
+
+// Record only declarations that name this part's package and match a real type manifest.
+// Invalid keys never allocate an owner string or a map/set node; valid duplicates collapse to one
+// type ID, so retained declarations are bounded by the installed types, not files.
+fn record_type_declarations(
+    doc: Option<&Value>,
+    id: &str,
+    types: &[ItemType],
+    hashes: &BTreeMap<String, String>,
+    out: &mut HashMap<String, BTreeSet<String>>,
+) {
     let Some(doc) = doc else { return };
     let Some(Value::Object(files)) = doc.member("files") else { return };
-    for (path, _) in files {
+    if !plain_id(id) {
+        return;
+    }
+    for (path, value) in files {
+        let Value::String(digest) = value else { continue };
+        if !oscairn_package::is_sha256(digest) {
+            continue;
+        }
         let Some(rest) = path.strip_prefix("Types/") else { continue };
         if !path.ends_with(".json") {
             continue;
         }
         let Some((owner, tail)) = rest.split_once('/') else { continue };
-        if owner.is_empty() || tail.is_empty() || tail.contains('/') {
+        if owner.is_empty() || tail.is_empty() || tail.contains('/') || !plain_id(owner) {
             continue;
         }
-        out.entry(id.to_owned()).or_default().insert(owner.to_owned());
+        if id == owner {
+            continue;
+        }
+        let Some(part) = id.strip_prefix(owner) else { continue };
+        if !part.starts_with('.') {
+            continue;
+        }
+        let Some(type_id) = hashes.get(digest) else { continue };
+        if !types.iter().any(|t| &t.id == type_id && t.owner == owner) {
+            continue;
+        }
+        out.entry(id.to_owned()).or_default().insert(type_id.clone());
     }
 }
 
-fn owner_installed(installed: &[InstalledLibrary], type_owners: &HashMap<String, BTreeSet<String>>, t: &ItemType) -> bool {
+fn owner_installed(installed: &[InstalledLibrary], declarations: &HashMap<String, BTreeSet<String>>, t: &ItemType) -> bool {
     if t.owner.is_empty() {
         return false;
     }
     installed.iter().any(|l| {
-        let Some(rest) = l.id.strip_prefix(t.owner.as_str()) else { return false };
-        // import-release.py's required init part is <package>.init, even with a minimal library.json.
-        if rest.is_empty() || rest == ".init" {
-            return true;
-        }
-        rest.starts_with('.') && type_owners.get(&l.id).is_some_and(|owners| owners.contains(&t.owner))
+        l.id == t.owner || declarations.get(&l.id).is_some_and(|ids| ids.contains(&t.id))
     })
 }
 
@@ -656,8 +707,8 @@ pub struct Library {
     cache: PathBuf,
     scan: String,
     installed: Vec<InstalledLibrary>,
-    // Library IDs to the owners of the Types/ manifests in their installed library.json files map.
-    installed_type_owners: HashMap<String, BTreeSet<String>>,
+    // Library IDs to the exact type IDs declared in their installed library.json files map.
+    installed_type_declarations: HashMap<String, BTreeSet<String>>,
     items: Vec<LibraryItem>,
     all_items: Vec<LibraryItem>,
     favorites: Vec<String>,
@@ -726,7 +777,7 @@ impl Library {
             home,
             scan: scan.to_owned(),
             installed: Vec::new(),
-            installed_type_owners: HashMap::new(),
+            installed_type_declarations: HashMap::new(),
             items: Vec::new(),
             all_items: Vec::new(),
             favorites: Vec::new(),
@@ -792,7 +843,7 @@ impl Library {
     }
 
     pub fn installed_owns(&self, t: &ItemType) -> bool {
-        owner_installed(&self.installed, &self.installed_type_owners, t)
+        owner_installed(&self.installed, &self.installed_type_declarations, t)
     }
     pub fn items(&self) -> &[LibraryItem] {
         &self.items
@@ -891,7 +942,8 @@ impl Library {
         let types: Vec<ItemType> = self.types.iter().filter(|t| t.indexed()).cloned().collect();
         let mut folders: Vec<(PathBuf, &ItemType, String)> = types.iter().map(|t| (self.home.join(&t.folder), t, String::new())).collect();
         self.installed.clear();
-        self.installed_type_owners.clear();
+        self.installed_type_declarations.clear();
+        let type_hashes = type_manifest_hashes(&self.home, &self.types);
         // The installed libraries, the newest first: an item whose ID two installed libraries hold
         // is listed once, its first copy before the folders in the scan, so this order's first is
         // the newest installed, and it wins. A user's own item was listed above and keeps its place.
@@ -918,16 +970,20 @@ impl Library {
                 let mut dormant = Vec::new();
                 if let Some(Value::Array(list)) = doc.as_ref().and_then(|d| d.member("items")) {
                     for e in list {
-                        let (Ok(kind), Ok(item_id), Ok(rel)) = (str(e.member("kind")), str(e.member("id")), str(e.member("path"))) else {
+                        let (Ok(kind), Ok(item_id), Ok(item_name), Ok(rel)) = (
+                            str(e.member("kind")),
+                            str(e.member("id")),
+                            str(e.member("name")),
+                            str(e.member("path")),
+                        ) else {
                             continue;
                         };
-                        let item_name = str(e.member("name")).unwrap_or_default();
                         if !kind.is_empty() && !item_id.is_empty() && !rel.is_empty() && item_type(&self.types, &kind).is_none() {
                             dormant.push(DormantEntry { kind, id: item_id, name: item_name, path: rel });
                         }
                     }
                 }
-                record_type_owners(doc.as_ref(), &id, &mut self.installed_type_owners);
+                record_type_declarations(doc.as_ref(), &id, &self.types, &type_hashes, &mut self.installed_type_declarations);
                 listed.push((entry, id, name, dormant));
             }
         }
@@ -1019,8 +1075,8 @@ impl Library {
         // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
         // whose type is not known yet, is listed read-only.
         let installed = &self.installed;
-        let type_owners = &self.installed_type_owners;
-        let orphan = |t: &ItemType| !t.owner.is_empty() && !owner_installed(installed, type_owners, t);
+        let declarations = &self.installed_type_declarations;
+        let orphan = |t: &ItemType| !t.owner.is_empty() && !owner_installed(installed, declarations, t);
         for item in all_items.iter_mut() {
             let t = self.types.iter().find(|x| x.kind() == item.kind);
             if t.is_none_or(orphan) {
@@ -1283,7 +1339,7 @@ impl Library {
         let gone: Vec<ItemType> = self
             .types
             .iter()
-            .filter(|t| !t.owner.is_empty() && !owner_installed(&self.installed, &self.installed_type_owners, t) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
+            .filter(|t| !t.owner.is_empty() && !owner_installed(&self.installed, &self.installed_type_declarations, t) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
             .cloned()
             .collect();
         for t in gone {
