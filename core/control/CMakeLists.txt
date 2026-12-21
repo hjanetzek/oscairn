@@ -1,7 +1,7 @@
 # RFC 0041 step 4: the control library, its JSON layer and the control socket build with MSVC too, with the tests below
 # that need no plugin worker and nothing else still POSIX's; those that do stay behind OSCAIRN_POSIX_HOST.
 set(oscairn_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
+add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/item_choice.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
@@ -226,7 +226,9 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
@@ -245,7 +247,22 @@ if(OSCAIRN_POSIX_HOST)
     endif()
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
+# RFC 0052's item pickers (item-picker.txt): the stepped fixture in folders of its own, each beside a layout of its pickers
+# (version 2's drops one), so no other test reads them.
+set(item_picker_dir "${CMAKE_CURRENT_BINARY_DIR}/item-picker")
+set(item_picker_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/item-picker")
+add_custom_target(oscairn-item-picker-fixtures ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${item_picker_source}/v1/Layouts" "${item_picker_dir}/v1/Layouts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${item_picker_source}/v2/Layouts" "${item_picker_dir}/v2/Layouts"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kick-clap-fixture-normal> "${item_picker_dir}/v1/$<TARGET_FILE_NAME:kick-clap-fixture-normal>"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kick-clap-fixture-v2> "${item_picker_dir}/v2/$<TARGET_FILE_NAME:kick-clap-fixture-v2>"
+    VERBATIM)
+add_dependencies(oscairn-item-picker-fixtures kick-clap-fixture-normal kick-clap-fixture-v2)
 set(control_items_fixtures
+    --fixture picker=${item_picker_dir}/v1/$<TARGET_FILE_NAME:kick-clap-fixture-normal>
+    --fixture picker_v2=${item_picker_dir}/v2/$<TARGET_FILE_NAME:kick-clap-fixture-v2>
+    --fixture models=${item_picker_source}/models.olib
+    --fixture warm=${item_picker_source}/warm.olib
     --fixture empty=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/empty.olib
     --fixture one=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib
     --fixture two=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib
@@ -254,6 +271,11 @@ set(control_items_fixtures
 file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
 list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
 list(APPEND control_replay_transcripts ${control_posix_transcripts})
+# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
+# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
+# Define it before control_rust_env expands ${package_sign} for the Rust version-move test.
+set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
+
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
@@ -285,6 +307,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture>) # a plain instrument, for pool.rs
         endif()
         list(APPEND control_rust_env OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal>)
+        list(APPEND control_rust_env OSCAIRN_TEST_FIXTURE_V1=$<TARGET_FILE:kick-clap-fixture-normal> OSCAIRN_TEST_FIXTURE_V2=$<TARGET_FILE:kick-clap-fixture-v2> OSCAIRN_TEST_SIGN=${package_sign})
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
@@ -409,9 +432,6 @@ set_tests_properties(control-remote-parts PROPERTIES TIMEOUT 30)
 add_executable(oscairn-sign ../../tools/oscairn-sign/oscairn_sign.cpp)
 target_link_libraries(oscairn-sign PRIVATE oscairn_control)
 target_compile_options(oscairn-sign PRIVATE "${oscairn_warnings}")
-# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
-# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
-set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
 if(NOT CMAKE_CROSSCOMPILING)
     add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
         ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package ${package_sanitized} --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
@@ -483,11 +503,19 @@ endif()
 # For third-party plugins (tested here on two of ours): a plugin through the library, an archive and the store.
 add_executable(oscairn-plugin-check tests/plugin_check.cpp)
 target_link_libraries(oscairn-plugin-check PRIVATE oscairn_control)
+target_include_directories(oscairn-plugin-check SYSTEM PRIVATE third_party src)
 target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_SAMPLE_TYPES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/types/org.oscairn.sample-types")
 # Its widget checker (RFC 0051, #625): the UI this build makes, when it is built with widgets (ui/CMakeLists.txt).
 if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS AND NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_UI_BINARY="${CMAKE_BINARY_DIR}/ui-cargo/release/oscairn-ui${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
+
+# RFC 0052 slice 11b: refused packages for the package type, extension and set_item(NULL) rules.
+add_executable(oscairn-plugin-check-package-test tests/plugin_check_package.cpp)
+target_link_libraries(oscairn-plugin-check-package-test PRIVATE oscairn_control)
+add_dependencies(oscairn-plugin-check-package-test oscairn-plugin-check kick-clap-fixture-normal)
+add_test(NAME control-plugin-check COMMAND oscairn-plugin-check-package-test $<TARGET_FILE:oscairn-plugin-check> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(control-plugin-check PROPERTIES TIMEOUT 120)
 # A note effect is checked for the notes it sends, an audio effect for sound.
 add_test(NAME control-plugin-check-note-effect COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect)
 # A note effect's edit is checked by the notes it sends (here transposed a fourth), as it makes no sound.

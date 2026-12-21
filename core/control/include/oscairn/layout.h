@@ -46,6 +46,12 @@ namespace oscairn
     // so a layout reaches its own widgets and never another plugin's folder. Empty: refused.
     // oscairn_layout::widget_file is the same.
     std::filesystem::path layoutWidgetFile(const std::filesystem::path& folder, const std::string& source);
+    // RFC 0052's item-picker elements of a plugin's layouts (layoutFolder's *.json files, by name, never through a link),
+    // each id once (the first), at most 64: what the control layer reads for assets.chosen and assets.choose. A file
+    // that is not JSON, and an element whose fields the layout check would refuse, are left out. param: the filter's
+    // parameter, CLAP_INVALID_ID without a filter. oscairn_control's layout_pickers is the same.
+    struct LayoutPicker { std::string id, type, none = "Oscairn", label; uint32_t maxVersion = 0; std::string field; uint32_t param = UINT32_MAX; };
+    std::vector<LayoutPicker> layoutPickers(const std::filesystem::path& build, const std::string& id);
     // Whether two names are the same but for ASCII case: a folder a case-insensitive file system
     // would match, and a case-sensitive one would not.
     bool layoutNamesAlike(const std::string& a, const std::string& b);

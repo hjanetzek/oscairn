@@ -4,7 +4,15 @@
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result};
 use crate::files::library::{fields_json, LibraryQuery};
 use crate::json::{quote, Value};
-use crate::session::{LibraryError, PerformanceInfo, Session};
+use crate::session::{LibraryError, PerformanceInfo, RemovalWarning, Session};
+
+pub(super) fn warnings_json(warnings: &[RemovalWarning]) -> String {
+    warnings
+        .iter()
+        .map(|w| format!(r#"{{"kind":{},"id":{},"name":{}}}"#, quote(&w.kind), quote(&w.id), quote(&w.name)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn map_error(err: LibraryError) -> Failure {
     match err {
@@ -109,15 +117,16 @@ pub(super) fn handle(session: &mut Session, method: &str, p: &Value) -> Result<S
         "library.delete" => {
             fields(p, &["id"])?;
             let id = string(p.member("id"))?;
-            session.delete_library_item(id).map_err(failed)?;
-            Ok(r#"{"accepted":true}"#.to_owned())
+            let warnings = session.delete_library_item(id).map_err(failed)?;
+            let extra = if warnings.is_empty() { String::new() } else { format!(",\"warnings\":[{}]", warnings_json(&warnings)) };
+            Ok(format!(r#"{{"accepted":true{extra}}}"#))
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
 
 fn query(session: &mut Session, p: &Value) -> Result<String> {
-    fields(p, &["text", "tags", "favorites", "recent", "limit", "kind", "type", "source", "id"])?;
+    fields(p, &["text", "tags", "favorites", "recent", "limit", "kind", "type", "source", "id", "maxVersion", "fits"])?;
     let mut q = LibraryQuery::default();
     if let Some(id) = p.member("id") {
         let id = string(Some(id))?;
@@ -175,6 +184,18 @@ fn query(session: &mut Session, p: &Value) -> Result<String> {
         }
         q.limit = n;
     }
+    // RFC 0052: a picker's document version and its filter's plain value.
+    if let Some(v) = p.member("maxVersion") {
+        q.max_version = integer(Some(v), u32::MAX)?;
+    }
+    if let Some(f) = p.member("fits") {
+        fields(f, &["field", "value"])?;
+        let field = string(f.member("field"))?;
+        if !crate::files::info::fits_field(field) {
+            return Err(invalid("Invalid fits field"));
+        }
+        q.fits = Some((field.to_owned(), super::whole(f.member("value"))?));
+    }
     let r = session.library_query(&q).map_err(failed)?;
     let mut items = Vec::with_capacity(r.items.len());
     for entry in &r.items {
@@ -186,7 +207,7 @@ fn query(session: &mut Session, p: &Value) -> Result<String> {
         let in_place = if i.in_place { r#","inPlace":true"# } else { "" };
         let fields_str = if i.fields.is_empty() { String::new() } else { format!(r#","fields":{}"#, fields_json(&i.fields)) };
         items.push(format!(
-            r#"{{"id":{},"kind":{},"type":{},"name":{},"description":{},"path":{},"tags":{},"favorite":{},"recent":{},"color":{},"revision":{},"hash":{},"library":{}{unfit}{missing}{read_only}{in_place}{fields_str}}}"#,
+            r#"{{"id":{},"kind":{},"type":{},"name":{},"description":{},"path":{},"tags":{},"favorite":{},"recent":{},"color":{},"revision":{},"hash":{},"version":{},"library":{}{unfit}{missing}{read_only}{in_place}{fields_str}}}"#,
             quote(&i.id),
             quote(&i.kind),
             quote(&entry.type_id),
@@ -199,6 +220,7 @@ fn query(session: &mut Session, p: &Value) -> Result<String> {
             quote(&i.color),
             quote(&i.revision),
             quote(&i.hash),
+            i.version,
             quote(&i.library)
         ));
     }

@@ -49,6 +49,9 @@
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
 #include "oscairn/layout.h"
+#include "oscairn/plugin_host.h"
+#include "JsonInput.h"
+#include "sheredom/json.h"
 #include "library_package4.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include <algorithm>
@@ -61,6 +64,7 @@
 #include <set>
 #include <thread>
 #include <limits>
+#include <memory>
 #include <chrono>
 #ifdef _WIN32
 #define NOMINMAX
@@ -348,6 +352,54 @@ namespace
         else if(!answered) check(false, "widgets of " + name + ": the widget check said nothing of them");
 #endif
     }
+    struct Picker { std::string id, type; };
+
+    // The layout validator has already checked the document before this is called. Walk its JSON
+    // rather than searching text: pickers can be nested in pages, details and widget fallbacks.
+    void collectPickers(const json_value_s* value, std::vector<Picker>& out)
+    {
+        if(!value) return;
+        if(value->type == json_type_object)
+        {
+            if(const auto* kind = detail::member(value, "element"); kind && kind->type == json_type_string)
+            {
+                const auto* k = static_cast<const json_string_s*>(kind->payload);
+                if(std::string(k->string, k->string_size) == "item-picker")
+                {
+                    const auto* id = detail::member(value, "id");
+                    const auto* type = detail::member(value, "type");
+                    if(id && id->type == json_type_string && type && type->type == json_type_string)
+                    {
+                        const auto* i = static_cast<const json_string_s*>(id->payload);
+                        const auto* t = static_cast<const json_string_s*>(type->payload);
+                        out.push_back({std::string(i->string, i->string_size), std::string(t->string, t->string_size)});
+                    }
+                }
+            }
+            for(auto* e = static_cast<const json_object_s*>(value->payload)->start; e; e = e->next) collectPickers(e->value, out);
+        }
+        else if(value->type == json_type_array)
+            for(auto* e = static_cast<const json_array_s*>(value->payload)->start; e; e = e->next) collectPickers(e->value, out);
+    }
+
+    std::vector<Picker> pickersIn(const std::string& text)
+    {
+        if(!detail::jsonPreflight(text, 40).empty()) return {};
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(text.data(), text.size()), &std::free};
+        std::vector<Picker> out;
+        collectPickers(doc.get(), out);
+        return out;
+    }
+
+    std::vector<Control::ParamInfo> parametersOf(const PluginHost& host)
+    {
+        std::vector<Control::ParamInfo> out;
+        for(const auto& p : host.parameters()) out.push_back(
+            {p.id, p.name, p.minimum, p.maximum, p.defaultValue, (p.flags & CLAP_PARAM_IS_STEPPED) != 0, p.flags,
+             p.module, p.widget, p.priority, p.rangeHigh, p.group, p.role, p.view, p.field, p.index, p.algorithms, p.seconds});
+        return out;
+    }
+
     // A plugin's layout files (RFC 0048, "Layout files: a plugin's screen as data";
     // docs/layout-file.md, schema docs/layout-file.schema.json): versioned JSON files, one per screen
     // mode, in a Layouts/ folder beside its build, checked at install so a file can never crash the
@@ -358,7 +410,8 @@ namespace
     // bundle of several plugins, Layouts/<plugin id>/ holds one plugin's files (#699), checked for
     // that plugin; a folder there whose name cannot be a plugin id is refused, but for widgets/,
     // and so is a link, and a folder that is the id but for case.
-    void layoutCheck(Session& s, NodeId node, const fs::path& build, const std::string& id)
+    void layoutCheck(const std::vector<Control::ParamInfo>& parameters, const fs::path& build, const std::string& id,
+                     const std::set<std::string>* declaredTypes = nullptr, const std::shared_ptr<PluginHost>& host = {})
     {
         const fs::path layouts = layoutFolder(build, ""); // no id: the plain folder
         if(fs::is_symlink(layouts)) { check(false, "layout folder " + layouts.string() + " is a link: a layout folder is never one"); return; }
@@ -392,22 +445,125 @@ namespace
                 if(e.is_regular_file()) files.push_back(e.path().string());
             }
         std::sort(files.begin(), files.end());
-        const auto parameters = s.parameters(node);
-        std::set<std::string> pickerIds; // RFC 0052: unique across all of this plugin's layout files.
+        std::map<std::string, std::string> seenPickers;
+        std::vector<Picker> pickers;
         for(const auto& file : files)
         {
-            const std::string problem = layoutError(read(file), fs::path(file).filename().string(), parameters, pickerIds);
+            const auto text = read(file);
+            // Each layout file is an alternative screen-size layout for this plugin (e.g. organ.json and
+            // organ-compact.json), so picker IDs must be unique within a file, not across screen-size files.
+            const std::string problem = layoutError(text, fs::path(file).filename().string(), parameters);
             check(problem.empty(), "layout " + file + (problem.empty() ? " is valid" : ": " + problem));
-            // Its widgets (RFC 0051), once the file is valid: a file naming none is not run.
-            if(problem.empty() && read(file).find("\"widget\"") != std::string::npos) widgetCheck(file);
+            if(problem.empty())
+            {
+                const auto found = pickersIn(text);
+                for(const auto& picker : found)
+                {
+                    if(const auto it = seenPickers.find(picker.id); it != seenPickers.end())
+                    {
+                        if(it->second != picker.type)
+                            check(false, "layout " + file + ": item-picker \"" + picker.id + "\" uses type \"" + picker.type +
+                                  "\" but another layout file uses \"" + it->second + "\"");
+                    }
+                    else
+                    {
+                        seenPickers.emplace(picker.id, picker.type);
+                        pickers.push_back(picker);
+                    }
+                }
+                if(declaredTypes) for(const auto& picker : found)
+                    if(!declaredTypes->count(picker.type))
+                        check(false, "layout " + file + ": item-picker \"" + picker.id + "\" type \"" + picker.type +
+                              "\" is not declared by the package or its dependencies");
+                // Its widgets (RFC 0051), once the file is valid: a file naming none is not run.
+                if(text.find("\"widget\"") != std::string::npos) widgetCheck(file);
+            }
         }
+        if(pickers.empty()) return;
+        // RFC 0052: a picker needs draft 1, and NULL must select its built-in without a refusal.
+        auto choice = host ? host : loadPlugin(build.string(), id, rate, block, mode);
+        const bool itemChoice = choice->hasItemChoice();
+        check(itemChoice, "layout " + build.string() + (itemChoice ? " answers oscairn.item-choice/draft-1" : " has an item-picker but does not answer oscairn.item-choice/draft-1"));
+        if(!itemChoice) return;
+        for(const auto& picker : pickers)
+            try
+            {
+                choice->setItem(picker.id, picker.type, nullptr);
+                const auto current = choice->getItem(picker.id);
+                check(!current.has_value(), "layout " + build.string() + (current.has_value() ? std::string(": get_item after set_item(NULL) returned a choice for \"") + picker.id + "\"" : std::string(": get_item after set_item(NULL) returned the built-in")));
+            }
+            catch(const std::exception& e)
+            {
+                check(false, "layout " + build.string() + ": set_item(NULL) for picker \"" + picker.id + "\" was refused: " + e.what());
+            }
     }
+    bool hasLayoutFiles(const fs::path& build, const std::string& id)
+    {
+        for(const auto& folder : {layoutFolder(build, ""), layoutFolder(build, id)})
+        {
+            std::error_code e;
+            const auto status = fs::symlink_status(folder, e);
+            if(fs::is_symlink(status)) return true; // let layoutCheck refuse the link
+            if(!fs::is_directory(status)) continue;
+            for(fs::directory_iterator it(folder, e), end; !e && it != end; it.increment(e))
+                if(it->path().extension() == ".json") return true;
+        }
+        return false;
+    }
+
+    // Check a package before installing it. Format 4's required library parts are the only own
+    // declarations that count; a dependency's installed type must belong to that dependency.
+    void checkPackageLayouts(const fs::path& archive)
+    {
+        const auto checkBuild = [&](const fs::path& build, const std::string& id, const std::set<std::string>& declared) {
+            if(!hasLayoutFiles(build, id)) return; // no plugin instance is needed without layouts
+            auto host = loadPlugin(build.string(), id, rate, block, mode);
+            const int before = failures;
+            layoutCheck(parametersOf(*host), build, id, &declared, host);
+            if(failures != before) throw std::runtime_error("package item-picker check refused " + id);
+        };
+        const auto dependencyTypes = [&](const std::vector<Package::Dependency>& dependencies, std::set<std::string>& declared) {
+            for(const auto& type : itemTypes())
+                if(!type.owner.empty() && std::any_of(dependencies.begin(), dependencies.end(), [&](const auto& d) { return d.id == type.owner; }))
+                    declared.insert(type.id);
+        };
+        if(const auto opened = openPackage4(archive))
+        {
+            state_files::TemporaryDirectory temp;
+            std::vector<std::string> optional;
+            for(const auto& part : opened->parts)
+                if(part.optional && part.root != "-") optional.push_back(part.id);
+            auto p = readPackage4({archive, {}, {}}, temp.path / "parts", platform(), optional);
+            std::set<std::string> declared;
+            for(const auto& part : p.parts)
+                if(part.kind == "library" && !part.optional)
+                {
+                    auto library = libraryPart(p, part);
+                    for(const auto& type : library.types) declared.insert(type.id);
+                }
+            dependencyTypes(p.dependencies, declared);
+            for(const auto& part : p.parts)
+                if(part.kind == "build" && part.platform == platform() && !part.root.empty() && part.root != "-")
+                    for(const auto& build : part.builds) checkBuild(part.root / build.path, build.id, declared);
+            return;
+        }
+        state_files::TemporaryDirectory temp;
+        const auto p = readPackage(archive, temp.path / "tree");
+        std::set<std::string> declared;
+        for(const auto& type : p.types) declared.insert(type.id);
+        dependencyTypes(p.packageDependencies, declared);
+        for(const auto& plugin : p.plugins)
+            for(const auto& build : plugin.builds)
+                if(build.platform == platform()) checkBuild(temp.path / "tree" / build.path, plugin.id, declared);
+    }
+
 }
 
 // Device B: the archive installed fresh, the plugin found in the store. The pathHint is made
 // to miss (plugin, when it is here) so the store is what opens it. Returns its render.
 std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home, const std::string& plugin, bool synth, const std::vector<double>* savedValues)
 {
+    checkPackageLayouts(archive);
     device(home);
     Session b(rate, block, {}, stereoIn, mode);
     midiOutput(b);
@@ -697,7 +853,7 @@ int main(int argc, char** argv)
             if(noteEffect) a.setPartMidiOut(part, {{{DeviceRule::Kind::All}}, 0});
             a.commit();
             check(a.sessionStatus().failures.empty(), "loads in a part");
-            layoutCheck(a, node, fs::path(plugin), id); // its Layouts/ files, checked at install (RFC 0048)
+            layoutCheck(a.parameters(node), fs::path(plugin), id); // its Layouts/ files, checked at install (RFC 0048)
             if(!stateFile.empty())
             {
                 // The state, put in the saved Performance's snapshot and opened: the path a saved sound's state takes to the plugin.

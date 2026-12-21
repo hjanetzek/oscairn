@@ -393,7 +393,7 @@ mod tests {
             "wires.meters",
         ]),
         ("edit", "change the open Performance: its parts, sounds, routing and parameters", &[
-            "assignments.controls", "assignments.get", "assignments.latch", "assignments.link",
+            "assets.choose", "assignments.controls", "assignments.get", "assignments.latch", "assignments.link",
             "assignments.reset", "assignments.set", "assignments.takeUp", "controllers",
             "controllers.get", "controls.add", "controls.changed", "controls.name",
             "controls.remove", "controls.source", "controls.targets", "edit.history",
@@ -420,7 +420,7 @@ mod tests {
             "wires.enable", "wires.meters", "wires.mix", "wires.zones",
         ]),
         ("library", "read and change your library: Sounds, Performances, setlists and samples", &[
-            "assets.collect", "assets.import", "assets.items", "assets.libraries", "assets.register",
+            "assets.chosen", "assets.collect", "assets.import", "assets.items", "assets.libraries", "assets.register",
             "assets.uninstall", "audition.get", "audition.start", "audition.stop",
             "audition.switch", "budget.estimate", "library.addFolder", "library.contents",
             "library.copy", "library.delete", "library.edit", "library.export",

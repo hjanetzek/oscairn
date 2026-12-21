@@ -34,6 +34,61 @@ pub struct Info {
     /// The document's own version (RFC 0052).
     pub version: u32,
     pub origin: Origin,
+    /// Its "fits" (RFC 0052, models for some modes) as canonical JSON (`{"mode":[2,3]}`); empty when it has none.
+    pub fits: String,
+}
+
+/// RFC 0052's fits field and filter field: 1 to 32 bytes of lowercase letters, digits and '-'.
+pub fn fits_field(f: &str) -> bool {
+    !f.is_empty() && f.len() <= 32 && f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn fits_value(v: &Value) -> Result<i64, String> {
+    let Value::Number(n) = v else { return Err("invalid fits".to_owned()) };
+    n.parse::<i64>().map_err(|_| "invalid fits".to_owned()) // a whole number, no fraction or exponent
+}
+
+/// An info block's "fits" (library.cpp's fitsOf): an object of at most 32 fields, each a whole number or a list of 1 to
+/// 64; canonical JSON, fields by name and each one's values sorted once, or empty when absent.
+fn fits_of(info: &Value) -> Result<String, String> {
+    let Some(f) = info.member("fits") else { return Ok(String::new()) };
+    let Value::Object(members) = f else { return Err("invalid fits".to_owned()) };
+    let mut fields: std::collections::BTreeMap<&str, std::collections::BTreeSet<i64>> = std::collections::BTreeMap::new();
+    for (count, (key, value)) in members.iter().enumerate() {
+        if count >= 32 || !fits_field(key) || fields.contains_key(key.as_str()) {
+            return Err("invalid fits".to_owned());
+        }
+        let values = fields.entry(key).or_default();
+        if let Value::Array(list) = value {
+            if list.is_empty() || list.len() > 64 {
+                return Err("invalid fits".to_owned());
+            }
+            for e in list {
+                values.insert(fits_value(e)?);
+            }
+        } else {
+            values.insert(fits_value(value)?);
+        }
+    }
+    if fields.is_empty() {
+        return Ok("{}".to_owned());
+    }
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|(k, values)| format!("{}:[{}]", quote(k), values.iter().map(i64::to_string).collect::<Vec<_>>().join(",")))
+        .collect();
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
+/// Whether an item's canonical fits keep it for a filter field's plain value (library.cpp's fitsKeep): without the
+/// field it fits every value.
+pub fn item_fits(fits: &str, field: &str, value: i64) -> bool {
+    if fits.is_empty() {
+        return true;
+    }
+    let Some(doc) = json::parse(fits.as_bytes()) else { return true };
+    let Some(Value::Array(values)) = doc.member(field) else { return true };
+    values.iter().any(|e| fits_value(e).is_ok_and(|v| v == value))
 }
 
 /// A file read whole when it is a regular file no larger than `limit`, its size checked before any
@@ -178,8 +233,9 @@ pub fn info_json(info: &Info) -> String {
     } else {
         format!(r#"{{"library":{},"item":{},"hash":{}}}"#, quote(&o.library), quote(&o.item), quote(&o.hash))
     };
+    let fits = if info.fits.is_empty() { String::new() } else { format!(r#","fits":{}"#, info.fits) };
     format!(
-        r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"revision":{},"parent":{},"hash":{},"origin":{origin}}}"#,
+        r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"revision":{},"parent":{},"hash":{},"origin":{origin}{fits}}}"#,
         quote(&info.id),
         quote(&info.name),
         quote(&info.description),
@@ -250,6 +306,7 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
         hash: str(info.member("hash"))?,
         version: document_version,
         origin: Origin::default(),
+        fits: String::new(),
     };
     let o = info.member("origin");
     if o != Some(&Value::Null) {
@@ -269,6 +326,7 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
     {
         return Err("invalid info".to_owned());
     }
+    out.fits = fits_of(info)?;
     if matches!(format, "oscairn.performance" | "oscairn.sound") {
         crate::session::performance::check_item_dependencies(&d)?;
     }
@@ -312,6 +370,7 @@ pub fn read_dormant_info_file(file: &Path) -> Result<Info, String> {
         hash: str(info.member("hash"))?,
         version: document_version,
         origin: Origin::default(),
+        fits: String::new(),
     };
     let o = info.member("origin");
     if o != Some(&Value::Null) {
@@ -331,6 +390,7 @@ pub fn read_dormant_info_file(file: &Path) -> Result<Info, String> {
     {
         return Err("invalid info".to_owned());
     }
+    out.fits = fits_of(info)?;
     Ok(out)
 }
 

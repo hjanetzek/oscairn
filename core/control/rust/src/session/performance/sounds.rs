@@ -216,6 +216,7 @@ impl Session {
         self.read_value(root, &mut [], false, performance)
     }
     fn merge_sound(&mut self, part_id: u32, mut p: Prepared) -> Result<Vec<String>, String> {
+        self.performance.notices = std::mem::take(&mut p.notices); // this Sound's notices replace the last load's
         let old_part = self.find_part(part_id)?.clone();
         let old_nodes = super::super::controls::part_nodes(&old_part);
         let sound_part = p.parts.first().cloned().ok_or_else(|| bad("a Sound has no part"))?;
@@ -236,6 +237,9 @@ impl Session {
             self.nodes.insert(id, name);
             if let Some(role) = p.roles.get(&id) {
                 self.roles.insert(id, role.clone());
+            }
+            if let Some(choices) = p.item_choices.get(&id) {
+                self.item_choices.insert(id, choices.clone());
             }
             if let Some(mode) = p.off_modes.get(&id) {
                 self.off_modes.insert(id, *mode);

@@ -27,6 +27,7 @@ mod item;
 mod jobs;
 mod libraries;
 mod open;
+mod pick;
 pub(crate) mod setlist;
 mod side;
 
@@ -34,6 +35,7 @@ pub use filters::Installed;
 pub use catalog::{offers, older, why_not, CodeQuestion, Installed as InstalledPackage, Listing, Offer, Package};
 #[allow(unused_imports)] // add_part_params / AddPartCtx are ready for RFC 0050's part-picker UI (#718).
 pub use catalog_flow::{add_part_params, install_ended, install_params, trust_params, AddPartCtx, Ctx as InstallCtx, Ended};
+pub use pick::Pick;
 pub use install::{describe_signer, fingerprint, Signer};
 pub use item::{count, empty_saying, library_line, wrap, Item, Kind, INFO_WIDTH};
 #[cfg(test)]
@@ -111,11 +113,17 @@ pub enum Outcome {
     Back,
     /// Text asked for on the keyboard: its title and what it starts with; `entered` takes it.
     Prompt(String, String),
+    /// The picker's choice (pick.rs): an item's id and hash, both empty for the built-in.
+    Picked(String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
     Item(usize),
+    /// A picker's built-in choice, pinned first (pick.rs).
+    Builtin,
+    /// A picker's list being asked: a calm row, never a warning.
+    Loading,
     /// The empty list's button to the Catalog.
     Browse,
     /// Row `n` of the page the mode shows (the file chooser, the install and export choices).
@@ -243,8 +251,11 @@ pub struct Screen {
     kind: Kind,
     filters: Filters,
     mode: Mode,
-    /// The query asked last.
+    /// The query asked last, and the last one answered (a picker shows a loading row between).
     generation: u64,
+    answered: u64,
+    /// A plugin's item picker is open (pick.rs): the list is its type's.
+    pick: Option<Pick>,
     items: Vec<Item>,
     total: u64,
     /// The tags of the matches with their counts, as the engine gave them.
@@ -341,6 +352,8 @@ impl Screen {
             filters: Filters::default(),
             mode: Mode::List,
             generation: 0,
+            answered: 0,
+            pick: None,
             items: vec![],
             total: 0,
             tags: vec![],
@@ -407,8 +420,40 @@ impl Screen {
     /// Asks for the list again, narrowed as it is: an older answer still out is let go.
     fn query(&mut self) {
         self.generation += 1;
-        let params = self.filters.params(self.kind);
+        let params = self.query_params();
         self.push(Request::Query(self.generation), "library.query", params);
+    }
+
+    fn query_params(&self) -> Value {
+        let params = self.filters.params(self.kind);
+        match &self.pick {
+            Some(p) => p.query(params),
+            None => params,
+        }
+    }
+
+    /// The Library opened as a plugin's item picker (RFC 0052): `open` then lists the picker's type.
+    pub fn pick(&mut self, pick: Pick) {
+        self.filters = Filters::default();
+        self.items.clear();
+        self.total = 0;
+        self.pick = Some(pick);
+    }
+
+    /// Whether the screen is a plugin's item picker.
+    pub fn picking(&self) -> Option<&Pick> {
+        self.pick.as_ref()
+    }
+
+    /// The filter parameter's value changed while the picker is open: the list is asked again for it.
+    pub fn refit(&mut self, value: i64) {
+        let Some(p) = self.pick.as_mut() else { return };
+        match &mut p.fits {
+            Some((_, v)) if *v != value => *v = value,
+            _ => return,
+        }
+        self.query();
+        self.show();
     }
 
     /// The screen opens: what it lists, which libraries are installed, what is installing.
@@ -437,7 +482,7 @@ impl Screen {
             self.catalog_tab(page);
             return self.show();
         }
-        let Some(kind) = Kind::ALL.get(page).copied() else { return };
+        let Some(kind) = Kind::ALL.get(page).copied().filter(|_| self.pick.is_none()) else { return self.show() };
         self.tab_at = None;
         if kind != self.kind {
             // The tags chosen for another kind are cleared (LibraryPane.cpp `showKind`).
@@ -465,6 +510,7 @@ impl Screen {
     /// The tabs of the mode shown: the kinds, or the Catalog's four; and the one chosen.
     fn tab_names(&self) -> Vec<String> {
         match &self.mode {
+            Mode::List if self.pick.is_some() => self.pick.iter().map(|p| p.label.clone()).collect(),
             Mode::List => Kind::ALL.iter().map(|k| k.plural().to_string()).collect(),
             Mode::Catalog(_) => catalog_flow::TABS.iter().map(|t| t.1.to_string()).collect(),
             _ => vec![],
@@ -474,6 +520,7 @@ impl Screen {
     fn tab_current(&self) -> usize {
         match &self.mode {
             Mode::Catalog(c) => catalog_flow::TABS.iter().position(|t| t.0 == c.kind).unwrap_or(0),
+            _ if self.pick.is_some() => 0,
             _ => Kind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0),
         }
     }
@@ -481,6 +528,10 @@ impl Screen {
     /// The bar's title: the Library, the kind, and the list or the item open in it.
     pub fn path(&self) -> Vec<String> {
         let mut path = vec!["Library".to_string()];
+        if let (Some(p), Mode::List) = (&self.pick, &self.mode) {
+            path.push(format!("Choose {}", p.label));
+            return path;
+        }
         match &self.mode {
             Mode::List => path.push(self.kind.plural().to_string()),
             Mode::Edit(d) => path.extend([self.kind.plural().to_string(), format!("Edit {}", if d.name.is_empty() { "Untitled" } else { &d.name })]),
@@ -506,6 +557,10 @@ impl Screen {
         self.asking = None;
         self.stack.clear();
         self.waiting_menu = None;
+        if self.pick.take().is_some() {
+            self.filters = Filters::default(); // the Library's own list is not the picker's
+            self.items.clear();
+        }
     }
 
     pub fn shown(&mut self) {
@@ -545,6 +600,7 @@ impl Screen {
     fn rows(&self) -> Vec<(Row, SettingData)> {
         let row = |label: String, value: String, kind: i32| SettingData { label: label.into(), value: value.into(), kind, ..Default::default() };
         match &self.mode {
+            Mode::List if self.pick.is_some() => self.pick_rows(),
             Mode::List => {
                 let mut rows: Vec<(Row, SettingData)> = Vec::new();
                 rows.extend(self.items.iter().enumerate().map(|(i, item)| {
@@ -575,6 +631,24 @@ impl Screen {
                 ]
             }
         }
+    }
+
+    /// A picker's rows: the built-in first, whatever narrows the list, then the items (the one playing lit), or a calm
+    /// loading row while the list is asked. Each row is a value; only the visible page of them reaches the window
+    /// (`Browser::show`), so a frame's cost does not grow with the list.
+    fn pick_rows(&self) -> Vec<(Row, SettingData)> {
+        let Some(p) = &self.pick else { return vec![] };
+        let row = |label: &str, on: bool| SettingData { label: label.into(), kind: 2, on, fluid: true, ..Default::default() };
+        let mut rows = vec![(Row::Builtin, SettingData { value: if p.chosen.is_empty() { "Playing".into() } else { Default::default() }, ..row(&p.none, p.chosen.is_empty()) })];
+        if self.answered != self.generation {
+            rows.push((Row::Loading, SettingData { busy: true, ..row("Loading…", false) }));
+            return rows;
+        }
+        rows.extend(self.items.iter().enumerate().map(|(i, item)| {
+            let playing = !p.chosen.is_empty() && item.id == p.chosen;
+            (Row::Item(i), SettingData { detail: item.description.as_str().into(), value: if playing { "Playing".into() } else { self.detail(item).into() }, ..row(item.title(), playing) })
+        }));
+        rows
     }
 
     /// What only the panel said of the item under the cursor, for the line under the list: why it does not fit this device,
@@ -719,6 +793,7 @@ impl Screen {
     fn show_tabs(&mut self) {
         let Some(ui) = self.ui.upgrade().filter(|_| self.active) else { return };
         let set = match &self.mode {
+            Mode::List if self.pick.is_some() => 3,
             Mode::List => 1,
             Mode::Catalog(_) => 2,
             _ => 0,
@@ -776,6 +851,7 @@ impl Screen {
         self.show_side();
         let rows: Vec<SettingData> = self.rows().into_iter().map(|r| r.1).collect();
         let noun = match self.mode {
+            Mode::List if self.pick.is_some() => "Choices",
             Mode::List => self.kind.plural(),
             Mode::Edit(_) => "Fields",
             Mode::Files(_) => "Files",
@@ -793,7 +869,8 @@ impl Screen {
             if let Some(ui) = self.ui.upgrade() {
                 let shown = self.b.cursor.whole();
                 let (from, to) = (shown.start + 1, shown.end);
-                let text = if to >= from { format!("{} {from}–{to} of {}", self.kind.plural(), self.items.len()) } else { String::new() };
+                let (noun, count) = if self.pick.is_some() { ("Choices", self.items.len() + 1) } else { (self.kind.plural(), self.items.len()) };
+                let text = if to >= from { format!("{noun} {from}–{to} of {count}") } else { String::new() };
                 let text = if self.total > self.items.len() as u64 { format!("{text}, {} in all", self.total) } else { text };
                 // With the panel hidden, what it would say that nothing else does follows the line while the cursor is on the row.
                 let note = self.cursor_note();
@@ -818,7 +895,8 @@ impl Screen {
 
     /// The screen's actions on the top bar.
     pub fn bar_tools(&self) -> Vec<Tool> {
-        if self.mode != Mode::List {
+        // A picker has no actions: nothing is auditioned, edited or installed from it.
+        if self.mode != Mode::List || self.pick.is_some() {
             return vec![];
         }
         let target = self.target().is_some() || self.tag_under_cursor().is_some();
@@ -836,7 +914,7 @@ impl Screen {
 
     /// Does bar action `i`.
     pub fn tool(&mut self, i: usize) -> Outcome {
-        let Some(act) = self.acts().get(i).copied() else { return Outcome::Stay };
+        let Some(act) = self.acts().get(i).copied().filter(|_| self.pick.is_none()) else { return Outcome::Stay };
         match act {
             Act::Audition => self.audition_toggle(),
             Act::Keep => self.stop_audition(true),
@@ -869,14 +947,20 @@ impl Screen {
         let changed = match request {
             Request::Query(generation) => {
                 match result {
-                    Ok(r) if generation == self.generation => self.listed(&r),
+                    Ok(r) if generation == self.generation => {
+                        self.answered = generation;
+                        self.listed(&r)
+                    }
                     Err(e) if e.code == BUSY && generation == self.generation => {
                         // The engine is busy with a load: the list is asked again in a moment (the JUCE pane's timer).
                         self.generation += 1;
-                        let params = self.filters.params(self.kind);
+                        let params = self.query_params();
                         self.push_after(Duration::from_millis(500), Request::Query(self.generation), "library.query", params);
                     }
-                    Err(e) if e.code != 0 && generation == self.generation => self.say(crate::client::refusal(&e)),
+                    Err(e) if e.code != 0 && generation == self.generation => {
+                        self.answered = generation;
+                        self.say(crate::client::refusal(&e))
+                    }
                     _ => {}
                 }
                 false
@@ -928,7 +1012,7 @@ impl Screen {
         self.tag_colors = r["tagColors"].as_array().into_iter().flatten().filter_map(|t| Some((t["tag"].as_str()?.to_string(), t["color"].as_str().unwrap_or_default().to_string()))).collect();
         self.hidden = r["hiddenTags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         if let (Some(id), Mode::List) = (on, &self.mode) {
-            if let Some(at) = self.items.iter().position(|i| i.id == id) {
+            if let Some(at) = self.items.iter().position(|i| i.id == id).and_then(|i| self.rows().iter().position(|r| r.0 == Row::Item(i))) {
                 self.b.cursor.at = Some(at);
             }
         }
@@ -968,6 +1052,9 @@ impl Screen {
     fn press(&mut self, at: usize) -> Outcome {
         let Some((row, _)) = self.rows().into_iter().nth(at) else { return Outcome::Stay };
         match row {
+            Row::Item(i) if self.pick.is_some() => return self.items.get(i).map_or(Outcome::Stay, |i| Outcome::Picked(i.id.clone(), i.hash.clone())),
+            Row::Builtin => return Outcome::Picked(String::new(), String::new()),
+            Row::Loading => {}
             Row::Item(i) => return self.item_pressed(i),
             Row::Browse => self.catalog_for_kind(),
             Row::Page(i) => return self.page_press(i),
@@ -1104,7 +1191,8 @@ impl Screen {
             return Outcome::Stay;
         }
         self.asking = Some(Asking::Search);
-        Outcome::Prompt(format!("Search the {}", self.kind.plural()), self.filters.search.clone())
+        let what = self.pick.as_ref().map_or_else(|| self.kind.plural().to_string(), |p| p.label.clone());
+        Outcome::Prompt(format!("Search the {what}"), self.filters.search.clone())
     }
 
     /// The cross in the search box: the text goes and the list is whole again.

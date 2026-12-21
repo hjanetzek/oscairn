@@ -607,6 +607,28 @@ std::string itemDependenciesJson(std::vector<ItemDependency> items){
     return "{\"items\":"+join(out)+"}";
 }
 bool duplicatedDependencyKey(V v,std::string_view key);
+// RFC 0052's itemChoices: a node's last choice per picker and filter value, at most 64, each a dependencies.items entry.
+bool lowerWord(const std::string& s){return !s.empty() && s.size()<=32 && std::all_of(s.begin(),s.end(),[](char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';});}
+std::vector<Session::StoredChoice> itemChoicesOf(V node){
+    std::vector<Session::StoredChoice> out;
+    if(!member(node,"itemChoices"))return out;
+    if(duplicatedDependencyKey(node,"itemChoices"))bad("unknown or duplicate field");
+    for(auto c:array(field(node,"itemChoices"),64)){
+        fields(c,{"picker","value","type","id","sha256"});
+        const auto value=number(field(c,"value"));
+        if(std::abs(value)>9007199254740992.0 || value!=std::floor(value))bad("invalid item choice");
+        Session::StoredChoice x{text(field(c,"picker")),int64_t(value),text(field(c,"type")),text(field(c,"id")),text(field(c,"sha256"))};
+        if(!lowerWord(x.picker) || !validItemReference(x.type,x.id) || !validItemHash(x.sha256))bad("invalid item choice");
+        if(std::any_of(out.begin(),out.end(),[&](const auto& o){return o.picker==x.picker && o.value==x.value;}))bad("an item choice given twice");
+        out.push_back(std::move(x));
+    }
+    return out;
+}
+std::string itemChoicesJson(const std::vector<Session::StoredChoice>& list){
+    std::vector<std::string> out;
+    for(const auto& c:list)out.push_back("{\"picker\":"+quote(c.picker)+",\"value\":"+std::to_string(c.value)+",\"type\":"+quote(c.type)+",\"id\":"+quote(c.id)+",\"sha256\":"+quote(c.sha256)+'}');
+    return join(out);
+}
 std::vector<ItemDependency> itemDependenciesOf(V document){
     std::vector<ItemDependency> out;
     for(auto node:array(field(document,"nodes"),256)){
@@ -619,6 +641,7 @@ std::vector<ItemDependency> itemDependenciesOf(V document){
                 if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
             }
         }
+        for(const auto& c:itemChoicesOf(node))out.push_back({c.type,c.id,c.sha256});
     }
     return normalizedItemDependencies(std::move(out));
 }
@@ -667,6 +690,28 @@ int pickItem(const Control::ItemRef& d,const std::vector<Control::LibraryItem>& 
         if(step==1?i.id==d.id && i.hash==d.sha256:step==2?i.hash==d.sha256:i.id==d.id){pick=i;pick.path=fs::path(i.path).parent_path().string();return step;}
     return 0;
 }
+
+// RFC 0052's host-side report at a load or import. The plugin chooses from its list;
+// here the saved dependencies get the same four steps, without treating a model as a sound file.
+// keep: only the nodes with these keys (a partial import's); null: all.
+std::vector<std::string> itemLoadNotices(V document,const std::vector<Control::LibraryItem>& all,const std::set<std::string>* keep=nullptr){
+    std::vector<std::string> out;
+    for(auto node:array(field(document,"nodes"),256)){
+        if(!member(node,"assets") || (keep && !keep->count(text(field(node,"key")))))continue;
+        const auto part=text(field(node,"name")),plugin=text(field(field(node,"plugin"),"id"));
+        for(auto a:array(field(node,"assets"),65536)){
+            fields(a,{"library","path","sha256","optional"});
+            const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+            const auto ref=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional);
+            if(!ref)continue;
+            Control::LibraryItem pick;const Control::ItemRef saved{ref->type,ref->id,ref->sha256};const auto step=pickItem(saved,all,pick);
+            const auto type=itemType(ref->type);const auto typeName=type && !type->name.empty()?type->name:ref->type;
+            if(step==3)out.push_back(part+": "+plugin+"'s "+typeName+" '"+pick.name+"' has changed since this was saved; the installed one plays");
+            else if(step==0)out.push_back(part+": "+plugin+"'s "+typeName+" '"+ref->id+"' is not installed; Oscairn plays");
+        }
+    }
+    return out;
+}
 // RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
 std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wanted,const std::vector<Control::LibraryItem>& all){
     const auto key=[](const Control::ItemRef& r){return std::tie(r.type,r.id,r.sha256);};
@@ -676,9 +721,46 @@ std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wante
     for(const auto& d:wanted)if(const auto step=pickItem(d,all,pick);(step==0 || step==3) && out.size()<4096)out.push_back(d);
     return out;
 }
+
+// RFC 0052 slice 8: saved Performances and Sounds whose dependencies are satisfied by an item being
+// removed at load-rule steps 1 or 2. A different remaining copy is the pick and is not warned about.
+std::vector<Control::RemovalWarning> removalWarnings(Library& l,assets::Store& assets,const std::vector<Control::LibraryItem>& removed){
+    std::vector<Control::LibraryItem> saved;
+    for(const auto& item:l.allItems())if(item.kind=="performance" || item.kind=="sound")saved.push_back(item);
+    std::error_code e;
+    for(const auto& [folder,refs]:assets.roots())for(const auto* kind:{"performance","sound"}){
+        const auto document=folder/documentOf(kind);if(!fs::exists(document,e))continue;
+        try{
+            const auto bytes=state_files::read(document,4*1024*1024);
+            const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+            if(!doc)continue;
+            Control::LibraryItem item;item.kind=kind;item.path=folder.string();
+            item.id=text(field(field(doc.get(),"info"),"id"));item.name=text(field(field(doc.get(),"info"),"name"));
+            saved.push_back(std::move(item));
+        }catch(const std::exception&){}
+    }
+    std::sort(saved.begin(),saved.end(),[](const auto& a,const auto& b){return std::tie(a.kind,a.id,a.path,a.name)<std::tie(b.kind,b.id,b.path,b.name);});
+    std::vector<Control::RemovalWarning> out;
+    std::set<std::tuple<std::string,std::string,std::string>> seen;
+    for(const auto& item:saved)try{
+        const auto bytes=state_files::read(fs::path(item.path)/documentOf(item.kind),4*1024*1024);
+        const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+        if(!doc)continue;
+        for(const auto& d:savedItemDependencies(doc.get())){
+            Control::LibraryItem pick;const auto step=pickItem(d,l.allItems(),pick);
+            if(step!=1 && step!=2)continue;
+            const auto gone=std::find_if(removed.begin(),removed.end(),[&](const auto& r){return fs::path(r.path)==fs::path(pick.path);});
+            if(gone==removed.end())continue;
+            if(seen.insert({item.kind,item.id,item.path}).second)out.push_back({item.kind,item.id,item.name.empty()?"Untitled":item.name});
+        }
+    }catch(const std::exception&){} // an unreadable saved document cannot be named as a dependent
+    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return std::tie(a.kind,a.id,a.name)<std::tie(b.kind,b.id,b.name);});
+    return out;
+}
 }
 
 void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
+std::string detail::documentDependenciesJson(const json_value_s* document){ return itemDependenciesJson(itemDependenciesOf(document)); }
 
 void Session::savePerformance(const std::string& directory) {
     info_=writeDocument(directory,info_,nullptr,nullptr);
@@ -1124,9 +1206,12 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
             libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');
             if(const auto item=itemDependency(a.library,a.path,a.sha256,a.optional))itemDependencies.push_back(*item);
         }
+        const auto choices=itemChoices_.find(n.id);
+        if(choices!=itemChoices_.end())for(const auto& c:choices->second)itemDependencies.push_back({c.type,c.id,c.sha256});
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());
         nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(offModes_.count(n.id)?",\"offMode\":"+quote(offModeNames[size_t(offModes_.at(n.id))]):std::string())+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
+            +(choices!=itemChoices_.end() && !choices->second.empty()?",\"itemChoices\":"+itemChoicesJson(choices->second):std::string())
             +",\"sound\":"+(shared && !alone?"{\"channel\":"+std::to_string(shared->channel())+",\"bus\":"+std::to_string(shared->bus())+'}':std::string("null"))+'}');
     }
     // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
@@ -1757,6 +1842,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     // Every required sound asset must resolve before any plugin loads; report all that do not. An
     // optional one missing is a notice: the plugin loads, its resolve failing.
     std::vector<std::string> notices;
+    if(!savedItemDependencies(d).empty())for(auto& notice:itemLoadNotices(d,library().allItems()))notices.push_back(std::move(notice));
     if(!sharing.notice.empty()){notices.push_back("Opened with "+sharing.notice);std::fprintf(stderr,"oscairn: %s\n",notices.back().c_str());}
     {
         std::map<std::string,std::string> names;
@@ -1767,6 +1853,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             std::map<std::string,std::pair<size_t,std::string>> unavailable;size_t total=0;
             for(auto a:array(field(node,"assets"),65536)){fields(a,{"library","path","sha256","optional"});++total;
                 assets::Ref ref{text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))};const auto library=ref.library;const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+                if(itemDependency(ref.library,ref.path,ref.sha256,optional)){--total;continue;} // the load rule reports model items, not sound-file resolution
                 try{assets_.resolve(ref);}catch(const std::exception& e){
                     if(optional){notices.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
                     auto& u=unavailable[library];if(!u.first++)u.second=e.what();}}
@@ -1778,9 +1865,10 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     std::set<NodeId> disabled; // off plugins: they never sounded here, so they have rung out
     std::map<NodeId,OffMode> offModes; // each node's stored mode when off (issue 477)
     std::map<NodeId,std::string> roles; // RFC 0016
+    std::map<NodeId,std::vector<StoredChoice>> itemChoices; // RFC 0052
     auto next=graph_.prepareReplacement();std::map<std::string,NodeId> ids{{"input",graphInput},{"output",graphOutput}};std::map<NodeId,std::string> names;std::set<std::string> usedNames;
     std::map<std::string,V> definitions;const auto nodes=array(field(d,"nodes"),256);
-    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","offMode","role","sound"});const auto key=text(field(node,"key"));
+    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","offMode","role","sound","itemChoices"});const auto key=text(field(node,"key"));
         if(key.size()<6 || key.size()>12 || key.substr(0,5)!="node-" || !std::all_of(key.begin()+5,key.end(),[](char c){return c>='0' && c<='9';}) || !definitions.emplace(key,node).second)bad("invalid or duplicate node key");
         const auto name=text(field(node,"name"));if(!name.empty() && !usedNames.insert(name).second)bad("duplicate node name");}
     // RFC 0021: the nodes sharing one engine become contexts of an engine of that plugin playing
@@ -2085,6 +2173,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             if(!boolean(field(node,"enabled")))disabled.insert(runtime);
             if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles[runtime]=role;
+            if(auto c=itemChoicesOf(node);!c.empty())itemChoices[runtime]=std::move(c);
         }catch(const std::exception& e){bad("cannot restore "+name+" ("+id+"): "+e.what());}
     }
     // A split engine's first node keeps its own sound alone.
@@ -2352,6 +2441,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     for(const auto& s:saved)if(std::find(taken.begin(),taken.end(),s.node)==taken.end())putBack(s); // let go for a fresh one: it plays on
     auto prepared=std::make_unique<Prepared>(Prepared{root,stamp(root),std::move(next),pads,info,std::move(lock),tempo,clock=="internal"?Transport::ClockSource::Internal:Transport::ClockSource::MidiClock,
         std::move(disabled),std::move(offModes),std::move(names),std::move(wires),std::move(parts),nextPart,nextWire,std::move(scenes),std::move(untouched),nextScene,selectedScene,mappingScene,std::move(macros),nextMacro,std::move(assignments),key,master.first,master.second,std::move(roles),std::move(notices),std::move(taken),std::move(warm),std::move(origins),reused,kept,{}});
+    prepared->itemChoices=std::move(itemChoices);
     prepared->unlinked=std::move(unlinked);prepared->momentary=std::move(momentary);prepared->polyAftertouch=polyAftertouch;prepared->controls=controls;
     prepared->beside=std::move(beside);prepared->claimed.contexts.swap(onPlaying.contexts);prepared->claimed.sounds.swap(onPlaying.sounds);prepared->held=std::move(held);
     // RFC 0025: the saved state each node opened with, which measure() ties to the key its figures are kept under (estimate).
@@ -2449,7 +2539,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
         for(auto& c:p.claimed.contexts)try{if(!c->select())std::fprintf(stderr,"oscairn: an incoming shared sound not selected: the plugin's queue is full\n");}
             catch(const std::exception& e){std::fprintf(stderr,"oscairn: an incoming shared sound not selected: %s\n",e.what());}
         p.claimed.sounds.clear();
-        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
+        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);itemChoices_.swap(p.itemChoices);pickers_.clear();choiceStates_.clear();modes_.clear();notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
         // The Performance's tempo is the default; with keep-tempo (issue #471) a switch keeps the tempo now.
         tempo_.store(keepTempo_ ? tempo_.load() : p.tempo);clockSource_.store(p.clock);playing_.store(false);loaded_.swap(loaded);reused_+=p.reused;keptStates_+=p.kept;
         ++revision_;sequence_+=2;history_.swap(history);
@@ -2553,12 +2643,15 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
     auto refs=parameterRefs(document);
     std::set<std::string> keep;
     if(only){keep=*only;for(auto node:nodes){const auto key=text(field(node,"key"));if(keep.count(key))keep.insert(text(field(node,"engine")));}}
+    if(!savedItemDependencies(document).empty())for(auto& notice:itemLoadNotices(document,library().allItems(),only?&keep:nullptr))notices_.push_back(std::move(notice));
     auto wanted=[&](V node){return !only || keep.count(text(field(node,"key")))!=0;};
     for(auto node:nodes)if(wanted(node) && member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
         fields(a,{"library","path","sha256","optional"});
         assets::Ref ref{text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))};
+        const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+        if(itemDependency(ref.library,ref.path,ref.sha256,optional))continue; // the load rule reports model items
         try{assets_.resolve(ref);}catch(const std::exception& e){
-            if(member(a,"optional") && boolean(field(a,"optional"))){notices_.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
+            if(optional){notices_.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
             bad("missing sound asset: "+std::string(e.what()));}}
     std::map<std::string,NodeId> ids;
     const auto wireList=array(field(document,"wires"),Graph::maxAudioConnections);
@@ -2574,7 +2667,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
     try{
         for(bool siblings:{false,true})for(auto node:nodes){
             if(!wanted(node))continue;
-            fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","role","sound"});
+            fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","role","sound","itemChoices"});
             const auto key=text(field(node,"key")),engine=text(field(node,"engine"));if((key!=engine)!=siblings)continue;
             const PlacementScope placement(placed[key]);
             if(key.size()<6 || key.size()>12 || key.substr(0,5)!="node-" || ids.count(key))bad("invalid or duplicate node key");
@@ -2617,6 +2710,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
             if(!boolean(field(node,"enabled"))){disabled_.insert(runtime);rungOut_.insert(runtime);} // off, and never sounded here
             if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes_[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles_[runtime]=role;
+            if(auto c=itemChoicesOf(node);!c.empty())itemChoices_[runtime]=std::move(c);
             ids.emplace(key,runtime);
         }
     }catch(...){for(const auto n:added)dropNode(n);added.clear();graph_.commit();staged_=false;throw;}
@@ -4171,23 +4265,28 @@ std::vector<std::pair<Control::InstalledPackage,std::vector<std::string>>> Sessi
     return out;
 }
 
-void Session::removePackagePart(const std::string& id,const std::string& part) {
+std::vector<Control::RemovalWarning> Session::removePackagePart(const std::string& id,const std::string& part) {
     std::lock_guard lock(recordedMutex);
     auto all=readRecorded();
     const auto r=std::find_if(all.begin(),all.end(),[&](const auto& x){return x.package.id==id && x.package.kind=="package";});
     if(r==all.end())refuse("no package "+id+" with parts is installed");
     const auto q=std::find_if(r->package.parts.begin(),r->package.parts.end(),[&](const auto& x){return x.id==part && x.kind=="library";});
     if(q==r->package.parts.end() || q->role!="optional")refuse(part+" is not an optional part of "+id+" installed here");
+    auto& l=library();l.rescan();
+    std::vector<Control::LibraryItem> removed;
+    for(const auto& item:l.allItems())if(item.library==part)removed.push_back(item);
+    const auto warnings=removalWarnings(l,assets_,removed);
     // Only that library goes: items the user copied or edited are the user's (RFC 0050, "Part roles").
     std::error_code e;
-    fs::remove_all(library().libraries()/part,e);
+    fs::remove_all(l.libraries()/part,e);
     if(size_t(q-r->package.parts.begin())<r->grants.size())r->grants.erase(r->grants.begin()+(q-r->package.parts.begin()));
     if(size_t(q-r->package.parts.begin())<r->partBuilds.size())r->partBuilds.erase(r->partBuilds.begin()+(q-r->package.parts.begin()));
     r->listings.erase(r->listings.begin()+(q-r->package.parts.begin()));
     r->package.parts.erase(q);
     std::erase(r->optional,part);
     writeRecorded(all);
-    library().rescan();library().forgetOrphans();
+    l.rescan();l.forgetOrphans();
+    return warnings;
 }
 
 void Session::forgetRemoved() {
@@ -4560,6 +4659,11 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             for(const auto& u:units)if(u.listed && u.part.id==c){out.unused.push_back(u.part);out.unused.back().bytes=sized(u);here=true;}
             if(here){going.push_back({c,{}});more=true;}
         }
+    std::set<std::string> removedLibraries;
+    for(const auto& u:units)if(u.listed && among({target},u))for(const auto& library:u.libraryIds)removedLibraries.insert(library);
+    std::vector<Control::LibraryItem> removed;
+    for(const auto& item:l.allItems())if(removedLibraries.count(item.library))removed.push_back(item);
+    out.warnings=removalWarnings(l,assets_,removed);
     return out;
 }
 
@@ -4692,13 +4796,16 @@ void Session::addPluginBuild(const std::string& format,const std::string& id,con
     storeBuild(format,id,version,name,forPlatform,build,buildSignatures(build,format,id,version,forPlatform,bundleDigest(build)));
 }
 
-void Session::deleteLibraryItem(const std::string& id) {
+std::vector<Control::RemovalWarning> Session::deleteLibraryItem(const std::string& id) {
     auto& l=library();
     const auto* item=l.find(id);
     if(!item)bad("no such library item");
     if(item->inPlace)bad("an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead");
-    fs::remove_all(item->path);
+    const auto removed=*item;
+    const auto warnings=removalWarnings(l,assets_,{removed});
+    fs::remove_all(removed.path);
     l.rescan();l.forgetOrphans();
+    return warnings;
 }
 
 void Session::libraryEdit(const std::string& id,const PerformanceInfo& edit) {

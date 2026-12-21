@@ -6,7 +6,7 @@
 //! refused; port them from `importPerformance` when the corresponding host support lands.
 
 use super::load::{
-    array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
+    array, boolean, check_host_ports, check_note_ports, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
     parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in_with_path, state_refusal, text, unheld, wire_ref, zones_from,
     Loaded, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
@@ -16,7 +16,7 @@ use super::super::{
     InputKind, Lane, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Send, Session, Split, SplitKind, TargetKind, Wire, WireKind, WireMix,
     WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK,
 };
-use super::{bad, check_item_dependencies, lv2_path, missing_items_of, saved_item_dependencies, validate_tree, ItemDependency, LockEntry};
+use super::{bad, check_item_dependencies, item_dependency, item_load_notices, lv2_path, missing_items_of, saved_item_dependencies, validate_tree, ItemDependency, LockEntry};
 use crate::json::Value;
 use crate::rpc;
 use oscairn_clap_host::state;
@@ -166,8 +166,8 @@ impl Session {
             return Err(bad("unsupported format version"));
         }
         check_item_dependencies(d)?;
-        // shortcut: the whole document's model items, even for chosen parts; narrow to their nodes' if a partial import reports too much.
         let wanted = saved_item_dependencies(d)?;
+        self.performance.notices.clear(); // an import's notices replace the last load's, even with no model items
         fields(field(d, "info")?, &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"])?;
 
         let part_list = array(field(d, "parts")?, 256)?;
@@ -395,12 +395,20 @@ impl Session {
                 }
             }
         }
+        // The load rule's notices for the nodes this import takes, before any optional asset's, as the C++ orders them.
+        if !saved_item_dependencies(d)?.is_empty() {
+            let notices = {
+                let lib = self.library()?;
+                item_load_notices(d, &lib.types, lib.all_items(), only.is_some().then_some(&keep))?
+            };
+            self.performance.notices.extend(notices);
+        }
         let result = (|| -> Result<(), String> {
             for siblings in [false, true] {
                 for node in nodes {
                     fields(
                         node,
-                        &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+                        &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound", "itemChoices"],
                     )?;
                     let key = text(node.member("key"))?;
                     let engine = text(node.member("engine"))?;
@@ -418,8 +426,21 @@ impl Session {
                     if !matches!(field(node, "sound")?, Value::Null) {
                         return Err(unheld("a shared engine"));
                     }
-                    if !empty(node.member("assets")) {
-                        return Err(unheld("sound assets"));
+                    if let Some(assets) = node.member("assets") {
+                        for asset in array(assets, 65536)? {
+                            fields(asset, &["library", "path", "sha256", "optional"])?;
+                            let optional = asset.member("optional").is_some() && boolean(field(asset, "optional")?)?;
+                            if item_dependency(
+                                text(Some(field(asset, "library")?))?,
+                                text(Some(field(asset, "path")?))?,
+                                text(Some(field(asset, "sha256")?))?,
+                                optional,
+                            )?
+                            .is_none()
+                            {
+                                return Err(unheld("sound assets"));
+                            }
+                        }
                     }
                     let plugin = field(node, "plugin")?;
                     fields(plugin, &["format", "id", "version", "pathHint"])?;
@@ -539,6 +560,10 @@ impl Session {
                             return Err(bad("invalid node role"));
                         }
                         self.roles.insert(n, role.to_owned());
+                    }
+                    let choices = super::item_choices_of(node)?;
+                    if !choices.is_empty() {
+                        self.item_choices.insert(n, choices);
                     }
                     if let Some(hosted) = self.graph.node(n) {
                         let values: Vec<_> = hosted.host.parameters(|ps| ps.iter().map(|p| ((n, p.id), hosted.host.parameter_value(p.id))).collect());

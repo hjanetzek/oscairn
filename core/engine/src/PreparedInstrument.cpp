@@ -231,6 +231,10 @@ public:
         for(const auto& s:desired_.instances)if(s)s->host->showWindow(false,{});
     }
     void saveState(const std::string& path) override {selected().saveState(path);}
+    // The host's item pickers (RFC 0052): the sound that plays now is the one the picker shows and changes.
+    bool hasItemChoice() const noexcept override {return selected().hasItemChoice();}
+    void setItem(const std::string& picker,const std::string& type,const oscairn_item_t* item) override {selected().setItem(picker,type,item);}
+    std::optional<std::pair<std::string,std::string>> getItem(const std::string& picker) const override {return selected().getItem(picker);}
     void loadState(const std::string& path) override {selectSound(prepareSound("Restored",{},path,{},{},{},{}),-1);}
     std::vector<PresetInfo> presets() override {return selected().presets();}
     void loadPreset(const std::string& uri) override {selectSound(prepareSound("Preset",{},{},uri,{},{},{}),-1);}

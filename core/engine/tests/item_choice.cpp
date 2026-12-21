@@ -19,7 +19,7 @@
 
 namespace
 {
-    int failures = 0;
+    std::atomic<int> failures{0};
     void check(bool ok, const std::string& what)
     {
         if (!ok) {
@@ -29,6 +29,18 @@ namespace
     }
 
     bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
+
+    // A worker can need more than one block under a sanitizer. Poll for a bounded time rather than
+    // assuming a fixed sleep is enough, and check the predicate once more at the deadline.
+    template<typename Predicate>
+    bool waitFor(Predicate predicate)
+    {
+        for (int tries = 0; tries < 200; ++tries) {
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return predicate();
+    }
 
     oscairn_item_t makeItem(const char* type, const char* id, const char* name, const char* sha256, const std::string& path, uint32_t version = 1)
     {
@@ -143,7 +155,7 @@ namespace
             }
         });
 
-        while (blocks.load(std::memory_order_acquire) < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(waitFor([&] { return blocks.load(std::memory_order_acquire) >= 2; }), label + ": audio thread started");
 
         // Choose itemA on "primary" while audio thread is actively processing.
         host->setItem("primary", "org.kick.test.model", &itemA);
@@ -153,32 +165,29 @@ namespace
 
         // Wait for a later block to play the new model (0.5 * 0.5 = 0.25 on left, 0.5 on right).
         const int before = blocks.load(std::memory_order_acquire);
-        for (int tries = 0; tries < 200; ++tries) {
+        waitFor([&] {
             host->service();
-            if (blocks.load(std::memory_order_acquire) > before + 2 && near(lastLeft.load(std::memory_order_acquire), 0.25f)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+            return blocks.load(std::memory_order_acquire) > before + 2 && near(lastLeft.load(std::memory_order_acquire), 0.25f);
+        });
         check(near(lastLeft.load(std::memory_order_acquire), 0.25f), label + ": primary plays new model while processing");
         check(near(lastRight.load(std::memory_order_acquire), 0.5f), label + ": filtered stays built-in while primary changes");
 
         // Swap primary again while processing to exercise retirement mailbox and reclamation via service().
         host->setItem("primary", "org.kick.test.model", &itemC);
         const int before2 = blocks.load(std::memory_order_acquire);
-        for (int tries = 0; tries < 200; ++tries) {
+        waitFor([&] {
             host->service();
-            if (blocks.load(std::memory_order_acquire) > before2 + 2 && near(lastLeft.load(std::memory_order_acquire), 0.125f)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+            return blocks.load(std::memory_order_acquire) > before2 + 2 && near(lastLeft.load(std::memory_order_acquire), 0.125f);
+        });
         check(near(lastLeft.load(std::memory_order_acquire), 0.125f), label + ": primary plays second model (0.125)");
 
         // Restore primary to itemA before stopping background thread.
         host->setItem("primary", "org.kick.test.model", &itemA);
         const int before3 = blocks.load(std::memory_order_acquire);
-        for (int tries = 0; tries < 200; ++tries) {
+        waitFor([&] {
             host->service();
-            if (blocks.load(std::memory_order_acquire) > before3 + 2 && near(lastLeft.load(std::memory_order_acquire), 0.25f)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+            return blocks.load(std::memory_order_acquire) > before3 + 2 && near(lastLeft.load(std::memory_order_acquire), 0.25f);
+        });
         check(near(lastLeft.load(std::memory_order_acquire), 0.25f), label + ": primary back to 0.25");
 
         stopAudio.store(true, std::memory_order_release);
@@ -255,8 +264,9 @@ int main(int argc, char** argv)
             exercise("in-process", local, synth, dir, true);
         }
         {
-            auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", rate, frames, oscairn::ProcessingMode::Realtime);
-            auto synth = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.synth", rate, frames, oscairn::ProcessingMode::Realtime);
+            // Offline mode gives no tight RT deadline to miss under ThreadSanitizer on a busy machine (matching worker_host.cpp).
+            auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", rate, frames, oscairn::ProcessingMode::Offline);
+            auto synth = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.synth", rate, frames, oscairn::ProcessingMode::Offline);
             exercise("worker", remote, synth, dir, false);
         }
     } catch (const std::exception& e) {
@@ -265,8 +275,8 @@ int main(int argc, char** argv)
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
-    if (failures) {
-        std::fprintf(stderr, "%d failure(s)\n", failures);
+    if (failures.load()) {
+        std::fprintf(stderr, "%d failure(s)\n", failures.load());
         return 1;
     }
     std::printf("ok: item-choice in-process and worker\n");

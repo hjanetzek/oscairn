@@ -68,6 +68,8 @@ pub struct Item {
     pub favorite: bool,
     pub color: String,
     pub revision: String,
+    /// Its content hash (`library.query`'s `hash`): what a picker's choice names.
+    pub hash: String,
     /// The installed library that holds it (locked), empty for the user's own.
     pub library: String,
     /// Why it would not fit this device, empty when it does.
@@ -89,6 +91,7 @@ impl Item {
             favorite: v["favorite"] == true,
             color: text("color"),
             revision: text("revision"),
+            hash: text("hash"),
             library: text("library"),
             unfit: text("unfit"),
             read_only: v["readOnly"] == true,
