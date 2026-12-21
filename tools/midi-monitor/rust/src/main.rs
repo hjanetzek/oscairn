@@ -155,16 +155,16 @@ fn run(mode: Mode) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let program = args
         .first()
-        .map(String::as_str)
-        .unwrap_or("oscairn-midi-monitor");
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "oscairn-midi-monitor".to_string());
     let options = args.get(1..).unwrap_or(&[]);
     let mode = match cli::parse(options) {
         Ok(mode) => mode,
         Err(()) => {
-            eprintln!("{}", cli::usage(program));
+            eprintln!("{}", cli::usage(&program));
             return ExitCode::from(2);
         }
     };

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::ffi::{OsStr, OsString};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     List,
@@ -12,13 +14,13 @@ pub enum Mode {
 /// `midi_monitor.cpp:139` rejects nonpositive values and values above 3600.
 /// The source returns before validating trailing arguments for `--self-test` and `--list`
 /// (`midi_monitor.cpp:135-145`), so those arguments are ignored.
-pub fn parse(args: &[String]) -> Result<Mode, ()> {
+pub fn parse(args: &[OsString]) -> Result<Mode, ()> {
     match args {
         [] => Ok(Mode::Listen(0)),
-        [option, ..] if option == "--self-test" => Ok(Mode::SelfTest),
-        [option, ..] if option == "--list" => Ok(Mode::List),
-        [option, value] if option == "--seconds" => {
-            let seconds = value.parse::<u64>().map_err(|_| ())?;
+        [option, ..] if option.as_os_str() == OsStr::new("--self-test") => Ok(Mode::SelfTest),
+        [option, ..] if option.as_os_str() == OsStr::new("--list") => Ok(Mode::List),
+        [option, value] if option.as_os_str() == OsStr::new("--seconds") => {
+            let seconds = value.to_str().ok_or(())?.parse::<u64>().map_err(|_| ())?;
             if (1..=3600).contains(&seconds) {
                 Ok(Mode::Listen(seconds))
             } else {
@@ -36,9 +38,10 @@ pub fn usage(program: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse, Mode};
+    use std::ffi::OsString;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(|value| OsString::from(*value)).collect()
     }
 
     #[test]
