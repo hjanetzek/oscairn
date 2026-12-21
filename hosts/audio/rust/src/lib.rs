@@ -6,9 +6,10 @@
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
-//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation.
+//! - `null_backend`: `NullBackend.h`'s deterministic audio and MIDI test devices;
+//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
 //!
-//! The audio, MIDI and FIFO paths allocate nothing, take no locks and do not panic on hostile input. The C++
+//! Audio render paths allocate nothing and take no locks; the audio, MIDI and FIFO paths do not panic on hostile input. The C++
 //! headers stay in the engine and are the reference: `tests/` runs the same inputs through both and compares
 //! every output.
 
@@ -17,4 +18,5 @@ pub mod channel_map;
 pub mod fifo;
 pub mod midi_block;
 pub mod midi_stream;
+pub mod null_backend;
 pub mod raw_midi;
