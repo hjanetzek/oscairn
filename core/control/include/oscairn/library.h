@@ -33,7 +33,7 @@ namespace oscairn
         // manifest (library.json) and its items' folders. Their items are locked.
         const std::filesystem::path& libraries() const { return libraries_; }
         std::vector<Control::InstalledLibrary> installed() const;
-        // Whether an installed library is the owner itself or a part declaring its type.
+        // Whether an installed library is the owner itself or a part declaring this exact type.
         bool installedOwns(const ItemType& t) const;
         uint32_t rescan();
         // Takes in what extractors (RFC 0023 step 4) answered since the last rescan, rescanning
@@ -72,8 +72,8 @@ namespace oscairn
         void writeUser() const;
         std::filesystem::path home_, libraries_, cache_;
         std::vector<Control::InstalledLibrary> installed_;
-        // Format 4 parts record their declared Types/<owner>/ files in library.json's files map.
-        std::map<std::string, std::set<std::string>> installed_type_owners_;
+        // Format 4 parts record their declared type IDs in library.json's validated files map.
+        std::map<std::string, std::set<std::string>> installed_type_declarations_;
         std::vector<Control::LibraryItem> items_;
         std::vector<Control::LibraryItem> allItems_;
         std::vector<std::string> favorites_, recent_, hiddenTags_, folders_;
