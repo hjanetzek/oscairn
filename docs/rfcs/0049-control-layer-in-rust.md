@@ -42,6 +42,10 @@ Checked when built and tested; the sections below say how.
     Rust (`core/control/rust/src/asset_store.rs`), for plugins in process and in workers, on macOS and Linux. Before
     `plugin_core.cpp` and `clap_plugin.cpp` can go: Performances the Rust `Session` still refuses (shared engines, a part's
     MIDI out, LV2 plugins), and a sample pack torn by a stopped append, which the C++ store repairs and the Rust one refuses.
+  - The engine host itself in Rust (#23, `hosts/engine/rust`): the shell (command line, lease, socket, main loop) and the
+    null device call the Rust `Session` directly, tested as `engine-shell-*` beside the C++ one. Before it can replace
+    `hosts/engine/main.cpp` and `hosts/process`: `AudioEngine`'s devices, MIDI, panel and keyboard, device profiles, the
+    sound asset store lent to plugins (`core/plugin-host/src/assets.cpp`), web repositories, and Windows.
   - Tests: about 140 ctest entries still drive only the C++ `Session`.
 
   Slices left, one PR each, each with its transcripts 0-diff:
