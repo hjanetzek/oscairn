@@ -1,17 +1,29 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# hosts/common's self-contained readers, ported from C++ in #23 stage 7. This crate is deliberately
-# standalone: no crates.io dependencies, and not part of the engine's Cargo workspace.
+# hosts/common (profiles, session setup, app manifests), ported from C++ in #23 stage 7. No crates.io
+# dependencies of its own: only this repository's crates.
 [package]
 name = "oscairn-hosts-common"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
+# In the core's workspace for the Session's crates: its lock, and what the device build vendors for it.
+workspace = "../../../core"
 
 [lib]
 crate-type = ["rlib"]
 
-[workspace]
+[features]
+# CMake's OSCAIRN_ROLAND_FANTOM0: the engine reads a FANTOM-0's panel and keys.
+roland-fantom0 = []
+
+[dependencies]
+# The Session that session_setup sets up.
+oscairn-control = { path = "../../../core/control/rust" }
+# A profile's hardware section.
+oscairn-hardware-timeline = { path = "../../../core/hardware/rust" }
+# The audio options a profile fills in, and the controls and ports a controller's profile shares with a device's.
+oscairn-audio-host = { path = "../../audio/rust" }
 
 [lints.rust]
 unsafe_code = "deny"

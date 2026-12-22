@@ -3,7 +3,8 @@
 // The oracles are built with the system C++ compiler, which the Windows CI job runs without (as core/hardware/rust's).
 #![cfg(not(windows))]
 
-use oscairn_hosts_common::desktop_profile::{desktop_profile, DesktopProfile};
+use oscairn_hosts_common::desktop_profile::desktop_profile;
+use oscairn_hosts_common::profile::Profile;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -62,11 +63,11 @@ fn list(out: &mut String, label: &str, values: &[String]) {
     }
 }
 
-fn dump(profile: &DesktopProfile) -> String {
+fn dump(profile: &Profile) -> String {
     let mut out = format!(
         "id {}\nname {}\nos {}\ncpu {}\nruntime {}\nboard {}\ncores {}\nmemory {}\ncaptureSeconds {}\naudioInputs {}\naudioOutputs {}\naudioBlock {}\nheadphones {}\nreliability {}\ninstall {} {} {} {}\n",
-        profile.id,
-        profile.name,
+        profile.base.id,
+        profile.base.name,
         profile.platform.os,
         profile.platform.cpu,
         profile.platform.runtime,
