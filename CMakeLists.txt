@@ -68,7 +68,12 @@ if(NOT rust_result EQUAL 0 OR NOT rust_found MATCHES "^cargo ${OSCAIRN_RUST_VERS
     message(FATAL_ERROR "Oscairn needs Rust ${OSCAIRN_RUST_VERSION} to build samplepack; ${SAMPLEPACK_CARGO} gives \"${rust_found}${rust_error}\": ${rust_help}")
 endif()
 list(APPEND CMAKE_MODULE_PATH "${samplepack_SOURCE_DIR}/cmake")
+# CI turns LTO off for cargo's release builds (.github/workflows/ci.yml), but not for this library: without LTO its panic
+# handler (rust_begin_unwind) stays visible and collides with the engine core's at the link. The variable shadows the cache's
+# for the module's one cargo command only.
+set(SAMPLEPACK_CARGO ${CMAKE_COMMAND} -E env --unset=CARGO_PROFILE_RELEASE_LTO --unset=CARGO_PROFILE_RELEASE_CODEGEN_UNITS ${SAMPLEPACK_CARGO})
 include(SamplePack) # samplepack::samplepack
+unset(SAMPLEPACK_CARGO)
 if(NOT MSVC) # MSVC has no weak symbols, and a windows-msvc Rust library unwinds through its own handlers, not this one
     set_property(TARGET samplepack::samplepack APPEND PROPERTY INTERFACE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/core/plugin-host/src/rust_eh_personality.c")
 endif()
