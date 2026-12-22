@@ -171,6 +171,11 @@ show it). The limit on concurrent jobs: GitHub's documentation gives a Free orga
 macOS (not verified for this organization; the API reports the plan "free"), so one run's 16 Linux test jobs (and up to 3 builds) and 4
 macOS ones fit, and several runs at once queue.
 
+`ci.yml` sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for all its jobs, so its
+cargo release builds skip the manifests' full LTO, all but samplepack's static library, which does not link beside the
+engine core's without it (`CMakeLists.txt`). The app and plugin bundles it keeps as artifacts, for trying by hand, are
+built so too. Release and device builds keep the manifests' profile.
+
 **Measured**, job minutes (queue time is not in them). Before: `main` run 46113647163, the caches warm, the thread
 sanitizer in four shards that each built. After: pull request run 46126666243, ccache 99% hits, the shards above.
 
