@@ -14,9 +14,9 @@ pub mod rpc;
 pub mod session;
 mod sys;
 pub mod transcript;
-pub mod transport;
 
 pub use files::repository;
+pub use oscairn_engine_core::transport;
 pub use local_socket::{LocalClient, LocalServer};
 pub use rpc::JsonRpc;
 pub use session::Session;

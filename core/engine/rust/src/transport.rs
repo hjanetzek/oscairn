@@ -6,7 +6,7 @@
 
 use clap_sys::events::*;
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
-use oscairn_engine_core::math;
+use crate::math;
 
 const PULSES_PER_BEAT: f64 = 24.0;
 

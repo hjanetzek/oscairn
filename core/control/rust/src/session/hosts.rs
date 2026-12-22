@@ -4,9 +4,10 @@
 //! bundled plugin search paths (`set_bundled_plugins`), worker placement policy
 //! (`set_placement_policy`), and sample rate changes (`sample_rate` / `set_sample_rate`).
 
-use super::Session;
+use super::{ChainPlace, InputKind, PartInput, Session};
+use oscairn_engine_core::graph::Port;
 pub use oscairn_engine_core::{PlacementMode, PlacementPolicy};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Release;
 
 /// One audio device offered by the host (`Control::AudioDevice`).
@@ -143,6 +144,26 @@ pub(in crate::session) fn bundled_plugin_in(roots: &[PathBuf], format: &str, id:
 }
 
 impl Session {
+    /// The startup Performance (AudioEngine's) from the plugins in `plugins`, on an audio layout whose outputs are named: a
+    /// Synth part, the synth into the delay, and a Sequencer part whose step sequencer plays the synth, with undo starting there.
+    pub fn startup(rate: f64, frames: u32, inputs: Vec<Port>, outputs: Vec<Port>, output_names: Vec<String>, plugins: &Path) -> Result<Session, String> {
+        let mut session = Session::with_layout_named(rate, frames, inputs, outputs, output_names)?;
+        session.set_bundled_plugins(vec![plugins.to_owned()]);
+        let file = |name: &str| plugins.join(name).to_string_lossy().into_owned();
+        let seq = session.add("sequencer", &file("oscairn-step-sequencer.clap"), "")?;
+        let synth = session.add("synth", &file("oscairn-basic-synth.clap"), "")?;
+        let delay = session.add("delay", &file("oscairn-delay.clap"), "")?;
+        let synth_part = session.add_part("Synth", PartInput::default(), None)?;
+        session.insert_into_part(synth_part, 0, synth, ChainPlace::default())?;
+        session.insert_into_part(synth_part, 1, delay, ChainPlace::default())?;
+        let groovebox = session.add_part("Sequencer", PartInput { kind: InputKind::None, ..PartInput::default() }, None)?;
+        session.insert_into_part(groovebox, 0, seq, ChainPlace::default())?;
+        session.connect_notes(seq, synth)?;
+        session.commit()?;
+        session.clear_history();
+        Ok(session)
+    }
+
     /// Current sample rate in Hz (`Session::sampleRate`).
     pub fn sample_rate(&self) -> f64 {
         self.rate

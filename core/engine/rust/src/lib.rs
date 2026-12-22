@@ -22,12 +22,14 @@ mod package;
 mod plan;
 pub mod plugin;
 pub mod pool;
+pub mod process;
 pub mod recorder;
 mod route;
 mod run;
 #[cfg(test)]
 mod samples;
 pub mod timing;
+pub mod transport;
 mod work;
 mod worker;
 mod worker_host;

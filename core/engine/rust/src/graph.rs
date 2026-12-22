@@ -314,6 +314,7 @@ pub struct Graph {
     grouped: Vec<u32>,
     settle_at: u64,                          // the frame a played change's ramp is over by, or 0 (settled)
     assets: Option<oscairn_clap_assets>,     // where its plugins resolve sound assets (Graph::assets_): the Session's store
+    offline: bool,                           // Graph::mode_: the plugins it loads render offline
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -479,6 +480,7 @@ impl Graph {
             grouped: Vec::new(),
             settle_at: 0,
             assets: None,
+            offline: false,
         };
         Ok((graph, audio))
     }
@@ -596,7 +598,7 @@ impl Graph {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets); // a pool passes it on to the instances it loads later
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
@@ -648,7 +650,7 @@ impl Graph {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets);
         self.set_host(id, Arc::new(host))
@@ -730,6 +732,18 @@ impl Graph {
         let facts = self.facts();
         // SAFETY: this graph's table and facts, the route read during the call.
         refused(unsafe { edit::connect(self.routes, &facts, &route, 1) })
+    }
+
+    /// Graph::connectAudio(from, to): the two nodes' main ports, as the C++ graph matches their channels.
+    pub fn connect_nodes(&mut self, from: u32, to: u32) -> Result<(), Refused> {
+        let facts = self.facts();
+        // SAFETY: this graph's table and facts, used during the call.
+        refused(unsafe { edit::connect_nodes(self.routes, &facts, from, to) })
+    }
+    /// Graph::disconnectAudio(from, to): every route between the two nodes.
+    pub fn disconnect_nodes(&mut self, from: u32, to: u32) {
+        // SAFETY: this graph's table.
+        unsafe { edit::disconnect_nodes(self.routes, from, to) };
     }
 
     /// The staged audio routes, a channel each (Graph::describe's audioRoutes).
@@ -1061,7 +1075,13 @@ impl Graph {
         let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
         next.next_id = self.next_id;
         next.assets = self.assets;
+        next.offline = self.offline;
         Ok(next)
+    }
+
+    /// ProcessingMode::Offline for the plugins it loads from now on.
+    pub fn set_offline(&mut self) {
+        self.offline = true;
     }
 
     /// Graph::setAssets: where the plugins it loads from now on resolve sound assets (none: they cannot), and those it
