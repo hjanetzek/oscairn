@@ -2951,6 +2951,27 @@ mod tests {
         Ok(())
     }
 
+    // App eviction notices stay pending until openPerformance publishes them (performance.cpp:1448);
+    // sessionStatus reads only the published notices (session.cpp:593), and a failed load discards them.
+    #[test]
+    fn app_notices_stay_pending_until_the_open_publishes_them() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 64)?;
+        session.performance.notices.push("opened".into());
+        session.performance.app_notices.push("pending".into());
+        assert_eq!(session.session_status().notices, vec!["opened".to_owned()]);
+        let root = std::env::temp_dir().join(format!("oscairn-app-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        session.save_performance(&root.to_string_lossy())?;
+        session.performance.app_notices.push("pending".into());
+        session.load_performance(&root.to_string_lossy(), false)?;
+        assert!(session.session_status().notices.contains(&"pending".to_owned()));
+        session.performance.app_notices.push("stale".into());
+        assert!(session.load_performance(&root.join("missing").to_string_lossy(), false).is_err());
+        assert!(session.performance.app_notices.is_empty(), "a failed load published a stale app notice");
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     #[test]
     fn a_cpu_budget_sets_the_shared_voice_budget() {
         // budget.cpp's measure: a profile's CPU budget (a device's) is the share of each block the notes may take, as the

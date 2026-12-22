@@ -784,6 +784,22 @@ namespace
                 else ::unsetenv(name.c_str());
                 mark("! " + line);
             }
+            else if( word == "write" ) // deterministic test setup: write TEXT to FILE
+            {
+                const auto line = expand(rest,false);
+                std::istringstream parts(rest); // split before the fixtures' paths go in, so FILE keeps its <KEY>s
+                std::string verb, file, text;
+                parts >> verb >> file;
+                std::getline(parts,text);
+                if(!text.empty() && text.front() == ' ') text.erase(text.begin());
+                if(verb != "write" || file.empty()) throw std::runtime_error("write FILE TEXT");
+                file = expand(file,false);
+                text = expand(text,false);
+                std::ofstream out(file,std::ios::binary | std::ios::trunc);
+                if(!out) throw std::runtime_error("cannot write " + file);
+                out << text;
+                mark("! " + line);
+            }
             else if( word == "touch" )
             {
                 std::istringstream parts(rest);

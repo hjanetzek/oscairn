@@ -29,6 +29,7 @@ a request may hold any byte but LF (the transports' framing).
   ! measurements JSON   write JSON to <data>/measurements.json before the session (the admission fixture)
   ! replace FILE FROM TO  every FROM in FILE written TO (neither has a space; FROM must be there): a
                         saved file damaged, a plugin made one that is not here (! remove FILE: gone)
+  ! write FILE TEXT      write deterministic TEXT to FILE for test setup
   ! remove-tree FOLDER  remove a saved folder recursively (the take-over setup)
   ! touch FILE          create or truncate a marker file (the slow-load fixture)
   ! sound-id FILE ID   a saved Sound's deterministic info.id, with its content hash recomputed
@@ -51,6 +52,8 @@ a request may hold any byte but LF (the transports' framing).
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their
                         answers must be the same each time (a recording has them written out)
   # TEXT                a comment
+  # messages            (a comment the replay reads) compare error.message with the recorded transcript
+  # notices             (a comment the replay reads) compare only notices in session.status results
   # within SECONDS      (a comment the replay reads) each driver's run of the transcript must end within SECONDS
   # mask FIELD   ignore that JSON field only in this transcript (for example, a wall-clock `ms`)
   # ignore METHOD  ignore notifications with this method only in this transcript
@@ -89,11 +92,13 @@ import tempfile
 from decimal import Decimal
 
 # Fields whose values are measured or read from a clock, never equal from run to run.
-MASKED = set()
+# packages_install.rs stamps `confirmed` with unix_now(); the hash of a file holding it is volatile too.
+VOLATILE_JSON = {'confirmed'}
+MASKED = set(VOLATILE_JSON)
 # Fields whose values are identities taken from a clock: which ones are equal is compared, not the values.
 RENAMED = {'parameterRevision'}
 # Fields of a render or files answer that depend on the machine (its samples, its builds' bytes and platform).
-MACHINE = {'hash', 'sha256', 'platform'}
+MACHINE = {'hash', 'sha256', 'platform', 'listing', 'builds'} # package hashes and platform-specific build maps vary by host
 # Fields holding an ID made at random (a Performance's, revision's, or Sound's, 16 hex digits): renamed as RENAMED's are.
 FRESH = {'id', 'revision', 'parent', 'sound'}
 # The longest message the control layer takes (JsonRpc::maxMessageBytes); a socket closes on a longer line.
@@ -214,12 +219,13 @@ def canonical(value, audio, names, render=False, messages=False, masked=None):
     if isinstance(value, Pairs):
         members = [(k, v) for k, v in value]
         keys = [k for k, _ in members]
+        volatile_hash = any(k == 'json' and isinstance(v, Pairs) and any(ek in VOLATILE_JSON for ek, _ in v) for k, v in members)
         if 'jsonrpc' in keys and not messages:  # a response: its error's message is not compared
             members = [(k, Pairs((ek, ev) for ek, ev in v if ek != 'message') if k == 'error' and isinstance(v, Pairs) else v)
                        for k, v in members]
         out = []
         for k, v in members:
-            if k in masked or (k == 'platform' and not audio) or (render and k in MACHINE and not audio):
+            if (k == 'sha256' and volatile_hash) or k in MASKED or k in masked or (k == 'platform' and not audio) or (render and k in MACHINE and not audio):
                 out.append((k, ('masked',)))
             elif k in RENAMED and not isinstance(v, (Pairs, list)):
                 out.append((k, ('renamed', names.setdefault((k, v), len(names)))))
@@ -258,11 +264,42 @@ def over_socket(events):
     return [e for e in events if kept(e)]
 
 
-def compare(expected, got, audio=False, limit=5, socket=False, messages=False):
+def bless_socket(lines):
+    """Use the comparison's per-client socket filter, including oversized lines."""
+    kept = {e[0] for e in over_socket(events(lines))}
+    return [line for number, line in enumerate(lines, 1) if ignored(line) or number in kept]
+
+
+def notices_only(lines):
+    """Project session.status results to notices for a transcript's # notices directive."""
+    out = []
+    for line in lines:
+        if tag(line) != b'<':
+            out.append(line)
+            continue
+        at = line.find(b'<')
+        try:
+            value = json.loads(line[at + 2:])
+            result = value.get('result') if isinstance(value, dict) else None
+            if not isinstance(result, dict) or 'audioReady' not in result or 'notices' not in result:
+                out.append(line)
+                continue
+            value['result'] = {'notices': result['notices']}
+            line = line[:at + 2] + json.dumps(value, separators=(',', ':')).encode()
+        except (ValueError, UnicodeDecodeError):
+            pass
+        out.append(line)
+    return out
+
+
+def compare(expected, got, audio=False, limit=5, socket=False, messages=False, notices=False):
     """The differences between two transcripts' lines, as text; empty when equal."""
     lines, numbers = unroll(expected)
     ignored = {line.split()[2].decode() for line in lines if line.startswith(b'# ignore ') and len(line.split()) == 3}
-    a, b = events(normalize(lines), numbers), events(normalize(got))
+    a_lines, b_lines = normalize(lines), normalize(got)
+    if notices:
+        a_lines, b_lines = notices_only(a_lines), notices_only(b_lines)
+    a, b = events(a_lines, numbers), events(b_lines)
     if socket:
         a, b = over_socket(a), over_socket(b)
     def ignored_event(event):
@@ -382,6 +419,8 @@ def run(argv):
     for path in transcripts(paths):
         name = os.path.basename(path)
         recorded = lines_of(path)
+        recorded_messages = any(line == b'# messages' for line in recorded)
+        recorded_notices = any(line == b'# notices' for line in recorded)
         first = None
         problems = []
         for n, driver in enumerate(drivers):
@@ -390,7 +429,7 @@ def run(argv):
                 problems.append(f'run {n + 1}: {error.strip()}')
             against, audio = (recorded, False) if first is None else (first, True)
             problems += [f'run {n + 1} against {"the transcript" if first is None else "run 1"}: {d}'
-                         for d in compare(against, got, audio, socket=socket, messages=messages and first is not None)]
+                         for d in compare(against, got, audio, socket=socket, messages=((messages and first is not None) or recorded_messages), notices=recorded_notices)]
             first = got if first is None else first
         print(f'{"ok" if not problems else "DIFFERS"}: {name}')
         for p in problems:
@@ -402,6 +441,8 @@ def run(argv):
 
 def fill(transcript, got):
     """The transcript with the answers the driver gave (got) in place of its own."""
+    if any(line == b'# notices' for line in transcript):
+        got = notices_only(got)
     lines, numbers = unroll(transcript)
     out = [line for line in normalize(got) if not ignored(line)]
     ignored_methods = {line.split()[2].decode() for line in lines if line.startswith(b'# ignore ') and len(line.split()) == 3}
@@ -461,11 +502,14 @@ def fill(transcript, got):
 
 
 def bless(argv):
-    drivers, fixtures, paths = options(argv)
+    socket = '--socket' in argv
+    drivers, fixtures, paths = options([a for a in argv if a != '--socket'])
     if len(drivers) != 1 or not paths:
         sys.exit(__doc__)
     for path in transcripts(paths):
-        got, error = replay(drivers[0], fixtures, path)
+        got, error = replay(drivers[0], fixtures, path, socket=socket)
+        if socket:
+            got = bless_socket(got)
         if error:
             sys.exit(f'{path}: {error}')
         try:
@@ -568,11 +612,55 @@ def self_test():
             failures.append(f'{name}: should differ, compared equal')
     if not compare(saved, [l.replace(b'"02"', b'"09"') for l in saved], audio=True):
         failures.append('a file hash with --audio: should differ, compared equal')
+    volatile = [b'! files /x', b'< {"files":[{"path":"installed.json","sha256":"01","json":{"permissions":["library"],"confirmed":1}}]}']
+    stamped = [volatile[0], volatile[1].replace(b'"01"', b'"02"').replace(b'"confirmed":1', b'"confirmed":2')]
+    if d := compare(volatile, stamped, audio=True):
+        failures.append(f'a wall-clock confirmed field and its hash: should compare equal, got {d}')
+    changed_permissions = [volatile[0], volatile[1].replace(b'["library"]', b'["library","system"]')]
+    if not compare(volatile, changed_permissions, audio=True):
+        failures.append('a persisted permission change: should differ, compared equal')
+    listing = [b'! files /x', b'< {"files":[{"path":"installed.json","sha256":"01","json":{"listing":"one","permissions":["library"]}}]}']
+    changed_listing = [listing[0], listing[1].replace(b'"one"', b'"two"')]
+    if d := compare(listing, changed_listing):
+        failures.append(f'a package listing against the transcript: should be masked, got {d}')
+    if not compare(listing, changed_listing, audio=True):
+        failures.append('a package listing between runs: should differ, compared equal')
+    builds = [b'! files /x', b'< {"files":[{"path":"app.json","sha256":"01","json":{"builds":{"macos-arm64":"bin/gig"}}}]}']
+    changed_builds = [builds[0], builds[1].replace(b'macos-arm64', b'linux-arm64')]
+    if d := compare(builds, changed_builds):
+        failures.append(f'a platform builds map against the transcript: should be masked, got {d}')
+    if not compare(builds, changed_builds, audio=True):
+        failures.append('a platform builds map between runs: should differ, compared equal')
     if not compare(base, changed(b'Unknown node', b'No such node'), messages=True):
         failures.append('an error message reworded, with --messages: should differ, compared equal')
     batch = [b'> []', b'< [{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown node"}}]']
     if not compare(batch, [batch[0], batch[1].replace(b'Unknown', b'unknown')], messages=True):
         failures.append('an error message reworded in a batch, with --messages: should differ, compared equal')
+    status = [b'> {"id":1,"method":"session.status"}', b'< {"jsonrpc":"2.0","id":1,"result":{"audioReady":true,"notices":["one"],"ringOut":{"faded":1}}}']
+    if d := compare(status, [status[0], status[1].replace(b'"faded":1', b'"faded":2')], notices=True):
+        failures.append(f'# notices: unrelated ringOut state should be ignored, got {d}')
+    if not compare(status, [status[0], status[1].replace(b'"one"', b'"two"')], notices=True):
+        failures.append('# notices: a changed notice should differ, compared equal')
+    # A transcript can opt into message assertions without making every host error deterministic.
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'messages.txt')
+        recorded = [b'# messages', b'> {"jsonrpc":"2.0","id":1}', b'< {"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"expected","data":null}}']
+        with open(path, 'wb') as f:
+            f.write(b'\n'.join(recorded) + b'\n')
+        actual = [recorded[1], b'< {"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"actual","data":null}}']
+        original = replay
+        def fake_replay(driver, fixtures, transcript, socket=False):
+            return actual, ''
+        globals()['replay'] = fake_replay
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = run(['--driver', 'fake', path])
+        finally:
+            globals()['replay'] = original
+        if status == 0:
+            failures.append('# messages: a changed recorded error message compared equal')
     # Over sockets: the server's polls, at its own ticks, and a message past the limit (no answer, the connection closed) are left out.
     long = b'> {"x":"' + b'a' * (MESSAGE_BYTES + 1 - 8) + b'"}'  # one byte past the limit
     sockets = [l for l in base if not l.startswith(b'2')] + [b'2! poll 1', b'2< []', b'2! poll 2', b'2< []']
@@ -580,6 +668,11 @@ def self_test():
         failures.append(f'polls and a message past the limit, over sockets: should compare equal, got {d}')
     if not compare(base, changed(b'"key":60', b'"key":61'), socket=True) or not compare(base, base[:5] + base[6:], socket=True):
         failures.append('a request or a response missing, over sockets: should differ, compared equal')
+    interleaved = [b'1! poll 1', b'2! poll 1', b'1< []', b'2< []']
+    if bless_socket(interleaved) != []:
+        failures.append('socket blessing: interleaved clients kept a poll response')
+    if bless_socket([long, b'< {"error":{"code":-32006}}']) != []:
+        failures.append('socket blessing: kept an oversized request or its response')
     # Repeats: written once, compared as written out; bless fills answers in and keeps the repeat.
     once = [b'! session 48000 512', b'! repeat 3', b'> {"id":1}', b'< {"r":1}', b'! end', b'> {"id":2}', b'< {"r":2}']
     out = [b'! session 48000 512'] + [b'> {"id":1}', b'< {"r":1}'] * 3 + [b'> {"id":2}', b'< {"r":2}']
@@ -599,6 +692,13 @@ def self_test():
         failures.append('bless: a repeat answered differently was taken')
     except ValueError:
         pass
+    notice_transcript = [b'# notices', b'> {"id":1,"method":"session.status"}', b'< {"jsonrpc":"2.0","id":1,"result":{"notices":["one"]}}']
+    notice_got = [notice_transcript[1], b'< {"jsonrpc":"2.0","id":1,"result":{"audioReady":true,"notices":["one"],"ringOut":{"faded":1}}}']
+    try:
+        if fill(notice_transcript, notice_got) != notice_transcript:
+            failures.append('bless # notices: unrelated status fields were written back')
+    except ValueError as e:
+        failures.append(f'bless # notices: {e}')
     try:
         multi = [b'> {}', b'< {"id":1}', b'< {"id":2}']
         if fill(multi, multi) != multi:
@@ -614,7 +714,7 @@ def self_test():
         failures.append(f'bless ignored notification: {e}')
     for f in failures:
         print('FAIL: ' + f)
-    print(f'{len(same) + len(differ) + 19 - len(failures)} of {len(same) + len(differ) + 19} comparison checks pass')
+    print(f'{len(same) + len(differ) + 31 - len(failures)} of {len(same) + len(differ) + 31} comparison checks pass')
     return 1 if failures else 0
 
 
