@@ -197,6 +197,8 @@ impl CompositorHandler for Server {
                 self.show(UI);
             } else if !had && id != UI {
                 self.show(id);
+            } else if !had && self.front == UI {
+                self.focus();
             }
             return self.damage_all();
         }
@@ -322,11 +324,16 @@ impl Server {
         let before = std::mem::replace(&mut self.front, id);
         self.configure(before);
         self.configure(id);
-        let focus = self.window(id).map(|w| w.top.wl_surface().clone());
+        self.focus();
+        self.damage_all();
+    }
+
+    /// Gives the keyboard to the window in front.
+    fn focus(&mut self) {
+        let focus = self.window(self.front).map(|w| w.top.wl_surface().clone());
         if let Some(k) = self.seat.get_keyboard() {
             k.set_focus(self, focus, SERIAL_COUNTER.next_serial());
         }
-        self.damage_all();
     }
 
     /// Tells the UI what is in front and the apps there are, when that changed.

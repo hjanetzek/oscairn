@@ -10,7 +10,7 @@ kernel's dummy sound card. Passes when, within the time limit:
 - the session raised the locked-memory limit (RLIMIT_MEMLOCK) to unlimited, for the engine
   and its workers (RFC 0025);
 - the screen shows a picture (Home, RFC 0030; it starts there, so nothing has to move);
-- the UI runs in the device's compositor (docs/rust-ui.md), and a second app can show a surface: another
+- the UI runs in the device's compositor (docs/rust-ui.md) and hears the keyboard, and a second app can show a surface: another
   oscairn-ui, started in the guest as a client of the compositor, takes the screen below the UI's top bar,
   the Super key brings the UI back with the app a tile on Home, and when the app ends its tile goes and the
   UI is still there (screen-app.png, screen-back.png, screen-ended.png); a second compositor, the display
@@ -99,10 +99,14 @@ def second_app(guest, sock, out, home):
             time.sleep(1)
         return None
 
+    # A keyboard's key reaches the UI before any app has run: Home's cursor shows, and stays in the pictures compared below.
+    monitor(sock, "sendkey right")
+    keyed = until("screen-key", lambda first, _: first > 0.003)
+    home = keyed or home
     guest.run("(. /etc/default/oscairn-engine; . /etc/default/oscairn; WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/oscairn SLINT_BACKEND=winit-software "
               "XKB_CONFIG_ROOT=/usr/share/X11/xkb exec oscairn-ui --profile \"$OSCAIRN_PROFILE\" --socket /run/oscairn/engine.sock) > /tmp/app.log 2>&1 &")
     app = until("screen-app", lambda first, _: first > 0.02)
-    checks = {"a second app shows a surface": app is not None,
+    checks = {"a keyboard's key reaches the UI": keyed is not None, "a second app shows a surface": app is not None,
               "below the UI's top bar": app is not None and differs(home, app, bar) < 0.1}
     monitor(sock, "sendkey meta_l")
     checks["the Super key brings the UI back, the app a tile"] = until("screen-back", lambda first, second: first < 0.02 < second) is not None
