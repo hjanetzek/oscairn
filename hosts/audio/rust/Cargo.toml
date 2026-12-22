@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The engine shell's pure audio, MIDI and FIFO utilities (hosts/audio/{AudioConfiguration,BufferSizes,ChannelMap,ControlLoop,Fifo,MidiBlock,MidiStream,NullBackend,RawMidi}.h),
-# ported from C++ in #23 stage 7. A crate of its own, next to the code, with no dependencies: built offline.
+# ported from C++ in #23 stage 7. A crate of its own, next to the code. Its one dependency is
+# hosts/audio-device (the devices on cpal), whose crates.io crates the build has fetched: tested offline.
 [package]
 name = "oscairn-audio-host"
 version = "0.1.0"
@@ -10,6 +11,9 @@ publish = false
 
 [lib]
 crate-type = ["rlib"]
+
+[dependencies]
+oscairn-audio-device = { path = "../../audio-device" }
 
 [workspace]
 

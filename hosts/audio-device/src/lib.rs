@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The engine's audio devices on cpal, behind the C table of `include/oscairn_audio_device.h`.
+//! The engine's audio devices on cpal: a Rust API (hosts/audio/rust's `cpal_backend` uses it directly) and, over it, the C table of
+//! `include/oscairn_audio_device.h`.
 
 pub mod core;
 mod host;
 mod midi;
 
-pub use host::{api, pick_channels};
+pub use host::{api, c_callback, describe, generation, list, open, pick_channels, pick_frames, Caps, Info, Request, StatsOut, Stream};
 
 use std::ffi::c_char;
 

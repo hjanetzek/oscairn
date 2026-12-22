@@ -1,22 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The pure adapters in `hosts/audio/CpalBackend.cpp`: its fixed-size device
-//! listing buffer and the conversion of `OscairnAudioCaps` to `AudioCaps`.
-//! No C API, device, or unsafe code is needed here.
+//! `hosts/audio/CpalBackend.cpp`: the system's audio devices through cpal. `CpalBackend` calls the Rust API of `hosts/audio-device`
+//! directly, so there is no library to load and no C table between them; a name or an error comes back whole, where the C
+//! table cuts it at 255 bytes. Its MIDI ports are not here yet.
+//!
+//! `parse_device_list` and `CpalCaps` are the C++'s own conversions, kept beside their differential test.
 
 use crate::buffer_sizes::common_buffer_sizes;
+pub use crate::null_backend::AudioCaps;
+use crate::null_backend::{AudioSink, StreamInfo, StreamRequest, StreamStats};
+use oscairn_audio_device as device;
+use std::sync::Arc;
+
+/// The system's audio devices (`CpalBackend.cpp`'s `CpalBackend`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpalBackend;
+
+impl CpalBackend {
+    /// The devices of a direction by name, the default first.
+    pub fn list(&self, input: bool) -> Vec<String> {
+        device::list(input).into_iter().filter(|name| !name.is_empty()).collect()
+    }
+
+    /// What a device offers, asked without playing; `None` if it cannot say (busy, gone).
+    pub fn describe(&self, name: &str, input: bool) -> Option<AudioCaps> {
+        let c = device::describe(name, input)?;
+        let caps = CpalCaps {
+            max_channels: c.max_channels,
+            default_rate: c.default_rate,
+            rate_count: c.rate_count,
+            rates: c.rates,
+            buffer_min: c.buffer_min,
+            buffer_max: c.buffer_max,
+        };
+        Some(caps.into_caps())
+    }
+
+    /// Changes whenever the devices come or go.
+    pub fn generation(&self) -> u64 {
+        device::generation()
+    }
+
+    /// Opens a stream, stopped. A hardware device takes one open at a time: drop its stream before opening it again.
+    pub fn open(&self, request: &StreamRequest, sink: Arc<dyn AudioSink>) -> Result<CpalStream, String> {
+        let request = device::Request {
+            output: &request.output,
+            input: &request.input,
+            output_channels: request.output_channels,
+            input_channels: request.input_channels,
+            exact_channels: request.exact_channels,
+            rate: request.rate as u32, // saturates; 0, a negative rate and NaN are the device's own
+            frames: request.frames,
+        };
+        let (stream, info) = device::open(&request, Box::new(move |inputs, outputs, frames| sink.process(inputs, outputs, frames)))?;
+        let info = StreamInfo {
+            output: info.output,
+            input: info.input,
+            output_channels: info.output_channels,
+            input_channels: info.input_channels,
+            rate: f64::from(info.rate),
+            frames: info.frames,
+        };
+        Ok(CpalStream { stream, info })
+    }
+}
+
+/// An open stream (`CpalBackend.cpp`'s `CpalStream`). Dropping it waits for the callback to end.
+pub struct CpalStream {
+    stream: device::Stream,
+    info: StreamInfo,
+}
+
+impl CpalStream {
+    pub fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    /// Callbacks begin. The returned string is empty on success, like `AudioStream::start`.
+    pub fn start(&self) -> String {
+        self.stream.start().err().unwrap_or_default()
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        let s = self.stream.stats();
+        StreamStats { callbacks: s.callbacks, xruns: s.xruns, errors: s.errors, latency_ms: s.latency_ns as f64 / 1e6, lost: s.lost != 0 }
+    }
+
+    /// The last error the device reported other than an xrun, or "".
+    pub fn last_error(&self) -> String {
+        self.stream.last_error()
+    }
+}
 
 /// The buffer `CpalBackend::list` gives the device library
 /// (`hosts/audio/CpalBackend.cpp:74`). Larger inputs are cut at the same
 /// boundary, as the library's write is bounded by this size.
 pub const DEVICE_LIST_BUFFER_BYTES: usize = 64 * 1024;
-
-/// `AudioBackend.h`'s capabilities after `CpalBackend::describe` converts them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AudioCaps {
-    pub channels: u32,
-    pub rates: Vec<f64>,
-    pub buffer_sizes: Vec<u32>,
-}
 
 /// The C table's capability record (`oscairn_audio_device.h`). Rates are
 /// unsigned integers in the ABI and become doubles only in `AudioCaps`.
