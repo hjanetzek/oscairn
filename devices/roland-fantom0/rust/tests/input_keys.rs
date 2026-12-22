@@ -9,7 +9,7 @@
 // read. Each stream is fed in chunks (a chunk that splits a record is the case the reader must
 // join), and the C++ and Rust outputs are compared line by line: "control kind value" with the
 // value at full precision, then "end".
-use oscairn_fantom_link::{ControlInput, InputKind, KeyReader, KEY_EVENT_SIZE as EVENT_SIZE};
+use oscairn_fantom_link::{ControlInput, InputKeys, InputKind, KeyReader, KEY_EVENT_SIZE as EVENT_SIZE};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -178,4 +178,62 @@ fn hostile_streams_play_the_same_as_the_cpp() {
         played += differential("hostile", &streams, chunk);
     }
     assert!(played > 0, "the hostile streams never reached a mapped key press or release");
+}
+
+/// The reader's thread (`InputKeys`) on a pipe: the C++'s controls, chunks and all, until the pipe ends.
+#[test]
+fn the_thread_plays_a_pipe_as_the_cpp_does() {
+    let mut stream = Vec::new();
+    for i in 0..40 {
+        stream.extend_from_slice(&event(1, [139u16, 152, 157, 30][i % 4], (i % 3) as i32));
+    }
+    stream.extend_from_slice(&[1; EVENT_SIZE - 1]); // cut short
+    for chunk in [7, 4096] {
+        let expected = run(&record(&stream), chunk);
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        let (send, heard) = std::sync::mpsc::channel();
+        let keys = InputKeys::from_file(std::os::fd::OwnedFd::from(reader).into(), keys(), move |control: &str, input: ControlInput| {
+            send.send(format!("{control} {:?} {}\n", input.kind, input.value)).expect("the test listens");
+        });
+        for part in stream.chunks(chunk) {
+            writer.write_all(part).expect("writes the pipe");
+        }
+        drop(writer);
+        // Ends as the thread does, which lets go of the sender.
+        let mut got: String = heard.iter().collect();
+        got.push_str("end\n");
+        assert_eq!(got, expected, "chunk {chunk}");
+        drop(keys);
+    }
+}
+
+/// Dropped with its pipe still open and nothing coming, the reader stops.
+#[test]
+fn a_waiting_reader_stops() {
+    let (reader, _writer) = std::io::pipe().expect("a pipe");
+    let keys = InputKeys::from_file(std::os::fd::OwnedFd::from(reader).into(), keys(), |_: &str, _: ControlInput| {});
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let asked = std::time::Instant::now();
+    drop(keys);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// A device that is not there is said once while it is looked for each second, as the C++ says it; a
+/// file that is no input device is passed over. (No test here has a real input device to find.)
+#[test]
+fn a_missing_device_is_said_as_the_cpp_says_it() {
+    let folder = std::env::temp_dir().join(format!("oscairn-input-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("event0"), "gpio-keys").expect("a file");
+    let folder_text = folder.to_str().expect("UTF-8");
+    let expected = Command::new(&*ORACLE).args(["find", folder_text]).output().expect("runs the oracle");
+    let (send, said) = std::sync::mpsc::channel();
+    let log = move |line: &str| send.send(format!("{line}\n")).expect("the test listens");
+    let reader = InputKeys::open("gpio-keys", keys(), |_: &str, _: ControlInput| {}, log, folder_text);
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    drop(reader);
+    std::fs::remove_dir_all(&folder).expect("removes the folder");
+    let said: String = said.iter().collect();
+    assert_eq!(said, String::from_utf8_lossy(&expected.stdout));
+    assert_eq!(said.lines().count(), 1, "{said}");
 }

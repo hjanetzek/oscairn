@@ -8,6 +8,8 @@
 // to InputKeys in chunks of argv[1] bytes (default 4096) through a pipe, as evdev gives it; every
 // control InputKeys plays is printed as "control kind value" with the value at full precision
 // (%.17g), then "end". A chunk boundary that splits a record is the case the reader must join.
+//
+// "find FOLDER" instead: InputKeys looking for "gpio-keys" there for 1.3 s, its log printed.
 
 #include "InputKeys.h"
 
@@ -28,6 +30,12 @@ using namespace oscairn::host;
 
 int main( int argc, char** argv )
 {
+    if( argc == 3 && std::string( argv[1] ) == "find" )
+    {
+        InputKeys reader( "gpio-keys", {}, {}, []( const std::string& line ) { std::printf( "%s\n", line.c_str() ); }, argv[2] );
+        std::this_thread::sleep_for( std::chrono::milliseconds( 1300 ) );
+        return 0;
+    }
     const size_t chunk = argc > 1 ? size_t( std::strtoul( argv[1], nullptr, 0 ) ) : 4096;
     // The same map the C++ test uses (tests/input_keys_test.cpp): 157 write, 139 menu, 152 tempo.
     const std::map<uint16_t, std::string> keys{ { 157, "write" }, { 139, "menu" }, { 152, "tempo" } };

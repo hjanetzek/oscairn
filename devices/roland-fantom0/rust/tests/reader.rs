@@ -8,7 +8,7 @@
 
 #![cfg(unix)]
 
-use oscairn_fantom_link::{lamp, linux_up, LinkReader, LOCAL_OFF, PANEL_START, SELECTOR3};
+use oscairn_fantom_link::{lamp, linux_up, open_keyboard, panel_lamps, LampSet, LampsSet, LinkReader, LOCAL_OFF, PANEL_START, SELECTOR3};
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -608,4 +608,34 @@ fn the_reader_stops_promptly_in_its_pause() {
     drop(reader);
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(300), "stopping took {elapsed:?}, not woken from its pause");
+}
+
+/// The panel's lamps over the keyboard's link, as an engine host opens both: the cases of
+/// tests/panel_lamp_test.cpp, and a call for more changes than a second allows, refused whole.
+#[test]
+fn the_panels_lamps_go_over_the_opened_keyboard() {
+    let mut pty = Pty::open();
+    pty.make_raw();
+    let keyboard = Arc::new(open_keyboard(&pty.path, |_, _| {}, false));
+    wait_open(&keyboard);
+    let map = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../panels/fantom-07.json");
+    let mut set = panel_lamps(&map, Arc::clone(&keyboard)).expect("the shipped map");
+    let button = |on, level| LampSet { control: "button:1".into(), on, level, ..Default::default() };
+    let pad = LampSet { control: "pad:1".into(), color: Some([10, 20, 30]), ..Default::default() };
+    let nope = LampSet { control: "nope".into(), on: true, ..Default::default() };
+    let too_many: Vec<LampSet> = (0..201).map(|n| LampSet { number: Some(n), level: Some(99), ..Default::default() }).collect();
+    let cases: [(Vec<LampSet>, LampsSet, Vec<u8>); 7] = [
+        (vec![button(true, None)], Ok((1, vec![])), lamp(82, 150).to_vec()),
+        (vec![button(false, None)], Ok((1, vec![])), lamp(82, 0).to_vec()),
+        (vec![button(false, Some(60))], Ok((1, vec![])), lamp(82, 60).to_vec()),
+        (vec![button(false, Some(60))], Ok((0, vec![])), vec![]),
+        (vec![pad.clone()], Ok((3, vec![])), [lamp(84, 10), lamp(100, 20), lamp(116, 30)].concat()),
+        (vec![nope], Ok((0, vec!["nope".into()])), vec![]),
+        (too_many, Err("Too many lamp changes at once; none set".into()), vec![]),
+    ];
+    for (lamps, answer, frames) in cases {
+        assert_eq!(set(&lamps), answer, "{:?}", lamps.first());
+        assert_eq!(hex(&pty.drain()), hex(&frames), "{:?}", lamps.first());
+    }
+    assert!(panel_lamps(&PathBuf::from("/no/such/map"), keyboard).is_err());
 }
