@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Default guess for a plugin never measured here (budget.cpp's `unmeasuredCpu`, `workerFloor`).
 const UNMEASURED_CPU: f64 = 0.02;
 const WORKER_FLOOR: u64 = 8 << 20;
+const MAX_RUNNING_APPS: usize = 64; // json_rpc.cpp:912 caps app arrays at 64; retained RPC app state uses the same bound.
+const MAX_APP_NAME_BYTES: usize = 128; // hosts/common/rust/src/app_manifest.rs:55-57 caps an app ID at 128 bytes.
 
 /// Measurement constants (budget.cpp).
 const REST_BLOCKS: f64 = 4000.0;
@@ -821,6 +823,12 @@ impl Session {
 
     /// `Session::setAlwaysAvailable`.
     pub fn set_always_available(&mut self, apps: Vec<AppMemory>) -> Result<(), String> {
+        if apps.len() > MAX_RUNNING_APPS {
+            return Err(format!("at most {MAX_RUNNING_APPS} always-available apps can be retained"));
+        }
+        if apps.iter().any(|a| a.app.len() > MAX_APP_NAME_BYTES) {
+            return Err(format!("an app name is at most {MAX_APP_NAME_BYTES} bytes"));
+        }
         if self.memory_classes() {
             let mut added = 0u64;
             for a in &apps {
@@ -848,8 +856,14 @@ impl Session {
         if app.app.is_empty() {
             return Err("an app launch names the app".into());
         }
+        if app.app.len() > MAX_APP_NAME_BYTES {
+            return Err(format!("an app name is at most {MAX_APP_NAME_BYTES} bytes"));
+        }
         if self.budget.running.iter().any(|a| a.app == app.app) {
             return Ok(AppLaunch { admitted: true, ..AppLaunch::default() });
+        }
+        if self.budget.running.len() >= MAX_RUNNING_APPS {
+            return Err(format!("at most {MAX_RUNNING_APPS} apps can be retained"));
         }
         let always = self.budget.always_available.iter().find(|a| a.app == app.app).cloned();
         if !self.memory_classes() || always.is_some() {
@@ -1594,7 +1608,7 @@ impl Session {
         }
         let ceiling = self.memory_ceiling();
         e.budget.memory = ceiling;
-        let recording = 0u64;
+        let recording = self.recording.recorder.committed_bytes();
         let memory_fits = ceiling == 0 || e.memory.saturating_add(recording) <= ceiling;
         let budget_cpu = self.budget.budget.cpu;
         let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
@@ -1674,7 +1688,7 @@ impl Session {
             )
         };
         let ceiling = self.memory_ceiling();
-        let recording = 0u64;
+        let recording = self.recording.recorder.committed_bytes();
         let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
         let memory_over = ceiling != 0 && e.memory.saturating_add(recording) > ceiling;
         let guess: u64 = e.plugins.iter().filter(|c| !c.measured && !c.certain).map(|c| c.memory).sum();
@@ -1736,6 +1750,110 @@ impl Session {
 
     fn memory_fits(&self, e: &Estimate) -> bool {
         Self::memory_fits_with_recording(self.memory_ceiling(), e.memory, self.recording.recorder.committed_bytes())
+    }
+
+    /// budget.cpp:694 also considers the outgoing Performance's Steps. Rust has no Steps
+    /// plan yet, so only a memory shortfall is safe to answer by evicting apps; a fits,
+    /// non-seamless, non-fades estimate must defer until that plan exists.
+    fn app_switch_tight(&self, e: &Estimate) -> bool {
+        !self.memory_fits(e)
+    }
+
+    /// `Session::makeRoomFromApps`: plan app evictions before refusing a switch.
+    /// The running list is restored until the whole plan is known to fit.
+    pub(crate) fn make_room_from_apps(&mut self, directory: &str) -> Result<(), String> {
+        if !self.memory_classes() {
+            return Ok(());
+        }
+        let mut planned = self.estimate(directory)?;
+        if !self.app_switch_tight(&planned) {
+            return Ok(());
+        }
+        let drop = self.evictable();
+        let recording = self.recording.recorder.committed_bytes();
+        let mut room = self.memory_ceiling();
+        for app in &drop {
+            room = room.saturating_add(app.reserve);
+        }
+        if planned.memory.saturating_add(recording) > room {
+            let mut kept = String::new();
+            for app in &self.budget.running {
+                if app.locked || !app.reason.is_empty() {
+                    if !kept.is_empty() {
+                        kept.push_str(", ");
+                    }
+                    let why = if app.locked { "locked".to_owned() } else { app.reason.clone() };
+                    kept.push_str(&format!("{} ({}, {} MiB)", app.app, why, app.reserve >> 20));
+                }
+            }
+            if !kept.is_empty() {
+                return Err(format!(
+                    "Performance: this Performance was not opened and the last one stays: it needs {} MiB of memory, and {} hold what it would need, with the last Performance gone too",
+                    planned.memory.saturating_add(recording) >> 20,
+                    kept
+                ));
+            }
+            return Ok(());
+        }
+        self.performance.app_notices.clear();
+        let before = self.budget.running.clone();
+        let mut go = Vec::new();
+        let planning = (|| -> Result<(), String> {
+            for app in drop {
+                if !self.app_switch_tight(&planned) {
+                    break;
+                }
+                self.budget.running.retain(|a| a.app != app.app);
+                go.push(app.app.clone());
+                planned = self.estimate(directory)?;
+            }
+            Ok(())
+        })();
+        self.budget.running = before;
+        planning?;
+        if go.is_empty() || !planned.fits {
+            return Ok(());
+        }
+        let mut let_go = String::new();
+        for app in go {
+            self.let_go_app(&app, false)?;
+            if !let_go.is_empty() {
+                let_go.push_str(", ");
+            }
+            let_go.push_str(&app);
+        }
+        self.performance.app_notices.push(format!("{let_go} let go to make room for this Performance"));
+        self.wait_for_app_exit(planned.memory.saturating_add(recording));
+        Ok(())
+    }
+
+    /// `Session::waitForAppExit`, bounded as in budget.cpp.
+    fn wait_for_app_exit(&mut self, need: u64) {
+        self.wait_for_app_exit_with(need, Self::system_available);
+    }
+
+    /// The sampler is injectable so the final wait state can be tested deterministically.
+    fn wait_for_app_exit_with(&mut self, need: u64, mut available: impl FnMut() -> u64) {
+        if self.budget.ending.is_empty() || self.budget.budget.available == 0 {
+            return;
+        }
+        let floor = self.budget.budget.available.saturating_add(need);
+        let mut low = || {
+            let have = available();
+            have != 0 && have < floor
+        };
+        if !low() {
+            return;
+        }
+        let began = Instant::now();
+        while low() && began.elapsed() < Duration::from_secs(7) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ms = began.elapsed().as_millis();
+        self.performance.app_notices.push(format!(
+            "this Performance waited {ms} ms for the apps let go to end: the device's free memory would have gone below its floor with them still there{}",
+            if low() { ", and still was when the wait ended" } else { "" }
+        ));
     }
 
     /// `Session::estimate` (via `sharing`).
@@ -2166,6 +2284,20 @@ mod tests {
     }
 
     #[test]
+    fn running_app_input_is_bounded() -> Result<(), String> {
+        let mut s = test_session()?;
+        assert!(s.launch_app(AppMemory { app: "x".repeat(MAX_APP_NAME_BYTES + 1), ..AppMemory::default() }, false).is_err());
+        for i in 0..MAX_RUNNING_APPS {
+            s.launch_app(AppMemory { app: format!("app{i}"), ..AppMemory::default() }, false)?;
+        }
+        assert!(s.launch_app(AppMemory { app: "overflow".into(), ..AppMemory::default() }, false).is_err());
+        assert!(s.set_always_available(vec![AppMemory::default(); MAX_RUNNING_APPS + 1]).is_err());
+        assert!(s.set_always_available(vec![AppMemory { app: "x".repeat(MAX_APP_NAME_BYTES + 1), ..AppMemory::default() }]).is_err());
+        assert_eq!(s.memory_state().running.len(), MAX_RUNNING_APPS);
+        Ok(())
+    }
+
+    #[test]
     fn busiest_load_ignores_short_spike() {
         let mut bl = BusiestLoad::default();
         for _ in 0..4 {
@@ -2235,6 +2367,62 @@ mod tests {
         let big = vec![Cost { name: "huge".into(), plugin: "p.huge".into(), cpu: 0.1, memory: 300 * MIB, measured: true, certain: true, rest: 0.05, ..Cost::default() }];
         let e3 = s.estimate_of(big, &[], &Feeds::new(), &Feeds::new());
         assert!(!e3.fits && !e3.uncertain);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_bytes_count_in_admission() -> Result<(), String> {
+        use oscairn_engine_core::recorder::{NoteTap, Taps};
+
+        let mut s = test_session()?;
+        // Recorder::set_retro creates the same committed capture allocation as record_retro.
+        s.recording
+            .recorder
+            .set_retro(10.0, &Taps { notes: vec![NoteTap::default()], ..Taps::default() })
+            .map_err(|e| format!("{e:?}"))?;
+        let recording = s.recording.recorder.committed_bytes();
+        assert!(recording != 0, "the regression needs a nonzero recording allocation");
+        s.set_budget(Budget { cpu: 0.5, device: 1024 * MIB, system: 256 * MIB, floor: 256 * MIB, margin: 128 * MIB, ..Budget::default() })?;
+        let ceiling = s.memory_ceiling();
+        assert!(recording < ceiling);
+        // budget.cpp:935-937,983-986,996-1005,1093-1096 counts recording beside the Performance.
+        let e = Estimate { cpu: 0.0, memory: ceiling, cores: 1, ..Estimate::default() };
+        assert!(!s.memory_fits(&e), "recording was omitted from memory_fits");
+        assert!(s.too_much(&e).contains("recording's"), "too_much omitted recording: {}", s.too_much(&e));
+        let estimated = s.estimate_of(
+            vec![Cost { name: "full".into(), plugin: "p.full".into(), memory: ceiling, measured: true, certain: true, ..Cost::default() }],
+            &[],
+            &Feeds::new(),
+            &Feeds::new(),
+        );
+        assert!(!estimated.fits, "estimate_of ignored committed recording bytes");
+        assert!(!estimated.seamless && !estimated.fades);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_step_plan_defers_app_eviction() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.budget.budget = Budget { cpu: 0.5, memory: 100, ..Budget::default() };
+        // budget.cpp:694 does not evict when the outgoing steps can fit without a sounding cut.
+        // Rust has no Steps plan, so this fits/non-seamless/non-fades case must defer, not guess.
+        let e = Estimate { fits: true, seamless: false, fades: false, ..Estimate::default() };
+        assert!(!s.app_switch_tight(&e), "an unknown outgoing step plan was treated as tight");
+        let over = Estimate { memory: 101, ..e };
+        assert!(s.app_switch_tight(&over), "a real memory shortfall must remain tight");
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_app_exit_resamples_the_final_state() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.budget.budget.available = 100;
+        s.budget.ending.push(AppMemory::default());
+        let mut samples = [1024, 2048, 1024].into_iter();
+        s.wait_for_app_exit_with(1000, || samples.next().unwrap_or(1024));
+        let notice = s.performance.app_notices.last().ok_or_else(|| "missing wait notice".to_owned())?;
+        // budget.cpp:681 calls low() again after the loop; the final sample is low again.
+        assert!(notice.contains("still was when the wait ended"), "the final memory sample was reused: {notice}");
         Ok(())
     }
 

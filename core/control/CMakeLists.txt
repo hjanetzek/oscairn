@@ -177,7 +177,8 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_install.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/find_item.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt")
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/write_directives.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
     list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
@@ -306,6 +307,8 @@ set(control_items_fixtures
 # and the Rust replay excludes them under ThreadSanitizer (the fixture needs its runtime).
 set(control_slice9_transcripts
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates_untrusted.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates_v5.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/group_guard.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/measured_costs.txt")
 set(control_slice9_fixtures "")
@@ -337,11 +340,16 @@ set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_
 set(control_app_transcripts "")
 set(control_app_fixtures "")
 set(control_app_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/app-fixture")
-set(control_app_fixture_v1 "${control_app_fixture_dir}/app-v1.olib")
-set(control_app_fixture_v2 "${control_app_fixture_dir}/app-v2.olib")
+set(control_app_fixture_names app-v1 app-v2 app-v1-other app-v2-wider app-v2-unknown app-v3 app-twin)
+set(control_app_fixture_outputs "")
+set(control_app_fixtures "")
+foreach(name IN LISTS control_app_fixture_names)
+    list(APPEND control_app_fixture_outputs "${control_app_fixture_dir}/${name}.olib")
+    string(REPLACE "-" "_" key "${name}")
+    list(APPEND control_app_fixtures --fixture "${key}=${control_app_fixture_dir}/${name}.olib")
+endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     set(control_app_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/app_install.txt")
-    set(control_app_fixtures --fixture app_v1=${control_app_fixture_v1} --fixture app_v2=${control_app_fixture_v2})
     list(APPEND control_items_fixtures ${control_app_fixtures})
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         list(APPEND control_rust_transcripts ${control_app_transcripts})
@@ -536,11 +544,11 @@ if(NOT CMAKE_CROSSCOMPILING)
 endif()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
-        OUTPUT "${control_app_fixture_v1}" "${control_app_fixture_v2}"
+        OUTPUT ${control_app_fixture_outputs}
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_fixture.py" "${package_sign}" "${control_app_fixture_dir}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_fixture.py" oscairn_package_sign
         COMMENT "make the signed app replay fixtures" VERBATIM)
-    add_custom_target(oscairn-app-fixtures ALL DEPENDS "${control_app_fixture_v1}" "${control_app_fixture_v2}")
+    add_custom_target(oscairn-app-fixtures ALL DEPENDS ${control_app_fixture_outputs})
 endif()
 if(TARGET oscairn-app-fixtures)
     add_dependencies(oscairn-replay oscairn-app-fixtures)

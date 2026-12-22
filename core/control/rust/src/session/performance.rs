@@ -122,6 +122,8 @@ pub(super) struct State {
     pub(in crate::session) refused_loads: u64,
     pub(in crate::session) refusal: String,
     pub(in crate::session) notices: Vec<String>,
+    /// Notices for apps let go to make room, published after the new Performance opens.
+    pub(in crate::session) app_notices: Vec<String>,
     /// What the documents loaded said of the builds of their plugins (lock_).
     pub(super) lock: Vec<LockEntry>,
     digests: RefCell<BTreeMap<String, Digest>>,

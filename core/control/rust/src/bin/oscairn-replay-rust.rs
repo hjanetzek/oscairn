@@ -227,6 +227,21 @@ impl Replay {
         }
         line
     }
+    /// Split `write FILE TEXT` before fixture expansion, with the C++ stream's whitespace rules.
+    fn write_paths(&self, raw: &str) -> Result<(String, String), String> {
+        let rest = raw.strip_prefix("write").ok_or("write FILE TEXT")?;
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() {
+            return Err("write FILE TEXT".into());
+        }
+        let split = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+        let file = rest.get(..split).ok_or("write FILE TEXT")?;
+        let text = rest.get(split..).ok_or("write FILE TEXT")?;
+        let text = text.strip_prefix(' ').unwrap_or(text);
+        let expand = |word: &str| String::from_utf8_lossy(&self.expand(word.as_bytes(), false)).into_owned();
+        Ok((expand(file), expand(text)))
+    }
+
     /// `<KEY>` as a saved file on Windows holds a fixture's path: backslashed inside a JSON string, extended (`\\?\`) or not.
     #[cfg(windows)]
     fn windows_written(&self, word: &str, extended: bool) -> String {
@@ -689,6 +704,13 @@ impl Replay {
                     Some(v) => std::env::set_var(name, v),
                     None => std::env::remove_var(name),
                 }
+                mark(format!("! {line}").as_bytes());
+            }
+            "write" => {
+                // Deterministic test setup: write TEXT to FILE (replay.cpp's write).
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let (file, text) = self.write_paths(&rest)?;
+                std::fs::write(&file, text).map_err(|e| format!("cannot write {file}: {e}"))?;
                 mark(format!("! {line}").as_bytes());
             }
             "touch" => {
@@ -1386,4 +1408,29 @@ fn run() -> i32 {
         let _ = std::fs::remove_dir_all(&folder);
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_paths_split_before_expanding() -> Result<(), String> {
+        let mut replay = Replay::default();
+        replay.fixtures.insert("a".into(), "/tmp/a".into());
+        replay.fixtures.insert("z".into(), "/tmp/<a>".into());
+        let (file, text) = replay.write_paths("write <z>  payload")?;
+        assert_eq!(file, "/tmp/<a>");
+        assert_eq!(text, " payload");
+        let (_, empty) = replay.write_paths("write /tmp/empty")?;
+        assert_eq!(empty, "");
+        Ok(())
+    }
+
+    #[test]
+    fn write_paths_reject_missing_file() {
+        let replay = Replay::default();
+        assert_eq!(replay.write_paths("write").err(), Some("write FILE TEXT".to_owned()));
+        assert_eq!(replay.write_paths("write   ").err(), Some("write FILE TEXT".to_owned()));
+    }
 }

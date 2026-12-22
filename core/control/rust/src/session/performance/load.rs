@@ -5,8 +5,8 @@
 //!
 //! What the Rust Session holds so far is read: nodes with an instance of their own (and their off modes), wires, parts with plain chains, pads
 //! and the transport. Shared sound contexts, effect contexts, groups formed on their own, and worker-placement identity are also read.
-//! shortcut: the budget only refuses an incoming Performance over the CPU budget (budget.cpp's admission); memory admission is not ported,
-//! so every change is seamless and nothing is let go or faded for it; prepared Performances and auditions are not ported. A plugin that is
+//! shortcut: the budget refuses an incoming Performance over the CPU or memory budget, and apps are let go for a memory switch
+//! (budget.cpp's `makeRoomFromApps`); the outgoing Performance's step and fade plan is not ported, so every change is seamless; prepared Performances and auditions are not ported. A plugin that is
 //! not here, or refuses its saved state, stands in its place silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key,
 //! the master, node roles, a part's key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls,
 //! assignments, unlinked and momentary controls, and the input settings. Sound assets are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a part
@@ -1122,6 +1122,7 @@ impl Session {
         let result = self.open_performance(directory);
         self.performance.fresh = false;
         if let Err(e) = &result {
+            self.performance.app_notices.clear();
             self.performance.refused_loads += 1;
             self.performance.refusal = e.clone();
         }
@@ -1147,11 +1148,20 @@ impl Session {
             self.record(); // an edit not yet a step (a control moved) is one before holding asks whether any was made
         }
         let mut sharing = Self::shares_parts();
+        let mut uncertain = None;
         if self.budget().cpu > 0.0 {
+            self.make_room_from_apps(&root.to_string_lossy())?;
             let estimate = self.estimate(&root.to_string_lossy())?;
             sharing = estimate.share;
             if !estimate.fits {
                 return Err(bad(format!("this Performance {}", self.too_much(&estimate))));
+            }
+            // performance.cpp:1383,1446: an uncertain open is published only after it succeeds.
+            if estimate.uncertain {
+                uncertain = Some(format!(
+                    "opened though it may not fit: it {}, by figures from too few blocks to be sure, not yet measured, or above what its plugins cost at rest; notes give way under load",
+                    self.too_much(&estimate)
+                ));
             }
         }
         let fresh = self.performance.fresh;
@@ -1179,6 +1189,11 @@ impl Session {
         let publish_began = Instant::now();
         self.shared.timing.open_publishing();
         self.open(&mut prepared)?;
+        if let Some(notice) = uncertain {
+            self.performance.notices.push(notice);
+        }
+        let app_notices = std::mem::take(&mut self.performance.app_notices);
+        self.performance.notices.extend(app_notices);
         self.shared.timing.open_published();
         stats.publish = publish_began.elapsed().as_secs_f64() * 1000.0;
         self.shared.timing.callback.warm_up();
