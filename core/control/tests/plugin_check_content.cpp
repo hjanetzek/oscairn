@@ -70,8 +70,8 @@ int main(int argc, char** argv)
         const auto stage = temp.path / "stage";
         fs::create_directories(stage / "Types");
         fs::copy(OSCAIRN_SAMPLE_TYPES_DIR, stage / "Types" / "org.oscairn.sample-types", fs::copy_options::recursive);
-        const auto entry = "Samples/" + sample.pack.filename().string();
-        fs::create_directories(stage / "Samples"); fs::copy_file(sample.pack, stage / entry);
+        const auto entry = "Items/org.oscairn.sample-types.sample/" + sample.pack.filename().string();
+        fs::create_directories(stage / "Items/org.oscairn.sample-types.sample"); fs::copy_file(sample.pack, stage / entry);
         Package p; p.id = "samples"; p.name = "samples"; p.kind = "library"; p.contents.push_back(entry);
         test::writeLibrary4(temp.path / "samples.olib", p, stage);
         fs::create_directories(temp.path / "mk");

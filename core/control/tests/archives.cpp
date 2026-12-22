@@ -1524,13 +1524,13 @@ int main(int argc, char** argv)
         // RFC 0052: exports carry the model items their Performances name (the load rule's pick), with their type and their
         // library's license texts; an install lists what neither the archive nor the device has as missingItems.
         {
-            const std::string type = R"({"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"})";
+            const std::string type = R"({"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"})";
             const auto writeFile = [](const fs::path& f, const std::string& text) { fs::create_directories(f.parent_path()); std::ofstream(f, std::ios::binary | std::ios::trunc) << text; };
             const auto modelLibrary = [&](const fs::path& home) {
                 writeFile(home / "Types/org.example/org.example.model.json", type);
                 const auto root = home / "Libraries/org.example";
-                writeFile(root / "library.json", R"({"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Models/One.omodel","signatures":[]}]})");
-                writeFile(root / "Models/One.omodel/model.json", R"({"format":"org.example.model","version":1,"info":{"id":"same-id","name":"Alpha","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"payload":"one"})");
+                writeFile(root / "library.json", R"({"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Items/org.example.model/One.omodel","signatures":[]}]})");
+                writeFile(root / "Items/org.example.model/One.omodel/model.json", R"({"format":"org.example.model","version":1,"info":{"id":"same-id","name":"Alpha","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"payload":"one"})");
                 writeFile(root / "Licenses/LICENSE.txt", "model terms");
             };
             const auto performance = [&](const fs::path& home, const std::string& folder, const std::string& id, const std::string& model, const std::string& sha) {
@@ -1560,7 +1560,7 @@ int main(int argc, char** argv)
                 check(a.exportLibraryItem("2222222222222222", changed.string()) == std::vector<std::string>{"Model 'Alpha' has changed since it was saved; this device's goes", left},
                       "a step 3 pick goes, said changed");
                 check(a.exportLibraryItem("3333333333333333", gone.string()) == std::vector<std::string>{"Model 'other-id' is not here: it was left out", left}, "a step 4 entry is said missing");
-                fs::remove_all(temp.path / "models/Libraries/org.example/Models");
+                fs::remove_all(temp.path / "models/Libraries/org.example/Items/org.example.model");
                 a.libraryRescan();
                 check(a.exportLibraryItem("1111111111111111", absent.string()) == std::vector<std::string>{"Model 'same-id' is not here: it was left out", left}, "without the model, the Performance goes alone");
             }

@@ -127,7 +127,7 @@ fn write_perf(folder: &Path, id: &str, name: &str, revision: &str, version: &str
 const MODEL_PLUGIN: &str = "org.kick.test.stepped";
 const MODEL_TYPE: &str = "org.kick.test.model";
 const MODEL_LAYOUT: &str = r#"{"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[{"element":"item-picker","id":"primary","type":"org.kick.test.model","maxVersion":1}]}]}"#;
-const MODEL_MANIFEST: &str = r#"{"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Models","identity":"id"}"#;
+const MODEL_MANIFEST: &str = r#"{"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Items/org.kick.test.model","identity":"id"}"#;
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -529,9 +529,9 @@ fn version_moves_report_named_models() -> Result<(), String> {
     let model_root = home.path.join("Libraries/org.kick.test.models");
     write_file(
         &model_root.join("library.json"),
-        r#"{"id":"org.kick.test.models","name":"Models","items":[{"kind":"org.kick.test.model","id":"one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+        r#"{"id":"org.kick.test.models","name":"Models","items":[{"kind":"org.kick.test.model","id":"one","name":"One","path":"Items/org.kick.test.model/One.omodel","signatures":[]}]}"#,
     )?;
-    let model_path = model_root.join("Models/One.omodel/model.json");
+    let model_path = model_root.join("Items/org.kick.test.model/One.omodel/model.json");
     write_file(&model_path, &model_document("0.5"))?;
     session.library_rescan()?;
     let listed = session.asset_items(MODEL_TYPE, 0)?;
