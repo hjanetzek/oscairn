@@ -1499,6 +1499,7 @@ fn every_update_manifest_rule_refuses() {
         ("/device", json!(""), "not a device profile's ID"),
         ("/device", json!("a/b"), "not a device profile's ID"),
         ("/device", json!("a".repeat(257)), "not a device profile's ID"),
+        ("/files", json!("system"), "`files` is missing or not a list"),
         ("/files", json!([]), "no files or more than 16"),
         ("/files", json!((0..17).map(|n| file(&format!("f{n}"), 1)).collect::<Vec<_>>()), "no files or more than 16"),
         ("/files", json!([file("system", 20), file("system", 20)]), "file twice: system"),
@@ -1549,11 +1550,16 @@ fn changed_update_bytes_never_panic_and_never_change_what_is_accepted() {
             assert_eq!(u.manifest, original, "a changed update was accepted as something else");
         }
     }
-    for _ in 0..2000 {
+    // The manifest, in a sound zip (whose CRC-32 catches the changes above first): refused under the original's
+    // signature, and never a panic or past the limits whoever signs it.
+    for n in 0..2000 {
         let mut b = m.clone();
         for _ in 0..1 + rng.below(4) {
             let at = rng.below(b.len());
             b[at] = FUZZ[rng.below(FUZZ.len())];
+        }
+        if n < 200 && b != m {
+            assert!(open_and_check(&forged(&t.0, &b, Some(&update_sig(&m)), &image_blob())).is_err(), "a changed manifest was accepted");
         }
         if let Ok(p) = update::Manifest::parse(&b) {
             assert!(!p.files.is_empty() && p.files.iter().map(|f| f.size).sum::<u64>() <= update::MAX_SIZE);
