@@ -1087,7 +1087,9 @@ fn a_failed_install_puts_the_asset_library_back() -> Result<(), String> {
     };
     let registry = || {
         let read = |p: &str| fs::read_to_string(home.path.join("assets").join(p)).unwrap_or_default();
-        (read("libraries.tsv"), read("index/org.example.voicings.tsv"))
+        // A file's size, hash and path: the time between them is the copy's on Linux.
+        let files: Vec<String> = read("index/org.example.voicings.tsv").lines().map(|l| l.split('\t').enumerate().filter(|(i, _)| *i != 1).map(|(_, f)| f).collect()).collect();
+        (read("libraries.tsv"), files)
     };
 
     std::env::set_var("OSCAIRN_INSTALL_FAULT", "assets");
