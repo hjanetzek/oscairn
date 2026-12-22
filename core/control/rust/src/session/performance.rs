@@ -483,33 +483,7 @@ fn info_json(info: &PerformanceInfo) -> String {
 /// library.cpp's infoSpan: the top-level info object, by its key, from its opening brace to just past its matching
 /// one, outside strings.
 pub fn info_span(text: &[u8]) -> Option<(usize, usize)> {
-    const KEY: &[u8] = b",\"info\":{";
-    let key = text.windows(KEY.len()).position(|w| w == KEY)?;
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for (at, &c) in text.iter().enumerate().skip(key + 8) {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match c {
-            b'"' => quoted = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((key + 8, at + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::files::info::info_span(text, Path::new("")).ok()
 }
 
 /// assets::sha256File.
