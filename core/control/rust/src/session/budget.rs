@@ -2198,7 +2198,7 @@ mod tests {
                 note_inputs,
                 note_outputs: 0,
                 parameters: Vec::new(),
-                reason: "budget test".into(),
+                reason: String::new(), // a failed plugin is not measured
             })))
         };
         for rate in [44100.0, 48000.0, 96000.0] {
