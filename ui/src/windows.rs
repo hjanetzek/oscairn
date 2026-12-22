@@ -72,6 +72,8 @@ thread_local! {
     static WINDOWS: RefCell<[Option<(Shell, slint::Timer)>; COUNT]> = const { RefCell::new([const { None }; COUNT]) };
     /// Each window's place by its `name`, as the file had it and as it moved since; none on a device, which keeps none.
     static PLACES: RefCell<Option<BTreeMap<String, Place>>> = const { RefCell::new(None) };
+    /// The window with the focus, which the menu bar's items are about.
+    static IN_FRONT: RefCell<Option<(usize, slint::Weak<Shell>)>> = const { RefCell::new(None) };
     /// Tests: where the app windows' engine events go instead of the event loop the headless tests do not run.
     #[cfg(test)]
     static POST: RefCell<Option<Posted>> = const { RefCell::new(None) };
@@ -268,9 +270,13 @@ fn follow_window(ui: &Shell, id: usize) {
                     keep(id, place);
                 }
             }
+            WindowEvent::Focused(false) => focused(id, &weak, false),
             WindowEvent::Focused(true) => {
+                focused(id, &weak, true);
                 let weak = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    #[cfg(target_os = "macos")]
+                    crate::macos::install_menu();
                     if id != 0 {
                         shell::fronted(id);
                     }
@@ -287,6 +293,40 @@ fn follow_window(ui: &Shell, id: usize) {
 
 #[cfg(not(feature = "desktop"))]
 fn follow_window(_: &Shell, _: usize) {}
+
+/// Window `id` took the focus or lost it.
+#[cfg(any(feature = "desktop", test))]
+pub fn focused(id: usize, ui: &slint::Weak<Shell>, on: bool) {
+    IN_FRONT.with(|f| {
+        let mut f = f.borrow_mut();
+        if on {
+            *f = Some((id, ui.clone()));
+        } else if f.as_ref().is_some_and(|f| f.0 == id) {
+            *f = None;
+        }
+    });
+}
+
+/// Whether the top bar of the window in front offers Undo, or Redo: its button (the icons of topbar.slint) is there, enabled.
+#[cfg(any(target_os = "macos", test))]
+pub fn offers_history(redo: bool) -> bool {
+    use slint::Model;
+    let icon = if redo { 2 } else { 1 };
+    in_front().is_some_and(|ui| ui.global::<crate::Bar>().get_actions().iter().any(|a| a.icon == icon && a.enabled))
+}
+
+/// The Edit menu's Undo and Redo: what the keys do in the window in front (shell.rs `shortcut`).
+#[cfg(any(target_os = "macos", test))]
+pub fn history(redo: bool) {
+    if let Some(ui) = in_front() {
+        ui.invoke_shortcut("z".into(), redo);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn in_front() -> Option<Shell> {
+    IN_FRONT.with(|f| f.borrow().as_ref().and_then(|f| f.1.upgrade()))
+}
 
 #[cfg(any(feature = "desktop", test))]
 fn keep(id: usize, place: Place) {
