@@ -130,3 +130,8 @@
 < {"jsonrpc":"2.0","id":56,"result":{"undo":"Edit CheckLead","redo":"Key"}}
 > {"jsonrpc":"2.0","id":57,"method":"harmony.get"}
 < {"jsonrpc":"2.0","id":57,"result":{"key":{"root":0,"scale":[0,2,4,5,7,9,11],"name":"Major"},"parts":[{"part":1,"key":{"root":2,"scale":[0,2,3,5,7,8,10],"name":"Minor"}},{"part":2,"key":null}],"scales":["Major","Minor","Dorian","Phrygian","Lydian","Mixolydian","Locrian","Harmonic minor","Melodic minor","Major pentatonic","Minor pentatonic","Blues"]}}
+# Performance harmony redo restores the Performance key too.
+> {"jsonrpc":"2.0","id":59,"method":"edit.redo"}
+< {"jsonrpc":"2.0","id":59,"result":{"undo":"Key","redo":""}}
+> {"jsonrpc":"2.0","id":60,"method":"harmony.get"}
+< {"jsonrpc":"2.0","id":60,"result":{"key":{"root":7,"scale":[0,2,4,5,7,9,11],"name":"Major"},"parts":[{"part":1,"key":{"root":2,"scale":[0,2,3,5,7,8,10],"name":"Minor"}},{"part":2,"key":null}],"scales":["Major","Minor","Dorian","Phrygian","Lydian","Mixolydian","Locrian","Harmonic minor","Melodic minor","Major pentatonic","Minor pentatonic","Blues"]}}
