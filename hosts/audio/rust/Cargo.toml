@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The engine shell's pure audio, MIDI and FIFO utilities (hosts/audio/{AudioConfiguration,BufferSizes,ChannelMap,ControlLoop,Fifo,MidiBlock,MidiStream,NullBackend,RawMidi}.h),
-# ported from C++ in #23 stage 7. A crate of its own, next to the code. Its one dependency is
-# hosts/audio-device (the devices on cpal), whose crates.io crates the build has fetched: tested offline.
+# ported from C++ in #23 stage 7, and AudioEngine itself on the Rust Session (src/audio_host.rs), Rust calling Rust. A crate of
+# its own, next to the code. Its crates.io crates are those of hosts/audio-device's and core's locks, at their versions,
+# which the build has fetched: tested offline.
 [package]
 name = "oscairn-audio-host"
 version = "0.1.0"
@@ -14,6 +15,20 @@ crate-type = ["rlib"]
 
 [dependencies]
 oscairn-audio-device = { path = "../../audio-device" }
+oscairn-control = { path = "../../../core/control/rust", optional = true }
+oscairn-engine-core = { path = "../../../core/engine/rust", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true } # the program's signals
+
+[features]
+default = ["host"]
+# AudioEngine and its program; without it, the utilities alone (tools/midi-monitor).
+host = ["dep:oscairn-control", "dep:oscairn-engine-core", "dep:libc"]
+
+[[bin]]
+name = "oscairn-audio-rust"
+required-features = ["host"]
 
 [workspace]
 

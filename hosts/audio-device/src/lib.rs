@@ -4,7 +4,7 @@
 
 pub mod core;
 mod host;
-mod midi;
+pub mod midi;
 
 pub use host::{api, c_callback, describe, generation, list, open, pick_channels, pick_frames, Caps, Info, Request, StatsOut, Stream};
 
