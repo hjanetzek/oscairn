@@ -1,20 +1,46 @@
 # The DAW plugin as CLAP (RFC 0047 step 2): Oscairn.clap, a shell over the plugin core. In the build tree only;
 # nothing installs it into a plugin folder.
-add_library(oscairn_clap MODULE clap_plugin.cpp)
-target_link_libraries(oscairn_clap PRIVATE oscairn_plugin_core oscairn_clap_headers)
-target_compile_options(oscairn_clap PRIVATE -Wall -Wextra)
-set_target_properties(oscairn_clap PROPERTIES
-    PREFIX "" SUFFIX ".clap" OUTPUT_NAME Oscairn
-    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-if(APPLE)
-    # A bundle: Oscairn.clap/Contents/{Info.plist,MacOS/Oscairn}. Only clap_entry is exported.
-    set_target_properties(oscairn_clap PROPERTIES BUNDLE TRUE BUNDLE_EXTENSION clap SUFFIX ""
-        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
-        MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION} MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
-    target_link_options(oscairn_clap PRIVATE -Wl,-exported_symbol,_clap_entry)
-else()
-    target_link_options(oscairn_clap PRIVATE -Wl,--exclude-libs,ALL) # the engine's symbols stay in the module
+#
+# Until RFC 0049's flip there are two shells, C++ (clap_plugin.cpp) and Rust (rust/). OSCAIRN_CONTROL picks the one in
+# every format here, as it does the engine host's control layer; with cpp the Rust one is built too, in rust/, and tested.
+set(oscairn_shell cpp)
+if(OSCAIRN_CONTROL STREQUAL "rust" AND TARGET oscairn_plugin_rust)
+    set(oscairn_shell rust)
 endif()
+find_package(Threads REQUIRED)
+file(CONFIGURE OUTPUT module.c CONTENT "typedef int oscairn_module; /* the shell is all Rust */\n")
+file(CONFIGURE OUTPUT clap-exports.ver CONTENT "{ global: clap_entry; local: *; };\n")
+function(oscairn_shell_module target shell)
+    if(shell STREQUAL "rust") # a static library, its clap_entry asked for by name
+        add_library(${target} MODULE "${CMAKE_CURRENT_BINARY_DIR}/module.c")
+        target_link_libraries(${target} PRIVATE oscairn_plugin_rust Threads::Threads ${CMAKE_DL_LIBS})
+        target_link_options(${target} PRIVATE $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-u$<COMMA>_clap_entry,-Wl$<COMMA>-u$<COMMA>clap_entry>
+            $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
+        set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX) # libm and the unwinder come with the C++ runtime
+    else()
+        add_library(${target} MODULE clap_plugin.cpp)
+        target_link_libraries(${target} PRIVATE oscairn_plugin_core oscairn_clap_headers)
+    endif()
+endfunction()
+function(oscairn_clap_module target shell)
+    oscairn_shell_module(${target} ${shell})
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    set_target_properties(${target} PROPERTIES
+        PREFIX "" SUFFIX ".clap" OUTPUT_NAME Oscairn
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    if(APPLE)
+        # A bundle: Oscairn.clap/Contents/{Info.plist,MacOS/Oscairn}. Only clap_entry is exported.
+        set_target_properties(${target} PROPERTIES BUNDLE TRUE BUNDLE_EXTENSION clap SUFFIX ""
+            MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
+            MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION} MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+        target_link_options(${target} PRIVATE -Wl,-exported_symbol,_clap_entry)
+    elseif(shell STREQUAL "rust")
+        target_link_options(${target} PRIVATE -Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/clap-exports.ver)
+    else()
+        target_link_options(${target} PRIVATE -Wl,--exclude-libs,ALL) # the engine's symbols stay in the module
+    endif()
+endfunction()
+oscairn_clap_module(oscairn_clap ${oscairn_shell})
 
 add_executable(oscairn-clap-shell-test tests/clap_shell.cpp)
 target_include_directories(oscairn-clap-shell-test PRIVATE ${PROJECT_SOURCE_DIR}/core/clap-host/tests) # AllocationGuard.h
@@ -28,6 +54,14 @@ else()
 endif()
 add_test(NAME plugin-clap COMMAND oscairn-clap-shell-test ${oscairn_clap_path} $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(plugin-clap PROPERTIES TIMEOUT 180)
+if(TARGET oscairn_plugin_rust AND oscairn_shell STREQUAL "cpp")
+    oscairn_clap_module(oscairn_clap_rust rust)
+    set_target_properties(oscairn_clap_rust PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rust")
+    add_dependencies(oscairn-clap-shell-test oscairn_clap_rust)
+    string(REPLACE ":oscairn_clap>" ":oscairn_clap_rust>" oscairn_clap_rust_path "${oscairn_clap_path}")
+    add_test(NAME plugin-clap-rust COMMAND oscairn-clap-shell-test ${oscairn_clap_rust_path} $<TARGET_FILE:oscairn_basic_synth>)
+    set_tests_properties(plugin-clap-rust PROPERTIES TIMEOUT 180)
+endif()
 
 # VST3 and AU (RFC 0047 steps 3 and 4, #295, #296): the same plugin through clap-wrapper (free-audio/clap-wrapper,
 # MIT), which carries the CLAP shell inside each format's module: Oscairn.vst3 and, on macOS, Oscairn.component (AU
@@ -62,16 +96,14 @@ if(OSCAIRN_DAW_FORMATS)
     # entry points and clap_entry (the wrapper finds the plugin through it) are exported.
     set(oscairn_wrapper_version_script ${CMAKE_CURRENT_BINARY_DIR}/vst3-exports.ver)
     file(WRITE ${oscairn_wrapper_version_script} "{ global: clap_entry; GetPluginFactory; ModuleEntry; ModuleExit; local: *; };\n")
-    add_library(oscairn_vst3 MODULE clap_plugin.cpp)
-    target_link_libraries(oscairn_vst3 PRIVATE oscairn_plugin_core oscairn_clap_headers)
+    oscairn_shell_module(oscairn_vst3 ${oscairn_shell})
     target_add_vst3_wrapper(TARGET oscairn_vst3 OUTPUT_NAME Oscairn
         BUNDLE_IDENTIFIER org.oscairn.oscairn.vst3 BUNDLE_VERSION ${PROJECT_VERSION})
     if(APPLE)
         target_link_options(oscairn_vst3 PRIVATE -Wl,-exported_symbol,_clap_entry -Wl,-exported_symbol,_GetPluginFactory
             -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit)
 
-        add_library(oscairn_auv2 MODULE clap_plugin.cpp)
-        target_link_libraries(oscairn_auv2 PRIVATE oscairn_plugin_core oscairn_clap_headers)
+        oscairn_shell_module(oscairn_auv2 ${oscairn_shell})
         # A music device; manufacturer code Oscn (Apple keeps all-lowercase codes for itself), subtype Oscr.
         target_add_auv2_wrapper(TARGET oscairn_auv2 OUTPUT_NAME Oscairn
             BUNDLE_IDENTIFIER org.oscairn.oscairn.component BUNDLE_VERSION ${PROJECT_VERSION}

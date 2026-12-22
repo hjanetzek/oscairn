@@ -305,8 +305,15 @@ int main(int argc, char** argv)
         stop(a);
     }
 
-    // The rest of MIDI: controllers, bend, both pressures and the sustain pedal go in beside notes without harm.
     check(start(a, 48000), "activates again");
+    // A block longer than the core's is played whole, each part of it in its place: nothing before the note, sound after it.
+    std::fill(a.left.begin(), a.left.end(), 9.f);
+    a.block(maxFrames, {noteEvent(CLAP_EVENT_NOTE_ON, 3000, 60, 0.8)});
+    const auto loudest = [&](uint32_t from, uint32_t to) { float peak = 0; for(auto i = from; i < to; ++i) peak = std::max(peak, std::abs(a.left[i])); return peak; };
+    check(loudest(0, 3000) < 0.001f && loudest(3000, maxFrames) > 0.01f && loudest(3000, maxFrames) < 2, "a note late in a long block sounds from its frame on");
+    a.ringOut(60);
+
+    // The rest of MIDI: controllers, bend, both pressures and the sustain pedal go in beside notes without harm.
     check(a.block(512, {midiEvent(0, 0xb0, 1, 64), midiEvent(10, 0xe0, 0, 96), midiEvent(20, 0xd0, 80, 0), midiEvent(30, 0xb0, 64, 127), midiEvent(40, 0x90, 64, 100),
                         midiEvent(50, 0xa0, 64, 70), midiEvent(60, 0x80, 64, 0), midiEvent(70, 0xb0, 64, 0), midiEvent(80, 0xc0, 3, 0),
                         noteEvent(CLAP_EVENT_NOTE_CHOKE, 90, 64, 0), noteEvent(CLAP_EVENT_NOTE_OFF, 100, -1, 0), midiEvent(110, 0xf8, 0, 0)}) >= 0, "controllers, bend, pressure and sustain are taken");

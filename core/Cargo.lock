@@ -405,6 +405,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscairn-plugin-clap"
+version = "0.1.0"
+dependencies = [
+ "clap-sys",
+ "oscairn-plugin-core",
+]
+
+[[package]]
+name = "oscairn-plugin-core"
+version = "0.1.0"
+dependencies = [
+ "oscairn-control",
+ "oscairn-engine-core",
+]
+
+[[package]]
 name = "oscairn-private-file"
 version = "0.1.0"
 dependencies = [
