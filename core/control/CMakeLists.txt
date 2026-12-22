@@ -577,6 +577,10 @@ if(Python3_Interpreter_FOUND)
     # The package repository template's index builder (RFC 0031), signed with oscairn-sign.
     add_test(NAME package-repository-index COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index.py" "${package_sign}")
     set_tests_properties(package-repository-index PROPERTIES TIMEOUT 120)
+    if(UNIX) # the publish job's own scripts, in bash with a stand-in gh
+        add_test(NAME package-repository-publish COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_publish.py")
+        set_tests_properties(package-repository-publish PROPERTIES TIMEOUT 120)
+    endif()
     # Its checks of revoked.json, at least as strict as a device's reading of the list.
     add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" "${package_sign}")
     set_tests_properties(package-repository-revocations PROPERTIES TIMEOUT 300)
