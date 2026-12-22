@@ -490,9 +490,11 @@ add_test(NAME assets COMMAND oscairn-assets-test)
 add_executable(oscairn-samplepack-test engine/tests/samplepack.cpp)
 target_link_libraries(oscairn-samplepack-test PRIVATE samplepack::samplepack)
 add_test(NAME samplepack COMMAND oscairn-samplepack-test "${samplepack_SOURCE_DIR}/tests/data/colored-mono-b1024-l4-r44100")
-# samplepack's command-line tool, for the tests to make sample packs from synthetic audio.
+# samplepack's command-line tool, for the tests to make sample packs from synthetic audio. It keeps its LTO in CI, as the
+# library does (CMakeLists.txt): without it, it packs about nine times slower and control-install-memory runs out of time.
 set(SAMPLEPACK_CLI "${CMAKE_BINARY_DIR}/samplepack-cargo/cli/release/samplepack")
-add_custom_target(samplepack_cli ALL ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/samplepack-cargo/cli"
+add_custom_target(samplepack_cli ALL ${CMAKE_COMMAND} -E env --unset=CARGO_PROFILE_RELEASE_LTO --unset=CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+    "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/samplepack-cargo/cli"
     ${SAMPLEPACK_CARGO} build --release --locked --offline -p samplepack-cli
     BYPRODUCTS "${SAMPLEPACK_CLI}" WORKING_DIRECTORY "${samplepack_SOURCE_DIR}" VERBATIM)
 add_executable(oscairn-note-routing-test engine/tests/note_routing.cpp)
