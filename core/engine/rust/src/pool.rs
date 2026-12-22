@@ -577,6 +577,12 @@ impl Host {
         }
     }
 
+    /// PluginHost::sendEvent: an event straight to the plugin at its next block, past the graph's note routing (the
+    /// transport's stop to a note effect). Control thread. False: not taken, or a pool or sound context, which cannot.
+    pub fn send_event(&self, e: &Event) -> bool {
+        matches!(self, Host::Direct(h) if h.send_event(&oscairn_clap_host::event::Event { bytes: e.0 }))
+    }
+
     pub fn pop_output(&self) -> Option<oscairn_clap_host::event::Event> {
         match self {
             Host::Direct(h) => h.pop_output(),

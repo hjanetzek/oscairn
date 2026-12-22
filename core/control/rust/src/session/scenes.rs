@@ -166,7 +166,7 @@ pub(super) struct Scenes {
     pub(super) selected: u32,
     pub(super) next: u32,
     pub(super) mapping: u32,
-    pub(super) pending: Option<(u32, f64)>, // a scene waiting for its beat, and that beat
+    pub(super) pending: Option<(u32, f64, f64)>, // a scene waiting for its beat, that beat, and the beat last seen
     pub(super) transition: Option<Transition>,
     applying: bool,
 }
@@ -185,7 +185,7 @@ impl Scenes {
         if gone(&self.list, self.mapping) {
             self.mapping = 0;
         }
-        if self.pending.is_some_and(|(id, _)| gone(&self.list, id)) {
+        if self.pending.is_some_and(|(id, ..)| gone(&self.list, id)) {
             self.pending = None;
         }
         self.next = self.list.iter().map(|s| s.id + 1).fold(self.next, u32::max);
@@ -497,11 +497,11 @@ impl Session {
     pub fn select_scene(&mut self, id: u32) -> Result<(), String> {
         let scene = self.find_scene(id)?.clone();
         if scene.launch != Launch::Now && self.shared.status_playing.load(SeqCst) {
-            // shortcut: bars of 4 beats, the transport's only meter, checked at each service tick (about 5 ms);
-            // schedule at the sample when scenes must land exactly.
-            let unit = if scene.launch == Launch::Bar { 4.0 } else { 1.0 };
+            // shortcut: checked at each service tick (about 5 ms); schedule at the sample when scenes must land exactly.
+            let [bar, bar_beats] = &self.shared.status_bar;
+            let (from, unit) = if scene.launch == Launch::Bar { (bar.load(SeqCst), bar_beats.load(SeqCst)) } else { (0.0, 1.0) };
             let beat = self.shared.status_beat.load(SeqCst);
-            self.scenes.pending = Some((id, ((beat / unit + 1e-9).floor() + 1.0) * unit));
+            self.scenes.pending = Some((id, from + (((beat - from) / unit + 1e-9).floor() + 1.0) * unit, beat));
             return Ok(());
         }
         self.scenes.pending = None;
@@ -542,8 +542,10 @@ impl Session {
         if self.staged {
             return Ok(());
         }
-        if let Some((id, at)) = self.scenes.pending {
-            if !self.shared.status_playing.load(SeqCst) || self.shared.status_beat.load(SeqCst) >= at {
+        if let Some((id, at, seen)) = &mut self.scenes.pending {
+            let (id, beat) = (*id, self.shared.status_beat.load(SeqCst));
+            let back = beat < std::mem::replace(seen, beat); // a DAW's loop went round: its beat may never come
+            if back || !self.shared.status_playing.load(SeqCst) || beat >= *at {
                 self.scenes.pending = None;
                 if let Ok(scene) = self.find_scene(id).cloned() {
                     self.start_scene(&scene)?;
@@ -664,7 +666,7 @@ impl Session {
         self.find_scene(id)?;
         self.scenes.list.retain(|s| s.id != id);
         self.forget_scene_controls(id);
-        if self.scenes.pending.is_some_and(|(p, _)| p == id) {
+        if self.scenes.pending.is_some_and(|(p, ..)| p == id) {
             self.scenes.pending = None;
         }
         if self.scenes.selected == id {
@@ -800,5 +802,32 @@ mod tests {
         assert_eq!(s.add_scene("").unwrap_err(), "a Performance has at most 256 scenes");
         assert_eq!(s.set_scene_name(1, &"y".repeat(129)).unwrap_err(), "a scene's name is at most 128 bytes");
         assert_eq!(s.set_scene_name(999, &"y".repeat(129)).unwrap_err(), "unknown scene");
+    }
+
+    #[test]
+    fn a_scene_waits_for_the_hosts_bar() {
+        use crate::transport::HostTransport;
+        let mut s = Session::new(48000.0, 512).unwrap();
+        let mut audio = s.take_audio().unwrap();
+        let scene = s.add_scene("Verse").unwrap();
+        let other = s.add_scene("Chorus").unwrap();
+        s.set_scene_transition(scene, 0, SceneCurve::Linear, Launch::Bar).unwrap();
+        // Bars of 7/8, three and a half beats, from beat 1.
+        let mut at = |s: &mut Session, beats: f64| {
+            let (mut left, mut right) = ([0f32; 1], [0f32; 1]);
+            audio.follow_host(Some(HostTransport { playing: true, tempo: Some(120.0), beats: Some(beats), time_signature: Some((7, 8)), bar_start: 1.0, ..HostTransport::default() }));
+            assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 1));
+            s.service().unwrap();
+            s.selected_scene()
+        };
+        assert_eq!(at(&mut s, 5.0), other);
+        s.select_scene(scene).unwrap();
+        assert_eq!(at(&mut s, 7.9), other, "the bar is not over");
+        assert_eq!(at(&mut s, 8.0), scene, "the next bar");
+
+        s.select_scene(other).unwrap();
+        s.select_scene(scene).unwrap();
+        assert_eq!(at(&mut s, 11.0), other);
+        assert_eq!(at(&mut s, 8.0), scene, "a loop round before the bar's end: its end does not come");
     }
 }
