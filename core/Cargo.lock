@@ -889,6 +889,7 @@ dependencies = [
  "oscairn-clap-host",
  "oscairn-clap-sys",
  "oscairn-engine-core",
+ "oscairn-factory-reset",
  "oscairn-hardware-timeline",
  "oscairn-layout",
  "oscairn-package",
@@ -908,6 +909,7 @@ dependencies = [
  "clap-sys",
  "oscairn-clap-host",
  "oscairn-clap-sys",
+ "oscairn-factory-reset",
  "oscairn-log",
  "oscairn-lv2-host",
  "oscairn-package",
@@ -932,6 +934,10 @@ dependencies = [
  "oscairn-engine-core",
  "oscairn-layout",
 ]
+
+[[package]]
+name = "oscairn-factory-reset"
+version = "0.1.0"
 
 [[package]]
 name = "oscairn-fantom-link"

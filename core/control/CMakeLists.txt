@@ -173,6 +173,7 @@ endif()
 set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_envelope.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/hardware_audio.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/capture_recording.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/factory_reset.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/trust_keys_setlists.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/items.txt"
