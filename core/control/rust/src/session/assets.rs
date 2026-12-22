@@ -881,7 +881,7 @@ impl Session {
         if !path.is_dir() {
             return Err(format!("folder not found: {folder}"));
         }
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = crate::files::written(&path).to_string_lossy().into_owned(); // as the C++ store writes it
         if !plain(&path_str) {
             return Err(format!("folder path contains tabs or line breaks: {path_str}"));
         }

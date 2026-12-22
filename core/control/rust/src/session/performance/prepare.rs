@@ -202,7 +202,7 @@ impl Session {
     /// in `prepared` / `prepared_more`).
     pub fn performance_warmth(&self, directories: &[String]) -> Vec<bool> {
         // openRoot_ as the C++ keeps it: canonical after a load, the folder as given after a save, compared as it is.
-        let open_root = self.performance.open_root.as_deref().map(std::path::Path::new);
+        let open_root = self.performance.open_root.as_deref().and_then(|r| std::fs::canonicalize(r).ok());
         directories
             .iter()
             .map(|d| {
@@ -210,7 +210,7 @@ impl Session {
                     return false;
                 }
                 let Ok(root) = std::fs::canonicalize(d) else { return false };
-                if self.performance.opened && open_root == Some(root.as_path()) {
+                if self.performance.opened && open_root.as_ref() == Some(&root) {
                     return true;
                 }
                 let now = stamp(&root);

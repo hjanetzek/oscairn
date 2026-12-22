@@ -6,7 +6,7 @@ use super::packages_read::{asset_roots, bad, dir_bytes, store_folder, stored_bui
 use super::Session;
 use crate::files::info::read_bounded;
 use crate::files::versions::PluginVersion;
-use crate::files::{data_home, item_types, repository, signing, write_atomically};
+use crate::files::{build_inside, data_home, item_types, real_folder, repository, signing, write_atomically};
 use crate::json::{self, quote, Value};
 use oscairn_package::rules::{known_platform, platform};
 use std::collections::BTreeSet;
@@ -376,10 +376,10 @@ impl Session {
                         p.used_by.push(name.clone());
                     }
                 }
-                let here = format!("{}/", entry_path.join(&this_platform).to_string_lossy());
+                let here = real_folder(&entry_path.join(&this_platform));
                 for &node_id in self.nodes.keys() {
                     if let Some(node) = self.graph.node(node_id) {
-                        if node.host.failure().is_empty() && node.host.descriptor(|d| d.path.to_string_lossy().starts_with(&here)) {
+                        if node.host.failure().is_empty() && node.host.descriptor(|d| build_inside(&d.path.to_string_lossy(), &here)) {
                             p.open = true;
                         }
                     }
@@ -390,10 +390,10 @@ impl Session {
                 if p.open {
                     p.kept_by.push(KeptBy { kind: "open".into(), name: "the open Performance".into() });
                 }
-                if undoing.iter().any(|x| x.starts_with(&here)) {
+                if undoing.iter().any(|x| build_inside(x, &here)) {
                     p.kept_by.push(KeptBy { kind: "undo".into(), name: "the open Performance's undo history".into() });
                 }
-                if set_aside.iter().any(|x| x.starts_with(&here)) {
+                if set_aside.iter().any(|x| build_inside(x, &here)) {
                     p.kept_by.push(KeptBy { kind: "audition".into(), name: "the Performance set aside for an audition".into() });
                 }
                 for (folder, plugins) in &outside {
@@ -529,5 +529,58 @@ impl Session {
         let digest = oscairn_package::write::bundle_digest(&build).map_err(|e| e.to_string())?;
         let sigs = build_signatures(&build, format, id, version, for_platform, &digest);
         store_build(format, id, version, &name, for_platform, &build, &sigs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    struct Home(PathBuf);
+    impl Drop for Home {
+        fn drop(&mut self) {
+            crate::files::TEST_DATA_HOME.set(None);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // A host names its build by its canonical path: on Windows with the \\?\ prefix, elsewhere another path than the
+    // store's when the data folder is reached through a link.
+    #[test]
+    fn the_open_performances_build_is_found_in_the_store_by_its_real_path() {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return;
+        };
+        let home = Home(std::env::temp_dir().join(format!("oscairn-store-real-path-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&home.0);
+        let data = home.0.join("data");
+        fs::create_dir_all(home.0.join("real")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.0.join("real"), &data).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir_all(&data).unwrap();
+        crate::files::TEST_DATA_HOME.set(Some(data));
+
+        let mut session = Session::new(48_000.0, 256).unwrap();
+        let probe = session.add("probe", &synth, "").unwrap();
+        let (id, version) = session
+            .graph
+            .node(probe)
+            .unwrap()
+            .host
+            .descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned()));
+        store_build("clap", &id, &version, "Synth", &platform(), Path::new(&synth), &[]).unwrap();
+        assert!(!session.installed_plugins().unwrap()[0].open, "played from elsewhere, the store's build is not open");
+
+        let stored = stored_builds("clap", &id, &version).unwrap()[&platform()].clone();
+        session.add("stored", &stored.to_string_lossy(), &id).unwrap();
+        let listed = session.installed_plugins().unwrap();
+        assert!(listed[0].open, "the store says its build is open");
+        assert!(listed[0].kept_by.iter().any(|k| k.kind == "open"), "and is kept for it");
+        let refused = session.remove_plugin("clap", &id, &version, "").unwrap_err();
+        assert!(refused.contains("the open Performance plays"), "{refused}");
+        assert!(stored.exists(), "nothing removed");
     }
 }

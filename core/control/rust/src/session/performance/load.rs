@@ -20,6 +20,7 @@ use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartSource, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
+use super::super::sharing::same_path;
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::{bad, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
@@ -1267,7 +1268,7 @@ impl Session {
         let same = |w: &(String, String, String, PathBuf), h: &Host, l: &Loaded| {
             let (id, version, path) =
                 h.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-            id == w.0 && version == w.1 && l.build == w.2 && std::fs::canonicalize(&path).is_ok_and(|p| p == w.3)
+            id == w.0 && version == w.1 && l.build == w.2 && same_path(&path, &w.3.to_string_lossy())
         };
         let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
         let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();

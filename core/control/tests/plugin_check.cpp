@@ -51,6 +51,7 @@
 #include "oscairn/layout.h"
 #include "oscairn/plugin_host.h"
 #include "JsonInput.h"
+#include "build_paths.h"
 #include "sheredom/json.h"
 #include "library_package4.h"
 #include "../../plugin-host/src/StateFiles.h"
@@ -585,7 +586,7 @@ std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home,
     }
     b.loadPerformanceFromLibrary(item.id);
     const auto node = b.graphState().topology.nodes.at(0);
-    check(b.sessionStatus().failures.empty() && node.plugin.path.rfind((home / "Plugins").string(), 0) == 0, "opens from the plugin store: " + node.plugin.path);
+    check(b.sessionStatus().failures.empty() && detail::inside(detail::written(node.plugin.path), detail::realFolder(home / "Plugins")), "opens from the plugin store: " + node.plugin.path);
     if(savedValues) check(values(b, node.id) == *savedValues, "every parameter as saved");
     const bool noteEffect = isNoteEffect(b);
     const auto there = render(b, synth || noteEffect);

@@ -588,6 +588,10 @@ target_link_libraries(oscairn-plugin-check-package-test PRIVATE oscairn_control)
 add_dependencies(oscairn-plugin-check-package-test oscairn-plugin-check kick-clap-fixture-normal)
 add_test(NAME control-plugin-check COMMAND oscairn-plugin-check-package-test $<TARGET_FILE:oscairn-plugin-check> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-plugin-check PROPERTIES TIMEOUT 120)
+# Where a loaded build is (src/build_paths.h): Windows' \\?\ prefix, separators, a folder written another way.
+add_executable(oscairn-build-paths-test tests/build_paths.cpp)
+target_include_directories(oscairn-build-paths-test PRIVATE src)
+add_test(NAME control-build-paths COMMAND oscairn-build-paths-test)
 # A note effect is checked for the notes it sends, an audio effect for sound.
 add_test(NAME control-plugin-check-note-effect COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect)
 # A note effect's edit is checked by the notes it sends (here transposed a fourth), as it makes no sound.
