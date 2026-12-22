@@ -79,7 +79,21 @@ impl std::ops::DerefMut for Rig {
         &mut self.s
     }
 }
-/// A Session that may open Performances with the fixtures, whose folders stand for the plugins shipped beside the host.
+/// Copies of `plugins` in the test's own folder, which stands for the plugins shipped beside the host in its Sessions: a
+/// plugin looked for by its id loads what is there, and beside the fixtures are ones that crash.
+pub fn bundle<const N: usize>(home: &Home, plugins: [String; N]) -> Res<[String; N]> {
+    let folder = home.0.join("plugins");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let folder = folder.canonicalize().map_err(|e| e.to_string())?; // as a saved path hint names it
+    for p in &plugins {
+        // cp, as a bundle may be a folder
+        let copied = std::process::Command::new("cp").arg("-R").arg(p).arg(&folder).status().map_err(|e| e.to_string())?;
+        assert!(copied.success(), "{p} is copied");
+    }
+    Ok(plugins.map(|p| folder.join(Path::new(&p).file_name().unwrap_or_default()).to_string_lossy().into_owned()))
+}
+/// A Session that may open Performances with the fixtures, whose folders (or `bundle`'s) stand for the plugins shipped
+/// beside the host.
 pub fn session(frames: usize) -> Res<Rig> {
     let mut s = Session::new(48000.0, frames as u32)?;
     let mut folders: Vec<PathBuf> = std::env::vars()
@@ -88,6 +102,9 @@ pub fn session(frames: usize) -> Res<Rig> {
         .collect();
     folders.sort();
     folders.dedup();
+    if let Some(own) = std::env::var_os("OSCAIRN_DATA_HOME").map(|h| Path::new(&h).with_file_name("plugins")).filter(|p| p.is_dir()) {
+        folders = vec![own];
+    }
     s.set_bundled_plugins(folders);
     let audio = s.take_audio().ok_or("no audio half")?;
     Ok(Rig { audio, s })
