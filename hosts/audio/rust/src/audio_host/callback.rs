@@ -315,8 +315,8 @@ impl AudioSink for Player {
 mod tests {
     use super::*;
     use crate::channel_map::AudioConfiguration;
-    use oscairn_control::session::{InputKind, PartInput};
-    use oscairn_control::Session;
+    use oscairn_control::session::{EndpointKind, InputKind, MidiEndpoint, PartInput};
+    use oscairn_control::{JsonRpc, Session};
     use oscairn_engine_core::graph::Port;
 
     /// A player of device inputs 1 and 0 in a part of their own, to outputs 2 and 0 of three.
@@ -380,6 +380,30 @@ mod tests {
         }
         player.shared.rate.set(48000.0);
         assert!(!quiet(&inputs, 3), "and plays on");
+        Ok(())
+    }
+
+    /// MIDI out of a callback of ten blocks: each clock due at its own sample and the device's latency after it.
+    #[test]
+    fn midi_out_of_a_long_callback_is_due_at_its_sample() -> Result<(), String> {
+        let (mut session, player) = through()?;
+        session.set_midi_outputs(vec![MidiEndpoint { kind: EndpointKind::Usb, source: 5, name: "Module".into(), port: 0 }]);
+        let play = br#"{"jsonrpc":"2.0","id":1,"method":"transport.set","params":{"tempo":120,"playing":true,"clockOutputs":[{"kind":"all"}]}}"#;
+        let reply = JsonRpc::new().dispatch(&mut session, play);
+        assert!(reply.as_ref().is_some_and(|reply| !reply.contains("\"error\"")), "{reply:?}");
+        player.shared.latency_ms.set(10.0);
+        player.shared.started.store(true, Relaxed);
+        let before = steady_ns() as u64;
+        player.process(&[vec![0.0; 5000], vec![0.0; 5000]], &mut [vec![0.0; 5000], vec![0.0; 5000], vec![0.0; 5000]], 5000);
+        let after = steady_ns() as u64;
+        let mut sent = Vec::new();
+        player.shared.outgoing.drain(|[due, _, message]| sent.push((due, unpack(message).0[0])));
+        assert_eq!(sent.first().map(|(_, status)| *status), Some(0xFA), "Start: {sent:?}");
+        // 48 clocks a second: one each 1000 samples.
+        let clocks: Vec<u64> = sent.iter().filter(|(_, status)| *status == 0xF8).map(|(due, _)| *due).collect();
+        assert_eq!(clocks.len(), 5, "{sent:?}");
+        assert!((before + 10_000_000..=after + 10_000_000).contains(&clocks[0]), "the latency after the callback began");
+        assert!(clocks.windows(2).all(|pair| (pair[1] - pair[0]).abs_diff(20_833_333) <= 1), "{clocks:?}");
         Ok(())
     }
 

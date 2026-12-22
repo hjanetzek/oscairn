@@ -263,6 +263,11 @@ fn a_device_that_stops_is_opened_again() -> Result<(), String> {
 #[test]
 fn the_null_device_is_the_only_one_with_no_midi_and_saves_nothing() -> Result<(), String> {
     let home = Home::new();
+    let ports = NullBackend::new(vec![fake("null")], Vec::new(), true);
+    ports.set_midi(vec![port("in-1", "Keys")], vec![port("out-1", "Module")]);
+    let s = status(&mut engine(config(&[("--audio", "null")]), Some(&ports))?);
+    assert!(s.midi_inputs.is_empty() && s.midi_outputs.is_empty(), "a port there is not opened");
+
     let mut e = engine(config(&[("--audio", "null"), ("--sample-rate", "32000")]), None)?;
     pump(&mut e, 100);
     let d = devices(&mut e);
@@ -336,9 +341,11 @@ fn midi_comes_in_goes_out_when_due_and_ports_keep_their_numbers() -> Result<(), 
     pump(&mut e, 50);
 
     // One input out and another in, then the first back.
+    let listed = status(&mut e).midi_port_list;
     backend.set_midi(vec![port("in-2", "Pads")], vec![port("out-1", "Module")]);
     pump(&mut e, 50);
     let pads = inputs(&mut e);
+    assert!(status(&mut e).midi_port_list > listed, "clients see the ports changed");
     assert!(pads.len() == 1 && pads[0].1 == "Pads" && pads[0].0 != source, "{pads:?}");
     backend.feed("in-1", &[0x90, 62, 100]);
     render(&backend, 10);

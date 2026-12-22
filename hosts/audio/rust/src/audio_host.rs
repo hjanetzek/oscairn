@@ -330,7 +330,15 @@ mod tests {
     fn a_profiles_groups_convert_whole() {
         let mut groups = 0;
         for id in ["fantom-07", "modx-m", "modx-m-usb", "smk37-elite", "ignite"] {
-            for g in profile::control_groups(&profile::read_profile(id).expect(id)) {
+            let read = profile::control_groups(&profile::read_profile(id).expect(id));
+            // And with every flag the other way, as some no built-in profile sets.
+            let other = read.iter().cloned().map(|mut g| {
+                for flag in [&mut g.jump, &mut g.scenes, &mut g.paged, &mut g.switches, &mut g.panic, &mut g.midi.latch, &mut g.midi.feedback] {
+                    *flag = !*flag;
+                }
+                g
+            });
+            for g in read.iter().cloned().chain(other) {
                 let c = group(g.clone());
                 assert_eq!(format!("{:?}", c.role), format!("{:?}", g.role), "{id}");
                 assert_eq!(format!("{:?}", c.rows), format!("{:?}", g.rows), "{id}");
