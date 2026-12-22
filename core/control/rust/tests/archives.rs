@@ -13,11 +13,10 @@ use oscairn_control::json::quote;
 use oscairn_control::session::{ChainPlace, ExportSigning, InstallError, Installed, InstalledPlugin, PartInput, TrustedKey};
 use oscairn_control::Session;
 use oscairn_package::manifest::Kind;
-use oscairn_package::read::PartState;
 use oscairn_package::rules::{platform, plugin_folder_name};
-use oscairn_package::signing::{build_message, key_id, Key};
-use oscairn_package::write::{bundle_digest, manifest_json, write};
-use oscairn_package::{sha256, Container, Manifest, Selection};
+use oscairn_package::signing::{build_message, key_id, signature_file, Key};
+use oscairn_package::write::{bundle_digest, write};
+use oscairn_package::{sha256, Container, Manifest};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -417,4 +416,519 @@ fn a_broken_build_in_the_store_can_be_removed() {
     assert!(g.session_status().failures.len() == 1 && !p.open, "a stand-in for it does not play it");
     g.remove_plugin(&p.format, &p.id, &p.version, "").unwrap();
     assert!(g.installed_plugins().unwrap().is_empty());
+}
+
+/// Signs a build beside it, as oscairn-sign does, for each plugin of its bundle.
+fn sign(build: &Path, key: &Key, platform: &str, plugins: &[(&str, &str)]) {
+    let digest = bundle_digest(build).unwrap();
+    let signed = plugins.iter().map(|(id, version)| key.sign(&build_message("clap", id, version, platform, &digest)));
+    let list: Vec<_> = signed.map(|s| format!(r#"{{"key":"{}","signature":"{}"}}"#, s.key, s.signature)).collect();
+    fs::write(format!("{}.sig", build.display()), format!("[{}]", list.join(","))).unwrap();
+}
+
+fn signers(build: &Path) -> Vec<String> {
+    let text = fs::read(format!("{}.sig", build.display())).unwrap();
+    signature_file(&text).unwrap().into_iter().map(|s| s.key).collect()
+}
+
+fn trusted(key: &Key, revoked: bool) -> TrustedKey {
+    TrustedKey { id: String::new(), key: key.public_key(), name: "Author".into(), scope: vec!["plugins".into()], revoked }
+}
+
+/// A part's listing, which the writer fills in.
+fn listing(n: usize) -> String {
+    format!(r#""role":"required","listing":{{"sha256":"{n:064}","size":1}},"installed":1"#)
+}
+
+/// A package of format 4 at `file`: `fields` after its ID and name (each with a comma before it), each part's folder and fields.
+fn package(file: &Path, id: &str, fields: &str, plugins: &str, parts: &[(&Path, String)], key: Option<&Key>) {
+    let list: Vec<_> = parts.iter().enumerate().map(|(n, p)| format!("{{{},{}}}", listing(n + 1), p.1)).collect();
+    let text = format!(r#"{{"format":"oscairn.package","version":4,"id":"{id}","name":"{id}"{fields},"plugins":[{plugins}],"parts":[{}]}}"#, list.join(","));
+    let folders: Vec<PathBuf> = parts.iter().map(|p| p.0.to_owned()).collect();
+    write(file, &Manifest::parse(text.as_bytes()).unwrap(), &folders, key).unwrap();
+}
+
+/// A plugin package holding one signed build for this platform, for each (ID, version); `claim` more fields of each plugin.
+fn plugin_package(file: &Path, build: &Path, plugins: &[(&str, &str)], claim: &str, key: Option<&Key>) {
+    let folder = file.with_extension("parts");
+    let leaf = build.file_name().unwrap().to_str().unwrap();
+    put(&folder.join(leaf), fs::read(build).unwrap());
+    let digest = bundle_digest(build).unwrap();
+    let signatures = signature_file(&fs::read(format!("{}.sig", build.display())).unwrap()).unwrap();
+    let (mut listed, mut builds) = (Vec::new(), Vec::new());
+    for (id, version) in plugins {
+        listed.push(format!(r#"{{"format":"clap","id":"{id}","version":"{version}","name":"KICK Synth"{claim}}}"#));
+        let message = build_message("clap", id, version, &platform(), &digest);
+        let own: Vec<_> = signatures.iter().filter(|s| oscairn_package::signing::verify(s, &message)).map(|s| format!(r#"{{"key":"{}","signature":"{}"}}"#, s.key, s.signature)).collect();
+        builds.push(format!(r#"{{"format":"clap","id":"{id}","version":"{version}","path":"{leaf}","sha256":"{digest}","signatures":[{}]}}"#, own.join(",")));
+    }
+    let part = format!(r#""kind":"build","platform":"{}","builds":[{}]"#, platform(), builds.join(","));
+    package(file, "org.example.synths", r#","release":"1","license":"MIT""#, &listed.join(","), &[(&folder, part)], key);
+}
+
+/// An asset library's package of the files in `from`, with its license text.
+fn asset_package(file: &Path, id: &str, version: &str, from: &Path, license: &str, key: Option<&Key>) {
+    let texts = file.with_extension("licenses");
+    put(&texts.join("TERMS"), format!("the terms of {id}"));
+    let part = format!(r#""kind":"assets","id":"{id}","version":"{version}","name":"{id}","license":"{license}""#);
+    package(file, id, &format!(r#","release":"{version}","license":"{license}""#), "", &[(from, part), (&texts, r#""kind":"licenses""#.into())], key);
+}
+
+/// A library's package of (kind, ID, name) items, each from the folder of its ID in `root`.
+fn library_package(file: &Path, id: &str, version: &str, root: &Path, items: &[(&str, &str, &str)]) {
+    let folder = |kind: &str| if kind == "sound" { "Sounds" } else { "Performances" };
+    let list: Vec<_> = items.iter().map(|(kind, item, name)| format!(r#"{{"kind":"{kind}","id":"{item}","name":"{name}","path":"{}/{item}"}}"#, folder(kind))).collect();
+    let part = format!(r#""kind":"library","id":"{id}","version":"{version}","name":"{id}","items":[{}]"#, list.join(","));
+    package(file, id, &format!(r#","release":"{version}""#), "", &[(root, part)], None);
+}
+
+fn sound_text(id: &str, name: &str, origin: &str) -> String {
+    let info = format!(r#"{{"id":"{id}","name":"{name}","description":"","tags":[],"color":"","revision":"r","parent":"","origin":{origin},"hash":"{}"}}"#, "0".repeat(64));
+    format!(r#"{{"format":"oscairn.sound","version":9,"info":{info},"dependencies":{{"items":[]}},"nodes":[]}}"#)
+}
+
+fn sound(root: &Path, id: &str, name: &str) {
+    put(&root.join("Sounds").join(id).join("sound.json"), sound_text(id, name, "null"));
+}
+
+/// A Performance whose one part is of `sound`, when that is given.
+fn performance(root: &Path, id: &str, name: &str, sound: &str) {
+    let info = sound_text(id, name, "null").replace("oscairn.sound", "oscairn.performance").replace(r#""version":9"#, r#""version":14"#);
+    let nodes = if sound.is_empty() { String::new() } else { format!(r#"{{"key":"n1","plugin":{{"format":"clap","id":"x","version":"1","path":"p"}},"sound":"{sound}"}}"#) };
+    put(&root.join("Performances").join(id).join("performance.json"), info.replace(r#""nodes":[]"#, &format!(r#""nodes":[{nodes}]"#)));
+}
+
+/// Device "h": the synth from a build of its own that `key` signed, exported as `name`.
+fn signed_export(t: &Bench, key: &Key, both: bool, name: &str) -> String {
+    let build = t.build(&format!("{name}-build/Synth.clap"), "");
+    let mut h = t.device(&format!("{name}-home"));
+    synth_part(&mut h, "Synth", &build);
+    let version = t.version(&mut h);
+    sign(&build, key, &platform(), &[(SYNTH, &version)]);
+    if both {
+        let theirs = t.build(&format!("{name}-other/Synth.clap"), "\n");
+        sign(&theirs, key, &other(), &[(SYNTH, &version)]);
+        h.add_plugin_build("clap", SYNTH, &version, &other(), theirs.to_str().unwrap()).unwrap();
+    }
+    h.make_signing_key("mine").unwrap();
+    h.save_performance_to_library("Signed", false).unwrap();
+    let mine = ExportSigning { key: "mine".into(), items: true, archive: true };
+    assert!(h.export_performance(&t.file(name), false, &mine).unwrap().is_empty(), "a signed export leaves nothing out");
+    version
+}
+
+#[test]
+fn a_signed_export_and_who_is_trusted() {
+    let Some(t) = bench("signed") else { return };
+    let author = Key::from_seed(&[7; 32]);
+    let id = key_id(&author.public_key());
+    let version = signed_export(&t, &author, false, "Signed.olib");
+    let signed = t.file("Signed.olib");
+    let mut h = t.device("Signed.olib-home");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(t.at("Signed.olib-home/Keys/mine.key")).unwrap().permissions().mode() & 0o777, 0o600, "only the user reads the key");
+    let mine = h.signing_keys().unwrap().remove(0);
+    assert_eq!((mine.name.as_str(), &mine.id), ("mine", &key_id(&mine.key)));
+    assert!(h.make_signing_key("mine").is_err(), "a key is not made over another");
+    let m = manifest(Path::new(&signed));
+    let library = m.parts.iter().find(|p| p.kind == Kind::Library).unwrap();
+    assert!(library.items.iter().all(|i| i.signatures.len() == 1 && i.signatures[0].key == mine.key), "its items are signed with the chosen key");
+    let build = m.parts.iter().find(|p| p.kind == Kind::Build).unwrap();
+    assert_eq!(build.builds[0].signatures.iter().map(|s| s.key.clone()).collect::<Vec<_>>(), [author.public_key()], "the build's signature from beside it");
+    let nobody = ExportSigning { key: "nobody".into(), items: false, archive: true };
+    let performance = items(&mut h, "performance")[0].id.clone();
+    assert!(h.export_library_item(&performance, &t.file("None.olib"), false, &nobody).is_err() && !t.at("None.olib").exists());
+    h.export_library_item(&performance, &t.file("Plain.olib"), false, &ExportSigning::default()).unwrap();
+    assert!(Container::open(&t.at("Plain.olib")).unwrap().signature().is_none(), "an export is signed only when the exporter chooses");
+
+    // Its publisher unknown, then trusted for plugins.
+    let mut i = t.device("i");
+    let unknown = i.archive_contents(&signed).unwrap();
+    assert_eq!((unknown.code[0].status.as_str(), &unknown.code[0].key, unknown.signer.status.as_str()), ("unknown", &id, "unknown"));
+    let why = refusal(&mut i, &signed, false);
+    assert!(why.contains(&format!("by an unknown key {id}")), "{why}");
+    i.set_trusted_key(trusted(&author, false)).unwrap();
+    let known = i.archive_contents(&signed).unwrap();
+    assert_eq!((known.code[0].status.as_str(), known.code[0].key_name.as_str()), ("trusted", "Author"));
+    let installed = install(&mut i, &signed, false, false);
+    assert!(installed.added == 1 && installed.notes.is_empty() && installed.code[0].status == "trusted", "it installs without asking");
+    let stored = t.at("i/Plugins/clap").join(plugin_folder_name(SYNTH, &version)).join(platform()).join("Synth.clap");
+    assert_eq!(signers(&stored), [author.public_key()], "the store keeps the build's signature beside it");
+    let performance = items(&mut i, "performance")[0].id.clone();
+    i.export_library_item(&performance, &t.file("Again.olib"), false, &ExportSigning::default()).unwrap();
+    let again = manifest(&t.at("Again.olib"));
+    assert_eq!(again.parts.iter().find(|p| p.kind == Kind::Build).unwrap().builds[0].signatures[0].key, author.public_key(), "a re-export carries it");
+    let plain = i.archive_contents(&t.file("Plain.olib")).unwrap();
+    assert!(plain.code.is_empty() && plain.signer.status == "unsigned", "an archive whose build is here brings no code");
+    assert_eq!(install(&mut i, &t.file("Plain.olib"), true, false).added, 1, "unsigned data installs without asking");
+
+    // Its publisher's key revoked: the build is never installed, the items still are.
+    let mut j = t.device("j");
+    j.set_trusted_key(trusted(&author, true)).unwrap();
+    assert_eq!(j.archive_contents(&signed).unwrap().code[0].status, "revoked");
+    let installed = install(&mut j, &signed, false, true);
+    assert!(installed.added == 1 && installed.code[0].status == "revoked" && installed.notes.len() == 1 && installed.notes[0].contains("revoked"), "{installed:?}");
+    assert!(!t.at("j/Plugins/clap").exists(), "refused even with a yes");
+
+    // Its name changed under the signature, every blob as it was.
+    as_folder(Path::new(&signed), &t.at("Changed.olib"), &|_| false);
+    let changed = fs::read_to_string(t.at("Changed.olib/library.json")).unwrap().replace("\"Signed\"", "\"Signer\"");
+    fs::write(t.at("Changed.olib/library.json"), changed).unwrap();
+    let why = refusal(&mut i, &t.file("Changed.olib"), false);
+    assert!(why.contains("signature"), "{why}");
+}
+
+#[test]
+fn a_plugin_package_and_its_claim() {
+    let Some(t) = bench("package") else { return };
+    let (author, stranger) = (Key::from_seed(&[7; 32]), Key::from_seed(&[8; 32]));
+    let build = t.build("build/Synth.clap", "");
+    sign(&build, &author, &platform(), &[(SYNTH, "1")]);
+    let claim = r#","opensStateFrom":"0.5","soundChanges":"Notes no longer stick.""#;
+    plugin_package(&t.at("Synth.olib"), &build, &[(SYNTH, "1")], "", Some(&author));
+    let mut p = t.device("p");
+    let contents = p.archive_contents(&t.file("Synth.olib")).unwrap();
+    assert!(contents.kind == "package" && contents.items.is_empty() && contents.code.len() == 1 && contents.code[0].name == "KICK Synth" && contents.code[0].status == "unknown");
+    let why = refusal(&mut p, &t.file("Synth.olib"), true);
+    assert!(why.contains("by an unknown key") && !t.at("p/Plugins").exists(), "refused without a yes, installing nothing: {why}");
+    p.set_trusted_key(trusted(&author, false)).unwrap();
+    let installed = install(&mut p, &t.file("Synth.olib"), true, false);
+    assert!(installed.added == 0 && installed.notes.is_empty() && installed.code.len() == 1, "{installed:?}");
+    let listed = p.installed_plugins().unwrap();
+    assert!(listed.len() == 1 && listed[0].name == "KICK Synth" && listed[0].platforms == [platform()] && listed[0].used_by.is_empty(), "{listed:?}");
+    assert!(listed[0].opens_state_from.is_empty() && listed[0].claim_key.is_empty(), "a package without a claim records none");
+    assert!(p.libraries().unwrap().is_empty(), "asked as a library, it is not one");
+    let stored = t.at("p/Plugins/clap").join(plugin_folder_name(SYNTH, "1")).join(platform()).join("Synth.clap");
+    synth_part(&mut p, "Synth", &stored);
+    assert!(p.session_status().failures.is_empty(), "the installed build plays");
+
+    // The publisher's claim (RFC 0043) is kept only from a package signed whole by a key that signed its builds.
+    let claimed = |name: &str, key: Option<&Key>| -> InstalledPlugin {
+        plugin_package(&t.at(&format!("{name}.olib")), &build, &[(SYNTH, "1")], claim, key);
+        let mut c = t.device(name);
+        install(&mut c, &t.file(&format!("{name}.olib")), true, true);
+        c.installed_plugins().unwrap().remove(0)
+    };
+    let kept = claimed("claimed", Some(&author));
+    assert_eq!((kept.opens_state_from.as_str(), kept.sound_changes.as_str(), kept.claim_key), ("0.5", "Notes no longer stick.", author.public_key()));
+    assert_eq!(claimed("unsigned", None).opens_state_from, "");
+    assert_eq!(claimed("stranger", Some(&stranger)).opens_state_from, "");
+    let theirs = t.build("theirs/Synth.clap", "\n");
+    let mut c = t.device("claimed");
+    c.add_plugin_build("clap", SYNTH, "1", &other(), theirs.to_str().unwrap()).unwrap();
+    assert_eq!(c.installed_plugins().unwrap()[0].opens_state_from, "0.5", "adding another platform's build keeps the claim");
+}
+
+#[test]
+fn a_bundle_of_two_plugins_each_at_its_own_version() {
+    let Some(t) = bench("bundle") else { return };
+    let author = Key::from_seed(&[7; 32]);
+    let build = t.build("build/Both.clap", "");
+    let plugins = [("org.example.split", "0.4.4"), ("org.example.join", "0.2.1")];
+    sign(&build, &author, &platform(), &plugins);
+    plugin_package(&t.at("Both.olib"), &build, &plugins, "", Some(&author));
+    let mut s = t.device("s");
+    s.set_trusted_key(trusted(&author, false)).unwrap();
+    let installed = install(&mut s, &t.file("Both.olib"), false, false);
+    assert!(installed.notes.is_empty() && installed.code.len() == 2 && installed.code.iter().all(|c| c.status == "trusted"), "{installed:?}");
+    let listed: Vec<_> = s.installed_plugins().unwrap().into_iter().map(|p| (p.id, p.version)).collect();
+    assert_eq!(listed, [("org.example.join".into(), "0.2.1".into()), ("org.example.split".into(), "0.4.4".to_owned())]);
+    for (id, version) in plugins {
+        let stored = t.at("s/Plugins/clap").join(plugin_folder_name(id, version)).join(platform()).join("Both.clap");
+        assert_eq!(bundle_digest(&stored).unwrap(), bundle_digest(&build).unwrap(), "{id}: the whole bundle in its own folder");
+    }
+}
+
+/// RFC 0031: a plugin version installed here is its signers'.
+#[test]
+fn another_keys_build_of_a_version_here_is_left_out() {
+    let Some(t) = bench("foreign") else { return };
+    let (author, stranger) = (Key::from_seed(&[7; 32]), Key::from_seed(&[8; 32]));
+    let version = signed_export(&t, &author, false, "Here.olib");
+    signed_export(&t, &author, true, "Both.olib");
+    signed_export(&t, &stranger, true, "Foreign.olib");
+    let mut q = t.device("q");
+    q.set_trusted_key(trusted(&author, false)).unwrap();
+    let store = t.at("q/Plugins/clap").join(plugin_folder_name(SYNTH, &version));
+    assert!(install(&mut q, &t.file("Here.olib"), false, false).notes.is_empty() && store.join(platform()).exists());
+    let foreign = install(&mut q, &t.file("Foreign.olib"), false, true);
+    let note = format!("({}) is signed by {}, not by {} (Author), who signed the", other(), key_id(&stranger.public_key()), key_id(&author.public_key()));
+    assert!(foreign.notes.len() == 1 && foreign.notes[0].contains(&note) && foreign.notes[0].ends_with("installed here; it was not installed"), "{:?}", foreign.notes);
+    assert!(!store.join(other()).exists() && signers(&store.join(platform()).join("Synth.clap")) == [author.public_key()], "nothing of it stored or replaced");
+    assert!(foreign.added == 1 && foreign.code.iter().all(|c| c.key != key_id(&stranger.public_key())), "the rest installs");
+    assert!(install(&mut q, &t.file("Both.olib"), false, false).notes.is_empty(), "the same key's build for the other platform is added");
+    assert_eq!(signers(&store.join(other()).join("Synth.clap")), [author.public_key()]);
+}
+
+/// An item ID that needs escaping: installing rewrites part pointers as text, so such an ID is refused.
+#[test]
+fn an_item_id_that_needs_escaping_is_refused() {
+    let Some(t) = bench("escaped") else { return };
+    let root = t.at("k-root");
+    sound(&root, "abQcd", "Bass");
+    performance(&root, "perf", "Set", "abQcd");
+    library_package(&t.at("Plain.olib"), "k.esc", "1", &root, &[("sound", "abQcd", "Bass"), ("performance", "perf", "Set")]);
+    as_folder(&t.at("Plain.olib"), &t.at("Escaped.olib"), &|_| false);
+    let text = fs::read_to_string(t.at("Escaped.olib/library.json")).unwrap().replacen("abQcd", "ab\\\"cd", 1);
+    fs::write(t.at("Escaped.olib/library.json"), text).unwrap();
+    let mut k = t.device("k");
+    let why = refusal(&mut k, &t.file("Escaped.olib"), false);
+    assert!(why.contains("an item's kind, ID or path is wrong"), "{why}");
+    assert!(items(&mut k, "sound").is_empty() && items(&mut k, "performance").is_empty(), "installing nothing");
+}
+
+#[test]
+fn a_library_id_names_its_folder() {
+    let Some(t) = bench("dotted") else { return };
+    let root = t.at("l-root");
+    sound(&root, "tone", "Tone");
+    library_package(&t.at("Dotted.olib"), "com.example.pack", "1", &root, &[("sound", "tone", "Tone")]);
+    library_package(&t.at("Cased.olib"), "Com.Example.Pack", "1", &root, &[("sound", "tone", "Tone")]);
+    let mut l = t.device("l");
+    assert_eq!(install(&mut l, &t.file("Dotted.olib"), true, false).added, 1);
+    let folder = t.at("l/Libraries/com.example.pack");
+    assert!(folder.is_dir(), "the folder is the ID, dots and all");
+    assert_eq!(l.library_query(&LibraryQuery { source: "com.example.pack".into(), ..LibraryQuery::default() }).unwrap().total, 1);
+    // An ID differing only in case names the same folder on some file systems: refused there, never mixed in; else apart.
+    let second = l.install_archive(&t.file("Cased.olib"), true, &[], false, None);
+    let listed = l.libraries().unwrap();
+    assert!(listed.iter().any(|x| x.id == "com.example.pack"), "the first library is still listed: {listed:?}");
+    match second {
+        Err(InstallError::Failed(why)) => assert!(why.contains("another library") && listed.len() == 1 && listed[0].items == 1, "{why}"),
+        other => assert!(other.is_ok() && listed.len() == 2, "{other:?}"),
+    }
+    l.uninstall_library("com.example.pack").unwrap();
+    assert!(l.libraries().unwrap().iter().all(|x| x.id != "com.example.pack"), "and it is uninstalled");
+}
+
+#[test]
+fn a_link_where_an_item_goes_is_kept() {
+    let Some(t) = bench("links") else { return };
+    let root = t.at("m-root");
+    sound(&root, "one", "One");
+    performance(&root, "two", "Two", "");
+    library_package(&t.at("Cut.olib"), "m.cut", "1", &root, &[("sound", "one", "One"), ("performance", "two", "Two")]);
+    let mut m = t.device("m");
+    let link = |at: &str| {
+        fs::create_dir_all(t.at(at).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(t.at("nowhere"), t.at(at)).unwrap();
+    };
+    link("m/Performances/Two.oscairn");
+    assert_eq!(install(&mut m, &t.file("Cut.olib"), false, false).added, 2);
+    assert!(t.at("m/Performances/Two.oscairn").is_symlink() && items(&mut m, "performance").len() == 1, "installed beside a dangling link");
+    let there = "m/Libraries/m.cut/Performances/two";
+    link(there);
+    let linked = install(&mut m, &t.file("Cut.olib"), true, false);
+    assert!((linked.added, linked.skipped) == (1, 1) && t.at(there).is_symlink(), "a library's link stays as what is there");
+    fs::remove_file(t.at(there)).unwrap();
+    assert_eq!(install(&mut m, &t.file("Cut.olib"), true, false).added, 1, "the item comes back once the way is clear");
+    assert_eq!(m.libraries().unwrap()[0].items, 2);
+    assert!(!t.at("nowhere").exists());
+}
+
+/// A skipped Sound whose copy's ID is the archive's own: rewriting a pointer to itself must still end.
+#[test]
+fn a_copy_under_the_archives_own_id_is_skipped() {
+    let Some(t) = bench("same") else { return };
+    let root = t.at("n-root");
+    sound(&root, "same", "Same");
+    performance(&root, "set", "Set", "same");
+    library_package(&t.at("Same.olib"), "n.same", "1", &root, &[("sound", "same", "Same"), ("performance", "set", "Set")]);
+    let origin = format!(r#"{{"library":"n.same","item":"same","hash":"{}"}}"#, "0".repeat(64));
+    put(&t.at("n/Sounds/Same.osound/sound.json"), sound_text("same", "Same", &origin));
+    let mut n = t.device("n");
+    assert_eq!(items(&mut n, "sound")[0].id, "same");
+    let installed = install(&mut n, &t.file("Same.olib"), false, false);
+    assert_eq!((installed.added, installed.skipped), (1, 1));
+    let document = Path::new(&items(&mut n, "performance")[0].path).join("performance.json");
+    assert!(fs::read_to_string(document).unwrap().contains(r#""sound":"same""#), "its part points at the copy");
+}
+
+/// RFC 0031's Updates: a locked library's new version replaces, adds and drops items; nothing else moves.
+#[test]
+fn a_librarys_new_version() {
+    let Some(t) = bench("update") else { return };
+    use std::os::unix::fs::MetadataExt;
+    let mut o = t.device("o");
+    let saved = o.save_performance_to_library("Set", false).unwrap(); // one that opens
+    let document = fs::read_to_string(Path::new(&items(&mut o, "performance")[0].path).join("performance.json")).unwrap();
+    o.delete_library_item(&saved).unwrap();
+    for (version, sounds) in [("1", [("changed", "Changed 1"), ("kept", "Kept"), ("removed", "Removed")]), ("2", [("changed", "Changed 2"), ("kept", "Kept"), ("added", "Added")])] {
+        let root = t.at(&format!("v{version}"));
+        let set = format!("Set {version}");
+        let text = document.replace(&format!(r#""id":"{saved}""#), r#""id":"set""#).replace(r#""name":"Set""#, &format!(r#""name":"{set}""#));
+        put(&root.join("Performances/set/performance.json"), text);
+        let mut list = vec![("performance", "set", set.as_str())];
+        for (id, name) in sounds {
+            sound(&root, id, name);
+            list.push(("sound", id, name));
+        }
+        library_package(&t.at(&format!("Pack{version}.olib")), "o.pack", version, &root, &list);
+    }
+    let folder = t.at("o/Libraries/o.pack");
+    let inode = |id: &str| fs::metadata(folder.join("Sounds").join(id)).unwrap().ino();
+    let name = |o: &mut Session, id: &str| o.library_query(&LibraryQuery::default()).unwrap().items.into_iter().find(|i| i.item.id == id).map(|i| i.item.name);
+    assert_eq!(install(&mut o, &t.file("Pack1.olib"), true, false).added, 4);
+    o.library_favorite("changed", true).unwrap();
+    o.load_performance_from_library("set", false).unwrap();
+    let (kept, changed) = (inode("kept"), inode("changed"));
+    let again = install(&mut o, &t.file("Pack1.olib"), true, false);
+    assert_eq!((again.added, again.skipped, inode("kept"), inode("changed")), (0, 4, kept, changed), "the same version again replaces nothing");
+    let updated = install(&mut o, &t.file("Pack2.olib"), true, false);
+    assert_eq!((updated.added, updated.skipped, o.libraries().unwrap()[0].items), (3, 1, 4));
+    assert_eq!((name(&mut o, "changed").as_deref(), name(&mut o, "set").as_deref(), name(&mut o, "added").as_deref()), (Some("Changed 2"), Some("Set 2"), Some("Added")));
+    assert!(inode("changed") != changed && inode("kept") == kept, "a revised item is swapped in, an unchanged one left in place");
+    assert!(name(&mut o, "removed").is_none() && !folder.join("Sounds/removed").exists(), "one the new version no longer has goes");
+    let hidden = |f: &Path| fs::read_dir(f).unwrap().any(|e| e.unwrap().file_name().to_str().unwrap().starts_with('.'));
+    assert!(!hidden(&folder) && !hidden(&folder.join("Sounds")) && !hidden(&folder.join("Performances")), "nothing half-made is left");
+    let favorites = o.library_query(&LibraryQuery { favorites: true, ..LibraryQuery::default() }).unwrap().items;
+    assert_eq!(favorites.iter().map(|i| i.item.id.as_str()).collect::<Vec<_>>(), ["changed"], "the user's favorite stays");
+    assert_eq!(o.performance_info().name, "Set 1", "the open Performance plays on as it was opened");
+    assert_ne!(o.save_performance_to_library("", false).unwrap(), "set", "and saving it makes a new one");
+    assert_eq!(name(&mut o, "set").as_deref(), Some("Set 2"));
+}
+
+#[test]
+fn an_asset_library_its_versions_and_who_needs_it() {
+    let Some(t) = bench("assets") else { return };
+    use std::os::unix::fs::MetadataExt;
+    let author = Key::from_seed(&[7; 32]);
+    let files = t.at("factory");
+    put(&files.join("patches/Saw Lead.fxp"), "patch bytes");
+    put(&files.join("wavetables/basic.wt"), "table bytes");
+    asset_package(&t.at("Factory1.olib"), "org.test.factory", "1.0", &files, "MIT", Some(&author));
+    let build = t.build("build/Analog.clap", "");
+    sign(&build, &author, &platform(), &[(SYNTH, "1")]);
+    plugin_package(&t.at("Analog.olib"), &build, &[(SYNTH, "1")], r#","assets":[{"id":"org.test.factory","version":"1.0"}]"#, Some(&author));
+    let mut l = t.device("l");
+    let early = install(&mut l, &t.file("Analog.olib"), false, true);
+    assert!(early.notes.len() == 1 && early.notes[0].contains("needs the asset library org.test.factory 1.0 or later, which is not installed"), "{:?}", early.notes);
+    assert_eq!(install(&mut l, &t.file("Factory1.olib"), false, false).added, 2);
+    let tree = t.at("l/AssetLibraries/org.test.factory");
+    let (here, stored) = (fs::metadata(tree.join("1.0/wavetables/basic.wt")).unwrap(), fs::metadata(t.at("l/assets/store").join(sha256(b"table bytes"))).unwrap());
+    assert!(here.ino() == stored.ino() && here.mode() & 0o222 == 0, "its tree is read-only links to the store's files");
+    assert!(install(&mut l, &t.file("Analog.olib"), false, true).notes.is_empty(), "with it installed, nothing is missing");
+
+    put(&files.join("wavetables/basic.wt"), "table bytes, fixed");
+    asset_package(&t.at("Factory1.1.olib"), "org.test.factory", "1.1", &files, "MIT", Some(&author));
+    install(&mut l, &t.file("Factory1.1.olib"), false, false);
+    assert!(tree.join("1.1/wavetables/basic.wt").exists() && !tree.join("1.0").exists(), "a newer version replaces the old tree");
+    // One byte of a pack changed, the manifest as signed.
+    let changed = t.at("Tampered.olib");
+    as_folder(&t.at("Factory1.1.olib"), &changed, &|_| false);
+    let m = manifest(&changed);
+    let c = Container::open(&changed).unwrap();
+    let listing = String::from_utf8(c.blob_bytes(&m.parts[0].listing, m.parts[0].listing_size).unwrap()).unwrap();
+    let pack = &listing[listing.find(r#""packs":[{"sha256":""#).unwrap() + 20..][..64];
+    let blob = changed.join("blobs").join(&pack[..2]).join(pack);
+    let mut bytes = fs::read(&blob).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&blob, bytes).unwrap();
+    let why = refusal(&mut l, &t.file("Tampered.olib"), false);
+    assert!(why.contains("not what its listing says"), "{why}");
+    assert_eq!(fs::read(tree.join("1.1/wavetables/basic.wt")).unwrap(), b"table bytes, fixed", "the installed library is as it was");
+
+    // Collection takes it only once no plugin package here needs it.
+    assert!(l.collect_assets(true).unwrap().libraries.is_empty() && tree.exists());
+    assert!(l.uninstall_asset_library("org.test.factory").is_err());
+    l.remove_plugin("clap", SYNTH, "1", "").unwrap();
+    assert_eq!(l.collect_assets(false).unwrap().libraries, ["org.test.factory"]);
+    assert!(tree.exists(), "a preview removes nothing");
+    l.collect_assets(true).unwrap();
+    assert!(!tree.exists() && !t.at("l/assets/store").join(sha256(b"table bytes, fixed")).exists(), "and its stored files go with it");
+}
+
+/// RFC 0009 step 4: no restriction on export. A library exported carries what its items use from installed libraries: the
+/// Sound, the samples whatever their license, and each asset library's license texts.
+#[test]
+fn an_exported_library_carries_what_its_items_use() {
+    let Some(t) = bench("carries") else { return };
+    put(&t.at("free/free.wav"), wav(2));
+    put(&t.at("vendor/piano.wav"), wav(3));
+    asset_package(&t.at("Free.olib"), "org.test.free", "1", &t.at("free"), "CC-BY-4.0", None);
+    asset_package(&t.at("Vendor.olib"), "org.test.vendor", "2", &t.at("vendor"), "LicenseRef-Vendor", None);
+    let (free, piano) = (sha256(&wav(2)), sha256(&wav(3)));
+    // The library Factory: a Sound playing a sample of each.
+    let mut a = t.device("s1");
+    install(&mut a, &t.file("Free.olib"), false, false);
+    install(&mut a, &t.file("Vendor.olib"), false, false);
+    let part = synth_part(&mut a, "Pad", &t.fixture);
+    let pad = a.save_part_as_sound(part, "Pad", false).unwrap().id;
+    use_asset(&mut a, &[("org.test.free", "free.wav", &free), ("org.test.vendor", "piano.wav", &piano)]);
+    assert!(a.export_library(&t.file("Factory.olib"), "Factory", &[], &ExportSigning::default()).unwrap().is_empty());
+    // The user's device: all of them, and a Performance of their own from Factory's Sound, exported as the library Mine.
+    let mut b = t.device("s2");
+    install(&mut b, &t.file("Free.olib"), false, false);
+    install(&mut b, &t.file("Vendor.olib"), false, false);
+    install(&mut b, &t.file("Factory.olib"), true, true);
+    b.part_from_sound(&pad).unwrap();
+    let song = b.save_performance_to_library("Song", false).unwrap();
+    assert_eq!(b.export_library(&t.file("Mine.olib"), "Mine", &[], &ExportSigning::default()).unwrap(), Vec::<String>::new());
+    let m = manifest(&t.at("Mine.olib"));
+    let ids: Vec<_> = m.parts.iter().flat_map(|p| &p.items).map(|i| i.id.as_str()).collect();
+    assert!(ids.len() == 2 && ids.contains(&song.as_str()) && ids.contains(&pad.as_str()), "{ids:?}");
+    let unpacked = oscairn_package::read::read(&Container::open(&t.at("Mine.olib")).unwrap(), &t.at("unpacked"), &Default::default()).unwrap();
+    let texts = m.parts.iter().zip(&unpacked.parts).find_map(|(p, s)| match s {
+        oscairn_package::read::PartState::Read { root, .. } if p.kind == Kind::Licenses => Some(root.clone()),
+        _ => None,
+    });
+    let texts = texts.unwrap();
+    for id in ["org.test.free", "org.test.vendor"] {
+        assert_eq!(fs::read_to_string(texts.join(id).join("TERMS")).unwrap(), format!("the terms of {id}"));
+    }
+    let again = install(&mut b, &t.file("Mine.olib"), false, false);
+    assert_eq!((again.added, again.skipped), (0, 2), "installed where it came from, it adds nothing");
+    // A device with none of it.
+    let mut c = t.device("s3");
+    let whole = install(&mut c, &t.file("Mine.olib"), false, true);
+    assert_eq!((whole.added, whole.notes), (2, Vec::<String>::new()), "everything resolves from the archive");
+    for (hash, name) in [(&free, "free.wav"), (&piano, "piano.wav")] {
+        assert_eq!(sha256(&fs::read(t.at("s3/assets/user").join(&hash[..16]).join(name)).unwrap()), **hash);
+    }
+    let own = items(&mut c, "performance")[0].id.clone();
+    c.load_performance_from_library(&own, false).unwrap();
+    let copy = items(&mut c, "sound")[0].id.clone();
+    assert!(c.parts().len() == 1 && c.parts()[0].from.sound == copy, "its part points at the Sound's copy");
+    // A device with the libraries already: only the Performance is new, its part the Sound already here.
+    let mut d = t.device("s4");
+    install(&mut d, &t.file("Free.olib"), false, false);
+    install(&mut d, &t.file("Vendor.olib"), false, false);
+    install(&mut d, &t.file("Factory.olib"), true, true);
+    let some = install(&mut d, &t.file("Mine.olib"), false, true);
+    assert_eq!((some.added, some.skipped, items(&mut d, "sound").len()), (1, 1, 1));
+    let own = items(&mut d, "performance")[0].id.clone();
+    d.load_performance_from_library(&own, false).unwrap();
+    assert_eq!(d.parts()[0].from.sound, pad);
+}
+
+/// Two libraries whose Performances share an ID, a newer conversion installed later: the newest installed copy wins.
+#[test]
+fn the_newest_library_wins_a_shared_id() {
+    let Some(t) = bench("shadow") else { return };
+    let mut a = t.device("source");
+    synth_part(&mut a, "Bass", &t.fixture);
+    let shared = a.save_performance_to_library("Old", false).unwrap();
+    a.export_library_item(&shared, &t.file("Old.olib"), false, &ExportSigning::default()).unwrap();
+    assert_eq!(a.save_performance_to_library("New", false).unwrap(), shared, "the newer save keeps the ID");
+    a.export_library(&t.file("New.olib"), "shadownew", &[], &ExportSigning::default()).unwrap();
+
+    let mut b = t.device("host");
+    assert_eq!(install(&mut b, &t.file("Old.olib"), true, true).added, 1);
+    let second = install(&mut b, &t.file("New.olib"), true, true);
+    assert!(second.notes.iter().any(|n| n.contains("shadownew") && n.contains(&shared) && n.contains("newest")), "{:?}", second.notes);
+    let opened = |s: &mut Session| {
+        s.load_performance_from_library(&shared, false).unwrap();
+        s.performance_info().name
+    };
+    assert_eq!(opened(&mut b), "New");
+    let hits = b.library_query(&LibraryQuery { id: shared.clone(), ..LibraryQuery::default() }).unwrap().items;
+    assert_eq!(hits.iter().map(|i| i.item.name.as_str()).collect::<Vec<_>>(), ["New"]);
+    // By install time, not the order the folder lists them in.
+    for e in fs::read_dir(t.at("host/Libraries")).unwrap().flatten().filter(|e| e.file_name() != "shadownew") {
+        fs::File::open(e.path()).unwrap().set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
+    }
+    assert_eq!(opened(&mut t.device("host")), "Old");
+    b.uninstall_library("shadownew").unwrap();
+    assert_eq!(opened(&mut b), "Old", "with the newer library gone, the first copy is used");
 }

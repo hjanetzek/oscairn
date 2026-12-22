@@ -7,7 +7,8 @@
 //! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
 //! `core/control/src/packages.cpp`.
 
-use super::export::{assets_of, content_ref, resolve_asset};
+use super::assets::register_library;
+use super::export::{assets_of, content_ref, resolve_asset, with_build_names};
 use super::packages_read::{
     app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
     read_bounded, read_recorded, recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded,
@@ -1203,13 +1204,24 @@ fn install_asset_library(id: &str, version: &str, files: &[(String, String)], sr
     let partial = folder.join(format!(".{version}.partial"));
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    for (rel, _sha) in files {
-        let from = src_assets.join(rel);
+    // Each file once in the store by its hash, read-only, and the tree links to it.
+    let store = assets_root()?.join("store");
+    fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
+    for (rel, sha) in files {
+        let kept = store.join(sha);
+        if !kept.exists() {
+            let incoming = store.join(format!(".{sha}.{}.partial", fresh_id()));
+            move_into(&src_assets.join(rel), &incoming)?;
+            set_path_writable(&incoming, false);
+            fs::rename(&incoming, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+        }
         let to = partial.join(rel);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        if fs::hard_link(&kept, &to).is_err() {
+            fs::copy(&kept, &to).map_err(|e| format!("{}: {e}", to.display()))?; // another file system: a copy, as read-only
+        }
     }
     let mut old = Vec::new();
     if let Ok(dir) = fs::read_dir(&folder) {
@@ -2332,7 +2344,11 @@ impl Session {
                     return false;
                 }
                 let there = Path::new(&x.path).join(&t.document);
-                info::content_hash_file(&there).ok().as_deref() == Some(hash.as_str())
+                let Ok(bytes) = read_bounded(&there, 4 * 1024 * 1024) else { return false };
+                // As written here, or as an export of it carries it (its plugins by their builds' names).
+                let exported = || with_build_names(String::from_utf8(bytes.clone()).ok()?).ok();
+                info::content_hash_of(&bytes, &there).is_ok_and(|h| h == hash)
+                    || exported().is_some_and(|text| info::content_hash_of(text.as_bytes(), &there).is_ok_and(|h| h == hash))
             }) {
                 ids.insert(i.id.clone(), here.id.clone());
                 out.skipped += 1;
@@ -2457,6 +2473,12 @@ impl Session {
             }
             let locked = as_library_own || part.id != p.manifest.id;
             if locked {
+                // Where a file system ignores case, an ID differing only in case names another library's folder: never two in one.
+                if let Some(there) = fs::canonicalize(libraries_dir.join(&part.id)).ok().and_then(|f| Some(f.file_name()?.to_string_lossy().into_owned())) {
+                    if there != part.id && there.eq_ignore_ascii_case(&part.id) {
+                        return Err(InstallError::Failed(bad(format!("another library is installed in that folder: {there}"))));
+                    }
+                }
                 let _ = library_owner("library", &part.id, &libraries_dir, &assets_dir)?;
             }
             let listing = recorded_listing(&records, "library", &part.id, &part.version);
@@ -2718,14 +2740,14 @@ impl Session {
                 let before = asset_library_version(&assets_dir, &part.id);
                 let asset_lib_dir = data_home()?.join("AssetLibraries").join(&part.id);
                 if before.is_empty() {
-                    undo_paths.push(asset_lib_dir);
+                    undo_paths.push(asset_lib_dir.clone());
                 } else {
                     backup_folder(&asset_lib_dir, &aside, &mut kept)?;
                 }
                 let license = if part.license.is_empty() { &p.manifest.license } else { &part.license };
                 install_asset_library(&part.id, &part.version, &u.files, &u.root.join("Assets"), license, true, u.licenses.as_deref())?;
                 write_atomically(&signer_file(&part.id)?, &format!("{signer}\n"))?;
-                let _ = self.register_asset_folder(&data_home()?.join("AssetLibraries").join(&part.id).join(&part.version).to_string_lossy());
+                register_library(&assets_dir, &asset_lib_dir.join(&part.version), &part.id, &part.name, &u.files)?;
                 out.added = out.added.saturating_add(u32::try_from(u.files.len()).unwrap_or(u32::MAX));
             }
             inject_fault("assets")?;
