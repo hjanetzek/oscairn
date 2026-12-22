@@ -34,7 +34,9 @@ mod side;
 pub use filters::Installed;
 pub use catalog::{offers, older, why_not, CodeQuestion, Installed as InstalledPackage, Listing, Offer, Package};
 #[allow(unused_imports)] // add_part_params / AddPartCtx are ready for RFC 0050's part-picker UI (#718).
-pub use catalog_flow::{add_part_params, install_ended, install_params, trust_params, AddPartCtx, Ctx as InstallCtx, Ended};
+pub use catalog_flow::{install_ended, install_params, progress_text, trust_params, Ctx as InstallCtx, Ended, CANCELED};
+#[cfg(test)]
+pub use catalog_flow::AddPartCtx;
 pub use pick::Pick;
 pub use install::{describe_signer, fingerprint, Signer};
 pub use item::{count, empty_saying, library_line, wrap, Item, Kind, INFO_WIDTH};
@@ -209,6 +211,8 @@ enum NoticeFor {
     RemovePlugin(Box<libraries::PluginRef>),
     /// A library to uninstall: its ID and name.
     Uninstall(String, String),
+    /// An optional part to remove (RFC 0050): its package's ID, its own, and its name.
+    RemovePart(String, String, String),
     /// A different build installed: the repository's is offered over it.
     Replace(Box<catalog::Offer>),
     /// Code this device does not trust: the install and the question.
@@ -223,7 +227,6 @@ pub(crate) enum AppsAfter {
     /// A repository's package (packages.install).
     Catalog(catalog_flow::Ctx),
     /// An optional part of an installed package (packages.addPart, #718).
-    #[allow(dead_code)]
     AddPart(catalog_flow::AddPartCtx),
     /// An archive (library.install): its request.
     Archive(Value),
@@ -237,6 +240,8 @@ enum Act {
     Options,
     Install,
     Libraries,
+    /// Stops the package install under way.
+    Cancel,
 }
 
 /// The Performance or Sound being tried, as `audition.get` says.
@@ -344,6 +349,8 @@ pub struct Screen {
     want_scan: bool,
     /// Keys still being trusted before an install is tried again.
     trusting_left: usize,
+    /// The job of the package install under way, while it can be canceled.
+    installing: Option<u64>,
     /// The Performance whose parts and scenes are being read: its name and folder.
     importing: Option<(String, String)>,
     pub out: Vec<Out>,
@@ -413,6 +420,7 @@ impl Screen {
             bundled: Default::default(),
             want_scan: false,
             trusting_left: 0,
+            installing: None,
             importing: None,
             out: vec![],
         }
@@ -1033,6 +1041,9 @@ impl Screen {
             acts.push(Act::Keep);
         }
         acts.extend([Act::Options, Act::Install, Act::Libraries]);
+        if self.installing.is_some() {
+            acts.push(Act::Cancel);
+        }
         acts
     }
 
@@ -1051,6 +1062,7 @@ impl Screen {
                 Act::Options => Tool { label: "Options".into(), enabled: target, on: false },
                 Act::Install => Tool::new("Install..."),
                 Act::Libraries => Tool::new("Libraries..."),
+                Act::Cancel => Tool::new("Cancel install"),
             })
             .collect()
     }
@@ -1070,6 +1082,7 @@ impl Screen {
             }
             Act::Install => self.install_menu(),
             Act::Libraries => self.libraries_menu_start(),
+            Act::Cancel => self.cancel_install(),
         }
         self.show();
         Outcome::Stay

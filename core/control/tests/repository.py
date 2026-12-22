@@ -207,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         # Over HTTP (RFC 0031 step 2), from a local server: the tree at /, a tampered mirror at
         # /bad/ and a good one at /good/. The root lists both mirrors, the bad one first, and a
         # blob base nothing answers. Every request is logged, and chosen ones are cut short.
-        state = {'log': [], 'cut': set(), 'site': None, 'bad': None, 'good': None, 'fail': {}, 'down': None}  # down: what the base answers instead of the tree
+        state = {'log': [], 'cut': set(), 'site': None, 'bad': None, 'good': None, 'fail': {}, 'held': {}, 'down': None}  # down: what the base answers instead of the tree
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
@@ -256,7 +256,15 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.close_connection = True
                     return
-                self.wfile.write(body)
+                if self.path in state['held']:  # half of it, then nothing until released
+                    self.wfile.write(body[:len(body) // 2])
+                    self.wfile.flush()
+                    state['held'].pop(self.path).wait(30)
+                    body = body[len(body) // 2:]
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass  # canceled
 
         openssl = shutil.which('openssl')
         trusted = Path(os.environ['OSCAIRN_TEST_CA']) if os.environ.get('OSCAIRN_TEST_CA') else None
@@ -412,6 +420,47 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                   'when every place fails, each is asked twice and named with its reason: ' + fifth['error'])
             state['fail'] = {}
 
+            # An install says how many bytes have arrived, and one canceled ends at once, installs
+            # nothing and keeps nothing it fetched (RFC 0050).
+            downloads = home / '.download'
+            gate = threading.Event()
+            state['held'] = {'/bad/' + blob_path: gate}
+            number = rpc('packages.install', {'source': base, 'id': 'org.kick.test.synth'})['job']
+            seen = {}
+            for _ in range(600):
+                seen = rpc('packages.job', {'job': number})
+                if seen['state'] != 'running' or seen.get('progress', {}).get('downloaded', 0) >= synth_size // 2:
+                    break
+                time.sleep(0.05)
+            progress = seen.get('progress', {'downloaded': 0, 'total': 0})
+            check(seen['state'] == 'running' and synth_size // 2 <= progress['downloaded'] < progress['total'] and progress['total'] >= synth_size,
+                  f'a running install says the bytes here and in all ({synth_size} its largest): ' + json.dumps(progress))
+            rpc('packages.cancel', {'job': number + 1}, expect_error=True)
+            check(rpc('packages.cancel', {'job': number}) == {'accepted': True}, 'an install is canceled')
+            gate.set()
+            for _ in range(600):
+                seen = rpc('packages.job', {'job': number})
+                if seen['state'] != 'running':
+                    break
+                time.sleep(0.05)
+            check(seen['state'] == 'failed' and seen['reason'] == 'canceled' and 'progress' not in seen and store() == [] and leftovers() == [] and not downloads.exists(),
+                  'and leaves nothing behind: ' + seen['error'] + ' ' + json.dumps(leftovers()))
+
+            # The cache holds one package's downloads: another's go before an install fetches its own.
+            downloads.mkdir()
+            (downloads / ('f' * 64)).write_text('from another package')
+            state['fail'] = {prefix + blob_path: [504, 504] for prefix in ('/bad/', '/good/', '/')}
+            job('packages.install', {'source': base, 'id': 'org.kick.test.synth'})
+            check(downloads.exists() and not (downloads / ('f' * 64)).exists(), "another package's downloads are cleared, this one's kept: " + json.dumps(sorted(e.name[:20] for e in downloads.iterdir())))
+            state['fail'] = {}
+
+            # A damaged blob in the cache is refused once and not kept to refuse the next attempt.
+            (downloads / synth_blob).write_bytes(b'!' * synth_size)
+            damaged = job('packages.install', {'source': base, 'id': 'org.kick.test.synth'})
+            gone = not downloads.exists()
+            again = job('packages.install', {'source': base, 'id': 'org.kick.test.synth'})
+            check(damaged['state'] == 'failed' and gone and again['state'] == 'done' and not downloads.exists(), 'a damaged download is refused once: ' + damaged['error'] + ' ' + again['error'])
+            rpc('plugins.remove', {'format': 'clap', 'id': 'org.kick.test.synth', 'version': '1.0.0'})
             # The repository's address going away (RFC 0031, "Mirrors"): a repository this device knows is read
             # whole from a mirror its last root named, held to the root key and serials it knows.
             state['bad'] = temp / 'web7'  # the serial before: a mirror that stopped following
