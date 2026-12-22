@@ -100,6 +100,7 @@ pub fn run_main() -> Result<(), String> {
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let ((rest_wall, rest_cpu), (held_wall, held_cpu)) = ((sorted(rest.0), sorted(rest.1)), (sorted(held.0), sorted(held.1)));
     let costs: Vec<_> = nodes.values().filter_map(|&n| g.note_cost(n)).collect();
+    let sounding: u32 = nodes.values().map(|&n| g.sounding(n)).sum();
     let given_up: u64 = costs.iter().map(|c| c.stolen + c.stolen_for_device + c.hard_chokes + c.stolen_for_loss + c.stolen_for_deadline).sum();
     println!(
         "{} processes, {} lanes, {grouped} nodes in a group's round trip; engine thread CPU us/block mean (p50): rest {:.1} ({:.1}), {notes} notes x4 + lead {:.1} ({:.1}); \
@@ -114,8 +115,11 @@ pub fn run_main() -> Result<(), String> {
         percentile(&rest_wall, 0.99),
         percentile(&held_wall, 0.5),
         percentile(&held_wall, 0.99),
-        nodes.values().map(|&n| g.sounding(n)).sum::<u32>(),
+        sounding,
         missed(&g, nodes.values().copied())
     );
+    if notes > 0 && sounding == 0 {
+        return Err("no note is held at the end".into());
+    }
     Ok(())
 }

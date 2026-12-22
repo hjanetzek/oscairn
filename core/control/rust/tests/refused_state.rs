@@ -228,7 +228,8 @@ fn a_refused_state_is_never_a_default_sound() -> Res {
         sound(&fixture, &saved)?;
         change(&home, &saved)?;
         taken_over(&home, &saved)?;
-        if !worker.is_empty() {
+        if cfg!(unix) && !worker.is_empty() {
+            // finds the workers with pgrep
             restarted(&saved)?;
         }
         let _ = std::fs::remove_file(&saved.refuse);
