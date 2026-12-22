@@ -251,8 +251,9 @@ Programs in `tools/`, and the ones built beside the tests, for plugin work:
 
 `tools/sampler-research` holds a research script, not a build tool. A device family's own tools
 live with its code in `devices/`: `oscairn-panel-holder` and `oscairn-panel-dump`
-(`devices/roland-fantom0/tools`, built in `build-dev/devices/roland-fantom0/` on Unix) hold a
-FANTOM-0's panel device and print its messages
+(`devices/roland-fantom0/rust/src/bin`, built by cargo under
+`build-dev/devices/roland-fantom0/panel-tools-cargo/` on Unix) hold a FANTOM-0's panel device
+and print its messages
 ([running on a FANTOM-0](fantom-0.md#the-panel-holder)).
 
 ### Environment variables

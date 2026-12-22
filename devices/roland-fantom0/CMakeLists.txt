@@ -1,5 +1,5 @@
 # The Roland FANTOM-06, -07 and -08 (docs/fantom-0.md): its panel holder and reader
-# (panel_reader.h), its message link's reader (BmcLink.h), its gpio keys' reader (InputKeys.h), the tool that maps the panel and the
+# (rust/, panel_reader.h), its message link's reader (BmcLink.h), its gpio keys' reader (InputKeys.h), the tool that maps the panel and the
 # panel map. Built here for their tests; the engine links the readers (through hosts/audio's
 # DeviceReaders.h), and the image installs the holder, the tool and the map, only with
 # OSCAIRN_ROLAND_FANTOM0, so a product without this panel has none of it.
@@ -14,17 +14,26 @@ target_include_directories(oscairn_panel PRIVATE ${PROJECT_SOURCE_DIR}/core/cont
 target_include_directories(oscairn_panel PUBLIC include)
 target_link_libraries(oscairn_panel PUBLIC oscairn_control)
 target_compile_options(oscairn_panel PRIVATE -Wall -Wextra)
-add_executable(oscairn-panel-dump tools/panel_dump.cpp)
-target_link_libraries(oscairn-panel-dump PRIVATE oscairn_panel)
-target_compile_options(oscairn-panel-dump PRIVATE -Wall -Wextra)
-add_executable(oscairn-panel-holder tools/panel_holder.cpp)
-target_link_libraries(oscairn-panel-holder PRIVATE oscairn_panel)
-target_compile_options(oscairn-panel-holder PRIVATE -Wall -Wextra)
+# The panel's tools are Rust (rust/src/bin; the crate takes no others, so cargo runs offline), linked by this build's C
+# compiler when cross-compiling, for the target's CPU as samplepack is.
+set(panel_tools_flags ${SAMPLEPACK_RUSTFLAGS})
+if(CMAKE_CROSSCOMPILING)
+    list(APPEND panel_tools_flags "-Clinker=${CMAKE_C_COMPILER}")
+endif()
+string(ASCII 31 panel_tools_us) # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f, so paths may hold spaces
+list(JOIN panel_tools_flags "${panel_tools_us}" panel_tools_flags)
+list(GET _sp_triples 0 panel_tools_triple) # samplepack's; one of a universal macOS build's: nothing there installs them
+set(panel_tools_dir "${CMAKE_CURRENT_BINARY_DIR}/panel-tools-cargo")
+set(panel_tools "${panel_tools_dir}/${panel_tools_triple}/release/oscairn-panel-dump" "${panel_tools_dir}/${panel_tools_triple}/release/oscairn-panel-holder")
+add_custom_target(oscairn_panel_tools ALL
+    COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} "CARGO_ENCODED_RUSTFLAGS=${panel_tools_flags}"
+        ${SAMPLEPACK_CARGO} build --bins --release --locked --offline --target ${panel_tools_triple} --target-dir "${panel_tools_dir}"
+    BYPRODUCTS ${panel_tools} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the FANTOM-0's panel tools" VERBATIM)
 add_executable(oscairn-panel-reader-test tests/panel_reader.cpp)
 target_link_libraries(oscairn-panel-reader-test PRIVATE oscairn_panel)
 target_compile_options(oscairn-panel-reader-test PRIVATE -Wall -Wextra)
 add_test(NAME control-panel-reader COMMAND oscairn-panel-reader-test $<TARGET_FILE:kick-clap-fixture-normal>
-    ${CMAKE_CURRENT_SOURCE_DIR}/panels/fantom-07.json $<TARGET_FILE:oscairn-panel-dump>)
+    ${CMAKE_CURRENT_SOURCE_DIR}/panels/fantom-07.json ${panel_tools_dir}/${panel_tools_triple}/release/oscairn-panel-dump)
 set_tests_properties(control-panel-reader PROPERTIES TIMEOUT 60)
 
 # The message link: its frame parser and its reader on a pty, plain POSIX.
@@ -101,9 +110,10 @@ set_tests_properties(devices-input-keys-rust PROPERTIES TIMEOUT 300)
 # The panel reader and holder's Rust port (issue #23): the same messages, map changes, malformed
 # streams, socket lifecycle and holder seam through both, every event, log line and count compared
 # (tests/panel_reader_oracle.cpp, which the tests build themselves; the holder's device is a test
-# seam, nothing touches a real device).
+# seam, nothing touches a real device); the holder's signals and takeover guard as a process, and the
+# two tools as programs.
 add_test(NAME devices-panel-reader-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
-    --test panel_reader --test panel_holder --target-dir "${CMAKE_CURRENT_BINARY_DIR}/panel-reader-rust-target"
+    --test panel_reader --test panel_holder --test panel_holder_process --test panel_tools --target-dir "${CMAKE_CURRENT_BINARY_DIR}/panel-reader-rust-target"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-panel-reader-rust PROPERTIES TIMEOUT 300)
 
@@ -116,7 +126,7 @@ if(OSCAIRN_ROLAND_FANTOM0)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(oscairn_roland_fantom0 PRIVATE src/InputKeys.cpp)
     endif()
-    install(TARGETS oscairn-panel-dump oscairn-panel-holder RUNTIME DESTINATION bin)
+    install(PROGRAMS ${panel_tools} DESTINATION bin)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         install(TARGETS oscairn-key-held oscairn-control-request oscairn-tickgen-reset RUNTIME DESTINATION bin)
     endif()

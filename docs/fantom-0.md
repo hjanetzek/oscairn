@@ -1099,7 +1099,7 @@ start, not counted). None of the takeover has run on the unit, nor have the rest
 
 ### The panel holder
 
-`oscairn-panel-holder` (`holdPanel` in [panel_reader.h](../devices/roland-fantom0/include/oscairn/panel_reader.h))
+`oscairn-panel-holder` (`hold_panel` in [panel_reader.rs](../devices/roland-fantom0/rust/src/panel_reader.rs))
 is the only program that opens `/dev/i2c-slave-2`. One small process with one thread, started
 once by `oscairn-fantom-start` and left running until the system goes down or it is sent
 SIGTERM: it outlives the engine, so the engine can stop and start again without the panel being
@@ -1128,12 +1128,12 @@ left unheld ([With Roland's app stopped](#with-rolands-app-stopped)).
   0) and the holder closes the device and ends. A signal that comes just before the wait begins
   is only seen at the next message; SIGKILL is as clean for the driver.
 
-Tested off the unit, through a seam that stands in for the driver (`control-panel-reader`): the
-wait and the reads until nothing is left, the second holder refusing, the guard refusing while
+Tested off the unit, through a seam that stands in for the driver (`devices-panel-reader-rust`, and
+`control-panel-reader` on the C++ holder it was ported from): the wait and the reads until nothing is left, the second holder refusing, the guard refusing while
 another process has the file open (on Linux), SIGTERM ending a waiting holder within half a
 second, a reader attaching after another went while the device stays open, a reader that goes
 dropped at once with no message from the device, and the dump attached to a holder as one
-reader. On the unit (November 12) it held the device from two seconds after Roland's app
+reader. On the unit (November 12) the C++ holder held the device from two seconds after Roland's app
 stopped and passed the panel on to the engine and the dump; the prompt detaching is not yet run
 there. The second `oscairn-engine` process seen that night was the panel reader's forked helper
 of the time, a copy-on-write copy of the engine; the holder replaced that reader, and the second
