@@ -120,9 +120,10 @@ jobs:
           ref: 0bcde338db1c63bbc503b4d1f6d7b55ed43154af
           path: upstream-lv2
 
+      # Here and below only what is missing: the self-hosted Mac's runners share one Homebrew, whose locks refuse two installs at once.
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
-        run: brew list ccache ninja lilv lv2 > /dev/null 2>&1 || brew install ccache ninja lilv lv2
+        run: for p in ccache ninja lilv lv2; do brew list "$p" > /dev/null 2>&1 || brew install "$p"; done
 
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
@@ -195,7 +196,7 @@ jobs:
 
       - name: Install the test tools (macOS)
         if: runner.os == 'macOS'
-        run: brew list lilv lv2 > /dev/null 2>&1 || brew install lilv lv2
+        run: for p in lilv lv2; do brew list "$p" > /dev/null 2>&1 || brew install "$p"; done
 
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
@@ -345,7 +346,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
-        run: brew list ccache ninja > /dev/null 2>&1 || brew install ccache ninja
+        run: for p in ccache ninja; do brew list "$p" > /dev/null 2>&1 || brew install "$p"; done
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
 

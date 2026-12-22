@@ -485,7 +485,7 @@ uint64_t Session::listRepository(const std::string& source){
                                                withdrawal(lists,p.id,v.version,{p.publisherKey})});
                     for(const auto& q:v.parts)listed.versions.back().parts.push_back({q.kind,q.role,q.id,q.version,{},{},uint32_t(q.items),q.size,q.installed});
                     if(v.modelsFor){
-                        const auto& [mid,mver]=*v.modelsFor;
+                        const auto& mid=v.modelsFor->first;const auto& mver=v.modelsFor->second; // no structured binding: Xcode 15.2's clang refuses one captured by a generic lambda's [&]
                         const bool inst=std::any_of(have.begin(),have.end(),[&](const auto& h){return h.id==mid && (mver.empty() || h.version.empty() || !repository::older(h.version,mver));});
                         ModelsFor mf{mid,mver,inst};
                         if(!inst){
@@ -661,7 +661,8 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                     for(const auto& d:got.dependencies)needs.push_back({d,false});
                     for(const auto& q:got.plugins)for(const auto& d:q.assets)
                         if(std::none_of(got.parts.begin(),got.parts.end(),[&](const auto& part){return part.kind=="assets" && part.id==d.id && !repository::older(part.version,d.version);}))needs.push_back({d,true});
-                    for(const auto& [d,asset]:needs){
+                    for(const auto& [need,asset]:needs){
+                        const auto& d=need; // for the generic lambdas (as mid above)
                         if(asset){if(const auto a=assetVersions.find(d.id);a!=assetVersions.end() && !repository::older(a->second,d.version))continue;}
                         else if(std::any_of(have.begin(),have.end(),[&](const auto& h){return h.id==d.id && (h.version.empty() || !repository::older(h.version,d.version));}))continue;
                         if(std::find(chain.begin(),chain.end(),d.id)!=chain.end()){auto cycle=chain;cycle.push_back(d.id);throw std::runtime_error("refused: a cycle of package dependencies: "+named(cycle));}
@@ -723,7 +724,8 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                 std::vector<std::pair<Package::Dependency,bool>> needs; // and whether it must be an asset library
                 for(const auto& d:unpacked[at].first.assetDependencies)needs.push_back({d,true});
                 for(const auto& d:unpacked[at].first.packageDependencies)needs.push_back({d,false});
-                for(const auto& [d,asset]:needs){
+                for(const auto& [need,asset]:needs){
+                    const auto& d=need; // for the generic lambdas (as mid above)
                     if(std::find(chain.begin(),chain.end(),d.id)!=chain.end()){auto cycle=chain;cycle.push_back(d.id);throw std::runtime_error("refused: a cycle of package dependencies: "+named(cycle));}
                     if(satisfied(d) || planned.count(d.id))continue;
                     if(chain.size()>=deepest)throw std::runtime_error("refused: package dependencies nested deeper than "+std::to_string(deepest)+": "+named(chain)+" -> "+d.id);

@@ -588,7 +588,7 @@ public:
     std::vector<kick::clap::AssetReference> assetDependencies() const override
     {
         std::vector<kick::clap::AssetReference> out;
-        for(const auto& [name,ref]:stateAssets_)if(std::none_of(out.begin(),out.end(),[&](const auto& r){return r.library==ref.library && r.path==ref.path;}))out.push_back(ref);
+        for(const auto& [name,ref]:stateAssets_)if(std::none_of(out.begin(),out.end(),[&ref=ref](const auto& r){return r.library==ref.library && r.path==ref.path;}))out.push_back(ref);
         return out;
     }
     void loadState(const std::string& directory) override
