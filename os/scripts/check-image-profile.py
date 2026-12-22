@@ -47,8 +47,8 @@ def accelerators(p):
 
 FEATURES = [
     Feature("display", lambda p: bool(screens(p)),
-            options=["BR2_PACKAGE_OSCAIRN_STANDALONE"],
-            packages=["BR2_PACKAGE_XORG7", "BR2_PACKAGE_XSERVER_XORG_SERVER", "BR2_PACKAGE_OSCAIRN_UI"],
+            options=["BR2_PACKAGE_OSCAIRN_STANDALONE", "BR2_PACKAGE_OSCAIRN_UI"],
+            packages=["BR2_PACKAGE_XORG7", "BR2_PACKAGE_XSERVER_XORG_SERVER"],
             kernel_on=["CONFIG_DRM", "CONFIG_DRM_FBDEV_EMULATION", "CONFIG_FB_DEVICE"],
             kernel_off=["CONFIG_DRM", "CONFIG_FB"],
             files=["usr/bin/Xorg", "usr/lib/libX11.so*", "usr/share/oscairn/themes", "usr/bin/oscairn-ui"],
