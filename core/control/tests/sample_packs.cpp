@@ -45,7 +45,7 @@ namespace
         Package p; p.id = file.stem().string(); p.name = p.id; p.kind = "library";
         for(const auto& f : files)
         {
-            const auto name = std::string(f.extension() == ".osp" ? "Samples/" : "Waveforms/") + f.filename().string();
+            const auto name = std::string(f.extension() == ".osp" ? "Items/org.oscairn.sample-types.sample/" : "Items/org.oscairn.sample-types.waveform/") + f.filename().string();
             fs::create_directories((stage / name).parent_path()); fs::copy_file(f, stage / name);
             p.contents.push_back(name);
         }
@@ -102,8 +102,8 @@ int main(int argc, char** argv)
             device(temp.path / "z");
             Session z(48000, 64);
             const auto stage = temp.path / "bare.stage", bare = temp.path / "bare.olib";
-            const auto name = "Samples/" + s[0].pack.filename().string();
-            fs::create_directories(stage / "Samples"); fs::copy_file(s[0].pack, stage / name);
+            const auto name = "Items/org.oscairn.sample-types.sample/" + s[0].pack.filename().string();
+            fs::create_directories(stage / "Items/org.oscairn.sample-types.sample"); fs::copy_file(s[0].pack, stage / name);
             Package p; p.id = "bare"; p.name = "bare"; p.kind = "library";
             p.packageDependencies = {{"org.oscairn.sample-types", "1.0.0"}};
             test::writeLibrary4(bare, p, stage);
@@ -124,7 +124,7 @@ int main(int argc, char** argv)
             Session a(48000, 64);
             a.installArchive(typesArchive.string(), true);
             check(itemType("org.oscairn.sample-types.sample") && handlerType("waveform"), "the types package installs both types");
-            const std::string head = R"({"format":"oscairn.type","version":1,"id":"com.example.other","name":"Other","plural":"Others","folder":"Others","fields":[],)";
+            const std::string head = R"({"format":"oscairn.type","version":1,"id":"com.example.other","name":"Other","plural":"Others","folder":"Items/com.example.other","fields":[],)";
             check(refusal([&] { readItemType(head + R"("recognize":{"extensions":[".osp"]},"storage":"content","identity":"content","handler":"midi"})"); }).find("not one Oscairn has") != std::string::npos, "a handler Oscairn lacks is refused");
             check(refusal([&] { readItemType(head + R"("recognize":{"extensions":[".wav"]},"storage":"content","identity":"content","handler":"sample"})"); }).find("stored and identified by content") != std::string::npos, "a handler's type has its files' extension");
             check(refusal([&] { addItemType(readItemType(head + R"("recognize":{"extensions":[".osp"]},"storage":"content","identity":"content","handler":"sample"})")); }).find("kept by its handler") != std::string::npos, "two types never name one handler");
@@ -183,9 +183,9 @@ int main(int argc, char** argv)
             for(const auto* x : {&s[0], &s[1], &s[2], &s[3]}) check(got[x->id] == expected(*x), "sample " + x->id.substr(0, 8) + " decodes to its audio: " + got[x->id] + " for " + expected(*x));
             a.exportLibraryItem(sound, export_.string());
             const auto p = readPackage(export_, {});
-            const std::vector<std::string> carried{"Samples/" + s[0].id + ".osp", "Samples/" + s[1].id + ".osp", "Waveforms/" + wave + ".owf", "Samples/" + s[2].id + ".osp", "Samples/" + s[3].id + ".osp"};
+            const std::vector<std::string> carried{"Items/org.oscairn.sample-types.sample/" + s[0].id + ".osp", "Items/org.oscairn.sample-types.sample/" + s[1].id + ".osp", "Items/org.oscairn.sample-types.waveform/" + wave + ".owf", "Items/org.oscairn.sample-types.sample/" + s[2].id + ".osp", "Items/org.oscairn.sample-types.sample/" + s[3].id + ".osp"};
             // A package with parts lists its files in path order (RFC 0050): every sample before the waveforms that name them.
-            check(std::is_permutation(p.contents.begin(), p.contents.end(), carried.begin(), carried.end()) && p.contents.back().starts_with("Waveforms/"),
+            check(std::is_permutation(p.contents.begin(), p.contents.end(), carried.begin(), carried.end()) && p.contents.back().starts_with("Items/org.oscairn.sample-types.waveform/"),
                   "the export carries exactly the samples and waveform the Sound uses, samples first");
         }
         // A device with an empty store: the export installs, the types with it, and the Sound plays its samples.

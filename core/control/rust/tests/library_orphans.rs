@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 const OWNER: &str = "org.example.organ";
 const TYPE_ID: &str = "org.example.organ.voicing";
 const OTHER_TYPE_ID: &str = "org.example.organ.registration";
-const TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"}"#;
-const OTHER_TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.organ.registration","name":"Registration","plural":"Registrations","recognize":{"folder":".oregistration","document":"registration.json","format":"org.example.organ.registration"},"storage":"managed","folder":"Registrations","identity":"id"}"#;
+const TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Items/org.example.organ.voicing","identity":"id"}"#;
+const OTHER_TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.organ.registration","name":"Registration","plural":"Registrations","recognize":{"folder":".oregistration","document":"registration.json","format":"org.example.organ.registration"},"storage":"managed","folder":"Items/org.example.organ.registration","identity":"id"}"#;
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -108,7 +108,7 @@ fn non_init_part_needs_a_safe_type_declaration() {
     write(&manifest, TYPE);
     write(
         &home.join("Libraries/org.example.organ.hammond/library.json"),
-        r#"{"id":"org.example.organ.hammond","name":"Models","files":{"Voicings/One.ovoicing/voicing.json":"hash"}}"#,
+        r#"{"id":"org.example.organ.hammond","name":"Models","files":{"Items/org.example.organ.voicing/One.ovoicing/voicing.json":"hash"}}"#,
     );
     let library = Library::new(&home, built_in(), "").unwrap();
     assert!(!manifest.exists() && !registered(&library, TYPE_ID), "a same-prefix dependent package without a Types declaration kept the type");
@@ -207,7 +207,7 @@ fn item_read_only_follows_the_same_owner_rule() {
     let home = home("readonly");
     seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
     write(
-        &home.join("Voicings/One.ovoicing/voicing.json"),
+        &home.join("Items/org.example.organ.voicing/One.ovoicing/voicing.json"),
         r#"{"format":"org.example.organ.voicing","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}}"#,
     );
     let mut library = Library::new(&home, built_in(), "").unwrap();
@@ -216,7 +216,7 @@ fn item_read_only_follows_the_same_owner_rule() {
     library.rescan();
     assert!(library.items().iter().any(|i| i.id == "one" && i.read_only), "the orphan item is editable");
     assert!(registered(&library, TYPE_ID), "an item incorrectly allowed the orphan type to be forgotten");
-    std::fs::remove_dir_all(home.join("Voicings/One.ovoicing")).unwrap();
+    std::fs::remove_dir_all(home.join("Items/org.example.organ.voicing/One.ovoicing")).unwrap();
     library.rescan();
     library.forget_orphans();
     assert!(!registered(&library, TYPE_ID), "the type remains after its last item and part are gone");

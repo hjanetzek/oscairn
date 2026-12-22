@@ -26,7 +26,7 @@ namespace
     {
         std::string m = R"({"format":"oscairn.type","version":1,"id":"org.example.pattern","name":"Pattern","plural":"Patterns",)"
                         R"("recognize":{"folder":".opattern","document":"pattern.json","format":"org.example.pattern","version":1},)"
-                        R"("storage":"managed","folder":"Patterns","identity":"id","fields":[{"id":"steps","name":"Steps","facet":true}]})";
+                        R"("storage":"managed","folder":"Items/org.example.pattern","identity":"id","fields":[{"id":"steps","name":"Steps","facet":true}]})";
         if(!key.empty()) { const auto at = m.find(key); if(at == std::string::npos) throw std::logic_error("no " + key); m.replace(at, key.size(), with); }
         return m;
     }
@@ -59,19 +59,22 @@ int main()
         check(refused(manifest(R"("version":1,"id")", R"("version":2,"id")")), "another version is refused");
         check(refused(manifest(R"("id":"org.example.pattern")", R"("id":"Pattern")")), "an ID that is not reverse-DNS is refused");
         check(refused(manifest(R"("id":"org.example.pattern")", R"("id":"org.Example.pattern")")), "an ID with capitals is refused");
-        check(refused(manifest(R"("folder":"Patterns")", R"("folder":"../Patterns")")), "a folder that climbs out is refused");
-        check(refused(manifest(R"("folder":"Patterns")", R"("folder":"a/b")")), "a folder path is refused");
-        check(refused(manifest(R"("folder":"Patterns")", R"("folder":".Patterns")")), "a hidden folder is refused");
-        check(refused(manifest(R"("folder":"Patterns")", R"("folder":"Plugins")")), "a folder Oscairn keeps for itself is refused");
-        check(refused(manifest(R"("folder":"Patterns")", R"("folder":"signer")")), "the name a library's owner is kept under is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"../Patterns")")), "a folder that climbs out is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"a/b")")), "a folder path is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":".Patterns")")), "a hidden folder is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"Plugins")")), "a folder Oscairn keeps for itself is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"Items")")), "the Items root folder is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"Items/org.example.other")")), "an Items/<other-id> folder is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"Patterns")")), "a plain folder name for a type not Oscairn's own is refused");
+        check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"signer")")), "the name a library's owner is kept under is refused");
         check(refused(manifest(R"("folder":".opattern")", R"("folder":"opattern")")), "a folder suffix without its dot is refused");
         check(refused(manifest(R"("document":"pattern.json")", R"("document":"../pattern.json")")), "a document path is refused");
         check(refused(manifest(R"("storage":"managed")", R"("storage":"cloud")")), "an unknown storage is refused");
         check(refused(manifest(R"("identity":"id")", R"("identity":"path")")), "a managed type identified by anything but its ID is refused");
         check(refused(manifest(R"("identity":"id")", R"("identity":"name")")), "an unknown identity is refused");
-        check(refused(R"({"format":"oscairn.type","version":1,"id":"org.example.wave","name":"Wave","plural":"Waves","recognize":{"extensions":["wav"]},"storage":"content","folder":"Waves","identity":"content"})"),
+        check(refused(R"({"format":"oscairn.type","version":1,"id":"org.example.wave","name":"Wave","plural":"Waves","recognize":{"extensions":["wav"]},"storage":"content","folder":"Items/org.example.wave","identity":"content"})"),
               "an extension without its dot is refused");
-        check(!refused(R"({"format":"oscairn.type","version":1,"id":"org.example.wave","name":"Wave","plural":"Waves","recognize":{"extensions":[".wav"]},"storage":"content","folder":"Waves","identity":"content"})"),
+        check(!refused(R"({"format":"oscairn.type","version":1,"id":"org.example.wave","name":"Wave","plural":"Waves","recognize":{"extensions":[".wav"]},"storage":"content","folder":"Items/org.example.wave","identity":"content"})"),
               "a type stored by content, recognized by extension");
 
         // Adding a type: never over another's ID or folder.
@@ -79,7 +82,9 @@ int main()
         check(itemType("org.example.pattern") && itemTypes().size() == 5, "a type added is known");
         bool twice = false; try { addItemType(pattern); } catch(const std::invalid_argument&) { twice = true; }
         check(twice, "a type added twice is refused");
-        auto clash = readItemType(manifest(R"("id":"org.example.pattern")", R"("id":"org.example.other")"));
+        auto other = manifest(R"("id":"org.example.pattern")", R"("id":"org.example.other")");
+        other.replace(other.find("Items/org.example.pattern"), 25, "Items/org.example.other");
+        auto clash = readItemType(other);
         clash.folder = "sounds";
         bool folder = false; try { addItemType(clash); } catch(const std::invalid_argument&) { folder = true; }
         check(folder, "a folder another type has, in any letter case, is refused");
@@ -94,9 +99,9 @@ int main()
         const auto archive = temp.path / "Groove.olib";
         {
             ::setenv("OSCAIRN_DATA_HOME", (temp.path / "a").c_str(), 1);
-            write(temp.path / "a/Patterns/Groove.opattern/pattern.json", groove("9a8b7c6d5e4f3a2b", "Groove"));
-            write(temp.path / "a/Patterns/Fill.opattern/pattern.json", groove("1a2b3c4d5e6f7a8b", "Fill"));
-            write(temp.path / "a/Patterns/Wrong.opattern/pattern.json", "{\"format\":\"org.example.pattern\",\"version\":2}"); // another version: not one the type reads
+            write(temp.path / "a/Items/org.example.pattern/Groove.opattern/pattern.json", groove("9a8b7c6d5e4f3a2b", "Groove"));
+            write(temp.path / "a/Items/org.example.pattern/Fill.opattern/pattern.json", groove("1a2b3c4d5e6f7a8b", "Fill"));
+            write(temp.path / "a/Items/org.example.pattern/Wrong.opattern/pattern.json", "{\"format\":\"org.example.pattern\",\"version\":2}"); // another version: not one the type reads
             Session a(48000, 64);
             Control::LibraryQuery q; q.types = {"org.example.pattern"};
             const auto found = a.libraryQuery(q);
@@ -110,7 +115,7 @@ int main()
             check(a.libraryQuery(kind).items.size() == 2, "by kind as by type");
             check(a.exportLibraryItem("9a8b7c6d5e4f3a2b", archive.string()).empty(), "a pattern exported");
             const auto p = readPackage(archive, {});
-            check(p.kind == "org.example.pattern" && p.items.size() == 1 && p.items[0].path == "Patterns/Groove.opattern" && p.files.count("Patterns/Groove.opattern/pattern.json"),
+            check(p.kind == "org.example.pattern" && p.items.size() == 1 && p.items[0].path == "Items/org.example.pattern/Groove.opattern" && p.files.count("Items/org.example.pattern/Groove.opattern/pattern.json"),
                   "in its type's folder in the archive");
             bool audition = false; try { a.auditionStart("9a8b7c6d5e4f3a2b", 0); } catch(const std::invalid_argument&) { audition = true; }
             check(audition, "an item of another type is not auditioned as a Performance");
@@ -122,11 +127,11 @@ int main()
             Control::LibraryQuery q; q.types = {"org.example.pattern"};
             const auto found = b.libraryQuery(q);
             check(installed.added == 1 && found.items.size() == 1 && found.items[0].name == "Groove" && found.items[0].id != "9a8b7c6d5e4f3a2b" &&
-                  found.items[0].origin.item == "9a8b7c6d5e4f3a2b" && fs::path(found.items[0].path).parent_path() == temp.path / "b/Patterns",
+                  found.items[0].origin.item == "9a8b7c6d5e4f3a2b" && fs::path(found.items[0].path).parent_path() == temp.path / "b/Items/org.example.pattern",
                   "installed as the user's own: in its type's folder, under a new ID");
             b.installArchive(archive.string(), true);
             q.source = "9a8b7c6d5e4f3a2b";
-            check(b.libraryQuery(q).items.size() == 1 && fs::exists(temp.path / "b/Libraries/9a8b7c6d5e4f3a2b/Patterns/Groove.opattern/pattern.json"), "and as a library, in its type's folder there");
+            check(b.libraryQuery(q).items.size() == 1 && fs::exists(temp.path / "b/Libraries/9a8b7c6d5e4f3a2b/Items/org.example.pattern/Groove.opattern/pattern.json"), "and as a library, in its type's folder there");
         }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); ++failures; }

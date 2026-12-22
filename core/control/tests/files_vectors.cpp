@@ -86,11 +86,11 @@ namespace
     std::vector<std::string> typeManifests()
     {
         return {
-            R"({"format":"oscairn.type","version":1,"id":"org.example.pattern","name":"Pattern","plural":"Patterns","recognize":{"folder":".opattern","document":"pattern.json","format":"org.example.pattern","version":1},"storage":"managed","folder":"Patterns","identity":"id","fields":[{"id":"steps","name":"Steps","facet":true}]})",
+            R"({"format":"oscairn.type","version":1,"id":"org.example.pattern","name":"Pattern","plural":"Patterns","recognize":{"folder":".opattern","document":"pattern.json","format":"org.example.pattern","version":1},"storage":"managed","folder":"Items/org.example.pattern","identity":"id","fields":[{"id":"steps","name":"Steps","facet":true}]})",
             // core/control/types/org.oscairn.sample-types/sample.json
             R"({"format": "oscairn.type", "version": 1, "id": "org.oscairn.sample-types.sample", "name": "Sample", "plural": "Samples",)" "\n"
-            R"( "recognize": {"extensions": [".osp"]}, "storage": "content", "folder": "Samples", "identity": "content", "handler": "sample", "fields": []})" "\n",
-            R"({"format":"oscairn.type","version":1,"id":"org.example.recordings","name":"Recording","plural":"Recordings","recognize":{"extensions":[".wav",".flac"]},"storage":"in-place","folder":"Recordings","identity":"payload","extractor":"audio","fields":[{"id":"length","name":"Length"},{"id":"key","name":"Key","facet":false}]})",
+            R"( "recognize": {"extensions": [".osp"]}, "storage": "content", "folder": "Items/org.oscairn.sample-types.sample", "identity": "content", "handler": "sample", "fields": []})" "\n",
+            R"({"format":"oscairn.type","version":1,"id":"org.example.recordings","name":"Recording","plural":"Recordings","recognize":{"extensions":[".wav",".flac"]},"storage":"in-place","folder":"Items/org.example.recordings","identity":"payload","extractor":"audio","fields":[{"id":"length","name":"Length"},{"id":"key","name":"Key","facet":false}]})",
         };
     }
 
@@ -1837,7 +1837,7 @@ namespace
         }
         // A declared type kept by a handler: held while its store has anything but hidden files.
         {
-            const std::string waves = R"({"format":"oscairn.type","version":1,"id":"org.example.waves","name":"Wave","plural":"Waves","recognize":{"extensions":[".owf"]},"storage":"content","folder":"Waves","identity":"content","handler":"waveform","fields":[]})";
+            const std::string waves = R"({"format":"oscairn.type","version":1,"id":"org.example.waves","name":"Wave","plural":"Waves","recognize":{"extensions":[".owf"]},"storage":"content","folder":"Items/org.example.waves","identity":"content","handler":"waveform","fields":[]})";
             for(const auto& store : std::vector<std::string>{"", file("assets/waveforms/.lock", ""), file("assets/waveforms/abc.owf", "w"), file("assets/samples/abc.osp", "s")})
                 out.push_back(R"({"files":[)" + file("Types/org.example/waves.json", waves) + (store.empty() ? "" : "," + store) + R"(],"steps":["open","types",{"listing":"Types"}]})");
         }
@@ -1847,7 +1847,7 @@ namespace
             auto content = typeManifests()[2];
             content.replace(content.find("\"payload\""), 9, "\"content\"");
             content.replace(content.find(",\"extractor\":\"audio\""), 20, "");
-            content.replace(content.find("\"folder\":\"Recordings\""), 21, "\"folder\":\"Takes\"");
+            content.replace(content.find("\"folder\":\"Items/org.example.recordings\""), 39, "\"folder\":\"Items/org.example.takes\"");
             content.replace(content.find("org.example.recordings"), 22, "org.example.takes");
             content.replace(content.find("[\".wav\",\".flac\"]"), 16, "[\".aif\"]");
             out.push_back(R"({"files":)" + list({installed, file("Types/org.example/recordings.json", typeManifests()[2]), file("Types/org.example/takes.json", content), file("Rec/a.wav", "a"),

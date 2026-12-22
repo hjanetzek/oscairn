@@ -1275,10 +1275,10 @@ fn models_for_manifest_rules_and_item_limits() {
     use crate::manifest::ModelsFor;
     let t = Temp::new();
     let src = t.0.join("src");
-    put(&src, "Voicings/B3/voicing.json", br#"{"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"","tags":[],"color":"","revision":"r1","parent":"","hash":"","origin":null}}"#);
+    put(&src, "Items/org.oscairn.organ.voicing/B3/voicing.json", br#"{"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"","tags":[],"color":"","revision":"r1","parent":"","hash":"","origin":null}}"#);
     let mut lib = part(Kind::Library);
     (lib.id, lib.version, lib.name) = ("org.oscairn.organ.hammond".into(), "1.0.0".into(), "Hammond Models".into());
-    lib.items.push(item("org.oscairn.organ.voicing", "b3-1958", "Voicings/B3"));
+    lib.items.push(item("org.oscairn.organ.voicing", "b3-1958", "Items/org.oscairn.organ.voicing/B3"));
     let m = Manifest {
         id: "org.oscairn.organ.hammond".into(),
         name: "Hammond Models".into(),
@@ -1337,7 +1337,7 @@ fn models_for_manifest_rules_and_item_limits() {
     // Exceeding MAX_ITEMS_PER_PART is refused.
     let mut too_many = base.clone();
     let count = crate::manifest::MAX_ITEMS_PER_PART + 1;
-    let items: Vec<Value> = (0..count).map(|i| json!({"kind": "org.oscairn.organ.voicing", "id": format!("i{i}"), "name": "X", "path": format!("Voicings/X{i}"), "signatures": []})).collect();
+    let items: Vec<Value> = (0..count).map(|i| json!({"kind": "org.oscairn.organ.voicing", "id": format!("i{i}"), "name": "X", "path": format!("Items/org.oscairn.organ.voicing/X{i}"), "signatures": []})).collect();
     too_many["parts"][0]["items"] = Value::Array(items);
     let err = Manifest::parse(too_many.to_string().as_bytes()).unwrap_err().to_string();
     assert!(err.contains("more than 65,536 items"), "unexpected error: {err}");

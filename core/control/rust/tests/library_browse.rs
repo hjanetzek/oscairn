@@ -234,7 +234,7 @@ fn locked_library_in_place_and_missing_plugins() {
     std::fs::create_dir_all(&types_dir).unwrap();
     std::fs::write(
         types_dir.join("org.example.wav.json"),
-        r#"{"format":"oscairn.type","version":1,"id":"org.example.wav","name":"Wav","plural":"Wavs","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Wavs","identity":"path","fields":[]}"#,
+        r#"{"format":"oscairn.type","version":1,"id":"org.example.wav","name":"Wav","plural":"Wavs","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/org.example.wav","identity":"path","fields":[]}"#,
     )
     .unwrap();
     let owner = home.path.join("Libraries/org.example");
@@ -375,7 +375,7 @@ fn hostile_inputs_and_permissions() {
 }
 
 fn write_model(home: &Path, folder: &str, id: &str, name: &str, version: u32, payload: &str) {
-    let dir = home.join("Models").join(format!("{folder}.omodel"));
+    let dir = home.join("Items/org.example.model").join(format!("{folder}.omodel"));
     std::fs::create_dir_all(&dir).unwrap();
     let doc = format!(
         r#"{{"format":"org.example.model","version":{version},"info":{{"id":"{id}","name":"{name}","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null}},"payload":"{payload}"}}"#
@@ -392,7 +392,7 @@ fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
     std::fs::write(home.path.join("Libraries/org.example/library.json"), r#"{"id":"org.example","name":"Example"}"#).unwrap();
     std::fs::write(
         types.join("model.json"),
-        r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+        r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#,
     )
     .unwrap();
     let mut session = Session::new(48000.0, 512).unwrap();
@@ -411,7 +411,7 @@ fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
     assert_eq!(one_items[0].member("version"), Some(&Value::Number("1".into())));
     assert_ne!(str_field(&one_items[0], "sha256"), "claimed");
     let before_aux = str_field(&one_items[0], "sha256").to_owned();
-    std::fs::write(home.path.join("Models/One.omodel/payload.txt"), "auxiliary").unwrap();
+    std::fs::write(home.path.join("Items/org.example.model/One.omodel/payload.txt"), "auxiliary").unwrap();
     call(&mut rpc, &mut session, "library.rescan", "{}");
     let refreshed = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
     let refreshed_items = array_field(refreshed.member("result").unwrap(), "items");
