@@ -257,6 +257,8 @@ pub struct Screen {
     /// A plugin's item picker is open (pick.rs): the list is its type's.
     pick: Option<Pick>,
     items: Vec<Item>,
+    #[cfg(test)]
+    pub row_builds: std::cell::Cell<usize>,
     total: u64,
     /// The tags of the matches with their counts, as the engine gave them.
     tags: Vec<(String, u64)>,
@@ -355,6 +357,8 @@ impl Screen {
             answered: 0,
             pick: None,
             items: vec![],
+            #[cfg(test)]
+            row_builds: Default::default(),
             total: 0,
             tags: vec![],
             tag_colors: vec![],
@@ -417,9 +421,21 @@ impl Screen {
         self.out.push(Send { request, method, params, after: Some(after) });
     }
 
-    /// Asks for the list again, narrowed as it is: an older answer still out is let go.
     fn query(&mut self) {
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
+        if self.pick.is_some() {
+            // A loading picker never shows stale items, tags or Details from the previous query.
+            self.items.clear();
+            self.total = 0;
+            self.tags.clear();
+            self.tag_colors.clear();
+            self.hidden.clear();
+        }
+        if self.pick.as_ref().is_some_and(|p| p.filter_pending()) {
+            // A filter without a value is still a filter. Wait for assets.chosen/params.get rather than list every item.
+            self.show();
+            return;
+        }
         let params = self.query_params();
         self.push(Request::Query(self.generation), "library.query", params);
     }
@@ -435,8 +451,15 @@ impl Screen {
     /// The Library opened as a plugin's item picker (RFC 0052): `open` then lists the picker's type.
     pub fn pick(&mut self, pick: Pick) {
         self.filters = Filters::default();
+        // Invalidate any normal-library query and do not show its tags before the picker's first answer.
+        self.generation = self.generation.wrapping_add(1);
+        self.answered = 0;
         self.items.clear();
         self.total = 0;
+        self.tags.clear();
+        self.tag_colors.clear();
+        self.hidden.clear();
+        self.selected = None;
         self.pick = Some(pick);
     }
 
@@ -448,11 +471,37 @@ impl Screen {
     /// The filter parameter's value changed while the picker is open: the list is asked again for it.
     pub fn refit(&mut self, value: i64) {
         let Some(p) = self.pick.as_mut() else { return };
-        match &mut p.fits {
-            Some((_, v)) if *v != value => *v = value,
-            _ => return,
+        let Some(field) = p.filter.clone() else { return };
+        if p.fits.as_ref().is_some_and(|(_, v)| *v == value) {
+            return;
         }
+        // None -> Some is the recovery from an unknown filter value, not a reason to leave the old query in place.
+        p.fits = Some((field, value));
         self.query();
+        self.show();
+    }
+
+    /// The choice playing now changed while the picker is open (`assets.chosen` answered again). The hash distinguishes
+    /// revisions with the same id; a newly reported filter value also releases a pending filtered query.
+    pub fn set_chosen(&mut self, id: String, sha256: String, filter_value: Option<i64>) {
+        let Some(p) = self.pick.as_mut() else { return };
+        let choice_changed = p.chosen != id || p.chosen_hash != sha256;
+        let mut filter_changed = false;
+        if let (Some(field), Some(value)) = (p.filter.clone(), filter_value) {
+            let wanted = (field, value);
+            if p.fits.as_ref() != Some(&wanted) {
+                p.fits = Some(wanted);
+                filter_changed = true;
+            }
+        }
+        if !choice_changed && !filter_changed {
+            return;
+        }
+        p.chosen = id;
+        p.chosen_hash = sha256;
+        if filter_changed {
+            self.query();
+        }
         self.show();
     }
 
@@ -558,8 +607,16 @@ impl Screen {
         self.stack.clear();
         self.waiting_menu = None;
         if self.pick.take().is_some() {
+            // A late query answer must not repopulate a later normal Library or show the picker's tags.
+            self.generation = self.generation.wrapping_add(1);
+            self.answered = 0;
             self.filters = Filters::default(); // the Library's own list is not the picker's
             self.items.clear();
+            self.total = 0;
+            self.tags.clear();
+            self.tag_colors.clear();
+            self.hidden.clear();
+            self.selected = None;
         }
     }
 
@@ -597,22 +654,67 @@ impl Screen {
         self.tag_colors.iter().find(|(t, _)| t == tag).and_then(|(_, c)| color(c))
     }
 
+    /// The number of rows without constructing any of their contents.
+    fn row_count(&self) -> usize {
+        if self.mode == Mode::List {
+            if self.pick.is_some() {
+                return 1 + if self.answered != self.generation { 1 } else { self.items.len() };
+            }
+            return self.items.len() + usize::from(self.total == 0 && !self.filters.narrowed());
+        }
+        self.rows().len()
+    }
+
+    /// One row, built on demand. List rows are the virtualized path: a frame asks for only its visible page.
+    fn row(&self, at: usize) -> Option<(Row, SettingData)> {
+        #[cfg(test)]
+        self.row_builds.set(self.row_builds.get() + 1);
+        if self.mode != Mode::List {
+            return self.rows().into_iter().nth(at);
+        }
+        let row = |label: String, value: String, kind: i32| SettingData { label: label.into(), value: value.into(), kind, ..Default::default() };
+        if let Some(p) = &self.pick {
+            if at == 0 {
+                let builtin = format!("{}, built in{}", p.none, if p.chosen.is_empty() { ", playing now" } else { "" });
+                return Some((Row::Builtin, SettingData {
+                    on: p.chosen.is_empty(),
+                    fluid: true,
+                    value: if p.chosen.is_empty() { "Playing".into() } else { Default::default() },
+                    status: "Built in".into(),
+                    accessible: builtin.into(),
+                    ..row(p.none.clone(), String::new(), 2)
+                }));
+            }
+            if self.answered != self.generation {
+                return (at == 1).then(|| (Row::Loading, SettingData { busy: true, fluid: true, ..row("Loading…".into(), String::new(), 2) }));
+            }
+            let i = at.checked_sub(1)?;
+            let item = self.items.get(i)?;
+            let playing = !p.chosen.is_empty() && item.id == p.chosen && item.hash == p.chosen_hash;
+            return Some((Row::Item(i), SettingData { on: playing, fluid: true, detail: item.description.as_str().into(), value: if playing { "Playing".into() } else { self.detail(item).into() }, ..row(item.title().into(), String::new(), 2) }));
+        }
+        if let Some(item) = self.items.get(at) {
+            let tint = color(&item.color);
+            return Some((Row::Item(at), SettingData { tint: tint.unwrap_or_default(), tinted: tint.is_some(), detail: item.description.as_str().into(), warn: !item.unfit.is_empty(), star: item.favorite, reason: item.unfit.as_str().into(), fluid: true, busy: self.opening_name().is_some() && self.job.as_ref().is_some_and(|j| j.id == item.id), ..row(item.title().into(), self.detail(item), 2) }));
+        }
+        // Nothing of the kind and nothing narrowing it: a way to the Catalog (LibraryPane.cpp: "Browse the Catalog").
+        (at == self.items.len() && self.total == 0 && !self.filters.narrowed()).then(|| (Row::Browse, row("Browse the Catalog".into(), String::new(), 2)))
+    }
+
+    fn row_kind(&self, at: usize) -> Option<Row> {
+        if self.mode == Mode::List {
+            return self.row(at).map(|r| r.0);
+        }
+        self.rows().get(at).map(|r| r.0)
+    }
+
     fn rows(&self) -> Vec<(Row, SettingData)> {
+        if self.mode == Mode::List {
+            return (0..self.row_count()).filter_map(|at| self.row(at)).collect();
+        }
         let row = |label: String, value: String, kind: i32| SettingData { label: label.into(), value: value.into(), kind, ..Default::default() };
         match &self.mode {
-            Mode::List if self.pick.is_some() => self.pick_rows(),
-            Mode::List => {
-                let mut rows: Vec<(Row, SettingData)> = Vec::new();
-                rows.extend(self.items.iter().enumerate().map(|(i, item)| {
-                    let tint = color(&item.color);
-                    (Row::Item(i), SettingData { tint: tint.unwrap_or_default(), tinted: tint.is_some(), detail: item.description.as_str().into(), warn: !item.unfit.is_empty(), star: item.favorite, reason: item.unfit.as_str().into(), fluid: true, busy: self.opening_name().is_some() && self.job.as_ref().is_some_and(|j| j.id == item.id), ..row(item.title().into(), self.detail(item), 2) })
-                }));
-                // Nothing of the kind and nothing narrowing it: a way to the Catalog (LibraryPane.cpp: "Browse the Catalog").
-                if self.total == 0 && !self.filters.narrowed() {
-                    rows.push((Row::Browse, row("Browse the Catalog".into(), String::new(), 2)));
-                }
-                rows
-            }
+            Mode::List => vec![],
             Mode::Import(i) => i.rows().into_iter().enumerate().map(|(k, r)| (Row::Page(k), r)).collect(),
             Mode::Catalog(c) => c.rows().into_iter().enumerate().map(|(i, r)| (Row::Page(i), r)).collect(),
             Mode::Package(o) => Screen::package_rows(o).into_iter().enumerate().map(|(i, r)| (Row::Page(i), r.0)).collect(),
@@ -631,24 +733,6 @@ impl Screen {
                 ]
             }
         }
-    }
-
-    /// A picker's rows: the built-in first, whatever narrows the list, then the items (the one playing lit), or a calm
-    /// loading row while the list is asked. Each row is a value; only the visible page of them reaches the window
-    /// (`Browser::show`), so a frame's cost does not grow with the list.
-    fn pick_rows(&self) -> Vec<(Row, SettingData)> {
-        let Some(p) = &self.pick else { return vec![] };
-        let row = |label: &str, on: bool| SettingData { label: label.into(), kind: 2, on, fluid: true, ..Default::default() };
-        let mut rows = vec![(Row::Builtin, SettingData { value: if p.chosen.is_empty() { "Playing".into() } else { Default::default() }, ..row(&p.none, p.chosen.is_empty()) })];
-        if self.answered != self.generation {
-            rows.push((Row::Loading, SettingData { busy: true, ..row("Loading…", false) }));
-            return rows;
-        }
-        rows.extend(self.items.iter().enumerate().map(|(i, item)| {
-            let playing = !p.chosen.is_empty() && item.id == p.chosen;
-            (Row::Item(i), SettingData { detail: item.description.as_str().into(), value: if playing { "Playing".into() } else { self.detail(item).into() }, ..row(item.title(), playing) })
-        }));
-        rows
     }
 
     /// What only the panel said of the item under the cursor, for the line under the list: why it does not fit this device,
@@ -671,7 +755,7 @@ impl Screen {
     /// The item the cursor is on.
     fn cursor_item(&self) -> Option<usize> {
         let at = self.b.cursor.at?;
-        match self.rows().get(at)?.0 {
+        match self.row_kind(at)? {
             Row::Item(i) => Some(i),
             _ => None,
         }
@@ -695,7 +779,8 @@ impl Screen {
         // shows follows the cursor and moving it asks for nothing (looking is not an edit).
         let shown = self.cursor_item().and_then(|i| self.items.get(i)).or_else(|| self.selected.as_ref().and_then(|s| self.items.iter().find(|i| i.id == *s))).or_else(|| self.items.first());
         if let (Mode::List, Some(item)) = (&self.mode, shown) {
-            lines.push(head(self.kind.singular()));
+            let noun = self.pick.as_ref().map_or(self.kind.singular(), |p| p.label.as_str());
+            lines.push(head(noun));
             lines.push(line(item.title().into()));
             if item.favorite {
                 lines.push(line("\u{2605} Favorite".into()));
@@ -720,22 +805,34 @@ impl Screen {
                 lines.push(head("Auditioning"));
             }
         }
-        lines.push(head("Library"));
-        match &self.mode {
-            Mode::List => {
-                lines.push(line(format!("{} of {}", self.items.len(), count(self.total, self.kind))));
-                if self.total == 0 && !self.filters.narrowed() && !self.setup.is_empty() {
-                    lines.extend(wrap(&self.setup, INFO_WIDTH).into_iter().map(line));
-                } else if self.total == 0 && !self.filters.narrowed() {
-                    lines.extend(wrap(&empty_saying(self.kind, self.plugins), INFO_WIDTH).into_iter().map(line));
-                } else if self.total == 0 {
+        if self.pick.is_some() {
+            lines.push(head("Picker"));
+            if self.answered != self.generation {
+                lines.push(line("Loading choices…".into()));
+            } else {
+                lines.push(line(format!("{} of {} Choices", self.items.len(), self.total)));
+                if self.total == 0 {
                     lines.push(line("Nothing matches".into()));
                 }
             }
-            _ => lines.push(line(self.kind.plural().into())),
-        }
-        if !self.setup.is_empty() && self.total != 0 {
-            lines.extend(wrap(&self.setup, INFO_WIDTH).into_iter().map(line));
+        } else {
+            lines.push(head("Library"));
+            match &self.mode {
+                Mode::List => {
+                    lines.push(line(format!("{} of {}", self.items.len(), count(self.total, self.kind))));
+                    if self.total == 0 && !self.filters.narrowed() && !self.setup.is_empty() {
+                        lines.extend(wrap(&self.setup, INFO_WIDTH).into_iter().map(line));
+                    } else if self.total == 0 && !self.filters.narrowed() {
+                        lines.extend(wrap(&empty_saying(self.kind, self.plugins), INFO_WIDTH).into_iter().map(line));
+                    } else if self.total == 0 {
+                        lines.push(line("Nothing matches".into()));
+                    }
+                }
+                _ => lines.push(line(self.kind.plural().into())),
+            }
+            if !self.setup.is_empty() && self.total != 0 {
+                lines.extend(wrap(&self.setup, INFO_WIDTH).into_iter().map(line));
+            }
         }
         lines
     }
@@ -849,7 +946,6 @@ impl Screen {
             self.side_focus = false;
         }
         self.show_side();
-        let rows: Vec<SettingData> = self.rows().into_iter().map(|r| r.1).collect();
         let noun = match self.mode {
             Mode::List if self.pick.is_some() => "Choices",
             Mode::List => self.kind.plural(),
@@ -863,13 +959,31 @@ impl Screen {
         let info = self.info();
         let title = self.path().last().cloned().unwrap_or_default();
         let items_view = self.mode == Mode::List;
-        self.b.show("", &title, noun, rows, info);
+        if self.mode == Mode::List {
+            let count = self.row_count();
+            if let Some(cursor) = self.b.cursor_for(count) {
+                let range = cursor.range();
+                let at = cursor.at;
+                let editing = self.b.editing;
+                let rows = (range.start..range.end).map(|i| {
+                    let mut data = self.row(i).map(|r| r.1).unwrap_or_default();
+                    data.cursor = at == Some(i);
+                    data.editing = editing && at == Some(i);
+                    data
+                }).collect();
+                self.b.show_prepared("", &title, noun, count, cursor, rows, info);
+            }
+        } else {
+            let rows: Vec<SettingData> = self.rows().into_iter().map(|r| r.1).collect();
+            self.b.show("", &title, noun, rows, info);
+        }
         // The footer counts the items (LibraryPane.cpp: "N Performances"): row k is item k.
         if items_view {
             if let Some(ui) = self.ui.upgrade() {
                 let shown = self.b.cursor.whole();
                 let (from, to) = (shown.start + 1, shown.end);
-                let (noun, count) = if self.pick.is_some() { ("Choices", self.items.len() + 1) } else { (self.kind.plural(), self.items.len()) };
+                let loading = self.pick.is_some() && self.answered != self.generation;
+                let (noun, count) = if self.pick.is_some() { ("Choices", if loading { 2 } else { self.items.len() + 1 }) } else { (self.kind.plural(), self.items.len()) };
                 let text = if to >= from { format!("{noun} {from}–{to} of {count}") } else { String::new() };
                 let text = if self.total > self.items.len() as u64 { format!("{text}, {} in all", self.total) } else { text };
                 // With the panel hidden, what it would say that nothing else does follows the line while the cursor is on the row.
@@ -1012,7 +1126,10 @@ impl Screen {
         self.tag_colors = r["tagColors"].as_array().into_iter().flatten().filter_map(|t| Some((t["tag"].as_str()?.to_string(), t["color"].as_str().unwrap_or_default().to_string()))).collect();
         self.hidden = r["hiddenTags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         if let (Some(id), Mode::List) = (on, &self.mode) {
-            if let Some(at) = self.items.iter().position(|i| i.id == id).and_then(|i| self.rows().iter().position(|r| r.0 == Row::Item(i))) {
+            if let Some(at) = self.items.iter().position(|i| i.id == id).and_then(|i| {
+                let at = i + usize::from(self.pick.is_some());
+                (self.row_kind(at) == Some(Row::Item(i))).then_some(at)
+            }) {
                 self.b.cursor.at = Some(at);
             }
         }
@@ -1050,7 +1167,7 @@ impl Screen {
     // ---- the keys, a press and a tap ----
 
     fn press(&mut self, at: usize) -> Outcome {
-        let Some((row, _)) = self.rows().into_iter().nth(at) else { return Outcome::Stay };
+        let Some(row) = self.row_kind(at) else { return Outcome::Stay };
         match row {
             Row::Item(i) if self.pick.is_some() => return self.items.get(i).map_or(Outcome::Stay, |i| Outcome::Picked(i.id.clone(), i.hash.clone())),
             Row::Builtin => return Outcome::Picked(String::new(), String::new()),

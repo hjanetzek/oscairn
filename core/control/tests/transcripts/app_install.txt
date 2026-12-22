@@ -1,0 +1,45 @@
+# RFC 0049 slice 9 (#23): the JSON-RPC portion of control-app-install.
+# The app packages are signed by the deterministic replay key, made by app_fixture.py.
+# File permission bits, injected failures and repository/network checks stay in app_install.py.
+# within 120
+! session 48000 64
+! fixture app_v1 <app_v1>
+! fixture app_v2 <app_v2>
+> {"jsonrpc":"2.0","id":16,"method":"trust.set","params":{"key":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","name":"Replay","scope":["apps"]}}
+< {"jsonrpc":"2.0","id":16,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":1,"method":"library.contents","params":{"file":"<app_v1>"}}
+< {"jsonrpc":"2.0","id":1,"result":{"id":"com.example.gig-package","name":"Gig","kind":"package","items":[],"code":[{"kind":"app","name":"Gig","version":"1.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"","permissions":[],"granted":null}],"signer":{"kind":"archive","name":"","version":"","platform":"","status":"unknown","key":"39f713d0a644253f","keyName":"","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"},"license":"MIT","source":null,"format":4,"release":"1.0.0","parts":[{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"linux-arm64","items":0,"size":0,"installed":188,"here":true,"status":""},{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"linux-x86_64","items":0,"size":0,"installed":188,"here":true,"status":""},{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"macos-arm64","items":0,"size":0,"installed":188,"here":true,"status":""},{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"macos-x86_64","items":0,"size":0,"installed":188,"here":true,"status":""},{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"windows-x86_64","items":0,"size":0,"installed":188,"here":true,"status":""}]}}
+> {"jsonrpc":"2.0","id":2,"method":"library.install","params":{"file":"<app_v1>","asLibrary":true,"acceptUnsignedCode":true}}
+< {"jsonrpc":"2.0","id":2,"error":{"code":-32005,"message":"the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt","data":{"reason":"permissions","code":[{"kind":"app","name":"Gig","version":"1.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"com.example.gig","permissions":["library"],"granted":null}]}}}
+> {"jsonrpc":"2.0","id":3,"method":"library.install","params":{"file":"<app_v1>","asLibrary":true,"acceptUnsignedCode":true,"grant":{"com.example.gig":{"version":"1.0.0","key":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","permissions":["library"]}}}}
+< {"jsonrpc":"2.0","id":3,"result":{"added":0,"skipped":0,"notes":[],"code":[{"kind":"app","name":"Gig","version":"1.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"com.example.gig","permissions":["library"],"granted":null}],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":4,"method":"packages.installed","params":{}}
+< {"jsonrpc":"2.0","id":4,"result":{"packages":[{"id":"com.example.gig-package","version":"1.0.0","kind":"package","repository":"","sha256":"d007d6e2595f315f1b08020242b21e43bc1a9254b43fe5d72ecacc669ba063b9","signers":["39f713d0a644253f"],"otherBuild":false,"withdrawn":null,"dependency":false,"name":"Gig","parts":[{"kind":"app","role":"required","id":"com.example.gig","version":"1.0.0","name":"Gig","platform":"macos-arm64","items":0,"size":0,"installed":188,"here":true,"status":"trusted"}]}]}}
+> {"jsonrpc":"2.0","id":5,"method":"library.install","params":{"file":"<app_v2>","asLibrary":true}}
+< {"jsonrpc":"2.0","id":5,"result":{"added":0,"skipped":0,"notes":[],"code":[{"kind":"app","name":"Gig","version":"2.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"com.example.gig","permissions":["library"],"granted":["library"]}],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":6,"method":"apps.failed","params":{"app":"com.example.gig","version":"2.0.0"}}
+< {"jsonrpc":"2.0","id":6,"result":{"version":"1.0.0"}}
+> {"jsonrpc":"2.0","id":7,"method":"apps.started","params":{"app":"com.example.gig","version":"2.0.0"}}
+< {"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"Performance: the app com.example.gig 2.0.0 is not the newest installed","data":null}}
+> {"jsonrpc":"2.0","id":8,"method":"library.install","params":{"file":"<app_v2>","asLibrary":true}}
+< {"jsonrpc":"2.0","id":8,"result":{"added":0,"skipped":0,"notes":[],"code":[{"kind":"app","name":"Gig","version":"2.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"com.example.gig","permissions":["library"],"granted":["library"]}],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":9,"method":"apps.started","params":{"app":"com.example.gig","version":"2.0.0"}}
+< {"jsonrpc":"2.0","id":9,"result":{"version":"2.0.0"}}
+> {"jsonrpc":"2.0","id":10,"method":"packages.installed","params":{}}
+< {"jsonrpc":"2.0","id":10,"result":{"packages":[{"id":"com.example.gig-package","version":"2.0.0","kind":"package","repository":"","sha256":"03c79569bcc918f33434c76c0e2deecd94df84c7643bb0d008eba46d37557019","signers":["39f713d0a644253f"],"otherBuild":false,"withdrawn":null,"dependency":false,"name":"Gig","parts":[{"kind":"app","role":"required","id":"com.example.gig","version":"2.0.0","name":"Gig","platform":"macos-arm64","items":0,"size":0,"installed":188,"here":true,"status":"trusted"}]}]}}
+> {"jsonrpc":"2.0","id":11,"method":"packages.uninstall","params":{"id":"com.example.gig-package"}}
+< {"jsonrpc":"2.0","id":11,"result":{"removed":[{"id":"com.example.gig-package","version":"2.0.0","kind":"package","name":"Gig"}]}}
+> {"jsonrpc":"2.0","id":12,"method":"apps.removeData","params":{"app":"COM.EXAMPLE.GIG"}}
+< {"jsonrpc":"2.0","id":12,"error":{"code":-32005,"message":"Performance: no data is kept under exactly the ID COM.EXAMPLE.GIG; it is com.example.gig's","data":null}}
+> {"jsonrpc":"2.0","id":13,"method":"apps.removeData","params":{"app":"com.example.gig"}}
+< {"jsonrpc":"2.0","id":13,"result":{"removed":true}}
+> {"jsonrpc":"2.0","id":14,"method":"packages.installed","params":{}}
+< {"jsonrpc":"2.0","id":14,"result":{"packages":[]}}
+> {"jsonrpc":"2.0","id":15,"method":"apps.started","params":{"app":"../gig","version":"2.0.0"}}
+< {"jsonrpc":"2.0","id":15,"error":{"code":-32602,"message":"An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot","data":null}}
+> {"jsonrpc":"2.0","id":17,"method":"library.install","params":{"file":"<app_v1>","asLibrary":true,"acceptUnsignedCode":true,"grant":{"com.example.gig":{"version":"1.0.0","key":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","permissions":["library"]}}}}
+< {"jsonrpc":"2.0","id":17,"result":{"added":0,"skipped":0,"notes":[],"code":[{"kind":"app","name":"Gig","version":"1.0.0","platform":"macos-arm64","status":"trusted","key":"39f713d0a644253f","keyName":"Replay","publicKey":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","id":"com.example.gig","permissions":["library"],"granted":null}],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":18,"method":"packages.uninstall","params":{"id":"com.example.gig-package","withData":true}}
+< {"jsonrpc":"2.0","id":18,"result":{"removed":[{"id":"com.example.gig-package","version":"1.0.0","kind":"package","name":"Gig"}]}}
+> {"jsonrpc":"2.0","id":19,"method":"packages.installed","params":{}}
+< {"jsonrpc":"2.0","id":19,"result":{"packages":[]}}

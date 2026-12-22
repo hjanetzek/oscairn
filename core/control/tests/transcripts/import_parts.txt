@@ -1,0 +1,68 @@
+# RFC 0049 slice 9 (#23): the JSON-RPC portion of control-import.
+# Whole-import rendering and hostile document cases are in import_whole.txt; direct audio assertions stay in import.cpp.
+! fixture basic_synth <basic_synth>
+! fixture delay <delay>
+! session 48000 64
+> {"jsonrpc":"2.0","id":1,"method":"performance.save","params":{"directory":"<data>/empty"}}
+< {"jsonrpc":"2.0","id":1,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":2,"method":"graph.add","params":{"name":"synth","path":"<basic_synth>"}}
+< {"jsonrpc":"2.0","id":2,"result":{"node":1}}
+> {"jsonrpc":"2.0","id":3,"method":"graph.add","params":{"name":"echo","path":"<delay>"}}
+< {"jsonrpc":"2.0","id":3,"result":{"node":2}}
+> {"jsonrpc":"2.0","id":4,"method":"graph.add","params":{"name":"room","path":"<delay>"}}
+< {"jsonrpc":"2.0","id":4,"result":{"node":3}}
+> {"jsonrpc":"2.0","id":5,"method":"graph.add","params":{"name":"solo","path":"<basic_synth>"}}
+< {"jsonrpc":"2.0","id":5,"result":{"node":4}}
+> {"jsonrpc":"2.0","id":6,"method":"parts.add","params":{"name":"Keys"}}
+< {"jsonrpc":"2.0","id":6,"result":{"part":1}}
+> {"jsonrpc":"2.0","id":7,"method":"parts.add","params":{"name":"Hall","input":{"kind":"bus"}}}
+< {"jsonrpc":"2.0","id":7,"result":{"part":2}}
+> {"jsonrpc":"2.0","id":8,"method":"parts.add","params":{"name":"Lead"}}
+< {"jsonrpc":"2.0","id":8,"result":{"part":3}}
+> {"jsonrpc":"2.0","id":9,"method":"parts.insert","params":{"part":1,"index":0,"node":"synth"}}
+< {"jsonrpc":"2.0","id":9,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":10,"method":"parts.insert","params":{"part":1,"index":1,"node":"echo"}}
+< {"jsonrpc":"2.0","id":10,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":11,"method":"parts.insert","params":{"part":2,"index":0,"node":"room"}}
+< {"jsonrpc":"2.0","id":11,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":12,"method":"parts.insert","params":{"part":3,"index":0,"node":"solo"}}
+< {"jsonrpc":"2.0","id":12,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":13,"method":"parts.send","params":{"part":1,"bus":2,"level":0.4}}
+< {"jsonrpc":"2.0","id":13,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":14,"method":"parts.level","params":{"part":3,"level":0.6,"mute":false}}
+< {"jsonrpc":"2.0","id":14,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":15,"method":"controls.add","params":{"name":"Tone"}}
+< {"jsonrpc":"2.0","id":15,"result":{"control":1}}
+> {"jsonrpc":"2.0","id":16,"method":"controls.add","params":{"name":"Super"}}
+< {"jsonrpc":"2.0","id":16,"result":{"control":2}}
+> {"jsonrpc":"2.0","id":17,"method":"scenes.add","params":{"name":"Verse"}}
+< {"jsonrpc":"2.0","id":17,"result":{"scene":1}}
+> {"jsonrpc":"2.0","id":18,"method":"scenes.add","params":{"name":"Scene 3"}}
+< {"jsonrpc":"2.0","id":18,"result":{"scene":2}}
+> {"jsonrpc":"2.0","id":19,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":19,"result":{"revision":1}}
+> {"jsonrpc":"2.0","id":20,"method":"performance.save","params":{"directory":"<data>/source"}}
+< {"jsonrpc":"2.0","id":20,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":21,"method":"performance.contents","params":{"directory":"<data>/source"}}
+< {"jsonrpc":"2.0","id":21,"result":{"parts":[{"id":1,"name":"Keys","bus":false},{"id":2,"name":"Hall","bus":true},{"id":3,"name":"Lead","bus":false}],"scenes":[{"id":1,"name":"Verse"},{"id":2,"name":"Scene 3"}]}}
+> {"jsonrpc":"2.0","id":22,"method":"performance.load","params":{"directory":"<data>/empty"}}
+< {"jsonrpc":"2.0","id":22,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":23,"method":"performance.import","params":{"directory":"<data>/source","parts":[1],"scenes":[1]}}
+< {"jsonrpc":"2.0","id":23,"result":{"parts":[1,2],"notes":[],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":24,"method":"performance.import","params":{"directory":"<data>/source","parts":[],"scenes":[1]}}
+< {"jsonrpc":"2.0","id":24,"error":{"code":-32005,"message":"Performance: choose at least one part to import","data":null}}
+> {"jsonrpc":"2.0","id":25,"method":"performance.import","params":{"directory":"<data>/source","parts":[1],"scenes":[]}}
+< {"jsonrpc":"2.0","id":25,"error":{"code":-32005,"message":"Performance: choose at least one scene to import","data":null}}
+> {"jsonrpc":"2.0","id":26,"method":"performance.import","params":{"directory":"<data>/source","parts":[99],"scenes":[1]}}
+< {"jsonrpc":"2.0","id":26,"error":{"code":-32005,"message":"Performance: no part 99 in that Performance","data":null}}
+> {"jsonrpc":"2.0","id":27,"method":"performance.import","params":{"directory":"<data>/source"}}
+< {"jsonrpc":"2.0","id":27,"result":{"parts":[3,4,5],"notes":["the control Tone is Tone 2 here","the control Super is Super 2 here","the scene Verse is Verse 2 here"],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":28,"method":"edit.undo","params":{}}
+< {"jsonrpc":"2.0","id":28,"result":{"undo":"Add synth","redo":"Add synth 2"}}
+> {"jsonrpc":"2.0","id":29,"method":"edit.history","params":{}}
+< {"jsonrpc":"2.0","id":29,"result":{"undo":"Add synth","redo":"Add synth 2"}}
+> {"jsonrpc":"2.0","id":30,"method":"performance.import","params":{"directory":"<data>/source","parts":[1],"scenes":[1]}}
+< {"jsonrpc":"2.0","id":30,"result":{"parts":[6,7],"notes":["the control Tone is Tone 2 here","the control Super is Super 2 here","the scene Verse is Verse 2 here"],"missingItems":[]}}
+# import.cpp:182-189: a missing chosen scene is refused.
+> {"jsonrpc":"2.0","id":31,"method":"performance.import","params":{"directory":"<data>/source","parts":[1],"scenes":[99]}}
+< {"jsonrpc":"2.0","id":31,"error":{"code":-32005,"message":"Performance: no scene 99 in that Performance","data":null}}
