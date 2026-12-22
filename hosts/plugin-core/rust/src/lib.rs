@@ -7,6 +7,7 @@
 mod state;
 
 use oscairn_control::files::library::LibraryQuery;
+use oscairn_control::local_transport::make_private_directory;
 use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, SessionAudio};
 use oscairn_control::Session;
 pub use oscairn_control::transport::HostTransport;
@@ -22,7 +23,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// The most events a block plays (Session::maxInputEvents); the rest are dropped.
+/// The most events a block plays (Session::maxInputEvents); the rest are dropped, so a shell with more cuts its block.
 pub const MAX_EVENTS: usize = 256;
 
 pub struct Config {
@@ -166,19 +167,26 @@ struct Shared {
     stopping: AtomicBool,
     values: [AtomicU64; SLOTS], // the parameters' values (f64 bits), from any thread
     moved: [AtomicBool; SLOTS], // set by set_parameter, played by the control thread
-    status: Mutex<Status>,
+    status: Mutex<(Status, usize)>, // and the loads asked for that are not over
 }
 impl Shared {
-    fn status(&self) -> MutexGuard<'_, Status> {
+    fn status(&self) -> MutexGuard<'_, (Status, usize)> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn loading(&self) {
         let mut s = self.status();
-        *s = Status { load: Load::Loading, performance: std::mem::take(&mut s.performance), ..Status::default() };
+        s.0 = Status { load: Load::Loading, performance: std::mem::take(&mut s.0.performance), ..Status::default() };
+        s.1 += 1;
+    }
+    /// A load is over: `now`, unless another waits behind it, whose end is the one to tell.
+    fn loaded(&self, now: Status) {
+        let mut s = self.status();
+        s.1 = s.1.saturating_sub(1);
+        s.0 = if s.1 == 0 { now } else { Status { load: Load::Loading, performance: now.performance, ..Status::default() } };
     }
     fn failed(&self, error: String) {
-        let mut s = self.status();
-        (s.load, s.error) = (Load::Failed, error);
+        let performance = self.status().0.performance.clone();
+        self.loaded(Status { load: Load::Failed, performance, error, ..Status::default() });
     }
 }
 
@@ -186,14 +194,19 @@ impl Shared {
 struct Control {
     session: Session,
     shared: Arc<Shared>,
-    // Where the instance's states are written and read: a folder of its own under one that stays, so the asset store's
-    // roots of a save folder deleted are let go at its next save (assets.cpp keeps those of a folder whose parent is gone,
-    // as a drive away).
+    // Where the instance's restored states are: a folder of its own (`scratch`), gone with it.
     work: PathBuf,
     folders: u32,
     unopened: Arc<[u8]>, // a restored state that did not open, given back as it came; empty: none
 }
 type Task = Box<dyn FnOnce(&mut Control) + Send>;
+
+/// A new name in the temporary folder itself, never under a shared folder of ours: on Linux that would be its first user's,
+/// and no one else could write there. That folder also stays, so the asset store lets go of the roots of a save deleted
+/// (add_root keeps those of a folder whose parent is gone, as a drive away).
+fn scratch() -> PathBuf {
+    std::env::temp_dir().join(format!("oscairn-plugin-{:016x}", std::hash::RandomState::new().build_hasher().finish()))
+}
 
 fn quietly<R>(f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("a panic in the engine".into()))
@@ -212,10 +225,9 @@ impl Control {
         if !config.bundled_plugins.as_os_str().is_empty() {
             session.set_bundled_plugins(vec![config.bundled_plugins.clone()]);
         }
-        let random = std::hash::RandomState::new().build_hasher().finish();
-        let work = std::env::temp_dir().join("oscairn-plugin").join(format!("{random:016x}"));
-        std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
         let audio = session.take_audio().ok_or("the session has no audio side")?;
+        let work = scratch();
+        make_private_directory(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
         Ok((Control { session, shared, work, folders: 0, unopened: Arc::default() }, audio))
     }
 
@@ -276,7 +288,7 @@ impl Control {
         if s.performance.name.is_empty() {
             s.performance.name = self.session.performance_info().name;
         }
-        *self.shared.status() = s;
+        self.shared.loaded(s);
         // The panel's controls find the new Performance's targets in a service: before `play`, or what the DAW moved during
         // the load would play nothing.
         if let Err(e) = quietly(|| self.session.service()) {
@@ -289,12 +301,9 @@ impl Control {
         if !self.unopened.is_empty() {
             return Ok(self.unopened.to_vec());
         }
-        let mut state = State { performance: self.shared.status().performance.clone(), ..State::default() };
+        let mut state = State { performance: self.shared.status().0.performance.clone(), ..State::default() };
         state.values = (0..).zip(&self.shared.values).map(|(id, v)| (id, f64::from_bits(v.load(Relaxed)) as f32)).collect();
-        self.folders += 1;
-        let mut folder = self.work.clone().into_os_string(); // beside the work folder (`work`)
-        folder.push(format!("-save-{}", self.folders));
-        let folder = PathBuf::from(folder);
+        let folder = scratch();
         let saved = quietly(|| self.session.save_performance(&folder.to_string_lossy())).and_then(|()| state.read_files(&folder));
         let _ = std::fs::remove_dir_all(&folder);
         saved.and_then(|()| state.pack())
@@ -323,7 +332,15 @@ struct Audio {
     events: [Event; MAX_EVENTS],
 }
 
-/// Threads: the host's main thread calls everything but `process` and `set_transport`; one audio thread calls those, only
+/// A block of the Session's; a panic in it ends as silence.
+fn play(session: &mut SessionAudio, main: [*mut f32; 2], frames: u32, events: &[Event]) -> bool {
+    catch_unwind(AssertUnwindSafe(|| session.process_with(&[], &main, frames, events, &[], &[]))).unwrap_or_else(|_| {
+        session.fail_block(&main, frames);
+        false
+    })
+}
+
+/// Threads: the host's main thread calls everything but `process`, `reset` and `set_transport`; one audio thread calls those, only
 /// between `activate` and `deactivate`. The engine's Session runs on a control thread of the instance's own, where picks and
 /// restores load while `process` keeps playing the Performance before them (the engine's switch rules: its notes ring out,
 /// the new one starts when ready).
@@ -334,7 +351,7 @@ pub struct Instance {
     thread: Option<JoinHandle<()>>,
     audio: UnsafeCell<Option<Audio>>, // `process`'s alone until the drop
 }
-// SAFETY: `audio` is reached in `process` and `set_transport` alone, whose caller makes one call at a time, and in the drop; the sender is
+// SAFETY: `audio` is reached in `process`, `reset` and `set_transport` alone, whose caller makes one call at a time, and in the drop; the sender is
 // only used through &self on the main thread and is Sync itself; the rest is.
 unsafe impl Sync for Instance {}
 
@@ -447,11 +464,22 @@ impl Instance {
             *slot = event;
             n += 1;
         }
-        let events = played.get(..n).unwrap_or_default();
-        catch_unwind(AssertUnwindSafe(|| session.process_with(&[], &main, frames, events, &[], &[]))).unwrap_or_else(|_| {
-            session.fail_block(&main, frames);
-            false
-        })
+        play(session, main, frames, played.get(..n).unwrap_or_default())
+    }
+
+    /// Audio thread: no locks, no allocation. Every voice and tail is cut and nothing is held any more, for a DAW's stop or
+    /// jump; what `process` brings next plays.
+    ///
+    /// # Safety
+    /// As `process`: one call to either at a time, and none during the drop.
+    pub unsafe fn reset(&self) {
+        // SAFETY: the caller's one call at a time.
+        if let Some(audio) = unsafe { &mut *self.audio.get() } {
+            audio.session.reset();
+            // The block that resets drops the notes that come in it: one frame of its own, heard by no one.
+            let mut unheard = [0f32; 2];
+            play(&mut audio.session, unheard.each_mut().map(std::ptr::from_mut), 1, &[]);
+        }
     }
 
     pub fn parameters() -> &'static [Parameter] {
@@ -494,7 +522,7 @@ impl Instance {
     }
 
     pub fn status(&self) -> Status {
-        self.shared.status().clone()
+        self.shared.status().0.clone()
     }
 
     /// The instance's state for the DAW's project, versioned: the Performance's identity, the whole Performance as the

@@ -2127,6 +2127,14 @@ impl GraphAudio {
     pub fn panic_notes(&mut self) {
         self.panic_notes = true;
     }
+    /// Every plugin of the plan playing is reset at its next block, those that take no notes too: an effect's tail
+    /// (audio thread).
+    pub fn reset_plugins(&self) {
+        // SAFETY: null, or the plan playing, this thread's until the next `begin_block`.
+        if let Some(plan) = unsafe { self.current.as_ref() } {
+            plan.steps.iter().for_each(|s| s.host.panic());
+        }
+    }
 
     /// Graph::audioOutput: the last block's output channel `channel` (in port order) for `node`, or `None`.
     /// Audio thread only; allocates nothing and takes no locks.
