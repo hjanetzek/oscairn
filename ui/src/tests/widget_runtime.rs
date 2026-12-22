@@ -21,7 +21,7 @@ fn fixtures() -> PathBuf {
 }
 
 /// The layout folder whose `widgets/` the fixtures are.
-fn layouts() -> PathBuf {
+pub(super) fn layouts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
@@ -30,7 +30,7 @@ fn param(id: u32, name: &str, index: u64) -> serde_json::Value {
         "defaultValue": 0.5, "stepped": false, "flags": 0, "widget": "auto", "priority": 0, "group": 0})
 }
 
-fn list() -> serde_json::Value {
+pub(super) fn list() -> serde_json::Value {
     json!({"parameters": [param(1, "Attack time", 0), param(2, "Decay time", 1), param(3, "Sustain level", 2), param(4, "Release time", 3), param(5, "Level", 4)]})
 }
 
@@ -39,7 +39,7 @@ fn reference(index: u64) -> serde_json::Value {
 }
 
 /// A page with a widget over the envelope's four parameters (its fallback a knob for the first) and a knob under it.
-fn layout(source: &str, component: &str, api: u32) -> String {
+pub(super) fn layout(source: &str, component: &str, api: u32) -> String {
     layout_bound(source, component, api, vec![reference(0), reference(1), reference(2), reference(3)])
 }
 
@@ -60,7 +60,7 @@ fn layout_bound(source: &str, component: &str, api: u32, bound: Vec<serde_json::
     .to_string()
 }
 
-type Page = Rc<RefCell<crate::params::Screen>>;
+pub(super) type Page = Rc<RefCell<crate::params::Screen>>;
 
 /// The page opened as the shell opens a plugin's (its folder, id and version, its layouts), with the grid's callbacks
 /// the shell gives it; in Part Edit's pane (the chain column beside it) or on a full page.
@@ -72,6 +72,11 @@ fn open(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: b
 fn open_with(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: bool, parameters: serde_json::Value) -> Page {
     #[cfg(feature = "widgets")]
     widgets::reset();
+    open_beside(s, folder, version, text, part_edit, parameters)
+}
+
+/// `open_with` in a window beside others whose widgets go on (the runtime is not reset).
+pub(super) fn open_beside(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: bool, parameters: serde_json::Value) -> Page {
     let tiles: Vec<crate::EditTile> = if part_edit {
         ["PART", "Synth"].iter().enumerate().map(|(k, n)| crate::EditTile { name: (*n).into(), kind: k as i32, ..Default::default() }).collect()
     } else {
@@ -107,7 +112,7 @@ fn open_with(s: &mut Screen, folder: &Path, version: &str, text: String, part_ed
 
 #[cfg(feature = "widgets")]
 /// The shell goes idle: the runtime compiles what the page asked for, and the page lays out again.
-fn idle(s: &mut Screen) {
+pub(super) fn idle(s: &mut Screen) {
     while widgets::idle() {}
     s.frame();
     s.frame();
@@ -117,7 +122,7 @@ fn tiles(ui: &Shell) -> Vec<crate::GridTile> {
     ui.global::<crate::GridState>().get_tiles().iter().collect()
 }
 
-fn stops(ui: &Shell) -> Vec<String> {
+pub(super) fn stops(ui: &Shell) -> Vec<String> {
     tiles(ui).into_iter().filter(|t| t.kind == 11).map(|t| t.name.to_string()).collect()
 }
 
@@ -174,7 +179,7 @@ fn touch(s: &Screen, kind: &str, x: f32, y: f32) {
 }
 
 #[cfg(feature = "widgets")]
-fn instance(p: &Page) -> slint_interpreter::ComponentInstance {
+pub(super) fn instance(p: &Page) -> slint_interpreter::ComponentInstance {
     p.borrow().widget_instance(0).expect("the widget is drawn")
 }
 
@@ -664,6 +669,13 @@ fn a_stop_moves_with_a_feed() {
     assert_eq!(stops(&s.ui), ["High"]);
 }
 
+/// A 1x1 PNG.
+#[cfg(feature = "widgets")]
+pub(super) const PNG: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 /// A widget's resources stay in its folder: no font (a font is the whole process's), no image by an absolute path,
 /// through `..` or a symbolic link out of the folder; an image in the folder is drawn. A source that is a link out of
 /// the folder is not read.
@@ -674,13 +686,8 @@ fn a_widgets_resources_stay_in_its_folder() {
     let root = scratch("resources");
     let dir = root.join("Layouts");
     std::fs::create_dir_all(&dir).unwrap();
-    // A 1x1 PNG.
-    let png: [u8; 67] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
-        0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-    std::fs::write(dir.join("in.png"), png).unwrap();
-    std::fs::write(root.join("out.png"), png).unwrap();
+    std::fs::write(dir.join("in.png"), PNG).unwrap();
+    std::fs::write(root.join("out.png"), PNG).unwrap();
     std::fs::write(dir.join("face.ttf"), b"not really a font").unwrap();
     #[cfg(unix)]
     {
@@ -707,7 +714,7 @@ fn a_widgets_resources_stay_in_its_folder() {
     }
     // A small file of a huge picture: its header says 3,000 by 3,000, refused before it is decoded (PNG and JPEG); a file
     // of neither kind is refused.
-    let mut wide = png.to_vec();
+    let mut wide = PNG.to_vec();
     wide[16..24].copy_from_slice(&[0, 0, 0x0b, 0xb8, 0, 0, 0x0b, 0xb8]);
     std::fs::write(dir.join("wide.png"), wide).unwrap();
     std::fs::write(dir.join("wide.jpg"), [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0x0b, 0xb8, 0x0b, 0xb8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]).unwrap();

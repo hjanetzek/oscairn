@@ -184,9 +184,17 @@ fn fixed_colors(served: &[Served]) -> Vec<(String, String)> {
 }
 
 /// A compiler whose imports reach only the host's library and, when given, the widget's own folder (canonical): the
-/// default loader reads any path (RFC 0051, Security). `served` gets each file it reads of the folder.
+/// default loader reads any path (RFC 0051, Security). Slint's compiler takes defaults from the environment, which in a
+/// DAW is the DAW's: each is set here, so a widget compiles alike in every process. `SLINT_EMBED_RESOURCES` would have the
+/// compiler read images itself, from any folder, and hide them from `audit`. `served` gets each file it reads of the folder.
 fn compiler(folder: Option<PathBuf>, served: Rc<RefCell<Vec<Served>>>) -> Compiler {
     let mut compiler = Compiler::default();
+    let config = compiler.compiler_configuration(i_slint_core::InternalToken);
+    config.embed_resources = i_slint_compiler::EmbedResourcesKind::Nothing;
+    config.style = Some("fluent".into());
+    config.const_scale_factor = None;
+    config.enable_experimental = false;
+    config.inline_all_elements = false;
     compiler.set_library_paths(HashMap::from([("oscairn".to_string(), PathBuf::from(LIBRARY_DIR))]));
     compiler.set_file_loader(move |path| {
         let found = if path == Path::new(LIBRARY_DIR).join("widget-1.slint") {
@@ -635,8 +643,8 @@ pub enum Look {
 }
 
 struct Job {
-    /// Queued by the install check, not by a page: kept when a page opens.
-    pre: bool,
+    /// The window whose page asked for it, dropped when that window opens another page; none when the install check queued it.
+    page: Option<slint::Weak<Shell>>,
     key: Key,
     folder: PathBuf,
     /// The size it is drawn at, in physical pixels, and the window's scale.
@@ -660,8 +668,9 @@ struct Runtime {
     queue: std::collections::VecDeque<Job>,
     /// Counts what the runtime finished (a compile, a refusal): a page whose widgets were waiting lays out again.
     epoch: u64,
-    ui: Option<slint::Weak<Shell>>,
-    /// The drawn widgets, whose `Theme` follows the host's and which the watch looks at, and whose turn is next.
+    /// The windows that opened a plugin's page (several on a desktop, one per editor in a DAW).
+    windows: Vec<slint::Weak<Shell>>,
+    /// The drawn widgets, whose `Theme` follows their window's and which the watch looks at, and whose turn is next.
     watched: Vec<std::rc::Weak<Inner>>,
     turn: usize,
 }
@@ -717,12 +726,19 @@ const BUILD: (&str, &str) = (env!("CARGO_PKG_VERSION"), match option_env!("OSCAI
     None => "",
 });
 
-/// A plugin's page opened: what it compiles, it compiles once.
-pub fn page_opened() {
+/// Whether both are the same window, still open.
+fn same_window(a: &slint::Weak<Shell>, b: &slint::Weak<Shell>) -> bool {
+    matches!((a.upgrade(), b.upgrade()), (Some(a), Some(b)) if std::ptr::eq(a.window(), b.window()))
+}
+
+/// A plugin's page opened in the window `ui`: what it compiles, it compiles once.
+pub fn page_opened(ui: &slint::Weak<Shell>) {
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.compiled.clear();
-        r.queue.retain(|j| j.pre);
+        r.queue.retain(|j| j.page.as_ref().is_none_or(|p| !same_window(p, ui)));
+        r.windows.retain(|w| w.upgrade().is_some() && !same_window(w, ui));
+        r.windows.push(ui.clone());
     });
 }
 
@@ -836,9 +852,9 @@ pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usi
     let size = (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1));
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
-        r.ui = Some(ui.as_weak());
-        if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
-            r.queue.push_back(Job { pre: false, key, folder, size, scale, params, feeds, choices });
+        let page = ui.as_weak();
+        if !r.queue.iter().any(|j| j.key == key && j.page.as_ref().is_none_or(|p| same_window(p, &page))) && !r.compiled.contains(&key) {
+            r.queue.push_back(Job { page: Some(page), key, folder, size, scale, params, feeds, choices });
         }
     });
     start_idle();
@@ -870,14 +886,13 @@ pub struct Passed {
 
 /// Widgets the install check passed, compiled while the shell is idle, up to the cache's `CACHED`, so their pages draw
 /// them at once. shortcut: in the order the check found them, not the open Performance's first.
-pub fn precompile(ui: &Shell, passed: Vec<Passed>) {
+pub fn precompile(passed: Vec<Passed>) {
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
-        r.ui = Some(ui.as_weak());
         let room = CACHED.saturating_sub(r.cache.len() + r.queue.len());
         let new: Vec<Passed> = passed.into_iter().filter(|p| !r.cache.iter().any(|(k, _)| *k == p.key) && !r.queue.iter().any(|j| j.key == p.key)).take(room).collect();
         for p in new {
-            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params, feeds: p.feeds, choices: p.choices });
+            r.queue.push_back(Job { page: None, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params, feeds: p.feeds, choices: p.choices });
         }
     });
     start_idle();
@@ -895,7 +910,7 @@ pub fn idle() -> bool {
     let done = RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         let done = r.cache.iter().any(|(k, _)| *k == job.key) || r.failed.contains_key(&job.key) || r.compiled.contains(&job.key);
-        if !job.pre {
+        if job.page.is_some() {
             r.compiled.insert(job.key.clone());
         }
         done
@@ -929,11 +944,12 @@ pub fn idle() -> bool {
     true
 }
 
-/// The page showing widgets lays out again (what the runtime finished or refused changed what it draws), after the event:
-/// the page may be the one feeding or calling the widget refused, and is in use until it returns.
+/// Every window's page lays out again (what the runtime finished or refused changed what it draws), after the event: a page
+/// may be the one feeding or calling the widget refused, and is in use until it returns.
 fn relayout() {
     slint::Timer::single_shot(Duration::ZERO, || {
-        if let Some(ui) = RUNTIME.with(|r| r.borrow().ui.clone()).and_then(|w| w.upgrade()) {
+        let windows = RUNTIME.with(|r| r.borrow().windows.clone());
+        for ui in windows.iter().filter_map(|w| w.upgrade()) {
             ui.global::<crate::GridState>().invoke_resized();
         }
     });
@@ -1452,9 +1468,10 @@ fn theme(instance: &ComponentInstance, ui: &Shell, palette: &[(String, String)])
     }
 }
 
-/// The host's theme changed: every widget drawn takes it.
+/// A window's theme changed: every widget drawn in it takes it.
 pub fn retheme(ui: &Shell) {
-    let drawn: Vec<Rc<Inner>> = RUNTIME.with(|r| r.borrow().watched.iter().filter_map(|w| w.upgrade()).collect());
+    let window = ui.as_weak();
+    let drawn: Vec<Rc<Inner>> = RUNTIME.with(|r| r.borrow().watched.iter().filter_map(|w| w.upgrade()).filter(|w| same_window(&w.ui, &window)).collect());
     for live in drawn {
         if let Some(instance) = live.instance.borrow().as_ref() {
             let _ = guard("theme", || {
@@ -2316,7 +2333,7 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         }
         let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
-        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, feeds: feeds_of(w), choices: choices_of(&doc, w) };
+        let job = Job { page: None, key, folder: folder.clone(), size, scale: 1., params, feeds: feeds_of(w), choices: choices_of(&doc, w) };
         let outcome = compile_widget_for(&folder, file, component, params).and_then(|(d, served)| {
             // What a trial refuses is said at the component's line, its stops' at theirs.
             let root = d.root_component().root_element.clone();

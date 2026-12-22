@@ -545,7 +545,7 @@ impl Screen {
         self.layout_texts = texts;
         // A page opened: each of its widgets is compiled at most once while it is shown.
         #[cfg(feature = "widgets")]
-        crate::widgets::page_opened();
+        crate::widgets::page_opened(&self.ui);
     }
 
     /// The plugin whose layouts these are: its id, its version and its `Layouts` folder (a widget's file is there).

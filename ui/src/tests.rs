@@ -1815,6 +1815,8 @@ mod part;
 mod part_edit;
 mod widget_runtime;
 mod widget_check;
+#[cfg(feature = "widgets")]
+mod widget_windows;
 mod part_page;
 mod keyboard;
 mod pages;

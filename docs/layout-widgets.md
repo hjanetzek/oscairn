@@ -464,4 +464,5 @@ fallback for any other. A widget keeps importing the library of its version (`@o
 its Slint version, and a new host build checks every installed widget again after it starts. A widget several plugins want can
 become part of the host's vocabulary ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget)).
 
-Not yet: live positions (#394), widgets in the DAW plugin and in a plugin's own desktop window (#627).
+Not yet: live positions (#394); the DAW plugin's editor (#304) and a plugin's own desktop window with its layout pages,
+which will draw the same widgets (#627).

@@ -37,7 +37,11 @@ Checked when built and tested; the sections below say how.
       workers; live positions through RFC 0048's UI channel (#626). Built: the extension, read in process and from a
       worker, `widgets.data` in both control layers, and the widgets' `data`
       ([As built](#data-from-the-plugin)). Left: live positions, which wait for the UI channel (#394)
-- [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
+- [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627). Built: the runtime for several
+      windows in one process and the loader for a process that is not Oscairn's
+      ([The DAW plugin and desktop windows](#the-daw-plugin-and-desktop-windows)), tested headless
+      (`ui/src/tests/widget_windows.rs`). Left: both real windows, which do not exist yet (the DAW plugin's editor is
+      #304)
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
       example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
       "Tabs" and "Custom widgets", the example in the SDK's example instrument (`sdk/rust/examples/sine/Layouts/`),
@@ -740,6 +744,21 @@ opens separate windows on the desktop, and both draw layout pages with the same 
 file drawn the same way in Part Edit on the FANTOM, in a plugin's desktop window and inside a DAW. The scale
 factor comes through `width`, `height` and `Theme`'s density. Step 7 tests that: the example widget in each of the
 three, and the interpreter's file loader in the DAW's process, which must not read the DAW's own files.
+
+As built (#627), ahead of the two windows themselves:
+
+- **Several windows, one runtime.** Each window keeps the widgets its page waits for when another window opens a page,
+  every window's page is laid out again when a widget is ready or refused, and a widget takes its own window's theme.
+- **The loader ignores its process.** Slint's compiler takes defaults from environment variables. The host sets them
+  itself: the style, no fixed scale factor, no experimental syntax, no embedding of resources. With
+  `SLINT_EMBED_RESOURCES` set in the DAW's environment, the compiler would read images from any folder, past the audit.
+  Imports and images named as files in the DAW's working folder are refused.
+- **Tests.** The guide's example in three windows open at once (Part Edit at the FANTOM's size and scale, a desktop
+  window at scale 2, an editor's size at 1.25), each compared with the widget drawn alone at that scale; the loader in a
+  child process with those variables set and another program's files in its working folder.
+
+For the DAW plugin's editor (#304): the install check runs the program it is in (`current_exe`, or
+`OSCAIRN_WIDGET_CHECK`), which in a DAW is the DAW, so the editor must name `oscairn-ui` for it.
 
 ## Plugin developer documentation (step 8)
 
