@@ -141,6 +141,49 @@ nothing dropped or repeated), not whether the VM kept up in real time.
 Other Buildroot targets go after the defconfig, for example
 `os/build.sh oscairn_qemu_aarch64_defconfig oscairn-rebuild all`.
 
+## Licenses
+
+Every image holds, in `/usr/share/oscairn/licenses`, the license texts of everything in it, which
+Settings > About > Licenses shows with the written offer of the source (`os/legal/written-offer.txt`).
+Building a whole image collects them first with Buildroot's `legal-info`, in an output folder of its
+own (`<defconfig>-legal`; about two minutes, again only when `os/` or a `Cargo.lock` changed), and
+`os/scripts/device-licenses.py` makes the device's files from its manifest. The build stops when a
+package's license file is missing, when one of the packages in `os/buildroot/package` is not in the
+manifest, or when `legal-info` gives a warning that `os/legal/reviewed-warnings.txt` does not list:
+look at what it says, then fix the package or add the line with the reason.
+
+Code vendored into this repository belongs in `OSCAIRN_LICENSE` and `OSCAIRN_LICENSE_FILES`
+(`os/buildroot/package/oscairn/oscairn.mk`); the crates' notices are collected from the crates.
+
+Whoever hands out an image publishes its source beside it:
+
+```sh
+os/build.sh sources oscairn_fantom_bundle_defconfig    # build-os/<defconfig>-sources.tar
+```
+
+The archive has the source and patches of every package and build tool, Oscairn with these
+scripts, Buildroot, and the configuration. The Rust compiler's source is not in it.
+
+## Known vulnerabilities
+
+```sh
+os/build.sh cve oscairn_fantom_bundle_defconfig        # build-os/cve/<defconfig>.md and .cdx.json
+```
+
+It matches the image's packages, by version, with the NVD's database (4 GB, cloned on the first run)
+through Buildroot's `cve-check`, and lists what affects them, the worst first. The Image CVEs workflow
+runs it for the images every Monday. It cannot see inside the `oscairn` package: the vendored libraries
+(each `upstream.json` names its version) and the crates are not checked.
+
+A CVE that a patch fixes, or that cannot apply, goes in the package's `<PKG>_IGNORE_CVES` with the
+reason in a comment. What counts is what is reachable: the kernel's USB, the TLS library, and whatever
+parses files a player imports come first.
+
+Versions ([RFC 0035](../docs/rfcs/0035-system-base.md#versions)): the kernel stays on a longterm series
+and takes its newest point release in each security image; Buildroot follows its quarterly releases until
+a product's first release, which moves to the newest long-term series. The FANTOM bundle has no kernel of
+its own: Roland's 4.19 stays, and its vulnerabilities are not ours to fix or in this report.
+
 ## Kernels
 
 Each board's kernel config lists only what that board's hardware needs, so an image carries no
