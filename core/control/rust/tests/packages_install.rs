@@ -557,6 +557,67 @@ fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, p
     Ok(())
 }
 
+/// #585: two plugin IDs with byte-identical builds have one listing hash, and installing one never stands for the other.
+#[test]
+fn identical_builds_under_two_plugin_ids_both_install() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("repo-twins")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+    let root_key = Key::from_seed(&[20u8; 32]);
+    let index_key = Key::from_seed(&[21u8; 32]);
+    let pkg_key = Key::from_seed(&[22u8; 32]);
+
+    let build = home.path.join("src-build");
+    write_file(&build.join("synth.clap"), b"the same bytes")?;
+    let digest = bundle_digest(&build.join("synth.clap")).map_err(|e| e.to_string())?;
+    let repo = home.path.join("repo");
+    let mut published = Vec::new();
+    for id in ["org.example.one", "org.example.two"] {
+        let sig = pkg_key.sign(&build_message("clap", id, "1.0.0", &plat, &digest));
+        let manifest = Manifest::parse(
+            format!(
+                concat!(
+                    r#"{{"format":"oscairn.package","version":4,"id":"{id}","name":"Twin","release":"1.0.0","license":"MIT","dependencies":{{"packages":[]}},"#,
+                    r#""plugins":[{{"format":"clap","id":"{id}","version":"1.0.0","name":"Twin"}}],"#,
+                    r#""parts":[{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z}","size":1}},"installed":1,"builds":[{{"format":"clap","id":"{id}","version":"1.0.0","path":"synth.clap","sha256":"{digest}","signatures":[{{"key":"{key}","signature":"{sig}"}}]}}]}}]}}"#,
+                ),
+                id = id,
+                plat = plat,
+                z = "1".repeat(64),
+                digest = digest,
+                key = sig.key,
+                sig = sig.signature,
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        let olib = home.path.join(format!("{id}.olib"));
+        let _ = oscairn_package::write::write(&olib, &manifest, std::slice::from_ref(&build), Some(&pkg_key)).map_err(|e| e.to_string())?;
+        published.push(publish_olib_to_repo(&repo, &olib, &pkg_key)?);
+    }
+    write_repo_index(&repo, &root_key, &index_key, 1, &published)?;
+    for (key, scope) in [(&root_key, "repositories"), (&pkg_key, "plugins")] {
+        let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"T","scope":["{scope}"],"revoked":false}}"#, key.public_key()))?;
+    }
+
+    // The second again, with the first's record of that listing before its own: its own is the one found.
+    for id in ["org.example.one", "org.example.two", "org.example.two"] {
+        let params = format!(r#"{{"source":{},"id":"{id}"}}"#, json::quote(&repo.to_string_lossy()));
+        let job = as_u64(call(&mut rpc, &mut session, "packages.install", &params)?.member("result").and_then(|r| r.member("job")))?;
+        let done = poll_job(&mut rpc, &mut session, job)?;
+        assert_eq!(as_str(done.member("state"))?, "done", "{id}: {done:?}");
+        assert!(home.path.join("Plugins/clap").join(plugin_folder_name(id, "1.0.0")).join(&plat).join("synth.clap").is_file(), "{id} is in the store");
+    }
+    let held = session.held_listings()?;
+    let [one, two] = held.as_slice() else { return Err(format!("two held builds, not {held:?}")) };
+    assert_eq!(one.listing, two.listing, "one listing hash");
+    assert_eq!((one.builds.len(), two.builds.len()), (1, 1));
+    assert_ne!(one.builds, two.builds, "each record holds its own plugin");
+    Ok(())
+}
+
 #[test]
 fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

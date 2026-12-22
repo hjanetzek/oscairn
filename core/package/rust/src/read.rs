@@ -22,8 +22,9 @@ const ROOM_PER_FILE: u64 = 4096;
 const ROOM_MARGIN: u64 = 64 << 20;
 
 /// A part to skip (already held on this device or superseded), matched by its full identity
-/// (kind, ID, version, platform and listing SHA-256) so a listing held under one part never
-/// skips a different part reusing the same listing hash.
+/// (kind, ID, version, platform, listing SHA-256 and, as a build part has no ID of its own, the
+/// plugins it holds) so a listing held under one part never skips a different part reusing the
+/// same listing hash, such as an identical build under another plugin ID (#585).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkipPart {
     pub kind: Kind,
@@ -31,6 +32,8 @@ pub struct SkipPart {
     pub version: String,
     pub platform: String,
     pub listing: String,
+    /// A build part's plugins, each (format, ID, version); none for any other part.
+    pub builds: Vec<(String, String, String)>,
 }
 
 impl SkipPart {
@@ -40,6 +43,7 @@ impl SkipPart {
             && self.version == part.version
             && self.platform == part.platform
             && self.listing == part.listing
+            && part.holds_builds(&self.builds)
     }
 }
 
