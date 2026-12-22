@@ -379,6 +379,16 @@ fn the_install_prompt_holds_an_apps_install_and_its_wider_update_until_the_perso
     assert_eq!(part["parts"][0]["version"], "2.0.0", "{part}");
 }
 
+/// Answers the next line, which is an app's `memory.launch`, as admitted; its parameters.
+fn admit(stream: &std::os::unix::net::UnixStream, line: &str) -> serde_json::Value {
+    use std::io::Write;
+    let mut stream = stream;
+    let launch: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(launch["method"], "memory.launch", "the reservation is asked before the connection");
+    stream.write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": launch["id"], "result": {"admitted": true, "offerNext": false, "reason": ""}})).as_bytes()).unwrap();
+    launch["params"].clone()
+}
+
 fn send_with_fd(to: &std::os::unix::net::UnixStream, line: &str, fd: std::os::fd::RawFd) {
     use std::os::fd::AsRawFd;
     let mut control = [0u64; 4];
@@ -414,6 +424,7 @@ fn the_host_asks_for_exactly_the_manifests_permissions_and_its_apps_end_when_it_
     let engine = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        admit(&stream, &lines.next().unwrap().unwrap());
         let connect: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(connect["method"], "apps.connect");
         let (theirs, ours) = UnixStream::pair().unwrap();
@@ -469,6 +480,9 @@ fn a_refused_connection_does_not_take_the_next_apps_descriptor() {
     let engine = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        for _ in 0..2 {
+            admit(&stream, &lines.next().unwrap().unwrap());
+        }
         let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
         let (first, second) = (next(), next());
         let (theirs, ours) = UnixStream::pair().unwrap();
@@ -509,6 +523,8 @@ struct StandIn {
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Every other call the host made: its method and parameters.
     calls: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    /// Why memory.launch is refused; None admits.
+    refuse: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
 impl StandIn {
@@ -516,8 +532,9 @@ impl StandIn {
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::AsRawFd;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default(), calls: Default::default() };
+        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default(), calls: Default::default(), refuse: Default::default() };
         let (stream, connects, answers, requests, calls) = (me.stream.clone(), me.connects.clone(), me.answers.clone(), me.requests.clone(), me.calls.clone());
+        let refuse = me.refuse.clone();
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             *stream.lock().unwrap() = Some(s.try_clone().unwrap());
@@ -530,6 +547,12 @@ impl StandIn {
                         let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
                         send_with_fd(&s, &format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"app": doc["params"]["app"], "connection": n}})), theirs.as_raw_fd());
                         ends.push(ours);
+                    }
+                    Some("memory.launch") => {
+                        calls.lock().unwrap().push(("memory.launch".into(), doc["params"].clone()));
+                        let refused = *refuse.lock().unwrap();
+                        let result = json!({"admitted": refused.is_none(), "offerNext": false, "reason": refused.unwrap_or_default()});
+                        let _ = (&s).write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": result})).as_bytes());
                     }
                     Some("apps.answer") => answers.lock().unwrap().push((doc["params"]["request"].as_u64().unwrap_or_default(), doc["params"]["result"].as_str().unwrap_or_default().into())),
                     Some("apps.request") => {
@@ -650,6 +673,93 @@ fn a_crashing_app_is_reported_and_started_again_at_most_three_times_a_minute() {
     assert_eq!(token, 5);
     assert!(result.as_ref().is_err_and(|e| e.contains("stays closed")), "{result:?}");
     assert_eq!(engine.connects(), 4, "started at most 4 times in a minute");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The start is admitted by the engine first (RFC 0025): refused, no connection is asked for, nothing starts and the
+/// asker hears why; asked again and admitted, it starts holding its manifest's reservation, which is let go when it ends.
+#[test]
+fn an_app_starts_only_when_the_engine_admits_its_reservation() {
+    let (root, mut gig) = supervised("admitted", "#!/bin/sh\nexit 0\n");
+    gig.reserve = 60;
+    let (host, engine, answers, _reports) = supervising(&root);
+    *engine.refuse.lock().unwrap() = Some("needs 60 MiB, 34 free for apps");
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    assert_eq!(answer(&answers, String::new), (1, Err("gig did not open: it needs 60 MiB, 34 free for apps".into())));
+    assert_eq!(engine.connects(), 0, "no connection for an app refused");
+    assert!(!root.join("data/AppData/com.example.gig").exists(), "nothing started");
+    *engine.refuse.lock().unwrap() = None;
+    host.ask(gig, SEND_PERFORMANCE, "p", 2);
+    assert_eq!(engine.called("memory.closed"), Some(json!({"app": "com.example.gig"})), "let go when it ended");
+    assert_eq!(engine.connects(), 1);
+    let calls: Vec<String> = engine.calls.lock().unwrap().iter().map(|c| c.0.clone()).collect();
+    assert_eq!(calls, ["memory.launch", "memory.launch", "memory.closed"], "refused holds nothing to let go");
+    assert_eq!(engine.called("memory.launch"), Some(json!({"app": "com.example.gig", "reserve": 60 << 20})));
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An app admitted whose program cannot start does not keep its reservation.
+#[test]
+fn an_app_that_does_not_start_holds_no_reservation() {
+    let (root, gig) = supervised("unstartable", "#!/no/such/interpreter\n");
+    let (host, engine, answers, _reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let (_, result) = answer(&answers, String::new);
+    assert!(result.as_ref().is_err_and(|e| e.contains("did not start")), "{result:?}");
+    assert_eq!(engine.called("memory.closed"), Some(json!({"app": "com.example.gig"})));
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The engine lets an app go to make room: `app.close` asks it to stop and is answered only once it has ended,
+/// `app.kill` ends one that does not listen, and neither is a crash. An app not running is answered at once.
+#[test]
+fn an_app_let_go_to_make_room_is_stopped_and_is_no_crash() {
+    reap_orphans();
+    let stubborn = "#!/bin/sh\ntrap '' TERM\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nwhile :; do sleep 0.1; done\n";
+    let (root, mut gig) = supervised("letgo", stubborn);
+    (gig.trial, gig.version) = (true, "2.0.0".into());
+    let (host, engine, _answers, reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    let ask = |request: u64, action: &str, app: &str| engine.send(json!({"jsonrpc": "2.0", "method": "apps.requested", "params": {"request": request, "app": "", "action": action, "argument": app}}));
+    let answered = |n: usize| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine.answers.lock().unwrap().len() < n && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        engine.answers.lock().unwrap().clone()
+    };
+    ask(6, "app.close", "com.example.other");
+    assert_eq!(answered(1), [(6, String::new())], "not running: at once");
+    ask(7, "app.close", "com.example.gig");
+    assert!(!gone(pid, std::time::Duration::from_millis(500)), "it does not listen");
+    assert_eq!(engine.answers.lock().unwrap().len(), 1, "not said to have ended while it runs");
+    ask(8, "app.kill", "com.example.gig");
+    assert_eq!(answered(2), [(6, String::new()), (8, String::new())], "answered when it has ended");
+    assert!(gone(pid, std::time::Duration::from_secs(5)));
+    assert!(reports.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "not a crash");
+    assert_eq!(engine.called("memory.closed"), Some(json!({"app": "com.example.gig"})));
+    assert!(engine.calls.lock().unwrap().iter().all(|c| c.0 != "apps.failed"), "its update is not rolled back for it");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same with an app that listens: SIGTERM is enough.
+#[test]
+fn an_app_let_go_that_listens_ends_at_the_first_request() {
+    reap_orphans();
+    let (root, gig) = supervised("letgo-listens", SLEEPER);
+    let (host, engine, _answers, reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    engine.send(json!({"jsonrpc": "2.0", "method": "apps.requested", "params": {"request": 7, "app": "", "action": "app.close", "argument": "com.example.gig"}}));
+    assert!(engine.called("memory.closed").is_some(), "ended"); // before gone(), which would reap it in the host's place
+    assert!(gone(pid, std::time::Duration::from_secs(5)), "closed");
+    assert!(reports.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "not a crash");
+    assert_eq!(*engine.answers.lock().unwrap(), [(7, String::new())]);
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
 }
