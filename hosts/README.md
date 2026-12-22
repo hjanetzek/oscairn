@@ -2,7 +2,7 @@
 
 Programs built on the core: a file renderer, a live audio/MIDI engine and a desktop UI.
 
-- `render/`: `oscairn-render`, the headless file renderer used in CI.
+- `render/`: `oscairn-render`, the headless file renderer used in CI, in Rust (`render/rust`) on the Rust graph.
 - `audio/`: shared audio/MIDI adapter. It opens the audio output (cpal, through `audio-device/`,
   behind the `AudioBackend` interface of `AudioBackend.h`) and all MIDI inputs and outputs (midir through the
   same library, on the desktops, and ALSA raw MIDI where a Linux kernel has no sequencer),

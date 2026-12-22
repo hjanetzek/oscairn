@@ -1,7 +1,54 @@
-add_executable(oscairn-render render/main.cpp)
-target_link_libraries(oscairn-render PRIVATE oscairn_engine)
-target_compile_options(oscairn-render PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-install(TARGETS oscairn-render RUNTIME DESTINATION bin)
+# A Rust program of the core's workspace (core/Cargo.toml): `package`'s binary of its name built by cargo with the engine core's
+# flags and put at `output`; `name` is an imported executable, for tests and installs. ENV: more of cargo's environment.
+function(oscairn_core_program name package output)
+    cmake_parse_arguments(PARSE_ARGV 3 program "" "" "ENV")
+    set(env ${OSCAIRN_CORE_CARGO_ENV})
+    string(ASCII 31 us) # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f
+    set(flags "")
+    if(CMAKE_CROSSCOMPILING)
+        string(APPEND flags "${us}-Clinker=${CMAKE_C_COMPILER}")
+    elseif(CMAKE_CXX_FLAGS MATCHES "-fsanitize=([a-z,]+)")
+        # The plugins it loads are built with the sanitizer, whose runtime must be the program's: the C++ driver links it in.
+        string(APPEND flags "${us}-Clinker=${CMAKE_CXX_COMPILER}${us}-Cdefault-linker-libraries=yes${us}-Clink-arg=-fsanitize=${CMAKE_MATCH_1}")
+    elseif(MSVC)
+        string(APPEND flags "${us}-Clink-arg=/STACK:8388608") # Linux's 8 MiB main stack, as the C++ programs
+    endif()
+    list(TRANSFORM env APPEND "${flags}" REGEX "^CARGO_ENCODED_RUSTFLAGS=")
+    set(options "")
+    if(OSCAIRN_LV2) # the Rust LV2 host, whichever the C++ graph has (OSCAIRN_LV2_HOST)
+        set(options --features lv2)
+    endif()
+    set(built "")
+    set(commands "")
+    foreach(triple IN LISTS _sp_triples)
+        list(APPEND commands COMMAND ${CMAKE_COMMAND} -E env ${env} ${program_ENV} ${SAMPLEPACK_CARGO} build --release --locked ${OSCAIRN_CORE_CARGO_SOURCE}
+            -p ${package} --bins ${options} --target ${triple} --target-dir "${CMAKE_BINARY_DIR}/hosts-cargo")
+        list(APPEND built "${CMAKE_BINARY_DIR}/hosts-cargo/${triple}/release/${package}${CMAKE_EXECUTABLE_SUFFIX}")
+    endforeach()
+    list(LENGTH built architectures)
+    if(architectures GREATER 1) # several macOS architectures: one universal program
+        list(APPEND commands COMMAND lipo -create ${built} -output "${output}")
+    else()
+        list(APPEND commands COMMAND ${CMAKE_COMMAND} -E copy_if_different ${built} "${output}")
+    endif()
+    if(NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+        # Its unit tests, compiled with the build so that ctest only runs them, offline.
+        list(GET _sp_triples 0 triple)
+        set(test ${CMAKE_COMMAND} -E env ${env} ${program_ENV} ${SAMPLEPACK_CARGO} test --release --locked -p ${package} ${options}
+            --target ${triple} --target-dir "${CMAKE_BINARY_DIR}/hosts-cargo")
+        list(APPEND commands COMMAND ${test} ${OSCAIRN_CORE_CARGO_SOURCE} --no-run)
+        add_test(NAME ${name}-cargo COMMAND ${test} --offline WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/engine/rust")
+        set_tests_properties(${name}-cargo PROPERTIES TIMEOUT 300)
+    endif()
+    add_custom_target(${name}_build ALL ${commands} BYPRODUCTS "${output}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/engine/rust"
+        COMMENT "cargo build ${name} (${_sp_triples})" VERBATIM COMMAND_EXPAND_LISTS)
+    add_executable(${name} IMPORTED GLOBAL)
+    set_target_properties(${name} PROPERTIES IMPORTED_LOCATION "${output}")
+    add_dependencies(${name} ${name}_build)
+endfunction()
+
+oscairn_core_program(oscairn-render oscairn-render "${CMAKE_CURRENT_BINARY_DIR}/oscairn-render${CMAKE_EXECUTABLE_SUFFIX}")
+install(IMPORTED_RUNTIME_ARTIFACTS oscairn-render RUNTIME DESTINATION bin)
 
 # Sequencer playing the synth, through the delay. Rendering with very different block sizes must give
 # byte-identical files: events land on their exact sample, not on block boundaries.
@@ -14,6 +61,13 @@ endforeach()
 add_test(NAME render-is-block-size-independent
     COMMAND ${CMAKE_COMMAND} -E compare_files ${CMAKE_CURRENT_BINARY_DIR}/demo-512.wav ${CMAKE_CURRENT_BINARY_DIR}/demo-37.wav)
 set_tests_properties(render-is-block-size-independent PROPERTIES FIXTURES_REQUIRED "render-512;render-37")
+
+# The plugins are told they render offline (clap.render): the fixture writes what it was told.
+if(OSCAIRN_POSIX_HOST)
+    add_test(NAME render-is-offline COMMAND ${CMAKE_COMMAND} -E env KICK_FIXTURE_RENDER_LOG=/dev/stderr
+        $<TARGET_FILE:oscairn-render> ${CMAKE_CURRENT_BINARY_DIR}/offline.wav --seconds 0.1 $<TARGET_FILE:kick-clap-fixture-normal>)
+    set_tests_properties(render-is-offline PROPERTIES PASS_REGULAR_EXPRESSION "offline\n" FAIL_REGULAR_EXPRESSION "realtime\n")
+endif()
 
 # Rendering twice gives the same file.
 add_test(NAME render-repeat
@@ -32,6 +86,20 @@ endforeach()
 add_test(NAME render-midi-clock-is-repeatable
     COMMAND ${CMAKE_COMMAND} -E compare_files ${CMAKE_CURRENT_BINARY_DIR}/demo-clock-a.wav ${CMAKE_CURRENT_BINARY_DIR}/demo-clock-b.wav)
 set_tests_properties(render-midi-clock-is-repeatable PROPERTIES FIXTURES_REQUIRED "render-clock-a;render-clock-b")
+# And it is the clock's tempo that is heard, not the transport's own 120.
+add_test(NAME render-midi-clock-is-followed
+    COMMAND ${CMAKE_COMMAND} -E compare_files ${CMAKE_CURRENT_BINARY_DIR}/demo-clock-a.wav ${CMAKE_CURRENT_BINARY_DIR}/demo-512.wav)
+set_tests_properties(render-midi-clock-is-followed PROPERTIES FIXTURES_REQUIRED "render-clock-a;render-512" WILL_FAIL TRUE)
+
+# An LV2 bundle in the chain. Its audio ports are mono, so its bus is the pair: passed through it, the sound is the same.
+if(OSCAIRN_LV2)
+    add_test(NAME render-lv2-passthrough COMMAND oscairn-render ${CMAKE_CURRENT_BINARY_DIR}/demo-lv2.wav --seconds 4 --block 512 ${demo_chain}
+        "${PROJECT_BINARY_DIR}/core/lv2-host/tests/test fixture.lv2#urn:oscairn:test:stereo")
+    set_tests_properties(render-lv2-passthrough PROPERTIES FIXTURES_SETUP render-lv2)
+    add_test(NAME render-lv2-is-stereo COMMAND ${CMAKE_COMMAND} -E compare_files
+        ${CMAKE_CURRENT_BINARY_DIR}/demo-lv2.wav ${CMAKE_CURRENT_BINARY_DIR}/demo-512.wav)
+    set_tests_properties(render-lv2-is-stereo PROPERTIES FIXTURES_REQUIRED "render-lv2;render-512")
+endif()
 
 # Independently packaged upstream examples, when explicitly supplied by CI/developers.
 if(OSCAIRN_LV2 AND OSCAIRN_LV2_EXAMPLE_DIR)
