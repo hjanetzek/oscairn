@@ -191,16 +191,24 @@ namespace
         for(const auto& c : host.soundContexts()) result.emplace_back(c.id, c.name);
         return result;
     }
-    // Renders the same notes in both, block by block; true when every sample matches.
-    bool same(Player& a, Player& b, std::vector<Event> notes, int blocks)
+    // Renders the same notes in both, block by block; true when every sample matches. A block a worker missed (the machine
+    // held it past the allowance) is silent or late in one of them, so a difference from there on compares nothing: `missed`.
+    bool same(Player& a, Player& b, std::vector<Event> notes, int blocks, bool& missed)
     {
         bool equal = true; double energy = 0;
+        auto misses = [&] { return a.host().statistics().deadlineMisses + b.host().statistics().deadlineMisses; };
+        const auto before = misses();
+        missed = false;
         for(int i = 0; i < blocks; ++i)
         {
             a.play(i ? std::vector<Event>{} : notes); b.play(i ? std::vector<Event>{} : notes);
             for(uint32_t f = 0; f < frames; ++f) { equal = equal && std::abs(a.l[f] - b.l[f]) < 1e-6f && std::abs(a.r[f] - b.r[f]) < 1e-6f; energy += std::abs(a.l[f]); }
+            if(equal) continue;
+            missed = misses() > before;
+            std::fprintf(stderr, "differs from block %d on, %d blocks missed by then\n", i, int(misses() - before));
+            return false;
         }
-        return equal && energy > 0;
+        return energy > 0;
     }
 
     // The sustain pedal held when the worker is killed, a panic reaching the restarted node before its first block: the pedal is
@@ -225,6 +233,7 @@ namespace
 
     void natives(const char* synth, const char* sampler, const char* delay, const std::filesystem::path& directory)
     {
+        for(int attempt = 1; ; ++attempt) // again when a worker missed a block of the comparison, five times at most
         { // Basic Synth: two prepared sounds on two channels.
             Player p(synth, "");
             auto& host = p.host();
@@ -238,9 +247,13 @@ namespace
             Player reference(synth, "");
             const auto w = reference.host().prepareSound("Warm", {{4, 1}}), b = reference.host().prepareSound("Bright", {{4, 2}, {6, 18}, {7, 70}});
             reference.host().selectSound(w, 0); reference.host().selectSound(b, 1);
-            check(same(p, reference, {Event::note(true, 60, .8, 0, 0), Event::note(true, 67, .8, 0, 1)}, 40), "Basic Synth: both channels play their sounds as before the crash");
+            bool missed;
+            const bool equal = same(p, reference, {Event::note(true, 60, .8, 0, 0), Event::note(true, 67, .8, 0, 1)}, 40, missed);
+            if(missed && attempt < 5) continue;
+            check(equal, "Basic Synth: both channels play their sounds as before the crash");
             const auto later = host.prepareSound("Later", {{4, 0}});
             check(later != warm && later != bright && later != 0, "Basic Synth: a sound prepared after the restart gets a new ID");
+            break;
         }
         { // Basic Synth: a snapshot's sounds prepared beside the playing ones (RFC 0021) go into the
           // recovery record with the instance's other sounds, so a restart brings back every sound it
@@ -298,14 +311,21 @@ namespace
             oscairn::writeWavFile(folder / "tone.wav", tone, 1, int(rate));
             const auto library = store.registerFolder(folder);
             auto use = [&](Player& x) { x.host().selectSound(x.host().prepareSound("Tone", {}, {}, {}, "<region> sample=tone.wav", library, "")); };
-            Player p(sampler, "", &store); use(p);
-            p.play();
-            const auto before = sounds(p.host());
-            killWorkers();
-            awaitRestart(p, [&] { return p.host().statistics().restarts >= 1; });
-            check(sounds(p.host()) == before, "Sampler: the sound comes back with its ID");
-            Player reference(sampler, "", &store); use(reference);
-            check(same(p, reference, {Event::note(true, 60, 1)}, 20), "Sampler: the restored sound plays its sample");
+            for(int attempt = 1; ; ++attempt) // as Basic Synth's
+            {
+                Player p(sampler, "", &store); use(p);
+                p.play();
+                const auto before = sounds(p.host());
+                killWorkers();
+                awaitRestart(p, [&] { return p.host().statistics().restarts >= 1; });
+                check(sounds(p.host()) == before, "Sampler: the sound comes back with its ID");
+                Player reference(sampler, "", &store); use(reference);
+                bool missed;
+                const bool equal = same(p, reference, {Event::note(true, 60, 1)}, 20, missed);
+                if(missed && attempt < 5) continue;
+                check(equal, "Sampler: the restored sound plays its sample");
+                break;
+            }
         }
         { // Delay: a root and an effect context in one worker; the context comes back with its values.
             using oscairn::Graph;
