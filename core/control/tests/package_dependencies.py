@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Packages that need packages (dependencies.packages, docs/library-archive.md), through RPC.
 
-usage: package_dependencies.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py TYPE-MANIFEST
+usage: package_dependencies.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py TYPE-MANIFEST
 
 A repository built with the template's index builder holds a chain of three packages of three
 kinds: a plugin package needing a content library, which needs a types package declaring a type
@@ -43,13 +43,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index'):
-        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
         key = temp / f'{name}.key'
-        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-        key.chmod(0o600)
-        (temp / 'probe').write_bytes(b'probe')
-        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
+        _, key_id, public = run(tool, 'key', key).split()
         keys[name] = (key_id, public)
     repo = temp / 'submissions'
     shutil.copytree(builder.parents[1], repo)

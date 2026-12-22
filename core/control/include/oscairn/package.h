@@ -224,7 +224,7 @@ namespace oscairn
     };
     StagedParts stageParts(const Package4& package, const std::filesystem::path& into, bool thisPlatformOnly);
     // A package of format 4 seen as the version 3 package readPackage returns, for its readers that are not the installer
-    // (the item types' and plugin check's, the C++ oscairn-sign): its own library part's items (every library part's when
+    // (the item types' and plugin check's): its own library part's items (every library part's when
     // none is its own) at their paths, its plugins and each build there is under Plugins/<format>/<id@version>/<platform>/,
     // an asset library alone as an asset package, its licenses under Licenses/; with `into`, that tree staged there.
     Package packageView(const std::filesystem::path& archive, const std::filesystem::path& into, const std::string& device, const Package4& opened);

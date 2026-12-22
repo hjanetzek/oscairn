@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Make the signed app packages used by app_install.txt.
 
-usage: app_fixture.py OSCAIRN-SIGN-4 OUTPUT-FOLDER
+usage: app_fixture.py OSCAIRN-SIGN OUTPUT-FOLDER
 The key seed is replay.cpp's deterministic test seed (replay.cpp:433); its public key was
 derived with oscairn-sign file/verify-file. All builds come from rules.rs's PLATFORMS (line 64),
 so the archive is identical on every replay host.
@@ -20,8 +20,8 @@ platforms = ("linux-arm64", "linux-x86_64", "macos-arm64", "macos-x86_64", "wind
 with tempfile.TemporaryDirectory(prefix="app-fixture-", dir=out.parent) as temporary:
     root = Path(temporary)
     key = root / "replay.key"
+    subprocess.run([str(sign), "key", str(key)], check=True, stdout=subprocess.DEVNULL)  # a file private to this user, then the fixed seed in it
     key.write_bytes(b"oscairn-key-1\n4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb\n")
-    key.chmod(0o600)
     for version in ("1.0.0", "2.0.0"):
         command = [str(sign), "package", "--key", str(key), "--id", "com.example.gig-package",
                    "--name", "Gig", "--release", version, "--license", "MIT"]

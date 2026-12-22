@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //!
 //! The FANTOM-0's panel reader and holder (panel_reader.h), ported from
-//! devices/roland-fantom0/src/panel_reader.cpp. The C++ stays in the engine (DeviceReaders.cpp and
-//! the tools call it); tests/panel_reader.rs feeds the same messages and lifecycle events to both
+//! devices/roland-fantom0/src/panel_reader.cpp. The tools (src/bin) run this one; the C++ stays in
+//! the engine (DeviceReaders.cpp calls it); tests/panel_reader.rs feeds the same messages and lifecycle events to both
 //! (tests/panel_reader_oracle.cpp) and compares every output.
 //!
 //! The panel map, decoder, turn acceleration and byte stream are the Rust ports already in this
@@ -177,7 +177,7 @@ mod ffi
     }
 }
 
-fn errno() -> c_int
+pub(crate) fn errno() -> c_int
 {
     unsafe {
         #[cfg(target_os = "linux")]
@@ -206,7 +206,7 @@ fn set_errno(e: c_int)
 }
 
 /// `std::strerror` as the C++ logs it.
-fn strerror_text(e: c_int) -> String
+pub(crate) fn strerror_text(e: c_int) -> String
 {
     unsafe {
         let p = ffi::strerror(e);
@@ -312,7 +312,7 @@ fn set_nonblock_async(fd: RawFd)
     }
 }
 
-fn poll_fd(fd: RawFd, timeout_ms: c_int) -> c_int
+pub(crate) fn poll_fd(fd: RawFd, timeout_ms: c_int) -> c_int
 {
     let mut p = PollFd { fd, events: POLLIN, revents: 0 };
     unsafe { ffi::poll(&mut p, 1, timeout_ms) }
@@ -370,7 +370,7 @@ pub fn connect_panel_holder(socket: &str) -> Result<RawFd, c_int>
 }
 
 /// `std::atoi` on a directory entry's name: the leading integer, 0 when there is none.
-fn atoi(name: &str) -> i32
+pub(crate) fn atoi(name: &str) -> i32
 {
     let b = name.as_bytes();
     let mut i = 0;
@@ -388,7 +388,7 @@ fn atoi(name: &str) -> i32
         i += 1;
     }
     if negative {
-        value = -value;
+        value = value.wrapping_neg();
     }
     value as i32
 }

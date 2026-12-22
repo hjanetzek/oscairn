@@ -15,7 +15,6 @@ only in a temporary folder.
 import gzip
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -44,14 +43,9 @@ def main(tool):
         keys, made = temp / "keys", {}
         keys.mkdir()
         for name in ("publisher", "root", "index"):
-            # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
-            key = keys / f"{name}.key"
-            key.write_bytes(b"oscairn-key-1\n" + os.urandom(32).hex().encode() + b"\n")
-            key.chmod(0o600)
-            (keys / "probe").write_bytes(b"probe")
-            out = run(tool, "file", key, keys / "probe", keys / "probe.sig")
+            out = run(tool, "key", keys / f"{name}.key")
             assert out.returncode == 0, out.stderr
-            _, _, made[name] = run(tool, "verify-file", keys / "probe", keys / "probe.sig").stdout.split()
+            _, _, made[name] = out.stdout.split()
 
         repo = temp / "repo"
         (repo / "publishers").mkdir(parents=True)

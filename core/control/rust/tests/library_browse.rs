@@ -91,7 +91,7 @@ fn types_libraries_folders_and_persistence() {
 
         let types = call(&mut rpc, &mut session, "library.types", "{}");
         let list = array_field(types.member("result").unwrap(), "types");
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 3);
         assert_eq!(str_field(&list[0], "id"), "oscairn.performance");
         assert_eq!(str_field(&list[0], "kind"), "performance");
 

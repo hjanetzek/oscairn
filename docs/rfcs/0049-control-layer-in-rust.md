@@ -129,7 +129,7 @@ LV2 host and `PreparedInstrument` (#23 stage 9).
   lease the engine's socket.
 - **The DAW plugin**: `hosts/plugin-core` (474 lines) owns a `Session` in process (RFC 0047). It is
   C++ only because `Session` is (learning "DAW plugin core: C++ over Session").
-- **Tools**: `tools/oscairn-sign` (signing), `tools/graph-bench`.
+- **Tools**: `tools/graph-bench` (`tools/oscairn-sign`, signing, was one: now Rust, `core/package/rust`).
 - **Tests elsewhere**: six `core/engine/tests`, `core/lv2-host/tests`, the FANTOM-0 panel tests,
   `hosts/plugin-core/tests`, `hosts/plugin-clap/tests`, `hosts/engine/tests`.
 - **`RemoteControl`** (1,858 lines with its header), a `Control` over the socket, was the JUCE
@@ -206,7 +206,7 @@ already decided as Rust (learning "Rust for the UI path and readers", 2026-11-14
 `readPackage` there used 2 to 3 times less memory and refused five malformed archives the C++
 accepted and only failed on at extraction.
 
-`tools/oscairn-sign` becomes a Rust binary over the same crate.
+`oscairn-sign` is a Rust binary of the same crate (`core/package/rust`); the C++ `tools/oscairn-sign` is deleted.
 
 The library index moves here too, still in SQLite, now through `rusqlite` with its bundled
 feature; the vendored `core/control/third_party/sqlite` leaves the repo in this step (see

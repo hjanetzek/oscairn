@@ -123,7 +123,7 @@ fn the_host_starts_the_app_chosen_and_relays_requests_both_ways() {
 }
 
 /// An app from a package, end to end (RFC 0022 step 5, #156), against the real engine (OSCAIRN_ENGINE) with packages made
-/// by the Rust oscairn-sign (OSCAIRN_SIGN; ctest gives both): installed into the data folder's app store and started from
+/// by oscairn-sign (OSCAIRN_SIGN; ctest gives both): installed into the data folder's app store and started from
 /// there by the host; not removed while it runs; an update that fails its first start rolled back to the version before
 /// it, and one that starts cleanly kept, the earlier one gone; its data folder kept across versions and after removal.
 #[test]

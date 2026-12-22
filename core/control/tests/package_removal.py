@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Removing an installed package of any kind (packages.removal, packages.uninstall), through RPC.
 
-usage: package_removal.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap
+usage: package_removal.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap
 
 Packages installed from files: an engine (a plugin package needing an asset library) with its init
 library, two libraries sharing an asset package, and a library alone with one. What uses a package
@@ -39,12 +39,7 @@ def run(*command):
 with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
     temp = Path(temporary).resolve()  # the store compares paths as the engine resolved them
     key = temp / 'publisher.key'
-    # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
-    key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-    key.chmod(0o600)
-    (temp / 'probe').write_bytes(b'probe')
-    run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-    public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()[2]
+    public = run(tool, 'key', key).split()[2]
 
     def asset(package_id):
         folder = temp / 'trees' / package_id

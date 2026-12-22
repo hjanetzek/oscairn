@@ -19,20 +19,13 @@ const UNMEASURED_CPU: f64 = 0.02;
 const WORKER_FLOOR: u64 = 8 << 20;
 
 /// Measurement constants (budget.cpp).
-#[allow(dead_code)] // used by record_sample once oscairn-clap-host exposes cpu_microseconds
 const REST_BLOCKS: f64 = 4000.0;
-#[allow(dead_code)]
 const FALL_BLOCKS: f64 = 60000.0;
 const QUIET_SECONDS: f64 = 0.5;
-#[allow(dead_code)]
 const LONG_TICK_SECONDS: f64 = 0.25;
-#[allow(dead_code)]
 const RESTART_SECONDS: f64 = 2.0;
-#[allow(dead_code)]
 const ENOUGH_SAMPLES: u32 = 100;
-#[allow(dead_code)]
 const SEED_SAMPLES: u32 = 4;
-#[allow(dead_code)]
 const WARMUP_BLOCKS: u64 = 32;
 const CERTAIN_BLOCKS: u32 = 8000;
 const MEASUREMENTS_VERSION: i64 = 6;
@@ -191,7 +184,6 @@ pub(crate) struct BusiestLoad {
     pub fast: f64,
 }
 
-#[allow(dead_code)]
 impl BusiestLoad {
     pub const WINDOW: usize = 5;
     pub const FAST_BLOCKS: f64 = 400.0;
@@ -216,7 +208,6 @@ impl BusiestLoad {
 
 /// Per-node runtime learning state (`Session::Learning`).
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)]
 pub(crate) struct Learning {
     blocks: u64,
     cpu: f64,
@@ -231,7 +222,6 @@ pub(crate) struct Learning {
 
 /// Raw tick sample fed into `record_sample`.
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)]
 pub(crate) struct SampleInput {
     pub total_blocks: u64,
     pub total_cpu_us: f64,

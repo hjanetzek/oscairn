@@ -608,8 +608,8 @@ device never initialized").
 ## Starting Oscairn on the unit
 
 `oscairn-fantom-start` ([source](../devices/roland-fantom0/bundle/oscairn-fantom-start)) is the
-one way in: run by hand, as root, from the bundle's folder, outside the chroot. Nothing starts it
-at boot and Roland's `go.sh` is not touched. In order, each step printed and logged to
+one way in: run as root from the bundle's folder, outside the chroot, by hand or at power-on by
+the boot hook ([Starting at power-on](#starting-at-power-on)). In order, each step printed and logged to
 `var/oscairn/log/oscairn-fantom.log` in the bundle (the bundle's `var/log` is Buildroot's link to
 its `/tmp`, which `stop-chroot.sh` unmounts):
 
@@ -671,7 +671,7 @@ silent.
 `oscairn-fantom-stop` stops the app (which stops its engine) and any engine left, puts the
 governors back, stops the bundle's X server, starts Roland's Weston again (`systemctl start
 weston.service`, when it is not active), and unmounts the chroot. Before stopping them it leaves `var/oscairn/run/stopped`, which says the stop was on purpose, for
-`oscairn-fantom-boot` ([Starting at power-on](#starting-at-power-on-not-done)). It
+`oscairn-fantom-boot` ([Starting at power-on](#starting-at-power-on)). It
 does not turn Local Switch back on: a power cycle does. It
 leaves the panel holder running, so the panel goes on reporting; `--panel` stops the holder too,
 after which the panel stays silent until the next power-on. While the holder runs the bundle's
@@ -722,7 +722,7 @@ X server and runs `systemctl start weston.service`, after which the screen is We
 is only ordered after Weston (`After=weston.service`; `systemctl show` lists no `Requires`,
 `BindsTo` or `PartOf` on it), so stopping Weston leaves it, and `go.sh` in it, running: the
 boot script's fallback, which runs `oscairn-fantom-stop --panel` before Roland's app, gets
-Weston back first ([Starting at power-on](#starting-at-power-on-not-done)). What Weston did
+Weston back first ([Starting at power-on](#starting-at-power-on)). What Weston did
 that the configuration now does:
 
 - **The screen:** `modesetting` on `/dev/dri/card0`, no acceleration (`AccelMethod none`), a
@@ -846,7 +846,7 @@ Oscairn installs on the FANTOM as an app and a boot hook (RFC 0028's install met
 chroot](#running-in-a-chroot-on-rolands-linux)): a folder tree in Roland's file system, started
 with `oscairn-fantom-start` and entered with `start-chroot.sh`. The hook is the one line the
 owner adds to Roland's start script, ahead of Roland's own ([Starting at
-power-on](#starting-at-power-on-not-done)); it runs `oscairn-fantom-boot` through the link
+power-on](#starting-at-power-on)); it runs `oscairn-fantom-boot` through the link
 `/home/root/oscairn-current`, which names the bundle in use. Nothing of Roland's is replaced,
 flashed or removed, and the hook is the only change to a Roland file. There is no installer
 yet: every step below is done by hand, as root, with scripts that are not in this repository.
@@ -887,7 +887,60 @@ the step that makes the scripts honor it, is in [RFC 0028](rfcs/0028-system-imag
 leave the data folder as it was, and that the copy of step 3 gives a new bundle's start the same
 content as the old one's.
 
-## Starting at power-on (not done)
+### Bringing up a fresh unit
+
+For a new or replacement FANTOM-07, in this order. Each step is done by hand as root over SSH.
+Nothing of Roland's is changed except the one hook line in `go.sh`. The bundle-swap scripts
+expect a running bundle, so the first install is done by hand.
+
+1. **Read the unit.** The model must be a FANTOM-07: `fantom-07` is the only profile, and a
+   FANTOM-06 or -08 needs its own profile and panel map. Read the System Program version under
+   MENU › SYSTEM › INFO. The root-access installer accepts 1.08 and 1.50 only.
+2. **Root SSH.** Use the SSH-only installer from
+   [RolandRevEng](https://github.com/oscairn/RolandRevEng/blob/main/packages/README.md) (1.50
+   support: [RolandRevEng#3](https://github.com/oscairn/RolandRevEng/pull/3)). Put your
+   Ed25519 public key on the drive, hold WRITE at power-on and wait for the board1 update
+   screen. Only `OSCAIRN SSH INSTALL OK` counts as success; the screen's End alone does not.
+   Then power off, remove the drive and start normally. The drive never goes into EXT DEVICE.
+   On 1.50 the installer has run only in a container against the 1.50 files, not yet on a
+   keyboard.
+3. **Known hosts.** The installer generates a new host key on each unit, so the old unit's
+   pinned key does not fit the new one. Find the unit's address in the router's DHCP leases;
+   it may differ from the old unit's. Connect once on the local network, check the fingerprint
+   (the installer's README shows how to read it on the unit), and pin it in the known-hosts file
+   your scripts use. Give it its own entry and keep the old unit's.
+4. **Record the unit.** Before installing anything, write down the kernel, the boot partition's
+   files and their hashes, the device tree, `/etc/asound.conf`, and whether the per-unit
+   `/home/ROLAND/FANTOM/ADJUST/KY019.ADJ` is present
+   ([The cold start's audio](#the-cold-starts-audio)). Compare them with the old unit's record.
+   A factory-new unit may ship a newer base system than the unit these notes were written on.
+5. **The first bundle.** Build it (`os/fantom-bundle.sh`), copy the tarball and compare its
+   SHA-256 with the build's. Unpack it to `/home/root/oscairn-<build>` and run
+   `ln -s oscairn-<build> /home/root/oscairn-current` and `mkdir -p /home/root/oscairn-boot`.
+   Start it once by hand while Roland's app runs (`./oscairn-fantom-start`, the warm path), and
+   check that the engine answers, the keys play and the outputs sound. Then
+   `./oscairn-fantom-stop`.
+6. **The hook.** Copy the stock script first (`cp /home/root/go.sh /home/root/go.sh.stock`).
+   Add the one line given in [Starting at power-on](#starting-at-power-on) just before
+   `/home/root/mi078`, check the result with `sh -n /home/root/go.sh`, then `sync`. Make one
+   power cycle with the file `dry-run` in the boot folder and read `boot.log` there. Remove
+   `dry-run`, then make one power cycle without a TEMPO tap (Oscairn should start) and one with
+   it (Roland's app should start).
+7. **Content from the old unit.** Stop Oscairn on the old unit (`oscairn-fantom-stop`) and copy
+   its whole data folder (`root/.local/share/oscairn` in its running bundle, 2.6 GB on the test
+   unit) to a computer. Check the copy against the unit (`diff -r` or checksums). With the new
+   unit's Oscairn stopped, put the copy into its bundle at the same place, compare again, and
+   start. Roland's own data (Performances made in Roland's app, samples) moves with Roland's
+   BACKUP and RESTORE, on Roland's side.
+8. **Checks on a 1.50 unit.** The panel, keys, lamps and audio link were measured against 1.08's
+   sub-CPU firmware, and 1.50 replaces that firmware. On 1.50, check a cold start (the panel
+   comes alive, the keys play, the outputs sound, the lamps light), the warm takeover
+   (`roland-first` in the boot folder), and the TEMPO tap back to Roland's app.
+
+Expect a later Roland System Program update to put back Roland's own `go.sh`. The unit then
+starts Roland's app, which is safe; add the line again (step 6).
+
+## Starting at power-on
 
 Roland's start script (`/home/root/go.sh`) gives Oscairn the instrument a little after every
 power-on, with a way back to Roland's app at each one. `go.sh` does, in order: `swapon
@@ -1046,7 +1099,7 @@ start, not counted). None of the takeover has run on the unit, nor have the rest
 
 ### The panel holder
 
-`oscairn-panel-holder` (`holdPanel` in [panel_reader.h](../devices/roland-fantom0/include/oscairn/panel_reader.h))
+`oscairn-panel-holder` (`hold_panel` in [panel_reader.rs](../devices/roland-fantom0/rust/src/panel_reader.rs))
 is the only program that opens `/dev/i2c-slave-2`. One small process with one thread, started
 once by `oscairn-fantom-start` and left running until the system goes down or it is sent
 SIGTERM: it outlives the engine, so the engine can stop and start again without the panel being
@@ -1075,12 +1128,12 @@ left unheld ([With Roland's app stopped](#with-rolands-app-stopped)).
   0) and the holder closes the device and ends. A signal that comes just before the wait begins
   is only seen at the next message; SIGKILL is as clean for the driver.
 
-Tested off the unit, through a seam that stands in for the driver (`control-panel-reader`): the
-wait and the reads until nothing is left, the second holder refusing, the guard refusing while
+Tested off the unit, through a seam that stands in for the driver (`devices-panel-reader-rust`, and
+`control-panel-reader` on the C++ holder it was ported from): the wait and the reads until nothing is left, the second holder refusing, the guard refusing while
 another process has the file open (on Linux), SIGTERM ending a waiting holder within half a
 second, a reader attaching after another went while the device stays open, a reader that goes
 dropped at once with no message from the device, and the dump attached to a holder as one
-reader. On the unit (November 12) it held the device from two seconds after Roland's app
+reader. On the unit (November 12) the C++ holder held the device from two seconds after Roland's app
 stopped and passed the panel on to the engine and the dump; the prompt detaching is not yet run
 there. The second `oscairn-engine` process seen that night was the panel reader's forked helper
 of the time, a copy-on-write copy of the engine; the holder replaced that reader, and the second
@@ -1299,7 +1352,7 @@ The app passes it to the engine it starts, and `engine-args.py` to the headless 
 controls, they play nothing yet ([What it does not do yet](#what-it-does-not-do-yet)). Tested
 on `struct input_event` records through a pipe (`devices-input-keys`, Linux; the unit's kernel
 has no uinput); not yet run on the unit. MENU held at power-on is still read on its own, by
-`oscairn-key-held`, before the engine starts ([Starting at power-on](#starting-at-power-on-not-done)).
+`oscairn-key-held`, before the engine starts ([Starting at power-on](#starting-at-power-on)).
 
 ### What it does not do yet
 
@@ -1699,7 +1752,7 @@ on the display; `--engine-only` the engine alone.
    should name `pushE1` to `pushE6`. Read the pads' printed labels, and press the pads in the
    app: pad 1 of the pad map is the bottom left.
 5. **Before changing `go.sh`:** `systemctl show weston-term -p Type -p KillMode -p RemainAfterExit`
-   ([Starting at power-on](#starting-at-power-on-not-done)).
+   ([Starting at power-on](#starting-at-power-on)).
 
 Send back each command's output and the logs in `var/oscairn/log`.
 
