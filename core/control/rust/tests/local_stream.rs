@@ -319,7 +319,12 @@ fn connections_handed_over_while_sockets_close() {
         });
         let mut lost = 0;
         for _ in 0..100 {
-            let mut job = r.connection(&mut app, "{}");
+            app.send("apps.connect", "{}");
+            r.tick();
+            std::thread::sleep(Duration::from_millis(2)); // in flight meanwhile
+            app.read().unwrap();
+            let mut job = Client::default();
+            job.local.adopt(app.local.take_descriptor().unwrap()).unwrap();
             job.send("session.status", "{}");
             r.tick();
             r.tick();
@@ -367,8 +372,13 @@ fn a_flooding_app_costs_only_itself() {
             retry |= n.contains(r#""retryMs":"#);
             if saving.iter().any(|id| n.contains(id)) { refused_saves += 1 } else { refused_cheap += 1 }
         }
-        let method = if rounds % 20 == 0 { "session.status" } else { "library.types" };
-        assert!(r.call(&mut calm, method, "{}").contains(r#""result""#), "an app at a normal pace is not refused during another's flood");
+        for i in 0..16 {
+            calm.send(if i == 0 { "session.status" } else { "library.types" }, "{}");
+        }
+        r.tick();
+        calm.read().unwrap();
+        let answered = std::mem::take(&mut calm.heard).iter().filter(|n| n.contains(r#""result""#)).count();
+        assert_eq!(answered, 16, "an app within its own budget is not refused during another's flood");
         assert!(r.call(&mut host, "transport.set", &format!(r#"{{"tempo":{}}}"#, 60 + rounds)).contains(r#""result""#), "nor is the host's control");
         r.skip(Duration::from_millis(100));
     }
