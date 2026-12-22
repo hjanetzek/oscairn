@@ -168,6 +168,32 @@ unsafe fn each_event(events: *const clap_input_events, mut f: impl FnMut(Played)
     }
 }
 
+/// Ends each note let go or choked for the host, which keeps every note until its end (clap-wrapper in a list that grows on
+/// the audio thread). At its release, though it may ring on: the core plays MIDI by channel and knows no voice, and an end
+/// lets go only what the host sends one note, which the shell does not take.
+/// # Safety
+/// As `each_event`, for both lists.
+unsafe fn end_notes(events: *const clap_input_events, out: *const clap_output_events) {
+    // SAFETY: the caller's.
+    let (Some(list), Some(push)) = (unsafe { events.as_ref() }, unsafe { out.as_ref() }.and_then(|o| o.try_push)) else { return };
+    let (Some(size), Some(get)) = (list.size, list.get) else { return };
+    // SAFETY: the list's own calls, an index below its size.
+    for i in 0..unsafe { size(events) } {
+        // SAFETY: as above; an event is `size` bytes from its header.
+        let Some(h) = (unsafe { get(events, i).as_ref() }) else { continue };
+        if h.space_id != CLAP_CORE_EVENT_SPACE_ID || !matches!(h.type_, CLAP_EVENT_NOTE_OFF | CLAP_EVENT_NOTE_CHOKE) || (h.size as usize) < size_of::<clap_event_note>() {
+            continue;
+        }
+        // SAFETY: the event is of the size its type has.
+        let mut note = unsafe { *std::ptr::from_ref(h).cast::<clap_event_note>() };
+        if note.key >= 0 {
+            (note.header.type_, note.header.size, note.header.flags) = (CLAP_EVENT_NOTE_END, size_of::<clap_event_note>() as u32, 0);
+            // SAFETY: the host's call, which copies the event. A full list keeps the note: nothing is lost to the sound.
+            unsafe { push(out, &raw const note.header) };
+        }
+    }
+}
+
 unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
     // SAFETY: the host's plugin, its host alive as long.
     let s = unsafe { shell(p) };
@@ -228,8 +254,11 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
         }
         count < MAX_EVENTS
     };
-    // SAFETY: the block's list.
-    unsafe { each_event(block.in_events, played) };
+    // SAFETY: the block's lists.
+    unsafe {
+        each_event(block.in_events, played);
+        end_notes(block.in_events, block.out_events);
+    }
     // Events come sorted by time (CLAP); each slice takes those inside it.
     let mut left = events.iter().take(count).peekable();
     for start in (0..frames).step_by(SLICE as usize) {
