@@ -384,6 +384,7 @@ fn touch_goes_to_what_is_under_it_and_the_bar_brings_the_ui_back() {
 fn the_panels_keys_reach_the_app_in_front_only() {
     let c = Running::start();
     let mut ui = c.ui();
+    c.on(|s| s.server.key(30, true)); // a computer keyboard is the UI's from its first picture
     c.say(json!({"key": "down"})); // no app: the UI has read the panel itself
     let mut app = c.app("Stepper", GREEN);
     c.shows(&[(5, 20, GREEN)]);
@@ -393,8 +394,8 @@ fn the_panels_keys_reach_the_app_in_front_only() {
     c.on(|s| s.server.key(125, true)); // the Super key of a computer keyboard: back to the UI
     c.shows(&[(5, 20, RED)]);
     c.on(|s| s.server.key(108, true));
-    ui.until(|s| !s.events.is_empty());
-    assert_eq!(ui.seen.events, ["key 108 down"]);
+    ui.until(|s| s.events.iter().any(|e| e == "key 108 down"));
+    assert_eq!(ui.seen.events, ["key 30 down", "key 108 down"]);
     app.turn();
     assert_eq!(app.seen.events.len(), 2);
 }
