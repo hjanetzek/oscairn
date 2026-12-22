@@ -89,21 +89,37 @@ impl Browser {
         self.cursor.first + row.max(0) as usize
     }
 
-    /// Shows `rows` and the panel `info`: the cursor and view fitted, each row set only when it changed.
-    pub fn show(&mut self, name: &str, title: &str, noun: &str, rows: Vec<SettingData>, info: Vec<InfoLine>) {
-        let Some(ui) = self.ui.upgrade().filter(|_| self.active) else { return };
+    /// The cursor fitted to `count` rows in the current window, if this Browser is active.
+    pub fn cursor_for(&self, count: usize) -> Option<Cursor> {
+        let ui = self.ui.upgrade().filter(|_| self.active)?;
         let state = ui.global::<PartState>();
         let per_view = state.get_rows_per_view().max(1) as usize;
         let view = state.get_rows_view().max(1) as usize;
-        self.count = rows.len();
-        self.cursor = self.cursor.fitted(rows.len(), per_view, view);
-        let first = self.cursor.first;
-        let shown_rows = self.cursor.range();
-        let whole = self.cursor.whole();
-        let at = self.cursor.at;
+        Some(self.cursor.fitted(count, per_view, view))
+    }
+
+    /// Shows `rows` and the panel `info`: the cursor and view fitted, each row set only when it changed.
+    pub fn show(&mut self, name: &str, title: &str, noun: &str, rows: Vec<SettingData>, info: Vec<InfoLine>) {
+        let count = rows.len();
+        let Some(cursor) = self.cursor_for(count) else { return };
+        let shown_rows = cursor.range();
+        let at = cursor.at;
         let editing = self.editing;
         let shown: Vec<SettingData> = rows.into_iter().enumerate().skip(shown_rows.start).take(shown_rows.len()).map(|(i, r)| SettingData { cursor: at == Some(i), editing: editing && at == Some(i), ..r }).collect();
-        update(&self.rows, shown);
+        self.show_prepared(name, title, noun, count, cursor, shown, info);
+    }
+
+    #[allow(clippy::too_many_arguments)] // the prepared page mirrors `show`'s title and list arguments
+    /// Shows an already fitted page of `rows`; `count` is the whole list's length. The caller constructs only the
+    /// visible rows, which is the virtualized List path (the Library's item picker).
+    pub fn show_prepared(&mut self, name: &str, title: &str, noun: &str, count: usize, cursor: Cursor, rows: Vec<SettingData>, info: Vec<InfoLine>) {
+        let Some(ui) = self.ui.upgrade().filter(|_| self.active) else { return };
+        let state = ui.global::<PartState>();
+        self.count = count;
+        self.cursor = cursor;
+        let first = self.cursor.first;
+        let whole = self.cursor.whole();
+        update(&self.rows, rows);
         let per = state.get_info_per_view().max(1) as usize;
         self.info_cursor = self.info_cursor.fitted(info.len(), per, 0);
         state.set_info_more(info.len() > per);

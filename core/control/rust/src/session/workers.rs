@@ -239,8 +239,8 @@ impl SessionStatus {
     /// Session::sessionStatus's plugin half: each node's missed blocks, its failure (a worker given up, a stand-in's
     /// reason), and, for a plugin in a worker, its CPU, memory and blocks; the nodes ringing out of the last Performance
     /// count their missed blocks too (issue 350).
-    // shortcut: no output guard (the Rust graph has none yet), and a worker's counts since it loaded, not since this
-    // Performance took it over (reusedBase_: no resident instances are taken over by count yet).
+    // A worker's counts since it loaded, not since this Performance took it over (reusedBase_: no resident instances
+    // are taken over by count yet).
     pub(super) fn with_plugins(mut self, s: &Session) -> SessionStatus {
         for (&node, name) in &s.nodes {
             let Some(host) = s.graph.node(node).map(|n| n.host.clone()) else { continue };
@@ -249,8 +249,19 @@ impl SessionStatus {
             self.late_blocks += st.lateBlocks;
             self.silent_blocks += st.silentBlocks;
             let why = host.failure();
+            let guard = s.graph.output_guard(node);
+            self.bad_output_blocks += guard.0;
             if !why.is_empty() {
                 self.failures.push(WorkerFailure { node, name: name.clone(), reason: why });
+            } else if f64::from(guard.1) * f64::from(s.frames) >= 0.25 * s.rate {
+                self.failures.push(WorkerFailure {
+                    node,
+                    name: name.clone(),
+                    reason: format!(
+                        "Plugin output out of range: {} blocks in a row not finite or past +120 dBFS, silenced",
+                        guard.1
+                    ),
+                });
             }
             let cpu = host.cpu_seconds();
             if cpu > 0.0 {

@@ -4,8 +4,8 @@
 //! parts.cpp's ringOut), ported function by function.
 //!
 //! What the Rust Session holds so far is read: nodes with an instance of their own (and their off modes), wires, parts with plain chains, pads
-//! and the transport. shortcut: there is no budget yet (budget.cpp), so every change is seamless and nothing is let go
-//! or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
+//! and the transport. shortcut: the budget only refuses an incoming Performance over the CPU budget (budget.cpp's
+//! admission); memory admission is not ported, so every change is seamless and nothing is let go or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
 //! prepared Performances and no auditions. A plugin that is not here, or refuses its saved state, stands in its place
 //! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
 //! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
@@ -880,7 +880,7 @@ impl Session {
         self.load_performance(&root, true)
     }
 
-    /// Session::openPerformance, with no budget: seamless, nothing let go for it.
+    /// Session::openPerformance: refuse an over-budget incoming Performance before reading it.
     fn open_performance(&mut self, directory: &str) -> Result<(), String> {
         let began = Instant::now();
         let _open_phase = self.shared.timing.begin_open(); // session.cpp:682-695; the guard stops a failed read at phase 1
@@ -889,6 +889,12 @@ impl Session {
         self.audition = None;
         if !self.staged {
             self.record(); // an edit not yet a step (a control moved) is one before holding asks whether any was made
+        }
+        if self.budget().cpu > 0.0 {
+            let estimate = self.estimate(&root.to_string_lossy())?;
+            if !estimate.fits {
+                return Err(bad(format!("this Performance {}", self.too_much(&estimate))));
+            }
         }
         let fresh = self.performance.fresh;
         let keep = self.performance.keep_instances;
@@ -2906,6 +2912,39 @@ mod tests {
         let mut session = Session::new(48000.0, 256).unwrap();
         let err = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
         assert_eq!(err, "Performance: a split is not in the part's chain");
+    }
+
+    // admission.cpp:58-63,75-77,102-103: a two-plugin chain over the budget is refused before it opens.
+    #[test]
+    fn load_refuses_a_chain_over_the_cpu_budget() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_MEMORY not set: skipped");
+            return Ok(());
+        };
+        let folder = TemporaryDirectory::new()?;
+        let measurements = folder.path.join("measurements.json");
+        std::fs::write(
+            &measurements,
+            r#"{"version":5,"plugins":{"org.kick.test.effect@0.0.1":{"cpu":0.4,"rest":0.4,"voice":0,"voices":0,"memory":1000,"samples":10000}},"states":{}}"#,
+        )
+        .unwrap();
+        let saved = folder.path.join("saved");
+        let mut saver = Session::new(48000.0, 128)?;
+        let first = saver.add("first", &plugin, "org.kick.test.effect")?;
+        let second = saver.add("second", &plugin, "org.kick.test.effect")?;
+        let part = saver.add_part("Two", PartInput::default(), None)?;
+        saver.insert_into_part(part, 0, first, Default::default())?;
+        saver.insert_into_part(part, 1, second, Default::default())?;
+        saver.commit()?;
+        saver.save_performance(&saved.to_string_lossy())?;
+        drop(saver);
+        let mut session = Session::new(48000.0, 128)?;
+        session.set_measurements_path(measurements);
+        session.set_budget(crate::session::Budget { cpu: 0.05, ..Default::default() })?;
+        let error = session.load_performance(&saved.to_string_lossy(), false).unwrap_err();
+        assert!(error.contains("costliest part"), "{error}");
+        assert!(error.contains("80%"), "{error}");
+        Ok(())
     }
 
     // engine.timing's last-open report (performance.cpp:1211-1232): a real read must not leave it at its default.

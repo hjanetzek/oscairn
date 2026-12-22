@@ -21,6 +21,7 @@ a request may hold any byte but LF (the transports' framing).
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
                         without its info block (where the fresh IDs are), and a JSON file parsed
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
+  ! measurements JSON   write JSON to <data>/measurements.json before the session (the admission fixture)
   ! replace FILE FROM TO  every FROM in FILE written TO (neither has a space; FROM must be there): a
                         saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! sound-id FILE ID   a saved Sound's deterministic info.id, with its content hash recomputed

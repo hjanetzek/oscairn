@@ -1267,9 +1267,20 @@ impl Session {
     /// `Session::pluginKey`.
     fn plugin_key(&self, node: u32) -> Option<String> {
         let host = self.graph.node(node).map(|n| &n.host)?;
-        let (id, version) = host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned()));
+        let (id, version, path) = host.descriptor(|d| {
+            (
+                d.id.to_string_lossy().into_owned(),
+                d.version.to_string_lossy().into_owned(),
+                d.path.to_string_lossy().into_owned(),
+            )
+        });
         let declared = host.declared_memory().map(|m| m.shared_bytes.saturating_add(m.context_bytes).saturating_add(m.asset_bytes));
         let mut key = format!("{id}@{version}");
+        let digest = self.build_digest(&path, false);
+        if !digest.is_empty() {
+            key.push(' ');
+            key.push_str(&digest);
+        }
         if let Some(d) = declared {
             key.push('#');
             key.push_str(&d.to_string());
@@ -1976,6 +1987,40 @@ mod tests {
             assert_eq!(s.graph.seeded_note_cost(effect), Some((0.0, 0.0)));
             let _ = std::fs::remove_file(path);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_key_includes_build_digest() -> Result<(), String> {
+        use oscairn_clap_host::{Descriptor, Instance, StandInPlugin};
+        use oscairn_engine_core::graph::Host;
+        use std::ffi::CString;
+
+        let path = std::env::temp_dir().join(format!("oscairn-plugin-key-{}.clap", std::process::id()));
+        std::fs::write(&path, b"plugin").map_err(|e| e.to_string())?;
+        let host = Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor {
+                path: CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?,
+                id: CString::new("org.test.synth").map_err(|e| e.to_string())?,
+                version: CString::new("1.0.0").map_err(|e| e.to_string())?,
+                ..Descriptor::default()
+            },
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: "plugin key test".into(),
+        }));
+        let mut s = test_session()?;
+        let node = s.graph.add_host(Arc::new(host))?;
+        s.nodes.insert(node, "synth".into());
+        let key = s.plugin_key(node).ok_or("missing plugin key")?;
+        let (prefix, digest) = key.split_once(' ').ok_or("plugin key has no build digest")?;
+        assert_eq!(prefix, "org.test.synth@1.0.0");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

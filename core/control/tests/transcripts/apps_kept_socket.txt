@@ -1,0 +1,12 @@
+# RFC 0049 slice 9 (#23): apps.front from control-apps-kept, over an app relay.
+# apps_kept.cpp:138-139 also fronts an app that is not running; it is ignored.
+! session 48000 64
+> {"jsonrpc":"2.0","id":1,"method":"memory.launch","params":{"app":"one","reserve":10485760}}
+< {"jsonrpc":"2.0","id":1,"result":{"admitted":true,"offerNext":false,"reason":""}}
+> {"jsonrpc":"2.0","id":2,"method":"apps.connect","params":{"app":"one","permissions":["system"]}}
+< {"jsonrpc":"2.0","id":2,"result":{"app":"one","connection":2}}
+! app 1 2
+2> {"jsonrpc":"2.0","id":3,"method":"apps.front","params":{"app":"one"}}
+2< {"jsonrpc":"2.0","id":3,"result":{"front":true}}
+2> {"jsonrpc":"2.0","id":4,"method":"apps.front","params":{"app":"nobody"}}
+2< {"jsonrpc":"2.0","id":4,"result":{"front":true}}

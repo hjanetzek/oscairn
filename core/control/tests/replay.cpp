@@ -509,6 +509,18 @@ namespace
                 if( !times ) throw std::runtime_error("repeat N, N at least 1");
                 repeat.emplace(times,std::vector<std::string>{});
             }
+            else if( word == "measurements" ) // a measurements.json for the admission transcript, in the run's own data folder
+            {
+                std::string json;
+                std::getline(words,json);
+                const auto first = json.find_first_not_of(" \t");
+                if( first == std::string::npos ) throw std::runtime_error("measurements JSON");
+                json.erase(0,first);
+                if( json.size() > 4 * 1024 * 1024 || json.find('\0') != std::string::npos ) throw std::runtime_error("measurements JSON");
+                const auto file = fs::path(fixtures.at("data")) / "measurements.json";
+                std::ofstream(file,std::ios::binary | std::ios::trunc) << json << '\n';
+                mark(text);
+            }
             else if( word == "env" || word == "unenv" ) // a variable the control layer reads, set or removed
             {
                 const auto line = expand(rest,false);

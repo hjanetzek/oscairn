@@ -35,6 +35,7 @@ export struct GridTile {
     linked: bool,
     line: bool, // a layout's control on one line (src/grid.rs `LINE`): its name at the left, the control beside it
     symbol: int, // a button's icon: 0 none, 1 power, 2 edit (src/plugin_layout.rs `ICONS`); an item picker's mark: 1 changed, 2 missing
+    accessible: string, // the picker's accurate accessible label; empty uses the Row's generic label
     default: bool, // the value differs from the parameter's reported default (`params.list` `defaultValue`): a marker on a list row (#511)
     ghost: float, // where a physical control waiting to pick the value up sits, 0 to 1 as `norm` (-1: none): a hollow handle (#545)
 }
@@ -725,9 +726,8 @@ component Tile inherits Rectangle {
             value: data.value,
             kind: 2,
             fluid: true,
-            warn: data.symbol > 0,
-            detail: data.symbol == 1 ? "Changed" : data.symbol == 2 ? "Missing" : "",
-            reason: data.symbol == 1 ? "a different version plays" : data.symbol == 2 ? "not installed, the built-in plays" : "",
+            status: data.symbol == 1 ? "Changed" : data.symbol == 2 ? "Missing" : "",
+            accessible: data.accessible,
         };
         tapped => { root.tap(root.index, -1); }
     }

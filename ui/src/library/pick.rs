@@ -18,10 +18,13 @@ pub struct Pick {
     pub none: String,
     /// 0: any.
     pub max_version: u32,
-    /// The filter's field and its parameter's current plain value.
+    /// The filter's field, even before its value is known. Empty when the picker has no filter.
+    pub filter: Option<String>,
+    /// The filter's field and its parameter's current plain value, once known.
     pub fits: Option<(String, i64)>,
-    /// The item playing now, by id (empty: the built-in): its row is lit.
+    /// The item playing now, by id and content hash (both empty: the built-in): its row is lit.
     pub chosen: String,
+    pub chosen_hash: String,
 }
 
 impl Pick {
@@ -38,6 +41,34 @@ impl Pick {
             }
         }
         params
+    }
+
+    /// A declared filter still waiting for its value must not turn into an unfiltered query.
+    pub fn filter_pending(&self) -> bool {
+        self.filter.is_some() && self.fits.is_none()
+    }
+
+    /// Whether two snapshots name the same picker, independent of its current filter value.
+    pub fn same_picker(&self, other: &Pick) -> bool {
+        self.node == other.node
+            && self.picker == other.picker
+            && self.item_type == other.item_type
+            && self.max_version == other.max_version
+            && self.filter == other.filter
+    }
+
+    /// Whether the filter identity and value agree. An unresolved value in the request is filled in by
+    /// `assets.chosen`; a known value must still match exactly (the request generation guards later changes).
+    pub fn same_filter(&self, other: &Pick) -> bool {
+        if self.filter != other.filter {
+            return false;
+        }
+        match (&self.fits, &other.fits) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            (None, Some(_)) => self.filter.is_some(),
+            (Some(_), None) => false,
+        }
     }
 }
 
