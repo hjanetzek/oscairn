@@ -7,6 +7,7 @@
 
 use super::callback::{unpack, Shared};
 use super::devices::{Backend, MidiInput, MidiOutput};
+use crate::null_backend::MidiPortInfo;
 use oscairn_control::session::{ControllerMidi, EndpointKind, MidiEndpoint};
 use oscairn_engine_core::process::steady_ns;
 use std::collections::BTreeMap;
@@ -34,14 +35,15 @@ pub(super) struct Midi {
     sender: Option<JoinHandle<()>>,
 }
 
-/// The number of the port `identifier`: the one it has, else the lowest free. With every one given, an absent port's
-/// (none of `open`), if those may be given again.
-fn number(numbers: &mut BTreeMap<String, u8>, identifier: &str, open: Option<&[u8]>) -> Option<u8> {
+/// The number of the port `identifier`: the one it has, else the lowest free. With every one given, that of a port not
+/// among `present`, if those may be given again: a new device plays rather than wait for one that may never return, which
+/// then gets another number when it does. A port that is there keeps its own.
+fn number(numbers: &mut BTreeMap<String, u8>, identifier: &str, present: Option<&[MidiPortInfo]>) -> Option<u8> {
     if let Some(&known) = numbers.get(identifier) {
         return Some(known);
     }
     let free = (1..MAX_SOURCES).find(|n| !numbers.values().any(|used| used == n)).or_else(|| {
-        let absent = numbers.iter().find(|(_, n)| open.is_some_and(|open| !open.contains(n))).map(|(id, _)| id.clone())?;
+        let absent = numbers.keys().find(|id| present.is_some_and(|present| !present.iter().any(|p| p.identifier == **id))).cloned()?;
         numbers.remove(&absent)
     })?;
     numbers.insert(identifier.to_owned(), free);
@@ -68,15 +70,15 @@ impl Midi {
     /// Every input opened again: those that did.
     pub fn open_inputs(&mut self, backend: &Backend) -> Vec<MidiEndpoint> {
         self.inputs.clear(); // each waits for its message in progress
-        let (mut endpoints, mut open) = (Vec::new(), Vec::new());
-        for port in backend.midi_ports(true) {
-            let Some(source) = number(&mut self.input_numbers, &port.identifier, Some(&open)) else { continue };
+        let mut endpoints = Vec::new();
+        let ports = backend.midi_ports(true);
+        for port in &ports {
+            let Some(source) = number(&mut self.input_numbers, &port.identifier, Some(&ports)) else { continue };
             let (shared, controllers) = (self.shared.clone(), self.controllers.clone());
             match backend.open_midi_input(&port.identifier, Arc::new(move |bytes| shared.incoming(&controllers, source, bytes))) {
                 Ok(input) => {
                     self.inputs.push(input);
-                    open.push(source);
-                    endpoints.push(endpoint(source, port.name));
+                    endpoints.push(endpoint(source, port.name.clone()));
                 }
                 Err(e) => eprintln!("oscairn: the MIDI input {} did not open: {e}", port.name),
             }
@@ -151,9 +153,17 @@ mod tests {
         }
         assert_eq!(number(&mut numbers, "port 7", None), Some(7), "known");
         assert_eq!(number(&mut numbers, "new", None), None, "an output's is never given again");
-        let open: Vec<u8> = (1..MAX_SOURCES).filter(|&n| n != 9).collect();
-        assert_eq!(number(&mut numbers, "new", Some(&open)), Some(9), "port 9 is not open");
+        // The new port is listed first, before ports that have their numbers and are there: theirs are not taken.
+        let named = |name: String| MidiPortInfo { identifier: name.clone(), name };
+        let mut present = vec![named("new".into())];
+        present.extend((1..MAX_SOURCES).filter(|&n| n != 9).map(|n| named(format!("port {n}"))));
+        assert_eq!(number(&mut numbers, "new", Some(&present)), Some(9), "port 9 alone is not there");
         assert_eq!(numbers.get("port 9"), None);
-        assert_eq!(number(&mut numbers, "one more", Some(&(1..MAX_SOURCES).collect::<Vec<_>>())), None);
+        for n in (1..MAX_SOURCES).filter(|&n| n != 9) {
+            assert_eq!(number(&mut numbers, &format!("port {n}"), Some(&present)), Some(n), "still its own");
+        }
+        assert_eq!(number(&mut numbers, "port 9", Some(&present)), None, "back, with every number in use");
+        present.retain(|p| p.identifier != "port 5");
+        assert_eq!(number(&mut numbers, "port 9", Some(&present)), Some(5), "back, once another has gone");
     }
 }
