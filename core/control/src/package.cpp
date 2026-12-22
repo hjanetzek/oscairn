@@ -465,12 +465,26 @@ namespace oscairn
             for(const auto& t : declared) if(!t.handler.empty()) kept[t.folder] = t.extensions.at(0);
             std::vector<std::string> contents;
             std::string outside; // the first entry in no folder this device knows: refused once the manifest says what it needs
+            auto folderOf = [&](const std::string& path) -> std::string {
+                const auto s1 = path.find('/');
+                if(s1 == std::string::npos) return folders.count(path) ? path : std::string();
+                const auto top = path.substr(0, s1);
+                if(folders.count(top)) return top;
+                if(top == "Items")
+                {
+                    const auto s2 = path.find('/', s1 + 1);
+                    const auto key = s2 == std::string::npos ? path : path.substr(0, s2);
+                    if(folders.count(key)) return key;
+                }
+                return {};
+            };
             for(const auto& e : entries)
             {
                 const auto& name = e.name;
                 if(!safe(name)) bad("an entry with an unsafe name: " + name);
-                const auto top = name.substr(0, name.find('/'));
-                if(name != "library.json" && name != "library.sig" && !folders.count(top)) { if(outside.empty()) outside = name; continue; }
+                const auto matchedFolder = folderOf(name);
+                const bool isItemsRootDir = e.directory && name == "Items";
+                if(name != "library.json" && name != "library.sig" && !isItemsRootDir && matchedFolder.empty()) { if(outside.empty()) outside = name; continue; }
                 if(e.link) bad("a link: " + name);
                 if((nameBytes += name.size()) > maxNameBytes) bad("its names are too long");
                 if(!names.insert(name).second) bad("an entry twice: " + name);
@@ -478,10 +492,10 @@ namespace oscairn
                 if(!lowered.insert(lower(name)).second) bad("two entries whose names differ only in case: " + name);
                 for(auto at = name.find('/'); at != std::string::npos; at = name.find('/', at + 1)) directories.insert(name.substr(0, at));
                 if(e.directory) { directories.insert(name); continue; }
-                if(const auto k = kept.find(top); k != kept.end())
+                if(const auto k = kept.find(matchedFolder); k != kept.end())
                 {
-                    const auto file = name.size() > top.size() ? name.substr(top.size() + 1) : std::string();
-                    if(file.size() != 64 + k->second.size() || !file.ends_with(k->second) || file.find_first_not_of("0123456789abcdef") != 64) bad("a file in " + top + "/ that is not <id>" + k->second + ": " + name);
+                    const auto file = name.size() > matchedFolder.size() ? name.substr(matchedFolder.size() + 1) : std::string();
+                    if(file.size() != 64 + k->second.size() || !file.ends_with(k->second) || file.find_first_not_of("0123456789abcdef") != 64) bad("a file in " + matchedFolder + "/ that is not <id>" + k->second + ": " + name);
                     contents.push_back(name);
                 }
                 if(e.size > maxEntry || (total += e.size) > maxTotal) bad("it is too large");
@@ -560,7 +574,10 @@ namespace oscairn
                 // Each in its type's folder, as the library keeps it (RFC 0023).
                 const auto type = typeOf(item.kind);
                 if(!type || type->kind() != item.kind || !type->indexed() || !plainId(item.id) || !ids.insert(item.id).second) bad("an item's kind or ID is wrong");
-                if(!safe(item.path) || item.path.substr(0, item.path.find('/')) != type->folder || item.path.find('/', item.path.find('/') + 1) != std::string::npos ||
+                const std::string prefix = type->folder + "/";
+                const bool pathOk = item.path.rfind(prefix, 0) == 0 && item.path.size() > prefix.size() &&
+                                    item.path.find('/', prefix.size()) == std::string::npos;
+                if(!safe(item.path) || !pathOk ||
                    !names.count(item.path + "/" + type->document) || directories.count(item.path + "/" + type->document))
                     bad("an item is not in the archive: " + item.path);
                 item.signatures = signatures(detail::member(e->value, "signatures"));
