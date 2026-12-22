@@ -166,18 +166,35 @@ void keepRevocations(const repository::Index& index){
     writeAtomically(kept()/index.rootKey/(index.repository+".revocations.json"),index.revocationsJson);
 }
 // The lists last read from repositories with this root key, one per repository ID its roots gave.
-// One that no longer reads (damaged on disk) is left out until the next listing keeps it again.
 std::vector<repository::Revocations> keptRevocations(const std::string& rootKey){
-    std::vector<repository::Revocations> out;
-    if(signing::keyId(rootKey).empty())return out; // a path from a key: 64 hex digits only
+    if(signing::keyId(rootKey).empty())return {}; // a path from a key: 64 hex digits only
+    std::lock_guard lock(knownMutex);
+    return repository::keptRevocations(kept()/rootKey);
+}
+// The mirrors the last root read from a repository named (RFC 0031, "Mirrors"), kept by its address so they are known
+// while that address is down: Repositories/<root key>/<SHA-256 of the address>.mirrors.json, a list of web addresses.
+// Only the first maxMirrors are tried.
+constexpr size_t maxMirrors=8;
+fs::path mirrorsFile(const Control::Repository& r){return kept()/r.key/(assets::sha256(r.address)+".mirrors.json");}
+void keepMirrors(const Control::Repository& r,const std::vector<std::string>& mirrors){
+    std::string out;
+    size_t n=0;
+    for(const auto& m:mirrors)if(web(m) && n<maxMirrors){out+=(n?",":"")+detail::quote(m);++n;}
     std::lock_guard lock(knownMutex);
     std::error_code e;
-    for(fs::directory_iterator i(kept()/rootKey,e),end;!e && i!=end;i.increment(e)){
-        const auto file=i->path();
-        if(!file.filename().string().ends_with(".revocations.json") || fs::file_size(file,e)>(4u<<20) || e)continue;
-        std::ifstream in(file,std::ios::binary);
-        try{out.push_back(repository::revocations({std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()}));}catch(const std::runtime_error&){}
-    }
+    fs::create_directories(kept()/r.key,e);
+    writeAtomically(mirrorsFile(r),"["+out+"]\n");
+}
+std::vector<std::string> keptMirrors(const Control::Repository& r){
+    std::vector<std::string> out;
+    std::lock_guard lock(knownMutex);
+    std::error_code e;
+    if(!fs::is_regular_file(mirrorsFile(r),e) || fs::file_size(mirrorsFile(r),e)>1024*1024)return out;
+    std::ifstream in(mirrorsFile(r),std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    if(!detail::jsonPreflight(bytes,4).empty())return out;
+    const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+    if(doc && doc->type==json_type_array)for(auto* x=static_cast<const json_array_s*>(doc->payload)->start;x && out.size()<maxMirrors;x=x->next)if(web(str(x->value)))out.push_back(str(x->value));
     return out;
 }
 // The revocation lists that apply to a release (RFC 0031): those of the repository it is from
@@ -204,6 +221,36 @@ std::string withdrawnSaying(const std::string& id,const std::string& version,con
 using namespace files;
 
 namespace {
+// The keys a repository is read with: those trusted for repositories, those revoked, and the only ones its source may have.
+struct RootKeys { std::vector<std::string> trusted, revoked, expected; };
+// A repository's root and index read and checked from `source`, its serial taken, and its revocation list and mirrors kept.
+// When a known repository's web address fails, each mirror its last root named is read in its place: held to the root key
+// recorded for that address and to the serials seen, so a mirror can serve this repository, not older than seen, or
+// nothing. `from` is left at the place that answered.
+repository::Index readRepository(std::unique_ptr<repository::Source>& from,const std::string& source,const std::atomic<bool>* cancel,const RootKeys& keys,const std::vector<Control::Repository>& known,std::string& rootKey,std::string& claimed){
+    auto read=[&](const std::string& place){
+        from=sourceFor(place,cancel);
+        auto index=repository::open(*from,keys.trusted,keys.revoked,rootKey,claimed,kept(),keys.expected);
+        see(index.rootKey,index.repository,index.serial,keys.trusted);
+        keepRevocations(index);
+        if(const auto* r=knownAs(known,source,index.rootKey))keepMirrors(*r,index.mirrors);
+        return index;
+    };
+    std::string why;
+    try{return read(source);}
+    catch(const std::runtime_error& e){
+        const auto at=std::find_if(known.begin(),known.end(),[&](const auto& r){return r.address==addressOf(source);});
+        const auto mirrors=web(source) && timeKnown() && at!=known.end()?keptMirrors(*at):std::vector<std::string>{};
+        why=e.what();
+        const auto failedKey=rootKey,failedName=claimed;
+        for(const auto& m:mirrors){
+            if(cancel && *cancel)break;
+            try{return read(m);}catch(const std::exception& x){why+="; its mirror "+m+": "+x.what();}
+        }
+        rootKey=failedKey;claimed=failedName; // what the repository's own address said, for the refusal
+    }
+    throw std::runtime_error(why);
+}
 // A file removed when it goes out of scope, unless kept.
 struct Gone{fs::path p;~Gone(){std::error_code e;if(!p.empty())fs::remove(p,e);}};
 // A blob as a file, the size and SHA-256 the signed index's chain gives: read in place from a
@@ -282,7 +329,7 @@ fs::path downloads(){return dataHome()/".download";}
 // Rust reader checks it all and stages the parts. A folder repository's blobs are read in place. `skip`: parts this device has;
 // assetVersions: the asset libraries here, by ID.
 Package4 restore4(repository::Source& from,const repository::Package& package,const repository::Version& pick,const fs::path& into,const std::vector<std::string>& optional,std::vector<HeldPart> skip,
-                  const std::map<std::string,std::string>& assetVersions){
+                  const std::map<std::string,std::string>& assetVersions,const Lists& lists){
     const auto what=package.id+" "+pick.version;
     const auto manifestBytes=blobBytes(from,pick.manifestSha256,pick.manifestSize,what),signatureBytes=blobBytes(from,pick.signatureSha256,pick.signatureSize,what);
     {
@@ -299,6 +346,10 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
     if(const auto local=from.local(repository::blobPath(pick.manifestSha256));!local.empty())source.trees.push_back(local.parent_path().parent_path().parent_path()); // <root>/blobs/<ab>/<sha256>
     const auto manifest=openPackage4(box);
     if(!manifest)throw std::runtime_error("refused: "+what+" is not a package with parts, though its index says so");
+    // Refused before anything is fetched: a repository no longer has a revoked build's files.
+    std::vector<std::string> signers{package.publisherKey},builds;
+    for(const auto& q:manifest->parts)for(const auto& b:q.builds){if(q.platform==platform())builds.push_back(b.sha256);for(const auto& s:b.signatures)signers.push_back(signing::keyId(s.key));}
+    if(const auto w=withdrawal(lists,package.id,pick.version,signers,builds);!w.reason.empty())throw std::runtime_error("refused: "+withdrawnSaying(package.id,pick.version,w));
     // An asset library newer here than the one it carries stays (RFC 0050, decision 7): that part is not fetched.
     for(const auto& q:manifest->parts)
         if(const auto a=assetVersions.find(q.id);q.kind=="assets" && a!=assetVersions.end() && repository::older(q.version,a->second))skip.push_back({q.kind,q.id,q.version,q.platform,q.listing});
@@ -468,10 +519,8 @@ uint64_t Session::listRepository(const std::string& source){
     w->thread=std::thread([w,source,trusted,revoked,known,have,expected,officialName=known.front().name]{
         PackageJob out;
         try{
-            auto from=sourceFor(source,&w->cancel);
-            const auto index=repository::open(*from,trusted,revoked,out.rootKey,out.claimedName,kept(),expected);
-            see(index.rootKey,index.repository,index.serial,trusted);
-            keepRevocations(index);
+            std::unique_ptr<repository::Source> from;
+            const auto index=readRepository(from,source,&w->cancel,{trusted,revoked,expected},known,out.rootKey,out.claimedName);
             if(const auto* r=knownAs(known,source,index.rootKey))out.name=r->name;
             out.repository=index.repository;out.serial=index.serial;
             const Lists lists{{index.revoked},index.rootKey==official.key?std::vector<repository::Revocations>{}:keptRevocations(official.key),out.name.empty()?addressOf(source):out.name,officialName};
@@ -523,12 +572,9 @@ std::vector<Control::FoundItem> Session::findItem(const std::string& type,const 
     std::vector<Control::FoundItem> out;
     for(const auto& r:known){
         if(!r.enabled)continue;
-        auto from=sourceFor(r.address,nullptr);
-        const auto expected=recordedKeys(known,ships,r.address,preinstallFolder_);
+        std::unique_ptr<repository::Source> from;
         std::string rootKey,name;
-        const auto index=repository::open(*from,trusted,revoked,rootKey,name,kept(),expected);
-        see(index.rootKey,index.repository,index.serial,trusted);
-        keepRevocations(index);
+        const auto index=readRepository(from,r.address,nullptr,{trusted,revoked,recordedKeys(known,ships,r.address,preinstallFolder_)},known,rootKey,name);
         for(const auto& p:index.packages)for(const auto& v:p.versions){
             if(!v.yanked.empty() || (!v.channel.empty() && v.channel!="stable"))continue; // stable, non-yanked catalog releases
             for(const auto& q:v.parts){
@@ -584,10 +630,8 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
         std::map<std::string,std::string> manifests,versions;
         std::vector<PackageWork::Staged4> staged4; // a package with parts and those it needs, as found
         try{
-            auto from=sourceFor(source,&w->cancel);
-            const auto index=repository::open(*from,trusted,revoked,rootKey,claimed,kept(),expected);
-            see(index.rootKey,index.repository,index.serial,trusted);
-            keepRevocations(index);
+            std::unique_ptr<repository::Source> from;
+            const auto index=readRepository(from,source,&w->cancel,{trusted,revoked,expected},known,rootKey,claimed);
             repositoryId=index.repository;serial=index.serial;
             if(const auto* r=knownAs(known,source,index.rootKey))name=r->name;
             const auto called=name.empty()?addressOf(source):name; // never the name its root claims
@@ -640,13 +684,10 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                     }
                     staged4.push_back({{},{},scratch(""),picked});
                     auto& back=staged4.back();
-                    back.package=restore4(*from,p,v,back.into,picked,skip,assetVersions);
+                    back.package=restore4(*from,p,v,back.into,picked,skip,assetVersions,lists);
                     const auto& got=back.package;
                     if(got.manifestSha256!=v.manifestSha256 || got.id!=p.id || got.release!=v.version)
                         throw std::runtime_error("refused: the package file for "+p.id+" "+v.version+" is not the release the index names");
-                    std::vector<std::string> signers{p.publisherKey},builds;
-                    for(const auto& q:got.parts)for(const auto& b:q.builds){if(q.platform==platform())builds.push_back(b.sha256);for(const auto& s:b.signatures)signers.push_back(signing::keyId(s.key));}
-                    if(const auto w=withdrawal(lists,p.id,v.version,signers,builds);!w.reason.empty())throw std::runtime_error("refused: "+withdrawnSaying(p.id,v.version,w));
                     manifests[p.id]=v.manifestSha256;versions[p.id]=v.version;
                 };
                 fetch(*package,*pick,optional);
@@ -857,18 +898,23 @@ Control::ModelsFor Session::describeModelsFor(const std::string& id,const std::s
     return out;
 }
 
-// What is installed and withdrawn since (RFC 0031), by the lists last read: said, never acted on.
-void Session::markWithdrawn(std::vector<InstalledPackage>& packages){
+// What is installed and withdrawn since (RFC 0031), by the lists last read: said, never acted on. A revoked build is
+// known by the digest of the build that is here, read only when a list that applies names builds.
+void Session::markWithdrawn(std::vector<InstalledPackage>& packages,const std::vector<std::vector<std::string>>& builds){
     const auto known=repositories();
     const Lists base{{},keptRevocations(official.key),{},known.front().name};
     std::map<std::string,std::vector<repository::Revocations>> byKey;
-    for(auto& p:packages){
+    for(size_t i=0;i<packages.size();++i){
+        auto& p=packages[i];
         auto lists=base;
         for(const auto& r:known)if(r.address==p.repository){
             if(!byKey.count(r.key))byKey[r.key]=keptRevocations(r.key);
             lists.own=byKey[r.key];lists.ownName=r.name;break;
         }
-        p.withdrawn=withdrawal(lists,p.id,p.version,p.signers);
+        std::vector<std::string> digests;
+        const auto named=[](const auto& all){return std::any_of(all.begin(),all.end(),[](const auto& r){return !r.builds.empty();});};
+        if(i<builds.size() && (named(lists.own) || named(lists.official)))for(const auto& path:builds[i])digests.push_back(buildDigest(path));
+        p.withdrawn=withdrawal(lists,p.id,p.version,p.signers,digests);
     }
 }
 

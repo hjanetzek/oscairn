@@ -496,7 +496,16 @@ fn publish_olib_to_repo(repo: &Path, olib: &Path, pkg_key: &Key) -> Result<Publi
 }
 
 fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, pkgs: &[PublishedPkg]) -> Result<(), String> {
-    let rev_bytes = br#"{"format":"oscairn.repository-revocations","version":1,"keys":[],"versions":[],"builds":[]}"#;
+    write_repo(repo, root_key, index_key, serial, pkgs, "", &revocation_list("", ""))
+}
+
+/// A revocation list with these keys and builds, each a JSON object.
+fn revocation_list(keys: &str, builds: &str) -> String {
+    format!(r#"{{"format":"oscairn.repository-revocations","version":1,"keys":[{keys}],"versions":[],"builds":[{builds}]}}"#)
+}
+
+fn write_repo(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, pkgs: &[PublishedPkg], mirrors: &str, revoked: &str) -> Result<(), String> {
+    let rev_bytes = revoked.as_bytes();
     let rev_sha = oscairn_package::sha256(rev_bytes);
     write_file(&repo.join("revocations").join(format!("{rev_sha}.json")), rev_bytes)?;
 
@@ -536,11 +545,12 @@ fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, p
     let root_json = format!(
         concat!(
             r#"{{"format":"oscairn.repository","version":1,"repository":"org.example.repo","name":"Test Repo","serial":{serial},"#,
-            r#""rootKey":"{rk}","indexKey":{{"key":"{ik}","signature":"{dsig}"}},"#,
+            r#""mirrors":[{mirrors}],"rootKey":"{rk}","indexKey":{{"key":"{ik}","signature":"{dsig}"}},"#,
             r#""index":{{"path":"index/{isha}.json.gz","sha256":"{isha}","size":{isz}}},"#,
             r#""revocations":{{"path":"revocations/{rsha}.json","sha256":"{rsha}","size":{rsz}}}}}"#,
         ),
         serial = serial,
+        mirrors = mirrors,
         rk = root_key.public_key(),
         ik = index_key.public_key(),
         dsig = delegation.signature,
@@ -846,6 +856,112 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
         err_msg(&ap_file)?,
         "org.example.fileonly was installed from a file: install that file again with opt chosen"
     );
+    Ok(())
+}
+
+/// RFC 0031, "Mirrors" and "Takedown", in this session as control-repository(-web) check the C++ one: a known repository
+/// read from its mirror while its address is down, an installed revoked build reported and kept, a revoked index key
+/// remembered, and the official list applying to another repository's package.
+#[test]
+fn repository_mirrors_and_remembered_revocations() -> Result<(), String> {
+    const ADDRESS: &str = "https://repo.example/r";
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("repo-mirrors")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+    let (root_key, index_key, new_index_key, pkg_key) = (Key::from_seed(&[20u8; 32]), Key::from_seed(&[21u8; 32]), Key::from_seed(&[22u8; 32]), Key::from_seed(&[23u8; 32]));
+
+    let build = home.path.join("src-build");
+    write_file(&build.join("synth.clap"), b"clap-binary")?;
+    let digest = bundle_digest(&build.join("synth.clap")).map_err(|e| e.to_string())?;
+    let sig = pkg_key.sign(&build_message("clap", "org.example.synth", "1.0.0", &plat, &digest));
+    let manifest = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.synth","name":"Synth","release":"1.0.0","license":"MIT","dependencies":{{"packages":[]}},"#,
+            r#""plugins":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","name":"Synth"}}],"#,
+            r#""parts":[{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z}","size":1}},"installed":1,"#,
+            r#""builds":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","path":"synth.clap","sha256":"{digest}","signatures":[{{"key":"{key}","signature":"{signature}"}}]}}]}}]}}"#,
+        ),
+        plat = plat,
+        z = "1".repeat(64),
+        digest = digest,
+        key = sig.key,
+        signature = sig.signature,
+    );
+    let olib = home.path.join("synth.olib");
+    let _ = oscairn_package::write::write(&olib, &Manifest::parse(manifest.as_bytes()).map_err(|e| e.to_string())?, &[build], Some(&pkg_key)).map_err(|e| e.to_string())?;
+    let repo = home.path.join("repo");
+    let pkgs = [publish_olib_to_repo(&repo, &olib, &pkg_key)?];
+    let mirrors = r#""https://mirror.example/m""#;
+    write_repo(&repo, &root_key, &index_key, 1, &pkgs, mirrors, &revocation_list("", ""))?;
+
+    // Both addresses serve the folder; the repository's own stops when `down`.
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (is_down, served) = (std::sync::Arc::clone(&down), repo.clone());
+    oscairn_control::repository::set_transport(Some(std::sync::Arc::new(move |url: &str, _from: u64, sink: &mut dyn FnMut(i32, &[u8]) -> bool| {
+        let path = match (url.strip_prefix("https://repo.example/r/"), url.strip_prefix("https://mirror.example/m/")) {
+            (Some(_), _) if is_down.load(Ordering::Relaxed) => return Err("no route to host".into()),
+            (Some(p), _) | (_, Some(p)) => p,
+            _ => return Err("no such host".into()),
+        };
+        let Ok(bytes) = fs::read(served.join(path)) else { return Ok(404) };
+        let _ = sink(200, &bytes);
+        Ok(200)
+    })));
+    let list = |rpc: &mut JsonRpc, session: &mut Session| -> Result<Value, String> {
+        let job = call(rpc, session, "packages.list", &format!(r#"{{"source":"{ADDRESS}"}}"#))?;
+        poll_job(rpc, session, as_u64(job.member("result").and_then(|r| r.member("job")))?)
+    };
+    let withdrawn = |rpc: &mut JsonRpc, session: &mut Session| -> Result<Option<(String, String)>, String> {
+        let installed = call(rpc, session, "packages.installed", "{}")?;
+        let packages = as_array(installed.member("result").and_then(|r| r.member("packages")))?;
+        assert_eq!(packages.len(), 1, "never removed");
+        match packages.first().and_then(|p| p.member("withdrawn")) {
+            None | Some(Value::Null) => Ok(None),
+            w => Ok(Some((as_str(w.and_then(|w| w.member("repository")))?.into(), as_str(w.and_then(|w| w.member("reason")))?.into()))),
+        }
+    };
+
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Plugin","scope":["plugins"],"revoked":false}}"#, pkg_key.public_key()))?;
+    let added = call(&mut rpc, &mut session, "packages.addRepository", &format!(r#"{{"address":"{ADDRESS}","key":"{}","name":"Mine"}}"#, root_key.public_key()))?;
+    assert!(added.member("result").is_some(), "added={added:?}");
+
+    down.store(true, Ordering::Relaxed);
+    let never = list(&mut rpc, &mut session)?;
+    assert_eq!(as_str(never.member("state"))?, "failed", "no mirrors known yet: {never:?}");
+    assert!(!as_str(never.member("error"))?.contains("mirror"), "never={never:?}");
+    down.store(false, Ordering::Relaxed);
+    assert_eq!(as_str(list(&mut rpc, &mut session)?.member("state"))?, "done");
+
+    down.store(true, Ordering::Relaxed);
+    let mirrored = list(&mut rpc, &mut session)?;
+    assert_eq!(as_str(mirrored.member("state"))?, "done", "mirrored={mirrored:?}");
+    assert_eq!(as_str(mirrored.member("name"))?, "Mine");
+    let job = call(&mut rpc, &mut session, "packages.install", &format!(r#"{{"source":"{ADDRESS}","id":"org.example.synth"}}"#))?;
+    let installed = poll_job(&mut rpc, &mut session, as_u64(job.member("result").and_then(|r| r.member("job")))?)?;
+    assert_eq!(as_str(installed.member("state"))?, "done", "installed={installed:?}");
+    assert_eq!(withdrawn(&mut rpc, &mut session)?, None);
+
+    let revoked_build = revocation_list("", &format!(r#"{{"sha256":"{digest}","reason":"bad build","date":"2026-11-12"}}"#));
+    write_repo(&repo, &root_key, &index_key, 2, &pkgs, mirrors, &revoked_build)?;
+    assert_eq!(as_str(list(&mut rpc, &mut session)?.member("state"))?, "done");
+    assert_eq!(withdrawn(&mut rpc, &mut session)?, Some(("Mine".into(), "bad build".into())));
+
+    // The old index key revoked, then a newer root signed with it that says nothing of that.
+    let stolen = revocation_list(&format!(r#"{{"key":"{}","reason":"stolen","date":"2026-11-13"}}"#, index_key.public_key()), "");
+    write_repo(&repo, &root_key, &new_index_key, 3, &pkgs, mirrors, &stolen)?;
+    assert_eq!(as_str(list(&mut rpc, &mut session)?.member("state"))?, "done");
+    assert_eq!(withdrawn(&mut rpc, &mut session)?, None);
+    write_repo(&repo, &root_key, &index_key, 99, &pkgs, mirrors, &revocation_list("", ""))?;
+    let thief = list(&mut rpc, &mut session)?;
+    assert_eq!(as_str(thief.member("state"))?, "failed");
+    assert!(as_str(thief.member("error"))?.contains("was revoked by this repository (stolen)"), "thief={thief:?}");
+
+    let official = home.path.join("Repositories/6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841/org.oscairn.main.revocations.json");
+    write_file(&official, revocation_list(&format!(r#"{{"key":"{}","reason":"bad publisher","date":"2026-11-14"}}"#, pkg_key.public_key()), "").as_bytes())?;
+    assert_eq!(withdrawn(&mut rpc, &mut session)?, Some(("Oscairn".into(), "bad publisher".into())));
+    oscairn_control::repository::set_transport(None);
     Ok(())
 }
 
