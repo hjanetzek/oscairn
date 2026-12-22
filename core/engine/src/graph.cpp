@@ -3,7 +3,6 @@
 #include "engine_core.h"
 #include "graph_edit.h"
 #include "graph_plan.h"
-#include "event_channel.h"
 #include "PreparedInstrument.h"
 #include "AudioHelpers.h"
 #include "oscairn/realtime.h"
@@ -49,8 +48,6 @@ static_assert(sizeof(oscairn::Graph::Activity)==sizeof(oscairn_activity));
 
 namespace oscairn
 {
-    // A C callback (engine_core.h) calling `emit` with each event.
-    template<class Emit> static bool emitTo(void* emit,const oscairn_event* e) { return (*static_cast<Emit*>(emit))(*reinterpret_cast<const kick::clap::Event*>(e)); }
     static const oscairn_event* coreEvents(const kick::clap::Event* e) { return reinterpret_cast<const oscairn_event*>(e); }
     static oscairn_activity* coreActivity(Graph::Activity* a) { return reinterpret_cast<oscairn_activity*>(a); }
 

@@ -566,22 +566,6 @@ namespace oscairn
             // RFC 0046 step 4: blocks its lane was over its time only by waiting for a core (its thread's CPU time within
             // its limit, or a long wait to be woken): the device's time was short, not its thread's.
             std::atomic<uint64_t> heldOff{0};
-            float restNow() const noexcept { const float r = rest.load(std::memory_order_relaxed); return r >= 0 ? r : std::max(0.f, seedRest.load(std::memory_order_relaxed)); }
-            float noteNow() const noexcept { const float n = perNote.load(std::memory_order_relaxed); return perNoteScale * (n >= 0 ? n : std::max(0.f, seedNote.load(std::memory_order_relaxed))); }
-            // A block took `microseconds` with `notes` live: with none, its cost at rest; with some,
-            // the time above rest shared among them. A block held up from outside (the thread
-            // preempted) says nothing of the plugin: a sample counts at most four times the
-            // estimate, and an estimate falls faster than it rises, so one such block soon passes.
-            void observe(float microseconds, uint32_t notes) noexcept
-            {
-                auto follow = [](std::atomic<float>& value, float sample, float rise, float fall) {
-                    const float v = value.load(std::memory_order_relaxed);
-                    if(v > 0) sample = std::min(sample, 4 * v);
-                    value.store(v < 0 ? sample : v + (sample > v ? rise : fall) * (sample - v), std::memory_order_relaxed);
-                };
-                if(!notes) follow(rest, microseconds, .05f, .5f);
-                else follow(perNote, std::max(0.f, microseconds - restNow()) / float(notes), .1f, .3f);
-            }
         };
         struct Node
         {
