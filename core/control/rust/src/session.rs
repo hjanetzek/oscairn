@@ -2714,6 +2714,13 @@ impl SessionAudio {
         ok
     }
 
+    /// A DAW's reset (audio thread): as `Session::all_notes_off`, and the effects' tails cut too. The next block does it,
+    /// and the notes that come in that block are dropped with the rest.
+    pub fn reset(&mut self) {
+        all_notes_off(&self.shared);
+        self.graph.reset_plugins();
+    }
+
     /// Session::panicInput (audio thread): the next block releases every note the graph input holds.
     pub fn panic_input(&mut self) {
         self.graph.panic_input();
@@ -2824,6 +2831,23 @@ mod tests {
         }
         assert_eq!(queued, NOTE_QUEUE);
         assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
+        Ok(())
+    }
+
+    // The voices and tails it cuts are heard in hosts/plugin-core/rust/tests; this is what is held and waiting beside them.
+    #[test]
+    fn a_reset_lets_go_of_held_and_queued_notes() -> Result<(), String> {
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        session.note(true, 60, 0.8, 0)?;
+        block(&mut audio);
+        assert_eq!(session.held_notes(), [(BUILT_IN_SOURCE, vec![60])]);
+        session.note(true, 62, 0.8, 0)?;
+        audio.reset();
+        block(&mut audio);
+        block(&mut audio);
+        assert!(session.held_notes().is_empty(), "{:?}", session.held_notes());
+        assert!(session.shared.end_ringing.load(SeqCst), "the last Performance's sound ends at the next tick");
         Ok(())
     }
 

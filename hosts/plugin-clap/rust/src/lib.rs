@@ -12,6 +12,9 @@
 //!  - Parameters: the core's fixed list (the universal controls), automatable, IDs stable. Only their values are rescanned,
 //!    after a state load. A value from process() or flush() is played by the core's control thread at its next tick (5 ms),
 //!    not at its frame.
+//!  - Every event of a block plays, however many come: past what a core block takes, the block is cut in more of them, and
+//!    those left at its last frame, or in a block of no frames, play in frames of their own that no one hears.
+//!  - reset cuts every voice and tail at once, and tells the host of no note's end.
 //!  - The transport is followed (#305): the block's, and each transport event at its frame, where the block is cut in two.
 //!    The loop's range and the tempo's change per sample are not passed on: the position and tempo of each block are.
 //!  - Temporary, until the GUI (#304): OSCAIRN_CLAP_PERFORMANCE (a library ID) names the Performance picked at init, and a
@@ -35,6 +38,7 @@ use clap_sys::{
 use oscairn_plugin_core::{Config, HostTransport, Instance, Load, MidiEvent, Parameter, MAX_EVENTS};
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
+use std::iter::Peekable;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -80,9 +84,8 @@ struct Shell {
     main: UnsafeCell<Vec<u8>>, // main thread: the state a load in progress came from
     audio: UnsafeCell<Audio>,
 }
-/// The audio thread's: the block's events, a slice's, and the block's transports, each at its frame.
+/// The audio thread's: a slice's events, and the block's transports, each at its frame.
 struct Audio {
-    events: [MidiEvent; MAX_EVENTS],
     slice: [MidiEvent; MAX_EVENTS],
     transports: [(u32, HostTransport); MAX_TRANSPORTS],
 }
@@ -183,20 +186,14 @@ unsafe fn read_event(h: *const clap_event_header) -> Option<Played> {
     }
 }
 /// # Safety
-/// `events` is null or the host's list, whose events live for the call.
-unsafe fn each_event(events: *const clap_input_events, mut f: impl FnMut(Played) -> bool) {
+/// `events` is null or the host's list, whose events live as long as they are read.
+unsafe fn each_event(events: *const clap_input_events) -> impl Iterator<Item = Played> {
     // SAFETY: the caller's.
-    let Some(list) = (unsafe { events.as_ref() }) else { return };
-    let (Some(size), Some(get)) = (list.size, list.get) else { return };
-    // SAFETY: the list's own calls, an index below its size.
-    for i in 0..unsafe { size(events) } {
-        // SAFETY: as above.
-        if let Some(event) = unsafe { read_event(get(events, i)) } {
-            if !f(event) {
-                break;
-            }
-        }
-    }
+    let list = unsafe { events.as_ref() }.and_then(|l| l.size.zip(l.get));
+    // SAFETY: the list's own call.
+    let count = list.map_or(0, |(size, _)| unsafe { size(events) });
+    // SAFETY: as above, an index below its size.
+    (0..count).filter_map(move |i| list.and_then(|(_, get)| unsafe { read_event(get(events, i)) }))
 }
 
 /// Ends each note let go or choked for the host, which keeps every note until its end (clap-wrapper in a list that grows on
@@ -260,6 +257,13 @@ unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
     true
 }
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
+unsafe extern "C" fn reset(p: *const clap_plugin) {
+    // SAFETY: the host's plugin, on its audio thread between blocks.
+    if let Some(i) = unsafe { instance(p) } {
+        // SAFETY: as above, the audio thread's one call at a time.
+        unsafe { i.reset() };
+    }
+}
 
 unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) -> clap_process_status {
     // SAFETY: the host's plugin and block, on its audio thread.
@@ -270,12 +274,13 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
     // SAFETY: two channels or more (checked).
     let main = unsafe { [*out.data32, *out.data32.add(1)] };
     // SAFETY: the audio thread's alone, one block at a time.
-    let Audio { events, slice, transports } = unsafe { &mut *s.audio.get() };
+    let Audio { slice, transports } = unsafe { &mut *s.audio.get() };
     // SAFETY: null, or the host's for the call; the audio thread's one call at a time.
     unsafe { ready.instance.set_transport(block.transport.as_ref().map(transport_of)) };
     let frames = block.frames_count;
-    let (mut count, mut moves) = (0, 0);
-    let played = |event| {
+    let mut moves = 0;
+    // SAFETY: the block's list.
+    for event in unsafe { each_event(block.in_events) } {
         match event {
             Played::Parameter(id, value) => ready.instance.set_parameter(id, value),
             Played::Transport(frame, t) => {
@@ -284,22 +289,19 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
                 }
                 moves += 1;
             }
-            Played::Midi(_) if frames == 0 => {}
-            Played::Midi(m) => {
-                let Some(slot) = events.get_mut(count) else { return false };
-                *slot = MidiEvent { frame: m.frame.min(frames - 1), ..m };
-                count += 1;
-            }
+            Played::Midi(_) => {} // below, slice by slice
         }
-        count < MAX_EVENTS
-    };
-    // SAFETY: the block's lists.
-    unsafe {
-        each_event(block.in_events, played);
-        end_notes(block.in_events, block.out_events);
     }
-    // Events come sorted by time (CLAP); each slice takes those inside it, and ends where the transport moves next.
-    let mut left = events.iter().take(count).peekable();
+    // SAFETY: the block's lists.
+    unsafe { end_notes(block.in_events, block.out_events) };
+    let midi = |event| match event {
+        Played::Midi(m) => Some(MidiEvent { frame: m.frame.min(frames.saturating_sub(1)), ..m }),
+        _ => None,
+    };
+    // Events come sorted by time (CLAP); each slice takes those inside it, and ends where the transport moves next, or at
+    // the first event it has no room for.
+    // SAFETY: the block's list.
+    let mut left = unsafe { each_event(block.in_events) }.filter_map(midi).peekable();
     let mut moves = transports.iter().take(moves).peekable();
     let mut start = 0;
     while start < frames {
@@ -307,11 +309,10 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
             // SAFETY: the audio thread's one call at a time.
             unsafe { ready.instance.set_transport(Some(*t)) };
         }
-        let n = SLICE.min(frames - start).min(moves.peek().map_or(SLICE, |(at, _)| at - start));
-        let mut in_slice = 0;
-        while let (Some(slot), Some(m)) = (slice.get_mut(in_slice), left.next_if(|m| m.frame < start.saturating_add(n))) {
-            *slot = MidiEvent { frame: m.frame.saturating_sub(start), ..*m };
-            in_slice += 1;
+        let mut n = SLICE.min(frames - start).min(moves.peek().map_or(SLICE, |(at, _)| at - start));
+        let in_slice = take(&mut left, slice, start, n);
+        if let Some(m) = left.peek().filter(|m| m.frame < start + n) {
+            n = m.frame.saturating_sub(start).max(1); // those taken at its frame play one before it
         }
         let at = main.map(|c| if c.is_null() { c } else { c.wrapping_add(start as usize) });
         // False (silence written): not active yet, behind a load that began before activate.
@@ -319,7 +320,23 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
         unsafe { ready.instance.process(at, n, slice.get(..in_slice).unwrap_or_default()) };
         start += n;
     }
+    while left.peek().is_some() {
+        let in_slice = take(&mut left, slice, 0, u32::MAX);
+        let mut unheard = [0f32; 2];
+        // SAFETY: as above; two channels of one frame.
+        unsafe { ready.instance.process(unheard.each_mut().map(std::ptr::from_mut), 1, slice.get(..in_slice).unwrap_or_default()) };
+    }
     CLAP_PROCESS_CONTINUE
+}
+/// Moves the events of the `n` frames from `start` into `slice`, as many as it holds: how many.
+fn take(left: &mut Peekable<impl Iterator<Item = MidiEvent>>, slice: &mut [MidiEvent], start: u32, n: u32) -> usize {
+    let mut taken = 0;
+    for slot in slice {
+        let Some(m) = left.next_if(|m| m.frame < start.saturating_add(n)) else { break };
+        *slot = MidiEvent { frame: m.frame.saturating_sub(start), ..m };
+        taken += 1;
+    }
+    taken
 }
 
 /// `text` and its NUL into `out`, cut to its size.
@@ -426,14 +443,12 @@ fn value_of(p: &Parameter, text: &str) -> Option<f64> {
 unsafe extern "C" fn param_flush(p: *const clap_plugin, events: *const clap_input_events, _: *const clap_output_events) {
     // SAFETY: the host's plugin.
     let Some(i) = (unsafe { instance(p) }) else { return };
-    let set = |event| {
+    // SAFETY: the host's list.
+    for event in unsafe { each_event(events) } {
         if let Played::Parameter(id, value) = event {
             i.set_parameter(id, value);
         }
-        true
-    };
-    // SAFETY: the host's list.
-    unsafe { each_event(events, set) };
+    }
 }
 static PARAMS: clap_plugin_params = clap_plugin_params {
     count: Some(param_count),
@@ -541,13 +556,12 @@ unsafe extern "C" fn factory_create(_: *const clap_plugin_factory, host: *const 
         deactivate: Some(deactivate),
         start_processing: Some(start_processing),
         stop_processing: Some(nothing),
-        reset: Some(nothing),
+        reset: Some(reset),
         process: Some(process),
         get_extension: Some(extension),
         on_main_thread: Some(nothing),
     };
     let audio = UnsafeCell::new(Audio {
-        events: [MidiEvent::default(); MAX_EVENTS],
         slice: [MidiEvent::default(); MAX_EVENTS],
         transports: [(0, HostTransport::default()); MAX_TRANSPORTS],
     });

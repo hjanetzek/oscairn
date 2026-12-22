@@ -103,6 +103,13 @@ be routed to one of them.
   STOP does, and a scene set to wait for the bar waits for the host's. A host with no transport
   leaves the Performance at its own tempo, stopped. The Performance's saved tempo is not changed.
   The host's loop range and its tempo's change per sample are not passed to the plugins.
+- Every event of a block plays, however many the host sends in one. A reset cuts every voice and
+  tail at once, and the notes and transport that come after it play from their first frame.
+- Of several loads asked for in a row, the status tells the last one's end: loading until then.
+- What an instance writes for a restore or a save is in new folders of its own in the temporary
+  folder, private to the user and gone with the instance or the save.
+- These four, like the transport, are the Rust core's and shell's (#813); the C++ ones drop a
+  block's events past 256, ignore a reset, say ready between two loads and share one folder.
 
 ### UI
 
