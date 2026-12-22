@@ -4,11 +4,7 @@ endif()
 add_executable(oscairn_engine_host)
 set_target_properties(oscairn_engine_host PROPERTIES OUTPUT_NAME "oscairn-engine")
 target_sources(oscairn_engine_host PRIVATE main.cpp)
-# The scanner is POSIX's until RFC 0041 step 9: without it the engine lists no plugin's presets in a helper.
-set(engine_scan "")
-if(TARGET oscairn-plugin-scan)
-    set(engine_scan "$<TARGET_FILE:oscairn-plugin-scan>")
-endif()
+set(engine_scan "$<TARGET_FILE:oscairn-plugin-scan>")
 target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"

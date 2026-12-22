@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -65,7 +67,7 @@ pub fn plugin_dir(given: Option<&str>) -> PathBuf {
 
 /// The scanner beside the program.
 pub fn scanner() -> PathBuf {
-    std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("oscairn-plugin-scan"))).unwrap_or_default()
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join(format!("oscairn-plugin-scan{}", std::env::consts::EXE_SUFFIX)))).unwrap_or_default()
 }
 
 /// Files with `extension` under `root`, as `kick::clap::findBinaries`: at most eight levels down,
@@ -101,10 +103,10 @@ fn find_binaries(root: &Path, extension: &str) -> BTreeSet<PathBuf> {
 /// The helper on one file: its stdout, or why not (it ended badly, took more than `timeout`, or said more than 4 MiB).
 fn run_helper(helper: &Path, binary: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
     let mut command = Command::new(helper);
-    // shortcut: Windows has no process group here, so only the helper is killed, not what it started; a Job Object
-    // with the scanner's port (RFC 0041 step 9).
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)] // CREATE_NO_WINDOW; what it starts ends with it, by its own Job Object (oscairn_clap_host::isolated::confine)
+    command.creation_flags(0x0800_0000);
     command.arg("--worker").arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = crate::apps::spawn(&mut command).map_err(|e| format!("Cannot launch the scanner helper: {e}"))?;
     // The write end of its stdin stays here: the helper ends itself if this process dies.

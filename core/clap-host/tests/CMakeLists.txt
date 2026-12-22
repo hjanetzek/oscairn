@@ -9,13 +9,19 @@ foreach(kind normal crash hang slow held_state process_crash process_hang note_c
     endif()
 endforeach()
 # The host's conformance with these fixtures: each plugin loaded as the engine loads one (the Rust host, through
-# PluginHost), and discovery with its scan helper (kick-clap-scan, tools/clap-host): with the CLAP tools, POSIX's so far (RFC 0041).
-if(NOT OSCAIRN_POSIX_HOST)
-    return()
+# PluginHost), and discovery with its scan helper (kick-clap-scan, tools/clap-host; the CLAP tools are POSIX's so far, RFC 0041:
+# without them oscairn-plugin-scan, the desktop app's, which answers the same).
+set(kick_clap_scan_helper oscairn-plugin-scan)
+if(OSCAIRN_POSIX_HOST)
+    set(kick_clap_scan_helper kick-clap-scan)
 endif()
 add_executable(kick-clap-tests HostTests.cpp)
 target_link_libraries(kick-clap-tests PRIVATE oscairn_plugin_host)
+if(WIN32) # setenv and unsetenv, as the worker's tests have them (core/CMakeLists.txt)
+    target_include_directories(kick-clap-tests BEFORE PRIVATE ../../control/tests/win32)
+    set_property(SOURCE HostTests.cpp APPEND PROPERTY COMPILE_OPTIONS /FIunistd.h)
+endif()
 add_test(NAME kick-clap-host COMMAND kick-clap-tests
-    $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-scan>
+    $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:${kick_clap_scan_helper}>
     $<TARGET_FILE:kick-clap-fixture-crash> $<TARGET_FILE:kick-clap-fixture-hang> $<TARGET_FILE:kick-clap-fixture-hog>)
 set_tests_properties(kick-clap-host PROPERTIES TIMEOUT 30)

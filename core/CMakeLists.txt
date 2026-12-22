@@ -167,8 +167,7 @@ target_compile_options(oscairn-local-transport-test PRIVATE "$<IF:$<CXX_COMPILER
 add_test(NAME control-local-transport COMMAND oscairn-local-transport-test)
 set_tests_properties(control-local-transport PROPERTIES TIMEOUT 30)
 
-# The plugin host and the engine build with MSVC too (RFC 0041 steps 3 and 7), the plugin worker with them; the scan
-# helper is POSIX's so far.
+# The plugin host and the engine build with MSVC too (RFC 0041 steps 3, 5 and 7), the plugin worker and the scan helper with them.
 find_package(Threads REQUIRED)
 add_library(oscairn_plugin_host STATIC plugin-host/src/plugin_host.cpp plugin-host/src/unavailable_plugin.cpp plugin-host/src/discovery.cpp plugin-host/src/assets.cpp
     plugin-host/src/samples.cpp plugin-host/src/worker_common.cpp plugin-host/src/rust_worker_host.cpp)
@@ -284,11 +283,9 @@ function(oscairn_worker_transcripts)
         ENVIRONMENT "OSCAIRN_WORKER_RECORD=${transcripts}|${CMAKE_BINARY_DIR}/worker-vectors/${target}|$<TARGET_FILE:oscairn-plugin-worker>|${CMAKE_BINARY_DIR}|${PROJECT_SOURCE_DIR}")
 endfunction()
 
-if(NOT WIN32) # RFC 0041 step 9
 add_executable(oscairn-plugin-scan plugin-host/src/scan.cpp plugin-host/src/extract.cpp)
 target_link_libraries(oscairn-plugin-scan PRIVATE oscairn_plugin_host)
 install(TARGETS oscairn-plugin-scan RUNTIME DESTINATION bin)
-endif()
 
 add_library(oscairn_engine STATIC
     engine/src/chain.cpp
