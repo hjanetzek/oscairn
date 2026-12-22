@@ -3,8 +3,8 @@
 set -eu
 target=$1
 
-# The Oscairn session starts its own X server (/usr/libexec/oscairn-session); Buildroot's
-# X.org package would start a second one.
+# The Rust UI draws straight to the display (/usr/libexec/oscairn-session); Buildroot's
+# X.org package would start an X server on it at boot.
 rm -f "$target/etc/init.d/S40xorg"
 
 # The image must agree with the device profile it starts the app with (RFC 0035, optional
