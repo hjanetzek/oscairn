@@ -1292,10 +1292,6 @@ impl Graph {
             held_off: a.held_off.load(Relaxed),
         }
     }
-    /// Graph::eventDrops: events lost where a plugin's block or the MIDI out was full.
-    pub fn event_drops(&self) -> u64 {
-        self.exchange.drops.load(Relaxed)
-    }
     /// Graph::outputGuard: the output guard's total and current run for `node` (none if not here).
     pub fn output_guard(&self, node: u32) -> (u64, u32) {
         self.hosts.get(&node).map_or((0, 0), |n| {

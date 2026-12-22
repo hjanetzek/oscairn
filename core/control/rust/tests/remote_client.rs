@@ -202,7 +202,7 @@ fn a_prepared_instance_of_a_plugin_without_contexts() -> Res {
         assert!(text(preset, "name") == "Synth only" && text(preset, "uri").starts_with("clap-preset:"), "{preset:?}");
         assert!(list(&r.call("properties.list", &this)?, "properties")?.is_empty());
 
-        // An export holds an edit the audio has not yet given the plugin, and never writes over a state.
+        // An export holds an edit just sent, and never writes over a state.
         r.call("params.set", &format!(r#"{{"values":[{{"node":{node},"param":{GAIN},"value":0.75}}]}}"#))?;
         let save = format!(r#"{{"node":{node},"directory":{}}}"#, quote(&exported));
         r.call("state.save", &save)?;
