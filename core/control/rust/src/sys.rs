@@ -337,29 +337,25 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use super::{Identity, PollFd};
-    use std::ffi::c_void;
+    use oscairn_private_file::{descriptor, user_sddl};
+    pub use oscairn_private_file::{private_file, random, write_private_file};
     use std::io;
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Networking::WinSock::{WSAIoctl, WSAPoll, SOCKET, WSAPOLLFD};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
-    };
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-        ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, FileAttributeTagInfo, FileDispositionInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
-    use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, IO_REPARSE_TAG_AF_UNIX};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
     pub use uds_windows::{UnixListener, UnixStream};
     pub type Raw = SOCKET;
@@ -393,16 +389,6 @@ mod windows {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
     }
 
-    /// Frees what LocalAlloc gave when it goes.
-    struct Local(*mut c_void);
-    impl Drop for Local {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: the pointer came from a call that allocates with LocalAlloc, and is freed once.
-                unsafe { LocalFree(self.0) };
-            }
-        }
-    }
     struct Handle(HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -413,116 +399,10 @@ mod windows {
         }
     }
 
-    /// `f` given this process's user's SID.
-    fn with_user<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: the current process's pseudo-handle, and a place for the token.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = Handle(token);
-        let mut buffer = [0u64; 128]; // 1 KiB, aligned for TOKEN_USER; a SID is at most 68 bytes
-        let mut size = 0u32;
-        // SAFETY: the buffer is writable for the length given.
-        if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: GetTokenInformation wrote a TOKEN_USER at the buffer's start, which outlives this use of its SID.
-        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
-        f(user.User.Sid)
-    }
-
-    /// This user's SID in SDDL's string form (S-1-5-21-...).
-    fn user_sddl() -> io::Result<String> {
-        with_user(|sid| {
-            let mut text: *mut u16 = std::ptr::null_mut();
-            // SAFETY: a valid SID; the string is allocated for us and freed by Local.
-            if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let _free = Local(text.cast());
-            // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
-            let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-            // SAFETY: `length` u16s are readable there.
-            Ok(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) }))
-        })
-    }
-
-    /// A security descriptor from SDDL text, freed when it goes.
-    fn descriptor(sddl: &str) -> io::Result<Local> {
-        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: NUL-terminated text, and a place for the descriptor.
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Local(sd))
-    }
-
-    /// Owned by this user, and nobody but it and SYSTEM allowed anything (inherit-only entries too: they reach the endpoint).
-    fn private_to_user(path: &Path) -> bool {
-        let (mut owner, mut dacl, mut sd): (PSID, *mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-        let name = wide(path);
-        // SAFETY: a NUL-terminated path and places for what it returns; the descriptor is freed by Local.
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                std::ptr::null_mut(),
-                &mut dacl,
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        let _free = Local(sd);
-        if status != ERROR_SUCCESS || owner.is_null() || dacl.is_null() {
-            return false; // no DACL: everyone has every right
-        }
-        let mut system = [0u64; 9]; // SECURITY_MAX_SID_SIZE (68 bytes), aligned
-        let mut size = std::mem::size_of_val(&system) as u32;
-        // SAFETY: the buffer is writable for the size given.
-        if unsafe { CreateWellKnownSid(WinLocalSystemSid, std::ptr::null_mut(), system.as_mut_ptr().cast(), &mut size) } == 0 {
-            return false;
-        }
-        with_user(|user| {
-            // SAFETY: owner and user are valid SIDs.
-            if unsafe { EqualSid(owner, user) } == 0 {
-                return Ok(false);
-            }
-            // SAFETY: dacl points into the descriptor, alive until _free goes.
-            let count = unsafe { (*dacl).AceCount };
-            for i in 0..u32::from(count) {
-                let mut entry: *mut c_void = std::ptr::null_mut();
-                // SAFETY: i is below the ACL's count.
-                if unsafe { GetAce(dacl, i, &mut entry) } == 0 {
-                    return Ok(false);
-                }
-                // SAFETY: every ACE starts with its header.
-                let kind = u32::from(unsafe { (*(entry as *const ACE_HEADER)).AceType });
-                if kind == ACCESS_DENIED_ACE_TYPE {
-                    continue;
-                }
-                if kind != ACCESS_ALLOWED_ACE_TYPE {
-                    return Ok(false); // object, callback and the rest: not ours to judge
-                }
-                // SAFETY: an allowed ACE's SID starts at its SidStart.
-                let who: PSID = unsafe { std::ptr::addr_of_mut!((*(entry as *mut ACCESS_ALLOWED_ACE)).SidStart) }.cast();
-                // SAFETY: valid SIDs.
-                if unsafe { EqualSid(who, user) } == 0 && unsafe { EqualSid(who, system.as_mut_ptr().cast()) } == 0 {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })
-        .unwrap_or(false)
-    }
-
     /// A folder, not a reparse point, owned by this user, whose DACL allows only it and SYSTEM.
     pub fn private_folder(path: &Path) -> io::Result<bool> {
         let attributes = std::fs::symlink_metadata(path)?.file_attributes();
-        Ok(attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && private_to_user(path))
+        Ok(attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && private_file(path))
     }
 
     /// A folder this user owns (named owner: in an elevated session the default would be Administrators), that only the
@@ -530,7 +410,7 @@ mod windows {
     pub fn make_private_folder(path: &Path) -> io::Result<()> {
         let user = user_sddl()?;
         let sd = descriptor(&format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))?;
-        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.as_ptr(), bInheritHandle: 0 };
         // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns.
         if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
             return Err(io::Error::last_os_error());
@@ -575,7 +455,7 @@ mod windows {
         let sd = descriptor(&format!("D:P(A;;FA;;;{})(A;;FA;;;SY)", user_sddl()?))?;
         let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
         // SAFETY: a descriptor from SDDL and places for its DACL, which lives as long as `sd`.
-        if unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
+        if unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: an open handle with WRITE_DAC and a valid DACL.
@@ -646,32 +526,6 @@ mod windows {
         Ok(pid)
     }
 
-    /// signing.cpp's check of a key file (local::privateFile): owned by this user, only it and SYSTEM allowed.
-    pub fn private_file(path: &Path) -> bool {
-        private_to_user(path)
-    }
-
-    /// local_transport.cpp's writePrivateFile: a new file whose DACL allows only this user and SYSTEM, `bytes` in it and
-    /// flushed. None when it cannot be made (it may exist), else whether everything was written.
-    pub fn write_private_file(path: &Path, bytes: &[u8]) -> Option<bool> {
-        use windows_sys::Win32::Foundation::GENERIC_WRITE;
-        use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
-        let user = user_sddl().ok()?;
-        let sd = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")).ok()?;
-        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
-        // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns; the handle is closed by Handle.
-        let file = Handle(unsafe { CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) });
-        if file.0 == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let length = u32::try_from(bytes.len()).ok()?;
-        let mut written = 0u32;
-        // SAFETY: an open handle, and `length` readable bytes.
-        let wrote = unsafe { WriteFile(file.0, bytes.as_ptr(), length, &mut written, std::ptr::null_mut()) } != 0 && written == length;
-        // SAFETY: an open handle.
-        Some(wrote && unsafe { FlushFileBuffers(file.0) } != 0)
-    }
-
     /// posix_win32.h's kill(pid, 0) failing with ESRCH: no process has that ID, or it has ended.
     /// Ends the process at once, as the C runtime's _Exit does on Windows.
     pub fn exit_now(code: i32) -> ! {
@@ -696,17 +550,6 @@ mod windows {
     /// Extractors do not run on Windows (isolated.rs): nothing to measure.
     pub fn resident_bytes(_pid: u32) -> u64 {
         0
-    }
-
-    /// Bytes from the system's random number generator, for a key's seed (signing.cpp's BCryptGenRandom).
-    pub fn random(bytes: &mut [u8]) -> io::Result<()> {
-        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        let length = u32::try_from(bytes.len()).map_err(|_| io::Error::other("too many bytes"))?;
-        // SAFETY: no algorithm handle (the system's preferred generator), and `length` writable bytes.
-        if unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
-            return Err(io::Error::other("BCryptGenRandom failed"));
-        }
-        Ok(())
     }
 
     /// Available bytes (for the caller) and total capacity of the filesystem holding `path`
@@ -781,41 +624,6 @@ mod windows {
         format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
     }
 
-    #[cfg(test)]
-    #[allow(clippy::unwrap_used)]
-    mod tests {
-        use super::*;
-
-        /// A new file whose security descriptor is `sddl`.
-        fn file_with(path: &Path, sddl: &str) {
-            use windows_sys::Win32::Foundation::GENERIC_WRITE;
-            use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
-            let sd = descriptor(sddl).unwrap();
-            let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
-            // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns; closed by Handle.
-            let file = Handle(unsafe { CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) });
-            assert!(file.0 != INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
-        }
-
-        #[test]
-        fn a_file_only_the_owner_and_system_can_use_is_private_and_one_users_can_read_is_not() {
-            let folder = std::env::temp_dir().join(format!("oscairn-private-file-{}", std::process::id()));
-            std::fs::create_dir_all(&folder).unwrap();
-            let user = user_sddl().unwrap();
-            let made = folder.join("made.key");
-            assert_eq!(write_private_file(&made, b"x"), Some(true));
-            assert!(private_file(&made), "write_private_file's own file");
-            let only = folder.join("only.key");
-            file_with(&only, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)"));
-            assert!(private_file(&only), "the owner and SYSTEM");
-            for (name, other) in [("users", "BU"), ("everyone", "WD"), ("authenticated", "AU"), ("administrators", "BA")] {
-                let file = folder.join(format!("{name}.key"));
-                file_with(&file, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FR;;;{other})"));
-                assert!(!private_file(&file), "{name} can read it");
-            }
-            let _ = std::fs::remove_dir_all(&folder);
-        }
-    }
 }
 
 /// The operating system's memory-pressure notification, armed on the control thread.

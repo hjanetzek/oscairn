@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The index builder's version 4 path (RFC 0050) on a sample tree, with the Rust oscairn-sign.
+"""What the index builder makes of a package's parts (RFC 0050), on a sample tree.
 
 usage: test_build_index_v4.py <oscairn-sign (core/package/rust)>
 
@@ -13,7 +13,6 @@ refuses its release. Keys live only in a temporary folder.
 import gzip
 import hashlib
 import json
-import os
 import shutil
 import struct
 import subprocess
@@ -49,14 +48,9 @@ def main(tool):
         keys, made = temp / "keys", {}
         keys.mkdir()
         for name in ("publisher", "other", "root", "index"):
-            # A key file as oscairn-sign key (the C++ tool's) writes one; its public key read back through a signature.
-            key = keys / f"{name}.key"
-            key.write_bytes(b"oscairn-key-1\n" + os.urandom(32).hex().encode() + b"\n")
-            key.chmod(0o600)
-            put(keys / "probe", "probe")
-            out = run(tool, "file", key, keys / "probe", keys / "probe.sig")
+            out = run(tool, "key", keys / f"{name}.key")
             assert out.returncode == 0, out.stderr
-            _, key_id, public = run(tool, "verify-file", keys / "probe", keys / "probe.sig").stdout.split()
+            _, key_id, public = out.stdout.split()
             made[name] = (key_id, public)
         src = temp / "src"
         for platform in ("linux-arm64", "macos-arm64"):
