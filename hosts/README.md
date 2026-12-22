@@ -34,7 +34,8 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
 - `plugin-core/rust/` and `plugin-clap/rust/`: the same core and its CLAP shell in Rust on the Rust `Session`
   ([RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)), built and tested beside the C++ (`plugin-core-rust`,
   `plugin-core-workers-rust`, `plugin-clap-rust`). `OSCAIRN_CONTROL=rust` makes `Oscairn.clap`, and the VST3 and AU around it,
-  from them; the C++ stays the default until that is the control layer's.
+  from them; the C++ stays the default until that is the control layer's. With `OSCAIRN_DAW_FORMATS` the Rust shell's VST3 and
+  AU are built beside the C++ one's too, and each is played by a test host (`plugin-vst3-host-rust`, `plugin-auv2-host-rust`).
 - `process/`: process startup and lifetime locks for the engine, independent of JUCE (`EngineLease` for a `--managed`
   engine, `spawnChild`). The desktop app's own start and supervision of the engine is in the Rust UI (`ui/src/desktop.rs`).
 - The Rust UI, `oscairn-ui`, is in [`ui/`](../ui) and is not built by default ([Rust UI](../docs/rust-ui.md)).

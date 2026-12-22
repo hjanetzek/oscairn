@@ -452,9 +452,10 @@ jobs:
 
   daw-formats:
     # The DAW plugin as VST3 and, on macOS, AU (RFC 0047 steps 3 and 4), built through clap-wrapper (OSCAIRN_DAW_FORMATS),
-    # then checked without a DAW: Steinberg's validator on Oscairn.vst3 (the plugin-vst3 test) and auval on
-    # Oscairn.component. Windows waits for the plugin core's port (RFC 0041): it is not built there yet. The bundles are
-    # kept as an artifact, unsigned, to try by hand.
+    # then checked without a DAW: Steinberg's validator on Oscairn.vst3 (the plugin-vst3 tests), auval on Oscairn.component,
+    # and a test host of our own that plays a Performance through each (plugin-vst3-host, plugin-auv2-host). Each check runs
+    # on the C++ shell's and on the Rust one's (rust/), until RFC 0049's flip leaves one. Windows waits for the plugin
+    # core's port (RFC 0041): it is not built there yet. The bundles are kept as an artifact, unsigned, to try by hand.
     name: daw-formats (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
@@ -476,18 +477,21 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-formats -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_DAW_FORMATS=ON
       - name: Build
-        run: cmake --build build-formats --target oscairn_clap oscairn_vst3 oscairn_vst3_validator ${{ runner.os == 'macOS' && 'oscairn_auv2' || '' }}
-      - name: VST3 validator
-        run: ctest --test-dir build-formats -R "^plugin-vst3$" --output-on-failure
+        run: cmake --build build-formats --target oscairn_clap oscairn_clap_rust oscairn_vst3_validator oscairn-daw-formats-test # which builds every format
+      - name: VST3 validator and test hosts
+        run: ctest --test-dir build-formats -R "^plugin-(vst3|auv2)" --output-on-failure
       - name: auval
         if: runner.os == 'macOS'
         # auval finds only installed units; the registrar is restarted so it sees the new folder at once (a throwaway runner)
         run: |
           mkdir -p ~/Library/Audio/Plug-Ins/Components
-          cp -R build-formats/hosts/plugin-clap/Oscairn.component ~/Library/Audio/Plug-Ins/Components/
-          killall -9 AudioComponentRegistrar || true
-          for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
-          auval -strict -v aumu Oscr Oscn
+          for shell in . rust; do
+            rm -rf ~/Library/Audio/Plug-Ins/Components/Oscairn.component
+            cp -R build-formats/hosts/plugin-clap/$shell/Oscairn.component ~/Library/Audio/Plug-Ins/Components/
+            killall -9 AudioComponentRegistrar || true
+            for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
+            auval -strict -v aumu Oscr Oscn
+          done
       - name: Keep the bundles
         uses: actions/upload-artifact@v4
         with:
@@ -496,6 +500,7 @@ jobs:
             build-formats/hosts/plugin-clap/Oscairn.clap
             build-formats/hosts/plugin-clap/Oscairn.vst3
             build-formats/hosts/plugin-clap/Oscairn.component
+            build-formats/hosts/plugin-clap/rust/Oscairn.*
             build-formats/Release/Oscairn.vst3
           if-no-files-found: ignore
 

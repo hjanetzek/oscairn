@@ -92,36 +92,72 @@ if(OSCAIRN_DAW_FORMATS)
         GIT_TAG c3a2531a5e66572b4246fc64271e2103d0de37bb) # v0.18.0
     FetchContent_MakeAvailable(clap_wrapper)
 
-    # Each format's module compiles the shell itself, so clap_entry is in the module's own objects; only the format's
-    # entry points and clap_entry (the wrapper finds the plugin through it) are exported.
-    set(oscairn_wrapper_version_script ${CMAKE_CURRENT_BINARY_DIR}/vst3-exports.ver)
-    file(WRITE ${oscairn_wrapper_version_script} "{ global: clap_entry; GetPluginFactory; ModuleEntry; ModuleExit; local: *; };\n")
-    oscairn_shell_module(oscairn_vst3 ${oscairn_shell})
-    target_add_vst3_wrapper(TARGET oscairn_vst3 OUTPUT_NAME Oscairn
-        BUNDLE_IDENTIFIER org.oscairn.oscairn.vst3 BUNDLE_VERSION ${PROJECT_VERSION})
-    if(APPLE)
-        target_link_options(oscairn_vst3 PRIVATE -Wl,-exported_symbol,_clap_entry -Wl,-exported_symbol,_GetPluginFactory
-            -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit)
-
-        oscairn_shell_module(oscairn_auv2 ${oscairn_shell})
-        # A music device; manufacturer code Oscn (Apple keeps all-lowercase codes for itself), subtype Oscr.
-        target_add_auv2_wrapper(TARGET oscairn_auv2 OUTPUT_NAME Oscairn
-            BUNDLE_IDENTIFIER org.oscairn.oscairn.component BUNDLE_VERSION ${PROJECT_VERSION}
-            INSTRUMENT_TYPE aumu MANUFACTURER_NAME Oscairn MANUFACTURER_CODE Oscn SUBTYPE_CODE Oscr)
-        target_link_options(oscairn_auv2 PRIVATE -Wl,-exported_symbol,_clap_entry -Wl,-exported_symbol,_*Factory)
-    else()
-        target_link_options(oscairn_vst3 PRIVATE -Wl,--version-script=${oscairn_wrapper_version_script})
-    endif()
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/vst3-exports.ver "{ global: clap_entry; GetPluginFactory; ModuleEntry; ModuleExit; local: *; };\n")
 
     # Steinberg's validator, which clap-wrapper builds from the same SDK (a debug build of its own), loads Oscairn.vst3
     # and runs the SDK's conformance tests on it: no Performance picked, so the plugin plays silence.
     add_custom_target(oscairn_vst3_validator ALL)
-    add_dependencies(oscairn_vst3_validator vst3_validator)
+
+    # Our own host for both formats, through the SDK's hosting classes and AudioToolbox: a Performance plays, automation
+    # moves it, the state brings it back.
+    set(hosting ${VST3_SDK_ROOT}/public.sdk/source/vst/hosting)
+    add_executable(oscairn-daw-formats-test tests/daw_formats.cpp ${hosting}/eventlist.cpp ${hosting}/hostclasses.cpp
+        ${hosting}/module.cpp ${hosting}/parameterchanges.cpp ${hosting}/pluginterfacesupport.cpp
+        ${hosting}/$<IF:$<PLATFORM_ID:Darwin>,module_mac.mm,module_linux.cpp>)
+    target_include_directories(oscairn-daw-formats-test PRIVATE ${PROJECT_SOURCE_DIR}/core/clap-host/tests) # AllocationGuard.h
+    target_link_libraries(oscairn-daw-formats-test PRIVATE oscairn_control base-sdk-vst3 ${CMAKE_DL_LIBS})
     if(APPLE)
-        set(oscairn_vst3_path $<TARGET_BUNDLE_DIR:oscairn_vst3>)
-    else()
-        set(oscairn_vst3_path $<PATH:GET_PARENT_PATH,$<PATH:GET_PARENT_PATH,$<TARGET_FILE_DIR:oscairn_vst3>>>) # Oscairn.vst3/Contents/<arch>-linux/Oscairn.so; the validator names the module by the folder
+        set_source_files_properties(${hosting}/module_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+        target_link_libraries(oscairn-daw-formats-test PRIVATE "-framework Cocoa" "-framework AudioToolbox")
     endif()
-    add_test(NAME plugin-vst3 COMMAND ${CMAKE_BINARY_DIR}/validator-build/bin/Debug/validator ${oscairn_vst3_path})
-    set_tests_properties(plugin-vst3 PROPERTIES TIMEOUT 300)
+    set_source_files_properties(tests/daw_formats.cpp PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
+    add_dependencies(oscairn-daw-formats-test oscairn_basic_synth)
+
+    # Each format's module carries the shell itself (compiled in, or linked from the Rust library); only the format's entry
+    # points and clap_entry (the wrapper finds the plugin through it) are exported. `suffix` names the targets and tests,
+    # `dir` the folder of the bundles (empty: the wrapper's own).
+    function(oscairn_daw_formats shell suffix dir)
+        string(REPLACE "_" "-" test_suffix "${suffix}")
+        set(vst3 oscairn_vst3${suffix})
+        oscairn_shell_module(${vst3} ${shell})
+        target_add_vst3_wrapper(TARGET ${vst3} OUTPUT_NAME Oscairn ASSET_OUTPUT_DIRECTORY "${dir}"
+            BUNDLE_IDENTIFIER org.oscairn.oscairn.vst3 BUNDLE_VERSION ${PROJECT_VERSION})
+        if(APPLE)
+            target_link_options(${vst3} PRIVATE -Wl,-exported_symbol,_clap_entry -Wl,-exported_symbol,_GetPluginFactory
+                -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit)
+            set(vst3_path $<TARGET_BUNDLE_DIR:${vst3}>)
+
+            set(auv2 oscairn_auv2${suffix})
+            oscairn_shell_module(${auv2} ${shell})
+            # A music device; manufacturer code Oscn (Apple keeps all-lowercase codes for itself), subtype Oscr.
+            target_add_auv2_wrapper(TARGET ${auv2} OUTPUT_NAME Oscairn
+                BUNDLE_IDENTIFIER org.oscairn.oscairn.component BUNDLE_VERSION ${PROJECT_VERSION}
+                INSTRUMENT_TYPE aumu MANUFACTURER_NAME Oscairn MANUFACTURER_CODE Oscn SUBTYPE_CODE Oscr)
+            target_link_options(${auv2} PRIVATE -Wl,-exported_symbol,_clap_entry -Wl,-exported_symbol,_*Factory)
+            add_test(NAME plugin-auv2-host${test_suffix} COMMAND oscairn-daw-formats-test $<TARGET_BUNDLE_DIR:${auv2}> $<TARGET_FILE:oscairn_basic_synth> ${shell})
+            set_tests_properties(plugin-auv2-host${test_suffix} PROPERTIES TIMEOUT 180)
+            if(dir)
+                set_target_properties(${auv2} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${dir}")
+            endif()
+            # Each configure writes CMake's own Info.plist over the wrapper's, which names the Audio Unit and is copied at a link alone.
+            add_custom_target(${auv2}_plist ALL COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/${auv2}-build-helper-output/auv2_Info.plist" $<TARGET_BUNDLE_CONTENT_DIR:${auv2}>/Info.plist)
+            add_dependencies(${auv2}_plist ${auv2})
+            add_dependencies(oscairn-daw-formats-test ${auv2}_plist)
+        else()
+            target_link_options(${vst3} PRIVATE -Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/vst3-exports.ver)
+            set(vst3_path $<PATH:GET_PARENT_PATH,$<PATH:GET_PARENT_PATH,$<TARGET_FILE_DIR:${vst3}>>>) # Oscairn.vst3/Contents/<arch>-linux/Oscairn.so; the validator names the module by the folder
+        endif()
+        add_test(NAME plugin-vst3${test_suffix} COMMAND ${CMAKE_BINARY_DIR}/validator-build/bin/Debug/validator ${vst3_path})
+        set_tests_properties(plugin-vst3${test_suffix} PROPERTIES TIMEOUT 300)
+        add_test(NAME plugin-vst3-host${test_suffix} COMMAND oscairn-daw-formats-test ${vst3_path} $<TARGET_FILE:oscairn_basic_synth> ${shell})
+        set_tests_properties(plugin-vst3-host${test_suffix} PROPERTIES TIMEOUT 180)
+        add_dependencies(oscairn-daw-formats-test ${vst3})
+    endfunction()
+    oscairn_daw_formats(${oscairn_shell} "" "")
+    if(TARGET oscairn_clap_rust) # the Rust shell's beside the C++ one's, as Oscairn.clap above
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rust") # the wrapper runs a command in it
+        oscairn_daw_formats(rust _rust "${CMAKE_CURRENT_BINARY_DIR}/rust")
+    endif()
+    add_dependencies(oscairn_vst3_validator vst3_validator)
 endif()
