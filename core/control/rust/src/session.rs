@@ -803,7 +803,8 @@ fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
         let first = layout_ports(graph, node, input).and_then(<[_]>::first);
         return first.map(|p| p.id).ok_or_else(|| "the graph has no such audio port".to_owned());
     }
-    graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
+    let main = graph.node(node).ok_or("no main audio port")?.host.main_ports(input)?;
+    main.first().copied().ok_or_else(|| "no main audio port".to_owned())
 }
 /// An audio wire's channel pairs and gains at `gain` (parts.cpp's pairs), or none when the ports do not fit.
 fn pairs(graph: &Graph, w: &Wire, gain: f64) -> Option<Vec<(u32, u32, f64)>> {
@@ -1153,6 +1154,18 @@ impl Session {
     pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
         let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
         Ok(n.host.presets())
+    }
+
+    /// The node's LV2 host, for the properties only LV2 plugins have; none for any other plugin.
+    #[cfg(feature = "lv2")]
+    pub fn lv2(&self, node: u32) -> Option<&oscairn_engine_core::lv2::Lv2Plugin> {
+        self.graph.node(node)?.host.lv2()
+    }
+    /// Session::setProperty: false when the plugin's host refuses it.
+    #[cfg(feature = "lv2")]
+    pub fn set_property(&mut self, node: u32, uri: &str, value: &oscairn_engine_core::lv2::PropertyValue) -> bool {
+        self.performance.edited.insert(node);
+        self.lv2(node).is_some_and(|h| h.set_property(uri, value))
     }
 
     /// Session::dropNode: the node out of the graph and everything kept of it.
@@ -1544,7 +1557,7 @@ impl Session {
 
     /// Session::tellActiveOutputs: each plugin with several outputs told which it plays (its main ports and any other a
     /// route leaves), once, then at each change.
-    fn tell_active_outputs(&mut self) {
+    fn tell_active_outputs(&mut self) -> Result<(), String> {
         let routes = self.graph.audio_routes();
         let mut told = BTreeMap::new();
         let mut hosts = BTreeMap::new();
@@ -1559,7 +1572,7 @@ impl Session {
             if ports.len() < 2 {
                 continue;
             }
-            let main = host.ports(false, |ps| ps.iter().filter(|p| p.flags & 1 != 0).map(|p| p.id).collect::<Vec<_>>());
+            let main = host.main_ports(false)?;
             let key = Arc::as_ptr(&host) as usize;
             hosts.insert(key, host);
             let mask = told.entry(key).or_insert(0u64);
@@ -1578,6 +1591,7 @@ impl Session {
             }
         }
         self.active_outputs = told;
+        Ok(())
     }
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
@@ -2199,20 +2213,20 @@ impl Session {
     }
 
     /// Session::remapPorts (`parts.cpp`): move audio wires on a replaced node to the matching port role.
-    fn remap_ports(&mut self, node: u32, old_inputs: &[u32], old_outputs: &[u32], old_main_in: Option<u32>, old_main_out: Option<u32>) -> Result<(), String> {
+    fn remap_ports(&mut self, node: u32, old_inputs: &[u32], old_outputs: &[u32], old_main_in: &[u32], old_main_out: &[u32]) -> Result<(), String> {
         const UNMAPPED_MAIN_PORT: u32 = 0xFFFF_FFFE;
         const UNMAPPED_PORT: u32 = 0xFFFF_FFFF;
         let Some(hosted) = self.graph.node(node) else { return Ok(()) };
         let new_inputs: Vec<u32> = hosted.host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
         let new_outputs: Vec<u32> = hosted.host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
-        let new_main_in = graph::main_ports(&hosted.host, true);
-        let new_main_out = graph::main_ports(&hosted.host, false);
-        let counterpart = |port: u32, before: &[u32], after: &[u32], old_main: Option<u32>, new_main: Option<u32>| -> u32 {
-            if port == UNMAPPED_MAIN_PORT || old_main == Some(port) {
-                return new_main.unwrap_or(UNMAPPED_MAIN_PORT);
+        let new_main_in = hosted.host.main_ports(true).unwrap_or_default();
+        let new_main_out = hosted.host.main_ports(false).unwrap_or_default();
+        let counterpart = |port: u32, before: &[u32], after: &[u32], old_main: &[u32], new_main: &[u32]| -> u32 {
+            if port == UNMAPPED_MAIN_PORT || old_main.contains(&port) {
+                return new_main.first().copied().unwrap_or(UNMAPPED_MAIN_PORT);
             }
-            let others: Vec<u32> = before.iter().copied().filter(|&id| old_main != Some(id)).collect();
-            let new_others: Vec<u32> = after.iter().copied().filter(|&id| new_main != Some(id)).collect();
+            let others: Vec<u32> = before.iter().copied().filter(|id| !old_main.contains(id)).collect();
+            let new_others: Vec<u32> = after.iter().copied().filter(|id| !new_main.contains(id)).collect();
             others.iter().position(|&id| id == port).and_then(|i| new_others.get(i).copied()).unwrap_or(UNMAPPED_PORT)
         };
         for w in &mut self.wires {
@@ -2220,10 +2234,10 @@ impl Session {
                 continue;
             }
             if w.from == node {
-                w.from_port = counterpart(w.from_port, old_outputs, &new_outputs, old_main_out, new_main_out);
+                w.from_port = counterpart(w.from_port, old_outputs, &new_outputs, old_main_out, &new_main_out);
             }
             if w.to == node {
-                w.to_port = counterpart(w.to_port, old_inputs, &new_inputs, old_main_in, new_main_in);
+                w.to_port = counterpart(w.to_port, old_inputs, &new_inputs, old_main_in, &new_main_in);
             }
         }
         self.build_parts()
@@ -2250,8 +2264,8 @@ impl Session {
         let old_host = old_hosted.host.clone();
         let old_inputs: Vec<u32> = old_host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
         let old_outputs: Vec<u32> = old_host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
-        let old_main_in = graph::main_ports(&old_host, true);
-        let old_main_out = graph::main_ports(&old_host, false);
+        let old_main_in = old_host.main_ports(true).unwrap_or_default();
+        let old_main_out = old_host.main_ports(false).unwrap_or_default();
 
         let instance = oscairn_engine_core::plugin::Plugin::load(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(ReplaceError::from)?;
         instance.set_assets(self.graph.assets());
@@ -2299,7 +2313,7 @@ impl Session {
             return Err(ReplaceError::Failed(e));
         }
         let apply = (|| -> Result<(), String> {
-            self.remap_ports(node, &old_inputs, &old_outputs, old_main_in, old_main_out)?;
+            self.remap_ports(node, &old_inputs, &old_outputs, &old_main_in, &old_main_out)?;
             self.compile_wires()?;
             self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
             let harmonies = self.harmonies(&self.parts, self.key);

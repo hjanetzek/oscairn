@@ -15,6 +15,8 @@ mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
+#[cfg(feature = "lv2")]
+pub mod lv2;
 pub mod math;
 pub mod graph;
 #[cfg(feature = "lv2")]
@@ -56,9 +58,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
 // The CLAP host (core/clap-host/rust): its rust_clap_* functions go out in this crate's static library, the one the engine links.
 use oscairn_clap_host as _;
-// The LV2 host (core/lv2-host/rust): its rust_lv2_* functions go out in the same static library when enabled.
-#[cfg(feature = "lv2")]
-use oscairn_lv2_host as _;
 
 /// An object the C++ owns and keeps alive, unmoved, for as long as the plan or call naming it
 /// (engine_core.h's contract); shared with other threads only through atomics.

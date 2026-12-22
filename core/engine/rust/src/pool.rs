@@ -329,14 +329,6 @@ impl Host {
         }
     }
 
-    /// Plugin::main_bus; a context's audio is its one port.
-    pub fn main_bus(&self, input: bool) -> Vec<u32> {
-        match self {
-            Host::Direct(h) => h.main_bus(input),
-            Host::Pool(p) => p.base().main_bus(input),
-            Host::Context(_) => self.ports(input, |p| p.iter().map(|p| p.id).collect()),
-        }
-    }
     pub fn ports<R>(&self, input: bool, f: impl FnOnce(&[Port]) -> R) -> R {
         match self {
             Host::Direct(h) => h.ports(input, f),
@@ -344,6 +336,25 @@ impl Host {
             Host::Context(c) => {
                 if input { f(&[]) } else { f(std::slice::from_ref(c.port())) }
             },
+        }
+    }
+
+    /// PluginHost::mainAudioPorts: the ports of the plugin's main bus, or why there is none.
+    pub fn main_ports(&self, input: bool) -> Result<Vec<u32>, String> {
+        match self {
+            Host::Direct(h) => h.main_ports(input),
+            Host::Pool(p) => p.base().main_ports(input),
+            Host::Context(c) if !input => Ok(vec![c.port().id]),
+            Host::Context(_) => Err(crate::plugin::NO_MAIN_BUS.to_owned()),
+        }
+    }
+    /// The LV2 host answering for the node's properties: a pool's selected instance (PreparedInstrument.cpp).
+    #[cfg(feature = "lv2")]
+    pub fn lv2(&self) -> Option<&crate::lv2::Lv2Plugin> {
+        match self {
+            Host::Direct(h) => h.lv2(),
+            Host::Pool(p) => p.selected_host().lv2(),
+            Host::Context(_) => None,
         }
     }
 
