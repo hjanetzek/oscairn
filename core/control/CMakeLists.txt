@@ -214,6 +214,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_off.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panic.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/stage.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controller_channels.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panel.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/record_button.txt"

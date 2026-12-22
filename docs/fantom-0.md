@@ -1145,6 +1145,31 @@ and logged; `--cold` when the last start was; the fallback after the restarts al
 window; the two settings; a deliberate stop; `oscairn-fantom-restart` four times with a slow
 start, not counted). None of the takeover has run on the unit, nor have the restarts.
 
+## Switch and Setlist load times
+
+Measured on December 22 for #565, on the test unit running main as of December 16 (`d4c2b380`), over
+the control socket, with a 49-slot Setlist played in order. A time is a request to its reply; no key was
+held. Every slot was opened once each way, from the slot before it.
+
+| What | Median | 9 in 10 under | Slowest |
+|---|---|---|---|
+| Switch, nothing prepared (`library.load`) | 0.28 s | 0.64 s | 0.91 s |
+| Switch to a slot prepared before (`performance.prepare`, then `library.load`) | 0.032 s | 0.045 s | 0.065 s |
+| Preparing the slot, while the last one plays | 0.25 s | | 0.66 s |
+| Opening a Setlist (`setlists.get`, 5 times) | 0.002 s | | 0.003 s |
+| What the Setlist screen reads once, when the app connects: Setlists, then Performances (`library.query`, 5 times) | 0.90 s | | 0.94 s |
+
+All 98 loads succeeded and every slot could be prepared. The Setlist screen prepares the next slot, so
+stepping forward is the prepared row; a jump is the first. Nearly all of the reading at connect
+(0.81 to 0.93 s) is the list of the device's 89 Performances; drawing is not in these times. On November
+14 the unit's median switch was 0.18 s and its slowest 2.45 s, with older engines.
+Making room for a switch while notes are held, and its times, are #330.
+
+Against the MODX: **not timed.** No MODX was at hand, and Yamaha publishes no figures in seconds that we
+found. What is described: the MODX keeps the last Performance's notes ringing over a switch only when
+[each has at most four Parts](https://yamahasynth.com/community/modx-series-synthesizers/no-sss-when-changing-scenes-on-the-modx/paged/2);
+Oscairn has no such limit but memory and CPU (#330).
+
 ## The panel reader
 
 ### The panel holder
@@ -1434,9 +1459,11 @@ has no uinput); not yet run on the unit. MENU held at power-on is still read on 
   note effect of the Performance (its arpeggiators) MIDI CC 123, All Notes Off, straight to the
   plugin: it stops and its notes ring out through their release; Hold stays on. Before, the
   transport was never playing while an arpeggio ran free, so STOP changed nothing and only Panic
-  ended a latched arpeggio. The arpeggiator 0.1.7 still cuts on CC 123 (it chokes, as on its own
-  transport stop) until it treats CC 123 as a release ([plugin porting](plugin-porting.md)). Not
-  yet tried on the unit.
+  ended a latched arpeggio. On the unit (December 22, arpeggiator 0.2.0, ST Final's Arp with Hold on,
+  through `transport.set`; the button itself was not pressed): the arpeggio ran on after its key was
+  released (peak 0.147), was silent 8 s after the stop, and latched again on the next key (0.139). It
+  is what the MODX's STOP button does ([Yamaha's forum](https://yamahasynth.com/community/montage-series-synthesizers/how-to-stop-arppeggio-using-external-midi-command));
+  as there, a MIDI Stop from outside is not the button.
 - **The HOLD jack is confirmed as analog 2, range 0 to 127, pressed = high (November 15, on the
   unit: the raw dump showed analog id 2 ramping 0 to 127 in 10 to 18 steps when a sustain pedal
   was pressed, and back).** The map had given it no `max`, so it read on the layout's 1023 and a
@@ -1446,9 +1473,10 @@ has no uinput); not yet run on the unit. MENU held at power-on is still read on 
 - **The pedals:** the HOLD jack is `footswitch:1` in the map (analog 2), whose profile function is
   sustain: with nothing assigned to it, its position goes to the parts as CC 64 (0 to 127, so a
   half-damper pedal passes as one) from the built-in source, as the keys' notes, and reaches every part,
-  a part played only from another keyboard too, unless the part's `receive` says otherwise, once
-  the note router applies that (today a part whose devices leave out the built-in keys does not
-  get it). Not yet seen on the
+  a part played only from another keyboard too, unless the part's `receive` says otherwise. On the
+  unit (December 22, `notes.controller`, ST Final, one key of each pad released with the pedal down): the
+  Pad, which takes the pedal, held its level for 10 s (0.121), and Pad 2, whose `receive` is `none`,
+  faded as it does without the pedal (0.0002). Not yet seen on the
   unit: which way a pedal reads (some switch pedals are inverted; `"invert": true` on its map entry
   flips it), and whether the BMC also sends
   CC 64 with the keys (Roland's app takes one from that link), which would arrive twice. CTRL1 and

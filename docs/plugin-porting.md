@@ -372,10 +372,8 @@ An `oscairn.ui` extension without `param_hint` is ignored, not refused.
   whose pedals it takes (its input's `receive`: every device's, the default, none, or those of
   the devices it plays from), at its input, which is its first plugin's, a note effect such as an
   arpeggiator included: a pedal it does not take reaches neither it nor the instrument after it.
-  With several pedals the host is to send the largest value of those the part takes, so a part
-  is held while any of them is down (the note router does this once the engine core's port
-  does; until then each part gets the pedals of the devices its zones hear, the last one moved
-  winning).
+  With several pedals the host sends the largest value of those the part takes, so a part
+  is held while any of them is down.
 - **The transport's stop, for note effects:** a plugin whose notes feed another (an
   arpeggiator, a sequencer) gets, on every press of STOP or `transport.set` with
   `"playing":false`, whether or not the transport was playing, MIDI CC 123 (All Notes Off) on
