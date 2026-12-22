@@ -7,7 +7,7 @@
 //! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
 //! `core/control/src/packages.cpp`.
 
-use super::assets::register_library;
+use super::assets::{library_name, register_library, remove_library};
 use super::export::{assets_of, content_ref, resolve_asset, with_build_names};
 use super::packages_read::{
     app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
@@ -2721,6 +2721,7 @@ impl Session {
         // Rollback snapshot (#220).
         let aside = staging_folder("install")?;
         let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut undo_assets: Vec<(String, String, String)> = Vec::new(); // each asset library's ID, version before (empty: none) and name
         let mut undo_paths: Vec<PathBuf> = Vec::new();
         let mut undo_apps: Vec<PathBuf> = Vec::new();
         let mut undo_files: Vec<PathBuf> = Vec::new();
@@ -2739,6 +2740,7 @@ impl Session {
                 let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
                 let before = asset_library_version(&assets_dir, &part.id);
                 let asset_lib_dir = data_home()?.join("AssetLibraries").join(&part.id);
+                undo_assets.push((part.id.clone(), before.clone(), library_name(&assets_dir, &part.id)));
                 if before.is_empty() {
                     undo_paths.push(asset_lib_dir.clone());
                 } else {
@@ -2868,12 +2870,21 @@ impl Session {
             for a in undo_apps.into_iter().rev() {
                 remove_app(&a);
             }
+            // With its registry entry and file hashes, which are the new version's.
+            for (id, ..) in &undo_assets {
+                let _ = remove_library(&assets_dir, id);
+            }
             for d in undo_paths.into_iter().rev() {
                 let _ = fs::remove_dir_all(d);
             }
             for (folder, copy) in kept {
                 let _ = fs::remove_dir_all(&folder);
                 let _ = fs::rename(copy, folder);
+            }
+            for (id, before, name) in undo_assets.iter().filter(|(_, before, _)| !before.is_empty()) {
+                if let Ok(data) = data_home() {
+                    let _ = register_library(&assets_dir, &data.join("AssetLibraries").join(id).join(before), id, name, &[]);
+                }
             }
             {
                 let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

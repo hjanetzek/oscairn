@@ -377,6 +377,9 @@ fn register(root: &Path, folder: &Path, given: Option<(&str, &str)>, known: &[(S
         (None, Some((existing, _))) => existing.clone(),
         (None, None) => random_id()?,
     };
+    // Held while the index is read and written, as in hash_of, which reads it again after this.
+    let mut last = LAST_INDEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *last = None;
     let known: BTreeMap<&str, &str> = known.iter().map(|(f, sha)| (f.as_str(), sha.as_str())).collect();
     let old_entries = load_index(root, &id);
     let mut files = Vec::new();
@@ -475,7 +478,12 @@ fn library_is_dependency(root: &Path, id: &str) -> bool {
     dependency
 }
 
-fn remove_library(root: &Path, id: &str) -> Result<(), String> {
+/// An installed asset library's name in the registry (empty: none).
+pub(super) fn library_name(root: &Path, id: &str) -> String {
+    load_libraries(root).remove(id).map(|l| l.name).unwrap_or_default()
+}
+
+pub(super) fn remove_library(root: &Path, id: &str) -> Result<(), String> {
     if !plain_library_id(id) || library_version(root, id).is_empty() {
         return Err(format!("no asset library {id} is installed"));
     }
