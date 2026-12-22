@@ -1692,7 +1692,7 @@ pub fn initialize(s: H, rate: f64, frames: u32) -> R<()> {
     Ok(())
 }
 
-/// Embedded where the host has windows of its own (macOS, Cocoa), else floating where the plugin floats one. The main
+/// Embedded where the host has windows of its own (macOS, Cocoa; Windows, Win32), else floating where the plugin floats one. The main
 /// thread's, a live plugin.
 fn find_gui(s: H) {
     s.gui.set(ext(&s, CLAP_EXT_GUI));
@@ -1741,6 +1741,21 @@ pub fn show_gui(s: H, title: &CStr) -> R<()> {
             p.call(set, (width, height));
         }
     }
+    /// The scale told, and the size the plugin then has (what it was, when it does not say).
+    #[cfg(windows)]
+    unsafe extern "C" fn scaled(c: *mut c_void, scale: f64, w: *mut u32, h: *mut u32) {
+        // SAFETY: as closing, on the main thread.
+        let s = unsafe { H::new(c.cast()) };
+        let (p, g) = (s.live(), s.gui.get().expect("the plugin's gui"));
+        if let Some(set) = g.set_scale {
+            p.call(set, (scale,));
+        }
+        let (mut width, mut height) = (0, 0);
+        if p.call(g.get_size, (&mut width, &mut height)) && width != 0 && height != 0 {
+            // SAFETY: the window's own sizes, for the call.
+            unsafe { (*w, *h) = (width, height) };
+        }
+    }
     let (p, g) = (s.live(), s.gui.get().expect("the plugin's gui"));
     if !s.gui_created.load(SeqCst) {
         window::start();
@@ -1749,13 +1764,28 @@ pub fn show_gui(s: H, title: &CStr) -> R<()> {
         }
         s.gui_created.store(true, SeqCst);
         if !s.gui_floating.get() {
+            #[cfg(windows)] // physical pixels (gui.h): the plugin is told the scale before it says its size
+            if let Some(set) = g.set_scale {
+                p.call(set, (window::scale(),));
+            }
             let (mut width, mut height) = (0, 0);
             if !p.call(g.get_size, (&mut width, &mut height)) || width == 0 || height == 0 {
                 (width, height) = (640, 480);
             }
             let resizable = g.can_resize.is_some_and(|f| p.call(f, ()));
+            let calls = window::Calls {
+                context: s.ptr().cast(),
+                closing,
+                resized,
+                #[cfg(windows)]
+                scaled,
+            };
             // SAFETY: the title NUL-terminated; the window calls back with this host, which outlives it (destroy_gui frees it).
-            let window = unsafe { window::create(title.as_ptr(), width, height, resizable, s.ptr().cast(), closing, resized) };
+            let window = unsafe { window::create(title.as_ptr(), width, height, resizable, calls) };
+            if window.is_null() {
+                destroy_gui(s);
+                return Err("Cannot create a window for the plugin".into());
+            }
             s.window.set(window);
             // SAFETY: the host's own window (each window call below says the same).
             let parent = clap_window { api: s.gui_api.get(), specific: clap_window_handle { ptr: unsafe { window::view(window) } } };

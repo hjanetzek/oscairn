@@ -484,6 +484,34 @@ int main(int argc, char** argv) {
         check(request(2), "the plugin destroys its window"); windowed->service(); check(state() == 0 && !request(1), "the plugin destroying its window is acknowledged");
         check(ok([&] { windowed->showWindow(true, "KICK effect"); }) && state() == 2, "and opened once more");
         windowed.reset(); check(state() == 0, "unloading destroys the window first");
+#ifdef _WIN32
+        // RFC 0041 step 5: an editor in the host's own window, which resizes with it and follows a DPI change.
+        setenv("KICK_FIXTURE_GUI_EMBEDDED", "1", 1);
+        windowed = load(catalog.plugins[1]);
+        check(windowed && windowed->hasWindow() && ok([&] { windowed->showWindow(true, "KICK effect"); }) && state() == 2, "an embedded editor opens");
+        const auto window = FindWindowW(L"OscairnClapWindow", L"KICK effect");
+        const auto child = window ? GetWindow(window, GW_CHILD) : nullptr;
+        check(child && IsWindowVisible(child), "in the host's window, shown and titled");
+        const auto size = [](HWND w) { RECT r{}; GetClientRect(w, &r); return std::make_pair(int(r.right), int(r.bottom)); };
+        const int dpi = int(GetDpiForWindow(window));
+        const auto opened = std::make_pair(MulDiv(320, dpi, 96), MulDiv(200, dpi, 96));
+        check(size(window) == opened && size(child) == opened, "at the size the plugin gives at the monitor's scale");
+        RECT frame{}; GetWindowRect(window, &frame);
+        SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left + 50, frame.bottom - frame.top + 30, SWP_NOMOVE | SWP_NOZORDER);
+        check(size(window) == std::make_pair(opened.first + 50, opened.second + 30) && size(child) == size(window), "the editor resizes with its window");
+        check(request(3) && size(window) == std::make_pair(300, 200) && size(child) == size(window), "the window resizes as the plugin asks");
+        RECT place{40, 40, 700, 500};
+        SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi * 2, dpi * 2), LPARAM(&place));
+        check(size(child) == std::make_pair(600, 400), "the editor follows a DPI change");
+        GetWindowRect(window, &frame);
+        check(frame.left == 40 && frame.top == 40, "at the place Windows gives for it");
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        check(!IsWindowVisible(window) && state() == 2, "closed by the person: hidden until the main loop");
+        windowed->service();
+        check(!IsWindow(window) && state() == 0, "then destroyed");
+        windowed.reset();
+        unsetenv("KICK_FIXTURE_GUI_EMBEDDED");
+#endif
     }
     std::filesystem::remove_all(scratch);
     auto errors = reinterpret_cast<int(*)()>(dlsym(diagnostics, "fixture_thread_errors"));

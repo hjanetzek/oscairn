@@ -139,9 +139,10 @@ add_dependencies(oscairn_engine_core oscairn_engine_core_build)
 if(APPLE)
     set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "-framework AppKit;-framework Foundation;-framework CoreFoundation;-lobjc")
 elseif(WIN32)
-    # Rust's standard library on windows-msvc (rustc --print native-static-libs), and the plugin worker's MMCSS and timer
-    # resolution (avrt, winmm): the library is one object, so every program linking it resolves them.
-    set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "kernel32;advapi32;ntdll;userenv;ws2_32;dbghelp;avrt;winmm")
+    # Rust's standard library on windows-msvc (rustc --print native-static-libs), the plugin worker's MMCSS and timer
+    # resolution (avrt, winmm), and the CLAP host's windows for editors (user32): the library is one object, so every program
+    # linking it resolves them.
+    set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "kernel32;advapi32;ntdll;userenv;ws2_32;dbghelp;avrt;winmm;user32")
 endif()
 if(OSCAIRN_LV2 AND OSCAIRN_LV2_HOST STREQUAL "rust")
     # The staticlib holds rust_lv2_* when enabled, which reference lilv_*; staticlibs do not carry #[link].
