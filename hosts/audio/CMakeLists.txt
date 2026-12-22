@@ -159,7 +159,8 @@ target_link_libraries(oscairn_controller_ports_test PRIVATE oscairn_audio_host o
 add_test(NAME engine-controller-ports COMMAND oscairn_controller_ports_test)
 # The engine shell's pure audio, MIDI and FIFO utilities in Rust (hosts/audio/rust, #23 stage 7): its unit
 # tests and differential tests against the C++ headers above (the oracles in *_oracle.cpp, which the
-# tests build themselves; nothing opens a device).
+# tests build themselves; no sound card or MIDI port is opened: cpal_live plays to a file on Linux). Offline, on the crates
+# audio-device's build fetched: its Cargo.lock names no others.
 add_test(NAME audio-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --locked --offline
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/audio-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(audio-rust PROPERTIES TIMEOUT 300)
