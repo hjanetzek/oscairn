@@ -3,9 +3,7 @@
 //! through a `JsonRpc` of its own on the control thread, and `LocalClient`. Includes the apps relay (`apps.connect`
 //! handing a connection over via `SCM_RIGHTS` on Unix, `apps.request`/`answer`/`pong`, pings, `apps.status`, and freeing
 //! app memory after disconnect), the load window (`load_window`, helper thread, `-32009` busy refusals, `engine.busy`),
-//! and `released()` (`engine.attach` and `engine.release`).
-//!
-//! shortcut: per-app token-bucket rate limiting (`overBudget`, `-32010`, `yieldAppCostlyUntil`) is not ported yet.
+//! each app's budget (`over_budget`, `-32010`), and `released()` (`engine.attach` and `engine.release`).
 
 use crate::json::{self, Value};
 use crate::local_transport::{self as local, ListenError, PollFd, Stream, UnixListener, UnixStream, POLLIN, POLLOUT};
@@ -2512,9 +2510,16 @@ mod tests {
         // Validation & isolation rules.
         assert!(call_now(&mut server, &mut s, &mut host, "apps.request", r#"{"app":"com.example.other","action":"x"}"#, t0).contains("not connected"));
         assert!(call_now(&mut server, &mut s, &mut app, "apps.request", r#"{"app":"com.example.other","action":"x"}"#, t0).contains("host"));
-        for bad in ["bad name", ".hidden", "trailing."] {
-            let r = call_now(&mut server, &mut s, &mut host, "apps.connect", &format!(r#"{{"app":"{bad}"}}"#), t0);
-            assert!(r.contains("-32602"), "bad app id {bad}: {r}");
+        let long = "a".repeat(65);
+        for bad in ["bad name", ".hidden", "trailing.", ".", "..", "../up", long.as_str()] {
+            for (method, params) in [
+                ("apps.connect", format!(r#"{{"app":"{bad}"}}"#)),
+                ("apps.request", format!(r#"{{"app":"{bad}","action":"x"}}"#)),
+                ("apps.front", format!(r#"{{"app":"{bad}"}}"#)),
+            ] {
+                let r = call_now(&mut server, &mut s, &mut host, method, &params, t0);
+                assert!(r.contains("-32602") && (r.contains("named with") || r.contains("An app's ID is")), "{method}, bad app id {bad}: {r}");
+            }
         }
         assert!(call_now(&mut server, &mut s, &mut app, "apps.connect", r#"{"app":"com.example.other"}"#, t0).contains("itself"));
         assert!(call_now(&mut server, &mut s, &mut app, "apps.connect", r#"{"permissions":["system"]}"#, t0).contains("keep its own"));
@@ -2773,6 +2778,97 @@ mod tests {
         let reply = refusal(state.over_budget(1, seventeen.as_bytes(), false));
         assert_eq!(reply.matches(r#""code":-32010"#).count(), 17, "{reply}");
         assert!(!reply.contains("retryMs"), "an over-burst batch cannot run later: {reply}");
+    }
+
+    #[test]
+    fn a_method_not_listed_as_cheap_is_expensive() {
+        let (server, _client) = local::socket_pair().unwrap();
+        let mut peer = Peer::new(1, Stream::new(server).unwrap());
+        peer.app = "any".to_owned();
+        let mut state = ServerState { peers: vec![peer], ..ServerState::default() };
+        let mut expensive = |request: &str| {
+            state.budgets.clear();
+            matches!(state.over_budget(1, request.as_bytes(), false), Ok(BudgetDecision::Run { expensive: true, .. }))
+        };
+        for method in [
+            "audition.start", "effects.create", "record.retro", "sounds.select", "presets.list", "audio.devices", "plugins.list", "library.query",
+            "packages.installed", "a.methodAddedLater",
+        ] {
+            assert!(expensive(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#)), "{method}");
+            assert!(expensive(&format!(r#"[{{"jsonrpc":"2.0","id":1,"method":"{method}"}}]"#)), "{method} in a batch");
+        }
+        assert!(expensive(r#"{"jsonrpc":"2.0","id":1}"#), "no method named");
+        for method in ["notes.send", "params.set", "apps.request"] {
+            assert!(!expensive(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#)), "{method}");
+        }
+    }
+
+    /// A host (peer 1) reading nothing, and an app's main connection for each of `apps` (peers 2, 3 ...).
+    fn host_and_apps(apps: &[&str]) -> (ServerState, Vec<UnixStream>) {
+        let (mut state, mut clients) = (ServerState::default(), Vec::new());
+        for (id, app) in (1..).zip(std::iter::once(&"").chain(apps)) {
+            let (server, client) = local::socket_pair().unwrap();
+            let mut peer = Peer::new(id, Stream::new(server).unwrap());
+            if !app.is_empty() {
+                (peer.app, peer.main, peer.host) = ((*app).to_owned(), true, 1);
+            }
+            state.peers.push(peer);
+            clients.push(client);
+        }
+        (state, clients)
+    }
+
+    #[test]
+    fn sixteen_requests_of_an_app_wait_at_most() {
+        let (mut state, _clients) = host_and_apps(&["flood", "calm"]);
+        for i in 0..MAX_REQUESTS_PER_APP {
+            assert!(state.relay_request(2, "", "x.small", "").is_ok(), "request {i}");
+        }
+        assert!(state.relay_request(2, "", "x.small", "").unwrap_err().contains("16 requests waiting"));
+        assert!(state.relay_request(3, "", "x.small", "").is_ok(), "another app's requests are its own");
+        state.relay_answer(1, 1, "").unwrap();
+        assert!(state.relay_request(2, "", "x.small", "").is_ok(), "one answered, the app may ask again");
+    }
+
+    #[test]
+    fn what_an_app_relays_stays_in_its_share_of_the_hosts_queue() {
+        // 16 KiB of line breaks, quoted as 6 bytes each: about 96 KiB a line.
+        let breaks = "\n".repeat(16384);
+        let full = |r: Result<String, String>| match r {
+            Ok(_) => false,
+            Err(e) => {
+                assert!(e.contains("not reading"), "{e}");
+                true
+            }
+        };
+        // Requests, each on the host's stream already (the answers below wait as notices).
+        let (mut state, _clients) = host_and_apps(&["flood", "calm"]);
+        let mut taken = 0;
+        while !full(state.relay_request(2, "", "x.big", &breaks)) {
+            taken += 1;
+            assert!(taken < MAX_REQUESTS_PER_APP, "never refused");
+            state.peers[0].queue_notices().unwrap();
+        }
+        assert_eq!(state.requests.len(), taken, "a refused request does not wait for an answer");
+        assert!(state.peers[0].relayed_for("flood") <= MAX_QUEUED_BYTES / 4, "half the queue, split between two apps");
+        assert!(!full(state.relay_request(3, "", "x.big", &breaks)), "another app's request still goes");
+
+        // Many apps' first lines, each within its share, never pass three quarters of the queue.
+        let names: Vec<String> = (0..MAX_APP_CLIENTS).map(|i| format!("app{i}")).collect();
+        let (mut state, _clients) = host_and_apps(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let refused = (2..).take(MAX_APP_CLIENTS).filter(|&id| full(state.relay_request(id, "", "x.big", &breaks))).count();
+        assert!(refused > 0 && refused < MAX_APP_CLIENTS, "{refused} refused");
+        assert!(state.peers[0].notices.iter().map(|(line, _)| line.len() + 1).sum::<usize>() <= MAX_QUEUED_BYTES / 4 * 3);
+
+        // Answers cost the app as its requests do; one refused may be given again once the host has read.
+        let (mut state, _clients) = host_and_apps(&["answers"]);
+        for _ in 0..16 {
+            state.relay_request(1, "answers", "x.ask", "").unwrap();
+        }
+        let refused: Vec<u64> = (1..=16).filter(|&n| full(state.relay_answer(2, n, &breaks))).collect();
+        assert!(!refused.is_empty() && refused.len() < 16, "{refused:?} refused");
+        state.peers[0].notices.clear();
+        assert!(!full(state.relay_answer(2, refused[0], "done")), "a refused answer stays open");
     }
 
     #[test]
