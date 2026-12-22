@@ -4,7 +4,8 @@
 //! part's mapping, each as the engine's `assignments.controls`, `assignments.reset` and
 //! `assignments.takeUp` (docs/control-protocol.md). Under Follows one row per part shows how it takes
 //! the functioned control assigned to it, its own `input.receive` for that control's function
-//! (`own` Replace, `all` Both, `none` Off); the dial steps it by `parts.input` for that part only.
+//! (`own` Replace, `all` Both, `none` Off); the dial steps it by `parts.input` for that part only. The last
+//! row chooses the control that selects scenes in every Performance (`controllers.sceneSelect`).
 
 use super::*;
 use crate::panel::{Outcome, Request, Screen as Panel};
@@ -96,6 +97,62 @@ fn the_dial_steps_how_a_part_takes_a_control_assigned_to_it() {
     p.out.clear();
     p.step_row(3, 1);
     assert!(p.out.is_empty(), "an Off part with no control assigned changes nothing");
+}
+
+/// The cursor on row `at` by the dial alone, then a press.
+fn press_on(p: &mut Panel, at: i32) {
+    p.act(Action::Cancel(None)); // a change ends
+    p.act(Action::Cancel(None)); // and the cursor goes
+    p.act(Action::Move { pane: None, by: 1 });
+    p.act(Action::Move { pane: None, by: at });
+    p.act(Action::Confirm(None));
+}
+
+#[test]
+fn a_parts_row_and_the_scene_select_change_without_touch() {
+    let mut s = Screen::sized(1280, 900);
+    let mut p = panel(&mut s);
+    press_on(&mut p, 5);
+    p.act(Action::Move { pane: None, by: 1 });
+    assert_eq!(std::mem::take(&mut p.out), vec![(Request::Take, "parts.input", json!({"part": 10, "input": keys_input(json!({}))}))], "a press on Keys' row, then the dial steps Replace to Both");
+    press_on(&mut p, 7);
+    p.act(Action::Move { pane: None, by: 1 });
+    assert_eq!(std::mem::take(&mut p.out), vec![(Request::SetSceneSelect, "controllers.sceneSelect", json!({"control": "knob:1"}))]);
+}
+
+#[test]
+fn the_last_row_chooses_the_control_that_selects_scenes_in_every_performance() {
+    let mut s = Screen::sized(1280, 900);
+    let mut p = panel(&mut s);
+    let row = |s: &Screen| {
+        let r = rows(&s.ui);
+        (r[7].0.clone(), r[7].1.clone(), r[7].2.clone())
+    };
+    let of = |value: &str, detail: &str| ("Scene select".to_string(), value.to_string(), detail.to_string());
+    assert_eq!(row(&s), of("None", "Every Performance"));
+    // Only the controls with a position and no function of their own: neither the button nor the mod wheel.
+    let mut asked = vec![];
+    for _ in 0..4 {
+        p.step_row(7, 1);
+        asked.extend(std::mem::take(&mut p.out).into_iter().map(|(_, _, params)| params["control"].as_str().unwrap().to_string()));
+    }
+    assert_eq!(asked, ["knob:1", "knob:2"]);
+    assert_eq!(row(&s), of("Knob 2", "Every Performance · here it plays Synth: Drive"), "the Performance's own assignment plays instead");
+    // A refusal is said, and what the engine has is read again.
+    p.reply(Request::SetSceneSelect, Err(crate::client::Error { code: -32603, message: "Internal error".into(), data: Default::default() }));
+    assert_eq!(std::mem::take(&mut p.out), vec![(Request::SceneSelect, "controllers.sceneSelect", json!({}))]);
+    p.reply(Request::SceneSelect, Ok(json!({"control": "fader:9"})));
+    assert_eq!(row(&s), of("Fader 9", "Every Performance · not on this device"));
+    p.step_row(7, -1);
+    assert_eq!(std::mem::take(&mut p.out), vec![(Request::SetSceneSelect, "controllers.sceneSelect", json!({"control": ""}))], "back to none");
+    p.reply(Request::SceneSelect, Ok(json!({"control": 7})));
+    assert_eq!(row(&s).1, "None", "a wrong type is none");
+    // The control's own row says where its job comes from.
+    p.reply(Request::Controls, Ok(json!({"controls": [{"control": "knob:1", "status": "default", "label": "Scene by value", "layer": "system", "default": {"label": "Scene by value", "layer": "system"}}]})));
+    assert_eq!(rows(&s.ui)[1], ("Knob 1".into(), "Scene by value".into(), "Every Performance".into(), false));
+    // Opened, the screen reads it.
+    p.open();
+    assert!(p.out.contains(&(Request::SceneSelect, "controllers.sceneSelect", json!({}))));
 }
 
 #[test]

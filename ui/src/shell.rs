@@ -1332,7 +1332,11 @@ impl App {
                 return;
             }
             Request::Panel(r) => {
+                let play_changed = r == panel::Request::SetSceneSelect && result.is_ok(); // no edit, so no graph.changed says so
                 self.on_panel(|p| p.reply(r, result));
+                if play_changed {
+                    self.ask_performance();
+                }
                 return;
             }
             Request::SettingsApp(call) => {
