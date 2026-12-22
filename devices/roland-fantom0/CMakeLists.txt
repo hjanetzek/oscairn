@@ -46,14 +46,16 @@ set_tests_properties(engine-bmc-link PROPERTIES TIMEOUT 30)
 
 # The message link's Rust port (issue #23): its framing, parsing and encoding, run against the C++ above
 # (tests/bmc_link_oracle.cpp, which the test builds itself; nothing opens a device).
-add_test(NAME devices-bmc-link-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
-    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/bmc-link-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
+# CARGO_TARGET_DIR, here and below, not --target-dir: the tests build their oracles there too, and in one shared
+# folder a test would overwrite the oracle another is running.
+add_test(NAME devices-bmc-link-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/bmc-link-rust-target"
+    ${SAMPLEPACK_CARGO} test --offline WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-bmc-link-rust PROPERTIES TIMEOUT 300)
 # The device readers' Rust port (issue #23): keyboardInputs() and panelLamps()'s resolution, run against
 # the C++ above (tests/device_readers_oracle.cpp, which the test builds itself; the oracle opens its
 # keyboard reader on a pty, nothing touches a real device).
-add_test(NAME devices-device-readers-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
-    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/device-readers-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
+add_test(NAME devices-device-readers-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/device-readers-rust-target"
+    ${SAMPLEPACK_CARGO} test --offline WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-device-readers-rust PROPERTIES TIMEOUT 300)
 
 # A control set's lamps at the device (issue 345, item 3): the engine's lamp host for the FANTOM
@@ -103,8 +105,8 @@ endif()
 # The gpio keys' Rust port (issue #23): the same byte stream through both, every control played
 # compared (tests/input_keys_oracle.cpp, which the test builds itself; nothing opens a device). Off
 # Linux the oracle builds against tests/keys_shim/linux/input.h; on Linux the system header.
-add_test(NAME devices-input-keys-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
-    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/input-keys-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
+add_test(NAME devices-input-keys-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/input-keys-rust-target"
+    ${SAMPLEPACK_CARGO} test --offline WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-input-keys-rust PROPERTIES TIMEOUT 300)
 
 # The panel reader and holder's Rust port (issue #23): the same messages, map changes, malformed
@@ -112,8 +114,8 @@ set_tests_properties(devices-input-keys-rust PROPERTIES TIMEOUT 300)
 # (tests/panel_reader_oracle.cpp, which the tests build themselves; the holder's device is a test
 # seam, nothing touches a real device); the holder's signals and takeover guard as a process, and the
 # two tools as programs.
-add_test(NAME devices-panel-reader-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
-    --test panel_reader --test panel_holder --test panel_holder_process --test panel_tools --target-dir "${CMAKE_CURRENT_BINARY_DIR}/panel-reader-rust-target"
+add_test(NAME devices-panel-reader-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/panel-reader-rust-target"
+    ${SAMPLEPACK_CARGO} test --offline --test panel_reader --test panel_holder --test panel_holder_process --test panel_tools
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-panel-reader-rust PROPERTIES TIMEOUT 300)
 
