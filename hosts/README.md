@@ -31,6 +31,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   a library every plugin format wraps: one Performance per instance, picked from the library and
   loaded on a control thread of its own while the DAW's blocks keep playing, its state the whole
   Performance as the engine saves it. No device layer: the DAW's blocks are the clock.
+- `plugin-core/rust/` and `plugin-clap/rust/`: the same core and its CLAP shell in Rust on the Rust `Session`
+  ([RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)), built and tested beside the C++ (`plugin-core-rust`,
+  `plugin-core-workers-rust`, `plugin-clap-rust`). `OSCAIRN_CONTROL=rust` makes `Oscairn.clap`, and the VST3 and AU around it,
+  from them; the C++ stays the default until that is the control layer's.
 - `process/`: process startup and lifetime locks for the engine, independent of JUCE (`EngineLease` for a `--managed`
   engine, `spawnChild`). The desktop app's own start and supervision of the engine is in the Rust UI (`ui/src/desktop.rs`).
 - The Rust UI, `oscairn-ui`, is in [`ui/`](../ui) and is not built by default ([Rust UI](../docs/rust-ui.md)).

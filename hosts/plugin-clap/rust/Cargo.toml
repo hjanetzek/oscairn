@@ -1,0 +1,28 @@
+[package]
+name = "oscairn-plugin-clap"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The DAW plugin as CLAP (RFC 0047 step 2) over the Rust plugin core"
+publish = false
+workspace = "../../../core"
+
+# A static library: CMake links it into Oscairn.clap (hosts/plugin-clap/CMakeLists.txt).
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+oscairn-plugin-core = { path = "../../plugin-core/rust" }
+clap-sys = { path = "../../../core/clap-host/rust/vendor/clap-sys-0.5.0" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"

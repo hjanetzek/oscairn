@@ -32,11 +32,16 @@ Checked when built and tested; the sections below say how.
   - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
   - `process()` and `service()`: no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger. (Audio
     inputs, external events, MIDI clock in and out, MIDI outputs and the held-key ledger came with slice 2.)
-  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests (the Rust `Session` gives
-    plugins no asset resolver yet), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
+  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests where no host lends the
+    C++ store or asks for the Rust one (`Session::use_own_assets`, the DAW plugin alone so far), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
     last open's times, and an instance kept warm's idle time.
   - The engine host on rust (slice 2): no session setup from a device profile (budget, memory classes, repositories,
     capture policy), no preinstalled packages, no Mackie surfaces.
+  - The DAW plugin in Rust (#23, `hosts/plugin-core/rust`, `hosts/plugin-clap/rust`): every check of the C++ one's tests
+    passes on it, and `OSCAIRN_CONTROL=rust` ships it as `Oscairn.clap`. Its sound assets come from the data folder's store in
+    Rust (`core/control/rust/src/asset_store.rs`), for plugins in process and in workers, on macOS and Linux. Before
+    `plugin_core.cpp` and `clap_plugin.cpp` can go: Performances the Rust `Session` still refuses (shared engines, a part's
+    MIDI out, LV2 plugins), and a sample pack torn by a stopped append, which the C++ store repairs and the Rust one refuses.
   - Tests: about 140 ctest entries still drive only the C++ `Session`.
 
   Slices left, one PR each, each with its transcripts 0-diff:
