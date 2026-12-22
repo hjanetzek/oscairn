@@ -153,7 +153,6 @@ namespace oscairn
         }
         const oscairn_worker_host_calls calls{
             [](void* t, uint32_t which, int64_t ns, int64_t at, int64_t cpu) { measurement(t, which).record(ns, at, cpu); },
-            [](void* t) { return static_cast<WorkerTiming*>(t)->starts.load(std::memory_order_relaxed); },
             [](void* t) { static_cast<WorkerTiming*>(t)->warmUp(); },
 #ifdef OSCAIRN_COST_COUNTERS
             [](void* t, uint32_t which, uint64_t n) {

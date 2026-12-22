@@ -166,8 +166,8 @@ namespace oscairn
         virtual uint64_t outputEventDrops() const noexcept = 0;
         virtual const kick::clap::Event* outputEvents(uint32_t& count) const noexcept = 0;
         virtual kick::clap::Statistics statistics() const noexcept = 0;
-        // Why a plugin in a worker is not playing (its worker crashed, hung or was too slow, and
-        // is being restarted or was given up); empty while it plays. Any thread.
+        // Why a plugin in a worker is not playing (its worker crashed, hung or passed its memory
+        // limit, and is being restarted or was given up); empty while it plays. Any thread.
         virtual std::string failure() const { return {}; }
         virtual bool process(const float* const* inputs, uint32_t ni, float* const* outputs, uint32_t no, uint32_t frames, const kick::clap::Event* events, uint32_t count, const clap_event_transport_t* transport) noexcept = 0;
         // Audio thread: process() in two halves, for a plugin that renders elsewhere (in a worker),
@@ -342,7 +342,7 @@ namespace oscairn
     std::chrono::milliseconds workerServiceInterval() noexcept;
     // The requests made to workers since the engine started, a service's among them (any thread).
     uint64_t workerRequests() noexcept;
-    // Worker processes failed since the engine started (crashed, hung, too slow, over memory, a reply lost); a request
+    // Worker processes failed since the engine started (crashed, hung, over memory, a reply lost); a request
     // whose connection broke counts too, at once, before the supervisor counts the death; any thread.
     uint64_t workerFailures() noexcept;
     // RFC 0045, Linux only, false elsewhere: while the engine's audio device runs, a PM QoS request

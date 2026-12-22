@@ -126,7 +126,7 @@ pub unsafe extern "C" fn oscairn_worker_host_load(
         }
     }
 }
-/// The node's WorkerTiming, for the calls' record, starts, warm_up and count.
+/// The node's WorkerTiming, for the calls' record, warm_up and count.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_bind(n: *const Node, timing: *mut c_void) {
     // SAFETY: the face's node.

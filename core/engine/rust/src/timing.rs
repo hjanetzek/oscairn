@@ -178,8 +178,6 @@ pub struct WorkerTiming {
     pub wake: BlockTiming,
     pub run: BlockTiming,
     pub cpu: BlockTiming,
-    /// warm_up()s: its node's blocks late from here are its start's, not "too slow".
-    pub starts: AtomicU32,
 }
 impl WorkerTiming {
     /// The worker host's measurement `which` (0 round trip, 1 collect, 2 wake, 3 run, 4 cpu).
@@ -197,7 +195,6 @@ impl WorkerTiming {
     }
     pub fn warm_up(&self) {
         [&self.round_trip, &self.collect, &self.wake, &self.run, &self.cpu].iter().for_each(|t| t.warm_up());
-        self.starts.fetch_add(1, Relaxed);
     }
 }
 
