@@ -134,7 +134,8 @@ Graph note/event routing is separate from physical MIDI output, which is not imp
 SysEx and pointer-bearing events are deliberately rejected by the bounded event API.
 
 Discovery runs binaries in a separate executable with deadlines and crash detection.
-This is crash isolation, not a security sandbox. Playback runs in-process: a plugin memory
+This is crash isolation, not a security sandbox (run by root on Linux, the executable gives up
+root before it loads a plugin). Playback runs in-process: a plugin memory
 fault can terminate the engine. Error statuses and nonfinite audio fault/silence the instance.
 
 ## Verification
