@@ -1,7 +1,7 @@
 # RFC 0051: Custom widgets in layout files, and tabs the host places
 
 Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); steps
-1 and 4 built ([Progress](#progress)). Tracker: #620.
+1 to 4 built ([Progress](#progress)). Tracker: #620.
 Builds on the layout files of [RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)
 ([format](../layout-file.md)), its focus map and theme tokens ([input](0048-plugin-sdk.md#3-input-on-devices),
 [theming](0048-plugin-sdk.md#theming)) and its UI channel ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)),
