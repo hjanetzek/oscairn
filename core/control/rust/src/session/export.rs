@@ -5,7 +5,7 @@
 
 use super::packages_read::asset_library_version;
 use super::performance::{assets_root, bad, pick_item, saved_item_dependencies, sha256_file, AssetRef};
-use super::{LockEntry, PartSource, Session};
+use super::{samples, LockEntry, PartSource, Session};
 use crate::files::{data_home, info, item_types, library, setlist, signing, write_atomically};
 use crate::json::{self, Value};
 use oscairn_package::rules::{known_platform, platform, plugin_folder_name};
@@ -380,29 +380,28 @@ pub(super) fn resolve_asset(root: &Path, r: &mut AssetRef) -> Result<PathBuf, St
     Err(format!("{} not found in library {} ({})", r.path, lib.name, lib.path.replace('\\', "/")))
 }
 
-fn export_content_asset(root: &Path, handler: &str, id: &str, types: &[item_types::ItemType]) -> Result<(String, PathBuf, Option<PathBuf>), String> {
+/// A sample or waveform by its id into its type's folder of the export as <id><extension>, each once: a sample as a one-record
+/// pack, a waveform with every sample it names, and its type with it (performance.cpp's stageContent).
+fn stage_content(root: &Path, stage: &Path, types: &[item_types::ItemType], handler: &str, id: &str, copied: &mut BTreeSet<String>) -> Result<(), String> {
     let t = item_types::handler_type(types, handler).ok_or_else(|| bad(format!("no type here keeps {handler}s, so {handler} {id} cannot go")))?;
     let ext = t.extensions.first().ok_or_else(|| bad(format!("no extension for {handler} type")))?;
     let name = format!("{}/{id}{ext}", t.folder);
-    let type_file = if t.owner.is_empty() {
-        None
-    } else {
-        Some(data_home()?.join("Types").join(&t.owner).join(format!("{}.json", t.id)))
-    };
-    if handler == "waveform" {
-        let file = root.join("waveforms").join(format!("{id}.owf"));
-        if !file.is_file() {
-            return Err(format!("waveform {id} is not installed"));
-        }
-        return Err(bad(format!("exporting waveform content ({id}) requires samplepack support, not yet linked in the Rust control layer")));
+    if !copied.insert(name.clone()) {
+        return Ok(());
     }
-    // handler == "sample"
-    let samples_dir = root.join("samples");
-    if !samples_dir.is_dir() {
-        return Err(format!("sample {id} is not installed"));
+    if !t.owner.is_empty() {
+        let file = Path::new("Types").join(&t.owner).join(format!("{}.json", t.id));
+        copy_entry(&data_home()?.join(&file), &stage.join(&file), false)?;
     }
-    let _ = (name, type_file);
-    Err(format!("sample {id} is not installed"))
+    let to = stage.join(name);
+    if handler == "sample" {
+        let folder = stage.join(&t.folder);
+        fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        return samples::export_sample(root, id, &to);
+    }
+    let (file, named) = samples::installed_waveform(root, id)?;
+    copy_entry(&file, &to, true)?;
+    named.iter().try_for_each(|sample| stage_content(root, stage, types, "sample", sample, copied))
 }
 
 // --- Plugin store & recorded packages helpers (matching performance.cpp) ---
@@ -942,7 +941,7 @@ impl Session {
         for m in &manifests {
             for mut r in assets_of(m)? {
                 if let Some((handler, id)) = content_ref(&r.path) {
-                    let _ = export_content_asset(&assets, handler, id, &types)?;
+                    stage_content(&assets, stage, &types, handler, id, &mut copied)?;
                     continue;
                 }
                 if r.library.is_empty() && r.path.split_once(':').is_some_and(|(t, _)| t.contains('.')) {
