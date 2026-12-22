@@ -11,8 +11,8 @@
 // builds `Patch::new` from the oracle's own `properties` output, so both map the same URIs in the
 // same order and the forged bytes are comparable.
 
-use oscairn_lv2_urids::patch::{FilePath, Packet, Patch, PropertyInfo, PropertyType, PropertyValue};
-use oscairn_lv2_urids::Urids;
+use oscairn_lv2_host::patch::{FilePath, Packet, Patch, PropertyInfo, PropertyType, PropertyValue};
+use oscairn_lv2_host::Urids;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;

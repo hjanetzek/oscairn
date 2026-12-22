@@ -58,7 +58,7 @@ use std::sync::atomic::AtomicU64;
 use oscairn_clap_host as _;
 // The LV2 host (core/lv2-host/rust): its rust_lv2_* functions go out in the same static library when enabled.
 #[cfg(feature = "lv2")]
-use oscairn_lv2_urids as _;
+use oscairn_lv2_host as _;
 
 /// An object the C++ owns and keeps alive, unmoved, for as long as the plan or call naming it
 /// (engine_core.h's contract); shared with other threads only through atomics.
