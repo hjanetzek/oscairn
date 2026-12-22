@@ -54,7 +54,7 @@ fn passes(text: &str, ps: &[Param]) {
 /// Refused naming the file, and with `why` in the message.
 #[track_caller]
 fn refused(text: &str, ps: &[Param], why: &str) {
-    let e = check(text.as_bytes(), "bad.json", ps).expect_err(why);
+    let e = check(text.as_bytes(), "bad.json", ps).unwrap_err();
     assert!(e.starts_with("bad.json") && e.contains(why), "refused for {why:?}, got: {e}");
 }
 
