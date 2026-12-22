@@ -1097,12 +1097,15 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                             const auto out=to/path;
                             fs::create_directories(out.parent_path());
                             std::error_code e;
-                            for(const auto& from:{library().libraries()/q.id/path,dataHome()/path})
+                            std::vector<fs::path> here{library().libraries()/q.id/path,dataHome()/path};
+                            // An installed item type's file is named by its type's ID, whatever name the package gave it (RFC 0023).
+                            if(path.starts_with("Types/"))for(const auto& type:fs::directory_iterator((dataHome()/path).parent_path(),e))here.push_back(type.path());
+                            for(const auto& from:here)
                                 if(!fs::exists(out,e) && fs::is_regular_file(from,e) && assets::sha256File(from)==sha)fs::copy_file(from,out);
-                            const auto top=path.substr(0,path.find('/')),file=path.substr(path.find('/')+1);
                             for(const char* handler:{"sample","waveform"})
-                                if(const auto t=handlerType(handler);!fs::exists(out,e) && t && t->folder==top && file.ends_with(t->extensions.at(0))){
-                                    const auto content=file.substr(0,file.size()-t->extensions.at(0).size());
+                                if(const auto t=handlerType(handler);!fs::exists(out,e) && t && path.starts_with(t->folder+"/") && path.ends_with(t->extensions.at(0))){
+                                    const auto at=t->folder.size()+1;
+                                    const auto content=path.substr(at,path.size()-at-t->extensions.at(0).size());
                                     try{if(std::string(handler)=="sample")assets_.samples().exportSample(content,out);else fs::copy_file(assets_.waveforms().path(content),out);}catch(const std::exception&){}
                                     if(fs::exists(out,e) && assets::sha256File(out)!=sha)fs::remove(out,e);
                                 }

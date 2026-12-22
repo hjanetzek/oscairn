@@ -7,7 +7,8 @@
 // whose id is not its name and one that fails its check are refused with nothing kept; a test
 // instrument resolves each sample with resolve_sample and decodes its first block to the source's
 // audio; a Sound's export carries exactly the samples and waveform it uses, which a device with an
-// empty store installs and plays the same way.
+// empty store installs and plays the same way; a Performance's export carries the required library of
+// its plugin's package as published, with the samples and waveform kept in the device's stores (#803).
 //   oscairn-sample-packs-test FIXTURE.clap SAMPLEPACK_CLI TYPES_FOLDER
 #include "oscairn/session.h"
 #include "oscairn/package.h"
@@ -50,6 +51,26 @@ namespace
             p.contents.push_back(name);
         }
         test::writeLibrary4(file, p, stage);
+    }
+    // The instrument in a package of its own, whose required library "init" holds the types and these samples and waveforms.
+    void pluginPackage(const fs::path& file, const fs::path& fixture, const fs::path& types, const std::vector<fs::path>& files)
+    {
+        using test::jsonText;
+        const auto build = file.parent_path() / "plugin.build", init = file.parent_path() / "plugin.init";
+        fs::create_directories(build); fs::copy(fixture, build / fixture.filename(), fs::copy_options::recursive);
+        fs::create_directories(init / "Types"); fs::copy(types, init / "Types" / "org.oscairn.sample-types", fs::copy_options::recursive);
+        for(const auto& f : files)
+        {
+            const auto folder = init / "Items" / (f.extension() == ".osp" ? "org.oscairn.sample-types.sample" : "org.oscairn.sample-types.waveform");
+            fs::create_directories(folder); fs::copy_file(f, folder / f.filename());
+        }
+        const std::string plugin = R"({"format":"clap","id":"org.oscairn.test.sample-fixture","version":"1")";
+        // The listings and installed sizes are placeholders: the writer fills them in from the folders.
+        const auto placeholder = [](char n) { return R"("listing":{"sha256":")" + std::string(63, '0') + n + R"(","size":1},"installed":1)"; };
+        writePackage4(file, R"({"format":"oscairn.package","version":4,"id":"org.oscairn.test.instrument","name":"Instrument","release":"1.0.0","license":"MIT","plugins":[)" +
+                      plugin + R"(,"name":"Sample fixture"}],"parts":[{"kind":"build","role":"required","platform":)" + jsonText(platform()) + R"(,"license":"MIT",)" + placeholder('1') +
+                      R"(,"builds":[)" + plugin + R"(,"path":)" + jsonText(fixture.filename().string()) + R"(,"sha256":)" + jsonText(bundleDigest(build / fixture.filename())) +
+                      R"(,"signatures":[]}]},{"kind":"library","role":"required","id":"init","version":"1.0.0","name":"Init",)" + placeholder('2') + R"(,"items":[]}]})", {build, init});
     }
     // What the fixture says it decoded, by sample id: "<frames> <hash>".
     std::map<std::string, std::string> decoded(const fs::path& report)
@@ -205,6 +226,27 @@ int main(int argc, char** argv)
                 auto got = decoded(report);
                 for(const auto* x : {&s[0], &s[1], &s[2], &s[3]}) check(got[x->id] == expected(*x), "on the other device, sample " + x->id.substr(0, 8) + " decodes to its audio");
             }
+        }
+        // A plugin's package whose required library holds samples and a waveform: installed, they are in the device's stores and
+        // no longer loose files. A Performance playing the plugin carries that library whole all the same (#803).
+        {
+            const auto package = temp.path / "instrument.olib", song = temp.path / "song.olib";
+            pluginPackage(package, fixture, types, {s[1].pack, s[2].pack, s[3].pack, waveFile});
+            device(temp.path / "c");
+            Session c(48000, 64);
+            c.installArchive(package.string(), true, {}, true); // the fixture is unsigned
+            check(held(c) == 3 && fs::exists(c.assets().waveforms().path(wave)), "the package's samples and waveform are in the stores");
+            check(!fs::exists(temp.path / "c/Libraries/init/Items"), "and no longer in its library's folder");
+            const auto store = temp.path / "c/Plugins/clap" / pluginFolderName("org.oscairn.test.sample-fixture", "1") / platform() / fs::path(fixture).filename();
+            const auto node = c.add("keys", store.string(), "org.oscairn.test.sample-fixture");
+            const auto part = c.addPart("Keys"); c.insertIntoPart(part, 0, node); c.commit();
+            const auto notes = c.exportLibraryItem(c.savePerformanceToLibrary("Song"), song.string());
+            check(notes.empty(), "nothing is left out of the export: " + (notes.empty() ? std::string() : notes[0]));
+            device(temp.path / "d");
+            Session d(48000, 64);
+            d.installArchive(song.string(), false, {}, true);
+            check(held(d) == 3 && fs::exists(d.assets().waveforms().path(wave)), "and a device without the package gets them from it");
+            check(fs::exists(temp.path / "d/Libraries/init/library.json"), "with the library that holds them");
         }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
