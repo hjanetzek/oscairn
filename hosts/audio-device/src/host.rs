@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! cpal's devices and streams behind the C table: names as the engine's earlier JUCE layer listed them (an ALSA device by its description,
+//! cpal's devices and streams, as a Rust API (`list`, `describe`, `open`, `Stream`) and behind the C table: names as the engine's earlier JUCE layer listed them (an ALSA device by its description,
 //! or its address), a stream per direction opened stopped, errors counted for the engine to read.
 
-use crate::core::{input_block, Core, Process, Ring, Sample, Stats};
+use crate::core::{block_frames, input_block, Core, Process, Ring, Sample, Stats, MAX_CHANNELS};
 use crate::{midi, put};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, Error, ErrorKind, InputCallbackInfo, OutputCallbackInfo, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange};
@@ -16,16 +16,40 @@ const RATES: [u32; 11] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200,
 
 #[repr(C)]
 pub struct Caps {
-    max_channels: u32,
-    default_rate: u32,
-    rate_count: u32,
-    rates: [u32; 16],
-    buffer_min: u32,
-    buffer_max: u32,
+    pub max_channels: u32,
+    pub default_rate: u32,
+    pub rate_count: u32,
+    pub rates: [u32; 16],
+    pub buffer_min: u32,
+    pub buffer_max: u32,
 }
 
+/// A stream to open: names as listed (or an address; empty: the default); 0 for the device's own rate or frames.
+pub struct Request<'a> {
+    pub output: &'a str,
+    pub input: &'a str,
+    pub output_channels: u32,
+    pub input_channels: u32,
+    pub exact_channels: bool,
+    pub rate: u32,
+    pub frames: u32,
+}
+
+/// What was opened.
+pub struct Info {
+    pub output: String,
+    pub input: String,
+    pub output_channels: u32,
+    pub input_channels: u32,
+    pub rate: u32,
+    pub frames: u32,
+    pub format: &'static str,
+}
+
+type CProcess = unsafe extern "C" fn(user: *mut c_void, inputs: *const *const f32, num_inputs: u32, outputs: *const *mut f32, num_outputs: u32, frames: u32);
+
 #[repr(C)]
-pub struct Request {
+pub struct CRequest {
     output: *const c_char,
     input: *const c_char,
     output_channels: u32,
@@ -33,12 +57,12 @@ pub struct Request {
     exact_channels: i32,
     rate: u32,
     frames: u32,
-    process: Option<Process>,
+    process: Option<CProcess>,
     user: *mut c_void,
 }
 
 #[repr(C)]
-pub struct Info {
+pub struct CInfo {
     output: [c_char; 256],
     input: [c_char; 256],
     output_channels: u32,
@@ -50,15 +74,17 @@ pub struct Info {
 
 #[repr(C)]
 pub struct StatsOut {
-    callbacks: u64,
-    xruns: i64,
-    input_short: u64,
-    errors: u64,
-    latency_ns: u64,
-    lost: i32,
+    pub callbacks: u64,
+    /// -1: this host reports none.
+    pub xruns: i64,
+    pub input_short: u64,
+    pub errors: u64,
+    pub latency_ns: u64,
+    pub lost: i32,
     reserved: i32,
 }
 
+/// An open stream. Dropping it waits for the callback to end.
 pub struct Stream {
     // Dropped in this order: the output (which reads the ring) first.
     _output: cpal::Stream,
@@ -67,12 +93,40 @@ pub struct Stream {
     error: Arc<Mutex<String>>,
 }
 
+impl Stream {
+    /// Callbacks begin.
+    pub fn start(&self) -> Result<(), String> {
+        if let Some(input) = &self._input {
+            input.play().map_err(|e| e.to_string())?;
+        }
+        self._output.play().map_err(|e| e.to_string())
+    }
+
+    pub fn stats(&self) -> StatsOut {
+        let s = &self.stats;
+        StatsOut {
+            callbacks: s.callbacks.load(Relaxed),
+            xruns: if s.reports_xruns.load(Relaxed) != 0 { s.xruns.load(Relaxed) as i64 } else { -1 },
+            input_short: s.input_short.load(Relaxed),
+            errors: s.errors.load(Relaxed),
+            latency_ns: s.latency_ns.load(Relaxed),
+            lost: s.lost.load(Relaxed),
+            reserved: 0,
+        }
+    }
+
+    /// The last error the device reported other than an xrun, or "".
+    pub fn last_error(&self) -> String {
+        self.error.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+}
+
 #[repr(C)]
 pub struct Api {
     abi: u32,
     list: unsafe extern "C" fn(i32, *mut c_char, u64) -> i32,
     describe: unsafe extern "C" fn(*const c_char, i32, *mut Caps) -> i32,
-    open: unsafe extern "C" fn(*const Request, *mut Info, *mut c_char, u64) -> *mut Stream,
+    open: unsafe extern "C" fn(*const CRequest, *mut CInfo, *mut c_char, u64) -> *mut Stream,
     start: unsafe extern "C" fn(*mut Stream, *mut c_char, u64) -> i32,
     stats: unsafe extern "C" fn(*mut Stream, *mut StatsOut),
     close: unsafe extern "C" fn(*mut Stream),
@@ -271,7 +325,17 @@ fn ranges(device: &Device, input: bool) -> Result<Vec<SupportedStreamConfigRange
     r.map(|v| v.into_iter().filter(|c| rank(c.sample_format()).is_some()).collect()).map_err(|e| e.to_string())
 }
 
-fn describe(device: &Device, input: bool) -> Option<Caps> {
+/// The devices of a direction by name, the default first.
+pub fn list(input: bool) -> Vec<String> {
+    entries(input).into_iter().map(|e| e.name).collect()
+}
+
+/// What a device offers, asked without playing; None if it cannot say (busy, gone).
+pub fn describe(name: &str, input: bool) -> Option<Caps> {
+    find(name, input).ok().and_then(|e| device_caps(&e.device, input))
+}
+
+fn device_caps(device: &Device, input: bool) -> Option<Caps> {
     let ranges = ranges(device, input).ok()?;
     if ranges.is_empty() {
         return None;
@@ -303,7 +367,7 @@ unsafe fn text(p: *const c_char) -> String {
 }
 
 unsafe extern "C" fn c_list(input: i32, buffer: *mut c_char, size: u64) -> i32 {
-    let names: Vec<String> = entries(input != 0).into_iter().map(|e| e.name).collect();
+    let names = list(input != 0);
     put(&names.join("\n"), buffer, size);
     names.len() as i32
 }
@@ -311,7 +375,7 @@ unsafe extern "C" fn c_list(input: i32, buffer: *mut c_char, size: u64) -> i32 {
 unsafe extern "C" fn c_describe(name: *const c_char, input: i32, caps: *mut Caps) -> i32 {
     // SAFETY: the engine's C string.
     let name = unsafe { text(name) };
-    match find(&name, input != 0).ok().and_then(|e| describe(&e.device, input != 0)) {
+    match describe(&name, input != 0) {
         Some(c) => {
             // SAFETY: the engine's struct.
             unsafe { caps.write(c) };
@@ -331,6 +395,19 @@ pub fn pick_channels(have: &[u32], want: u32, exact: bool) -> Option<u32> {
     have.iter().copied().filter(|&c| c <= want).max().or_else(|| have.iter().copied().filter(|&c| c > want).min())
 }
 
+/// The buffers are made for every channel a device opens, so the count it reports is bounded.
+fn check_channels(channels: u32, direction: &str) -> Result<(), String> {
+    if channels as usize > MAX_CHANNELS {
+        return Err(format!("it opens {channels} {direction} channels, more than the {MAX_CHANNELS} this engine takes"));
+    }
+    Ok(())
+}
+
+/// The block asked for, within the device's range (even one reported backward).
+pub fn pick_frames(min: u32, max: u32, want: u32) -> u32 {
+    want.max(min).min(max)
+}
+
 /// The configuration to open `device` in: channels (exactly, or as many as it has up to them), rate and buffer.
 fn choose(device: &Device, input: bool, want: u32, exact: bool, rate: u32, frames: u32) -> Result<(StreamConfig, SampleFormat), String> {
     let ranges = ranges(device, input)?;
@@ -343,6 +420,7 @@ fn choose(device: &Device, input: bool, want: u32, exact: bool, rate: u32, frame
     let Some(channels) = channels else {
         return Err(format!("it has no {want}-channel {direction} (it offers {})", have.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));
     };
+    check_channels(channels, direction)?;
     let rate = if rate > 0 { rate } else { (if input { device.default_input_config() } else { device.default_output_config() }).map(|c| c.sample_rate()).unwrap_or(48000) };
     let best = ranges
         .iter()
@@ -351,7 +429,7 @@ fn choose(device: &Device, input: bool, want: u32, exact: bool, rate: u32, frame
         .ok_or_else(|| format!("{rate} Hz is not a sample rate it offers"))?;
     let size = match (*best.buffer_size(), frames) {
         (_, 0) => BufferSize::Default,
-        (SupportedBufferSize::Range { min, max }, f) => BufferSize::Fixed(f.clamp(min, max)),
+        (SupportedBufferSize::Range { min, max }, f) => BufferSize::Fixed(pick_frames(min, max, f)),
         (SupportedBufferSize::Unknown, f) => BufferSize::Fixed(f),
     };
     Ok((StreamConfig { channels: channels as u16, sample_rate: rate, buffer_size: size }, best.sample_format()))
@@ -402,15 +480,13 @@ fn format_name(f: SampleFormat) -> &'static str {
     }
 }
 
-fn open(r: &Request) -> Result<(Stream, Info), String> {
-    let process = r.process.ok_or("no callback")?;
-    // SAFETY: the engine's C strings.
-    let (output_name, input_name) = unsafe { (text(r.output), text(r.input)) };
-    let out = find(&output_name, false)?;
-    let (out_config, out_format) = choose(&out.device, false, r.output_channels, r.exact_channels != 0, r.rate, r.frames)?;
+/// Opens a stream, stopped. `process` is called on the device's thread until the stream is dropped.
+pub fn open(r: &Request, process: Process) -> Result<(Stream, Info), String> {
+    let out = find(r.output, false)?;
+    let (out_config, out_format) = choose(&out.device, false, r.output_channels, r.exact_channels, r.rate, r.frames)?;
     let in_side = if r.input_channels > 0 {
-        let input = find(&input_name, true)?;
-        let (config, format) = choose(&input.device, true, r.input_channels, r.exact_channels != 0, out_config.sample_rate, r.frames)?;
+        let input = find(r.input, true)?;
+        let (config, format) = choose(&input.device, true, r.input_channels, r.exact_channels, out_config.sample_rate, r.frames)?;
         if config.sample_rate != out_config.sample_rate {
             return Err("the input and output devices do not share a sample rate".into());
         }
@@ -426,16 +502,15 @@ fn open(r: &Request) -> Result<(Stream, Info), String> {
     let stats = Arc::new(Stats::default());
     stats.reports_xruns.store(i64::from(cfg!(target_os = "linux")), Relaxed);
     let error = Arc::new(Mutex::new(String::new()));
-    // The block the callbacks are cut into: a device's block is the one asked for, but a host may give more.
-    let max_frames = (frames as usize).max(512).next_power_of_two().max(2048);
+    let max_frames = block_frames(frames);
     let ring = (in_channels > 0).then(|| {
         let ring = Arc::new(Ring::new(in_channels * max_frames * 4));
         // Two blocks of silence ahead, so the output finds the input's blocks whatever their phase.
-        let ahead = in_channels * (frames as usize).max(128) * 2;
+        let ahead = in_channels * (frames as usize).clamp(128, max_frames) * 2;
         ring.write(std::iter::repeat_n(0.0, ahead));
         ring
     });
-    let core = Core::new(usize::from(out_config.channels), in_channels, max_frames, process, r.user, ring.clone(), stats.clone());
+    let core = Core::new(usize::from(out_config.channels), in_channels, max_frames, process, ring.clone(), stats.clone());
     let to_error = |e: Error| e.to_string();
     let input_stream = match (&in_side, &ring) {
         (Some((device, config, format)), Some(ring)) => Some(match format {
@@ -453,12 +528,15 @@ fn open(r: &Request) -> Result<(Stream, Info), String> {
     }
     .map_err(to_error)?;
     let actual = output_stream.buffer_size().unwrap_or(frames);
-    let mut info = Info { output: [0; 256], input: [0; 256], output_channels: u32::from(out_config.channels), input_channels: in_channels as u32, rate: out_config.sample_rate, frames: actual, format: [0; 8] };
-    fill(&mut info.output, &out.name);
-    if let Some((device, ..)) = &in_side {
-        fill(&mut info.input, &device.name);
-    }
-    fill(&mut info.format, format_name(out_format));
+    let info = Info {
+        output: out.name,
+        input: in_side.map_or_else(String::new, |(device, ..)| device.name),
+        output_channels: u32::from(out_config.channels),
+        input_channels: in_channels as u32,
+        rate: out_config.sample_rate,
+        frames: actual,
+        format: format_name(out_format),
+    };
     Ok((Stream { _output: output_stream, _input: input_stream, stats, error }, info))
 }
 
@@ -466,12 +544,63 @@ fn fill(target: &mut [c_char], text: &str) {
     put(text, target.as_mut_ptr(), target.len() as u64);
 }
 
-unsafe extern "C" fn c_open(request: *const Request, info: *mut Info, error: *mut c_char, size: u64) -> *mut Stream {
+/// The engine's C callback and the channel pointers it is handed, their room made once.
+struct CCallback {
+    process: CProcess,
+    user: *mut c_void,
+    inputs: Vec<*const f32>,
+    outputs: Vec<*mut f32>,
+}
+
+// SAFETY: the engine's callback state is made to be called from the device's thread; the pointers are set anew in each call.
+unsafe impl Send for CCallback {}
+
+impl CCallback {
+    fn call(&mut self, inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], frames: u32) {
+        self.inputs.clear();
+        self.inputs.extend(inputs.iter().map(|c| c.as_ptr()));
+        self.outputs.clear();
+        self.outputs.extend(outputs.iter_mut().map(|c| c.as_mut_ptr()));
+        // SAFETY: each channel holds `frames` samples; the engine's callback is not re-entered (one device thread).
+        unsafe { (self.process)(self.user, self.inputs.as_ptr(), self.inputs.len() as u32, self.outputs.as_ptr(), self.outputs.len() as u32, frames) };
+    }
+}
+
+/// A C callback as the `Process` a stream takes.
+///
+/// # Safety
+/// `process` may be called with `user` from another thread for as long as the result lives.
+pub unsafe fn c_callback(process: CProcess, user: *mut c_void) -> Process {
+    let mut callback = CCallback { process, user, inputs: Vec::with_capacity(MAX_CHANNELS), outputs: Vec::with_capacity(MAX_CHANNELS) };
+    Box::new(move |inputs, outputs, frames| callback.call(inputs, outputs, frames))
+}
+
+unsafe extern "C" fn c_open(request: *const CRequest, info: *mut CInfo, error: *mut c_char, size: u64) -> *mut Stream {
     // SAFETY: the engine's request.
-    match open(unsafe { &*request }) {
+    let r = unsafe { &*request };
+    // SAFETY: the engine's C strings.
+    let (output, input) = unsafe { (text(r.output), text(r.input)) };
+    let opened = r.process.ok_or_else(|| "no callback".to_string()).and_then(|process| {
+        let request = Request {
+            output: &output,
+            input: &input,
+            output_channels: r.output_channels,
+            input_channels: r.input_channels,
+            exact_channels: r.exact_channels != 0,
+            rate: r.rate,
+            frames: r.frames,
+        };
+        // SAFETY: the engine's callback and its state, which outlives the stream.
+        open(&request, unsafe { c_callback(process, r.user) })
+    });
+    match opened {
         Ok((stream, i)) => {
+            let mut c = CInfo { output: [0; 256], input: [0; 256], output_channels: i.output_channels, input_channels: i.input_channels, rate: i.rate, frames: i.frames, format: [0; 8] };
+            fill(&mut c.output, &i.output);
+            fill(&mut c.input, &i.input);
+            fill(&mut c.format, i.format);
             // SAFETY: the engine's struct.
-            unsafe { info.write(i) };
+            unsafe { info.write(c) };
             Box::into_raw(Box::new(stream))
         }
         Err(e) => {
@@ -483,16 +612,10 @@ unsafe extern "C" fn c_open(request: *const Request, info: *mut Info, error: *mu
 
 unsafe extern "C" fn c_start(stream: *mut Stream, error: *mut c_char, size: u64) -> i32 {
     // SAFETY: a stream this library made and the engine has not closed.
-    let s = unsafe { &*stream };
-    let started = match &s._input {
-        Some(i) => i.play(),
-        None => Ok(()),
-    }
-    .and_then(|()| s._output.play());
-    match started {
+    match unsafe { &*stream }.start() {
         Ok(()) => 0,
         Err(e) => {
-            put(&e.to_string(), error, size);
+            put(&e, error, size);
             -1
         }
     }
@@ -500,14 +623,7 @@ unsafe extern "C" fn c_start(stream: *mut Stream, error: *mut c_char, size: u64)
 
 unsafe extern "C" fn c_stats(stream: *mut Stream, out: *mut StatsOut) {
     // SAFETY: a stream this library made and the engine has not closed; the engine's struct.
-    let (s, out) = unsafe { (&*stream, &mut *out) };
-    out.callbacks = s.stats.callbacks.load(Relaxed);
-    out.xruns = if s.stats.reports_xruns.load(Relaxed) != 0 { s.stats.xruns.load(Relaxed) as i64 } else { -1 };
-    out.input_short = s.stats.input_short.load(Relaxed);
-    out.errors = s.stats.errors.load(Relaxed);
-    out.latency_ns = s.stats.latency_ns.load(Relaxed);
-    out.lost = s.stats.lost.load(Relaxed);
-    out.reserved = 0;
+    unsafe { out.write((*stream).stats()) };
 }
 
 unsafe extern "C" fn c_close(stream: *mut Stream) {
@@ -519,8 +635,7 @@ unsafe extern "C" fn c_close(stream: *mut Stream) {
 
 unsafe extern "C" fn c_last_error(stream: *mut Stream, buffer: *mut c_char, size: u64) {
     // SAFETY: a stream this library made and the engine has not closed.
-    let s = unsafe { &*stream };
-    put(&s.error.lock().map(|e| e.clone()).unwrap_or_default(), buffer, size);
+    put(&unsafe { &*stream }.last_error(), buffer, size);
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -531,13 +646,18 @@ fn signature() -> String {
     if let (Ok(cards), Ok(pcm)) = (std::fs::read_to_string("/proc/asound/cards"), std::fs::read_to_string("/proc/asound/pcm")) {
         return cards + &pcm;
     }
-    let mut names: Vec<String> = entries(false).into_iter().map(|e| e.name).collect();
+    let mut names = list(false);
     names.push(String::new());
-    names.extend(entries(true).into_iter().map(|e| e.name));
+    names.extend(list(true));
     names.join("\n")
 }
 
 extern "C" fn c_generation() -> u64 {
+    generation()
+}
+
+/// Changes whenever the devices come or go: looked at once a second from a thread of the library's own, which starts with the first ask.
+pub fn generation() -> u64 {
     static POLL: OnceLock<()> = OnceLock::new();
     POLL.get_or_init(|| {
         let _ = std::thread::Builder::new().name("oscairn audio devices".into()).spawn(|| {
@@ -596,7 +716,7 @@ extern "C" fn c_midi_generation() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{address_of, canon, pick};
+    use super::{address_of, canon, check_channels, pick};
 
     // A saved name in the old listing's form (a space before the semicolon) still names the new listing's device.
     #[test]
@@ -628,6 +748,12 @@ mod tests {
         assert_eq!(address_of("hw:3,0").as_deref(), Some("hw:CARD=3,DEV=0"));
         assert_eq!(address_of("hw:0").as_deref(), Some("hw:CARD=0,DEV=0"));
         assert_eq!(address_of("just a description").as_deref(), None);
+    }
+
+    #[test]
+    fn a_device_of_too_many_channels_is_refused() {
+        assert_eq!(check_channels(256, "output"), Ok(()));
+        assert_eq!(check_channels(65535, "output").unwrap_err(), "it opens 65535 output channels, more than the 256 this engine takes");
     }
 
     #[test]
