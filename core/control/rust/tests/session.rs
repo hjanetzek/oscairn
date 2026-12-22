@@ -367,6 +367,7 @@ fn copy(from: &Path, to: &Path) -> Res {
 /// The last Performance opened or saved comes back at the app's start, once per engine; one that cannot open leaves Untitled,
 /// saying why. A build a document names outside the installed ones is never loaded.
 #[test]
+#[cfg(unix)] // as the C++ session test, which is off on Windows for this
 fn the_last_performance_comes_back() -> Res {
     let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
     let home = Home::new("session-reopen")?;

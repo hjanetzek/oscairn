@@ -17,6 +17,10 @@ fn factory_presets_are_native_sounds() -> Res {
     let home = Home::new("sound-presets")?;
     std::env::set_var("OSCAIRN_WORKER_BUDGET_US", "50000");
     for (mode, worker, hosts) in placements() {
+        if !worker.is_empty() && std::env::var("OSCAIRN_TEST_SCAN").map_or(true, |s| s.is_empty()) {
+            eprintln!("{mode}: no scan helper to list a worker's presets (Windows): skipped");
+            continue;
+        }
         eprintln!("{mode}");
         place(&worker, hosts);
         let mut s = session(LONG)?;

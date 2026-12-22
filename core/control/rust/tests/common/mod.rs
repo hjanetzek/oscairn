@@ -105,9 +105,13 @@ pub fn bundle<const N: usize>(home: &Home, plugins: [String; N]) -> Res<[String;
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let folder = folder.canonicalize().map_err(|e| e.to_string())?; // as a saved path hint names it
     for p in &plugins {
-        // cp, as a bundle may be a folder
-        let copied = std::process::Command::new("cp").arg("-R").arg(p).arg(&folder).status().map_err(|e| e.to_string())?;
-        assert!(copied.success(), "{p} is copied");
+        let p = Path::new(p);
+        if p.is_file() {
+            std::fs::copy(p, folder.join(p.file_name().unwrap_or_default())).map_err(|e| format!("{}: {e}", p.display()))?;
+            continue;
+        }
+        let copied = std::process::Command::new("cp").arg("-R").arg(p).arg(&folder).status().map_err(|e| e.to_string())?; // a macOS bundle
+        assert!(copied.success(), "{} is copied", p.display());
     }
     Ok(plugins.map(|p| folder.join(Path::new(&p).file_name().unwrap_or_default()).to_string_lossy().into_owned()))
 }
