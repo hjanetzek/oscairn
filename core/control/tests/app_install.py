@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Apps in packages (RFC 0022 step 5, #156): installed, updated and removed through RPC.
 
-usage: app_install.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 BUILD-INDEX.py
+usage: app_install.py RPC-SERVER PLUGIN OSCAIRN-SIGN BUILD-INDEX.py
 
 Packs an app (a folder with its app.json, built for this platform and another) with the Rust
 oscairn-sign. Installed: this platform's build alone, into Apps/<id>@<version>/<platform>/,
@@ -58,11 +58,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     keys = {}
     for name in ('publisher', 'other', 'plugins', 'revoked', 'root', 'index'):
         key = temp / f'{name}.key'
-        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-        key.chmod(0o600)
-        put(temp / 'probe', 'probe')
-        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').stdout.split()
+        _, key_id, public = run(tool, 'key', key).stdout.split()
         keys[name] = (key_id, public)
 
     def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n', permissions=('library',), cosigner=None,

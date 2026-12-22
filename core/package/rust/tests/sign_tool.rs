@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! oscairn-sign's `key` and `archive`, as tools/oscairn-sign has them: a key made readable only by
+//! oscairn-sign's `key` and `archive`: a key made readable only by
 //! its owner, in the key file the C++ loadKey reads, never made twice; a package signed whole again,
 //! its signature replaced by the next key's.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
-#![cfg(unix)]
 
 use oscairn_package::signing::{key_id, unhex, Key};
 use std::path::{Path, PathBuf};
@@ -27,6 +26,7 @@ fn path(p: &Path) -> &str {
 
 #[test]
 fn key_makes_a_private_key_once_and_archive_signs_a_package_again() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = Scratch(std::env::temp_dir().join(format!("oscairn-sign-tool-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
@@ -38,7 +38,10 @@ fn key_makes_a_private_key_once_and_archive_signs_a_package_again() {
     let seed = text.strip_prefix("oscairn-key-1\n").and_then(|s| s.strip_suffix('\n')).expect("the key file's two lines");
     let public = Key::from_seed(&unhex::<32>(seed).expect("a seed of 64 hex digits")).public_key();
     assert_eq!(out, format!("key {} {public}\n", key_id(&public)));
+    #[cfg(unix)]
     assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(windows)]
+    assert!(oscairn_private_file::private_file(&key));
     let (code, _, err) = sign(&["key", path(&key)]);
     assert_eq!((code, err), (1, format!("oscairn-sign: cannot make the key {} (it may exist already)\n", key.display())));
     assert_eq!(std::fs::read_to_string(&key).unwrap(), text, "a key is never made over another");
@@ -65,10 +68,14 @@ fn key_makes_a_private_key_once_and_archive_signs_a_package_again() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(std::fs::read(&junk).unwrap(), b"not a zip");
     // A key others can read is refused.
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(sign(&["archive", path(&key), path(&package)]).2.contains("can be read by others"));
+    let shared = dir.0.join("shared.key");
+    std::fs::write(&shared, &text).unwrap(); // on Windows, with the folder's inherited access: Administrators' too
+    #[cfg(unix)]
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(sign(&["archive", path(&shared), path(&package)]).2.contains("can be read by others"));
 }
 
+#[cfg(unix)]
 #[test]
 fn package_and_plugin_package_carry_layouts_without_changing_bundle_digest() {
     use oscairn_package::container::Container;
@@ -245,6 +252,7 @@ fn package_and_plugin_package_carry_layouts_without_changing_bundle_digest() {
     assert_eq!(code, 1, "symlink inside --layouts dir must fail");
 }
 
+#[cfg(unix)]
 #[test]
 fn package_library_scans_items_under_items_type_id() {
     use oscairn_package::{Container, Selection, read};

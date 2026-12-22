@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! oscairn-sign for package format 4 (RFC 0050; RFC 0049 step 2's Rust tool): packs a package
 //! from its parts and signs it, the one-kind short forms, verify with its `part` lines, and the
-//! format's own commands as the C++ has them (key, build, archive, file, verify-file). Until the
-//! cutover (#541) the C++ tools/oscairn-sign stays beside it, writing version 3 for the devices that
-//! read it; `archive` here signs a package of format 4 only, and `key` makes keys on POSIX systems only.
+//! format's own commands (key, build, archive, file, verify-file). It reads and writes format 4 only.
 use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
 use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, ModelsFor, Part, Plugin};
@@ -98,6 +96,10 @@ fn load_key(file: &Path) -> Result<Key> {
             return Err(fail(format!("the key {} can be read by others; make it readable only by you (chmod 600)", file.display())));
         }
     }
+    #[cfg(windows)]
+    if !oscairn_private_file::private_file(file) {
+        return Err(fail(format!("the key {} can be read by others; make it readable only by you", file.display())));
+    }
     if !meta.is_file() || meta.len() > 256 {
         return Err(fail(format!("not an Oscairn key: {}", file.display())));
     }
@@ -106,13 +108,31 @@ fn load_key(file: &Path) -> Result<Key> {
     seed.map(|s| Key::from_seed(&s)).ok_or_else(|| fail(format!("not an Oscairn key: {}", file.display())))
 }
 
-/// A new key in `file`, which must not exist, readable and writable only by its owner (signing.cpp's makeKey).
+/// Random bytes from the system.
 #[cfg(unix)]
-fn make_key(file: &Path) -> Result<Key> {
-    use std::io::{Read, Write};
+fn random(bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+#[cfg(windows)]
+use oscairn_private_file::random;
+
+/// A new file only its owner can read or write, with `bytes` in it: None when it cannot be made (it may exist), else
+/// whether everything was written.
+#[cfg(unix)]
+fn write_private_file(file: &Path, bytes: &[u8]) -> Option<bool> {
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file).ok()?;
+    Some(f.write_all(bytes).is_ok())
+}
+#[cfg(windows)]
+use oscairn_private_file::write_private_file;
+
+/// A new key in `file`, which must not exist, readable and writable only by its owner (signing.cpp's makeKey).
+fn make_key(file: &Path) -> Result<Key> {
     let mut seed = [0u8; 32];
-    fs::File::open("/dev/urandom").and_then(|mut r| r.read_exact(&mut seed)).map_err(|_| fail("no source of randomness for a key"))?;
+    random(&mut seed).map_err(|_| fail("no source of randomness for a key"))?;
     let key = Key::from_seed(&seed);
     let mut contents = format!("oscairn-key-1\n{}\n", seed.iter().map(|b| format!("{b:02x}")).collect::<String>()).into_bytes();
     let wipe = |bytes: &mut [u8]| {
@@ -124,27 +144,17 @@ fn make_key(file: &Path) -> Result<Key> {
         if let Some(folder) = file.parent().filter(|f| !f.as_os_str().is_empty()) {
             fs::create_dir_all(folder).map_err(|e| Error::io(e, folder))?;
         }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(file)
-            .map_err(|_| fail(format!("cannot make the key {} (it may exist already)", file.display())))?;
-        if f.write_all(&contents).is_err() {
-            drop(f);
-            let _ = fs::remove_file(file);
-            return Err(fail(format!("cannot write the key {}", file.display())));
+        match write_private_file(file, &contents) {
+            Some(true) => Ok(key),
+            Some(false) => {
+                let _ = fs::remove_file(file);
+                Err(fail(format!("cannot write the key {}", file.display())))
+            }
+            None => Err(fail(format!("cannot make the key {} (it may exist already)", file.display()))),
         }
-        Ok(key)
     })();
     wipe(&mut contents);
     result
-}
-
-/// Windows: a key file must be made private by its DACL, which this crate (no unsafe code) cannot set.
-#[cfg(not(unix))]
-fn make_key(_file: &Path) -> Result<Key> {
-    Err(fail("making a key here needs the C++ oscairn-sign (tools/oscairn-sign) until the cutover (#541)"))
 }
 
 /// The signatures in a `.sig` file beside a build: none when there is none.

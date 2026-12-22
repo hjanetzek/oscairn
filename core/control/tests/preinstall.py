@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The packages that come with a release (RFC 0031, "Preinstalled packages"), through RPC.
 
-usage: preinstall.py OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py SERVER [PLUGIN]
+usage: preinstall.py OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py SERVER [PLUGIN]
 
 Builds a signed repository with throwaway keys, as repository.py does, and a snapshot of it
 holding only some of its archives, one of them tampered with. SERVER is started on a fresh data
@@ -79,13 +79,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index'):
-        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
         key = temp / f'{name}.key'
-        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-        key.chmod(0o600)
-        (temp / 'probe').write_bytes(b'probe')
-        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
+        _, key_id, public = run(tool, 'key', key).split()
         keys[name] = (key_id, public)
     repo = temp / 'submissions'
     shutil.copytree(builder.parents[1], repo)

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Installing packages with parts (RFC 0050, package format 4), through RPC.
 
-usage: package_parts.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 BUILD-INDEX.py FIXTURE.clap
+usage: package_parts.py RPC-SERVER PLUGIN OSCAIRN-SIGN BUILD-INDEX.py FIXTURE.clap
 
-Packs packages with the Rust oscairn-sign: an organ with this platform's and another platform's
+Packs packages with oscairn-sign: an organ with this platform's and another platform's
 builds, an asset library, a required init library, an optional example library and a licenses
 part. From a file: its parts are listed; it installs whole, or without the examples; the examples
 are removed alone; it uninstalls whole. Each install rule refuses what breaks it, nothing
@@ -56,11 +56,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
     keys = {}
     for name in ('publisher', 'other', 'root', 'index'):
         key = temp / f'{name}.key'
-        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-        key.chmod(0o600)
-        put(temp / 'probe', 'probe')
-        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').stdout.split()
+        _, key_id, public = run(tool, 'key', key).stdout.split()
         keys[name] = (key_id, public)
 
     def item(folder, kind, item_id, name, extra=None):
@@ -499,7 +495,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
               'a skipped build part claiming another installed plugin is refused and never recorded: ' + json.dumps(spoof_state))
 
         # Preinstalled (the device image's snapshot, RFC 0031): tools/preinstall-fetch.py takes this platform's parts from a
-        # version 2 index, checks them with the Rust oscairn-sign, and a first start installs them through the same installer.
+        # version 2 index, checks them with oscairn-sign, and a first start installs them through the same installer.
         snapshot = temp / 'Preinstalled'
         (temp / 'preinstalled.txt').write_text('com.example.organ 2.1.0\n')
         fetched = run(sys.executable, '-I', builder.parents[3] / 'preinstall-fetch.py', '--oscairn-sign', tool, '--out', snapshot, '--platform', here,

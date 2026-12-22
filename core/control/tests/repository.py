@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Installing from a package repository (RFC 0031 step 1), through RPC.
 
-usage: repository.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py [WEB-RPC-SERVER]
+usage: repository.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py [WEB-RPC-SERVER]
 
 Makes throwaway keys, packs plugin packages with oscairn-sign, builds a repository with the
 package repository template's index builder, signs its root, and installs from it as a folder:
@@ -90,13 +90,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index', 'other', 'impostor', 'impostor-index'):
-        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
         key = temp / f'{name}.key'
-        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
-        key.chmod(0o600)
-        (temp / 'probe').write_bytes(b'probe')
-        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
-        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
+        _, key_id, public = run(tool, 'key', key).split()
         keys[name] = (key_id, public)
 
     # Plugin packages, each build and archive signed by the publisher: the synth for this
