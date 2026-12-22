@@ -16,7 +16,7 @@ A library, an exported Performance, Sound or setlist, or a plugin package is one
 | `Setlists/<folder>/` | Each setlist, `setlist.json` ([format](setlist-format.md), [below](#setlists)) |
 | `<type folder>/<folder>/` | Each item of any other [item type](rfcs/0023-item-types.md) the reading device knows, in its type's folder, as the library keeps it |
 | `Assets/<first 16 hex digits of the SHA-256>/<file>` | Each sample file the items' plugins use, once; in an [asset package](#asset-packages), `Assets/<path>`, the library's files at their paths |
-| `<type folder>/<id><extension>` | Each item of a type kept by a handler that the items use: with the sample pack types, `Samples/<id>.osp` and `Waveforms/<id>.owf` ([samples and waveforms](#samples-and-waveforms)) |
+| `<type folder>/<id><extension>` | Each item of a type kept by a handler that the items use: with the sample pack types, `Items/org.oscairn.sample-types.sample/<id>.osp` and `Items/org.oscairn.sample-types.waveform/<id>.owf` ([samples and waveforms](#samples-and-waveforms)) |
 | `Plugins/<format>/<id>@<version>/<platform>/<bundle>` | Each plugin build the items use ([RFC 0006](rfcs/0006-packages-and-portability.md)), a file or a bundle folder as installed; characters other than letters, digits, `.`, `-`, `@` and `_` in the ID and version are `_` |
 | `Licenses/<file>` | Its license texts and notices ([license and source](#license-and-source)) |
 | `Types/<package ID>/<file>.json` | A library's: each [item type](rfcs/0023-item-types.md#the-manifest) it declares, its ID under that package ID, or the type of an exported item a package declared; installed with it ([RFC 0023](rfcs/0023-item-types.md) step 3) |
@@ -286,17 +286,19 @@ lets a fresh device accept sample content, so it is to be preinstalled once publ
 
 ```json
 {"format": "oscairn.type", "version": 1, "id": "org.oscairn.sample-types.sample", "name": "Sample", "plural": "Samples",
- "recognize": {"extensions": [".osp"]}, "storage": "content", "folder": "Samples", "identity": "content", "handler": "sample", "fields": []}
+ "recognize": {"extensions": [".osp"]}, "storage": "content", "folder": "Items/org.oscairn.sample-types.sample", "identity": "content", "handler": "sample", "fields": []}
 ```
 
-The waveform type is the same with `waveform`, `Waveforms`, `.owf` and handler `waveform`.
+The waveform type is the same with `waveform`, `Waveforms`, `Items/org.oscairn.sample-types.waveform`, `.owf` and handler `waveform`.
+A type not Oscairn's own keeps its items in `Items/<type id>`; only the built-in types keep
+`Performances`, `Sounds`, `Setlists` and `Assets`.
 
 - **Identity.** A sample's id is the SHA-256 the format defines over its decoded audio, a
   waveform's the one its format defines over its body: 64 lowercase hex digits, computed and
   checked only by the library. The host never parses audio.
 - **In an archive.** Each is a file in its type's folder named by its id: a sample as a
-  one-record pack, `Samples/<id>.osp`, the record copied byte for byte; a waveform as its file,
-  `Waveforms/<id>.owf`. They are listed in `files` and covered by the archive's signature like
+  one-record pack, `Items/org.oscairn.sample-types.sample/<id>.osp`, the record copied byte for byte; a waveform as its file,
+  `Items/org.oscairn.sample-types.waveform/<id>.owf`. They are listed in `files` and covered by the archive's signature like
   any file, the types' manifests under `Types/` beside them. Nothing else may be in such a folder.
   Their order in the archive is the order an install appends them in: an export writes each
   sound's together, in the order its plugins list them.
@@ -482,7 +484,7 @@ oscairn-sign library-package --key author.key --license MIT org.oscairn.sample-t
     org.oscairn.sample-types "Sample types" types-tree/   # Types/org.oscairn.sample-types/{sample,waveform}.json
 oscairn-sign library-package --key author.key --license CC-BY-4.0 \
     --type core/control/types/org.oscairn.sample-types/sample.json \
-    --package-dependency org.oscairn.sample-types 1.0.0 Piano.olib com.example.piano "Piano" piano/   # piano/Samples/<id>.osp
+    --package-dependency org.oscairn.sample-types 1.0.0 Piano.olib com.example.piano "Piano" piano/   # piano/Items/org.oscairn.sample-types.sample/<id>.osp
 ```
 
 **Writing it** (not built). `library.export` writes one entry for each package recorded in `packages.json`

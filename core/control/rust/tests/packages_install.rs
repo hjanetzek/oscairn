@@ -793,7 +793,7 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
 #[test]
 fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
     let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let voicing_type = br#"{"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"}"#;
+    let voicing_type = br#"{"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Items/org.oscairn.organ.voicing","identity":"id"}"#;
     let b3_doc = br#"{"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"Classic","tags":["vintage"],"color":"","revision":"r1","parent":"","hash":"","origin":null},"drawbars":"888000000"}"#;
     let z = "a".repeat(64);
 
@@ -813,12 +813,12 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         let model_src = dir.join("src-hammond");
-        write_file(&model_src.join("Voicings/1958 B3.ovoicing/voicing.json"), b3_doc)?;
+        write_file(&model_src.join("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json"), b3_doc)?;
         let model_json = format!(
             concat!(
                 r#"{{"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.0","license":"CC0-1.0","#,
                 r#""dependencies":{{"packages":[]}},"modelsFor":{{"id":"org.oscairn.organ","version":"1.2.0"}},"plugins":[],"#,
-                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
+                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
             ),
             z = z,
         );
@@ -932,6 +932,25 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
         let picked = session.asset_items("org.oscairn.organ.voicing", 0)?;
         assert_eq!(picked.items.len(), 1);
         assert_eq!(picked.items.first().map(|i| i.id.as_str()), Some("b3-1958"));
+
+        // A newer release that no longer lists the item sets its Items/<type id>/<name> folder aside (#775).
+        let next_src = home.path.join("src-hammond-2");
+        write_file(&next_src.join("Items/org.oscairn.organ.voicing/1966 C3.ovoicing/voicing.json"), String::from_utf8_lossy(b3_doc).replace("b3-1958", "c3-1966").replace("1958 B3", "1966 C3").as_bytes())?;
+        let next_json = format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.1","license":"CC0-1.0","#,
+                r#""dependencies":{{"packages":[]}},"modelsFor":{{"id":"org.oscairn.organ","version":"1.2.0"}},"plugins":[],"#,
+                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.1","name":"Hammond Models","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"c3-1966","name":"1966 C3","path":"Items/org.oscairn.organ.voicing/1966 C3.ovoicing","signatures":[]}}]}}]}}"#,
+            ),
+            z = z,
+        );
+        let next_olib = home.path.join("hammond-2.olib");
+        let _ = oscairn_package::write::write(&next_olib, &Manifest::parse(next_json.as_bytes()).map_err(|e| e.to_string())?, &[next_src], None)
+            .map_err(|e| e.to_string())?;
+        let up = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&next_olib.to_string_lossy())))?;
+        assert!(up.member("result").is_some(), "upgrade failed: {up:?}");
+        let item_dir = home.path.join("Libraries/org.oscairn.organ.hammond/Items/org.oscairn.organ.voicing/1958 B3.ovoicing");
+        assert!(!item_dir.exists(), "the dropped item's folder stayed after the upgrade");
     }
 
     // Hostile dormant inputs refused cleanly.
@@ -948,7 +967,7 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
                 concat!(
                     r#"{{"format":"oscairn.package","version":4,"id":"org.example.{name}","name":"{name}","release":"1.0.0","license":"MIT","#,
                     r#""dependencies":{{"packages":[]}},"plugins":[],"#,
-                    r#""parts":[{{"kind":"library","role":"required","id":"org.example.{name}","version":"1.0.0","name":"{name}","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
+                    r#""parts":[{{"kind":"library","role":"required","id":"org.example.{name}","version":"1.0.0","name":"{name}","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
                 ),
                 name = name,
                 z = z,
@@ -959,10 +978,10 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
             Ok(olib)
         };
         for (name, files) in [
-            ("badjson", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b"{not json"[..])]),
-            ("stray", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/stray.txt", &b"x"[..])]),
-            ("deep", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/1958 B3.ovoicing/a/b/c/d/e/f/x.bin", &b"x"[..])]),
-            ("reserved", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/1958 B3.ovoicing/CON.txt", &b"x"[..])]),
+            ("badjson", vec![("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", &b"{not json"[..])]),
+            ("stray", vec![("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Items/org.oscairn.organ.voicing/stray.txt", &b"x"[..])]),
+            ("deep", vec![("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/a/b/c/d/e/f/x.bin", &b"x"[..])]),
+            ("reserved", vec![("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Items/org.oscairn.organ.voicing/1958 B3.ovoicing/CON.txt", &b"x"[..])]),
         ] {
             let olib = make_bad(name, &files)?;
             let resp = call(

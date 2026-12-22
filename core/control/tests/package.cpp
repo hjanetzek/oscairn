@@ -394,7 +394,7 @@ int main()
         // RFC 0052 (#785): model packages, soft modelsFor relation, dormant items, hostile limits, and all install orders.
         {
             const std::string zeroHash(64, '0');
-            const std::string voicingType = R"({"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"})";
+            const std::string voicingType = R"({"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Items/org.oscairn.organ.voicing","identity":"id"})";
             const std::string b3Doc = R"({"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"Classic","tags":["vintage"],"color":"","revision":"r1","parent":"","hash":"","origin":null},"drawbars":"888000000"})";
 
             // Plugin package declaring the voicing type (library part with Types/ only, no items).
@@ -406,8 +406,8 @@ int main()
 
             // Model package carrying a voicing item, with soft modelsFor (not dependencies.packages).
             const auto modelSrc = root / "hammond-src";
-            write(modelSrc / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
-            const std::string modelManifest = R"({"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.0","license":"CC0-1.0","dependencies":{"packages":[]},"modelsFor":{"id":"org.oscairn.organ","version":"1.2.0"},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+            write(modelSrc / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", b3Doc);
+            const std::string modelManifest = R"({"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.0","license":"CC0-1.0","dependencies":{"packages":[]},"modelsFor":{"id":"org.oscairn.organ","version":"1.2.0"},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}]}]})";
             const auto modelOlib = root / "hammond.olib";
             writePackage4(modelOlib, modelManifest, {modelSrc});
 
@@ -574,8 +574,8 @@ int main()
                 auto otherDoc = b3Doc;
                 otherDoc.replace(otherDoc.find("1958 B3"), 7, "0 first");
                 write(h / "Libraries/other-models/library.json",
-                      R"({"format":"oscairn.library","version":1,"id":"other-models","name":"Other","items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"0 first","path":"Voicings/0 first.ovoicing","signatures":[]}]})");
-                write(h / "Libraries/other-models/Voicings/0 first.ovoicing/voicing.json", otherDoc);
+                      R"({"format":"oscairn.library","version":1,"id":"other-models","name":"Other","items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"0 first","path":"Items/org.oscairn.organ.voicing/0 first.ovoicing","signatures":[]}]})");
+                write(h / "Libraries/other-models/Items/org.oscairn.organ.voicing/0 first.ovoicing/voicing.json", otherDoc);
                 s.libraryRescan();
                 const auto models = s.assetItems("org.oscairn.organ.voicing", 0).items;
                 check(models.size() == 2 && models[0].name == "0 first" && models[0].hash == models[1].hash,
@@ -592,7 +592,7 @@ int main()
                     check(preview.warnings.empty(), "packages.removal does not warn when another exact copy is picked");
                     const auto warnings = s.removePackagePart("org.oscairn.organ.hammond", "org.oscairn.organ.hammond");
                     check(warnings.empty(), "packages.removePart does not warn when another exact copy remains");
-                    check(fs::exists(h / "Libraries/other-models/Voicings/0 first.ovoicing/voicing.json"), "the satisfying copy stays installed");
+                    check(fs::exists(h / "Libraries/other-models/Items/org.oscairn.organ.voicing/0 first.ovoicing/voicing.json"), "the satisfying copy stays installed");
                 }
             }
 
@@ -611,39 +611,39 @@ int main()
                 // 1. Unparseable dormant document.
                 {
                     const auto src = root / "bad-json-src";
-                    write(src / "Voicings/Bad.ovoicing/voicing.json", "{not valid json");
+                    write(src / "Items/org.oscairn.organ.voicing/Bad.ovoicing/voicing.json", "{not valid json");
                     const auto olib = root / "bad-json.olib";
-                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad1","name":"Bad","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad1","version":"1.0.0","name":"Bad","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b1","name":"Bad","path":"Voicings/Bad.ovoicing","signatures":[]}]}]})";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad1","name":"Bad","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad1","version":"1.0.0","name":"Bad","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b1","name":"Bad","path":"Items/org.oscairn.organ.voicing/Bad.ovoicing","signatures":[]}]}]})";
                     writePackage4(olib, m, {src});
                     mustRefuse(olib, "unparseable dormant document");
                 }
                 // 2. Stray file in unknown folder outside any declared item.
                 {
                     const auto src = root / "stray-src";
-                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
-                    write(src / "Voicings/stray.txt", "stray");
+                    write(src / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Items/org.oscairn.organ.voicing/stray.txt", "stray");
                     const auto olib = root / "stray.olib";
-                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad2","name":"Bad2","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad2","version":"1.0.0","name":"Bad2","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad2","name":"Bad2","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad2","version":"1.0.0","name":"Bad2","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}]}]})";
                     writePackage4(olib, m, {src});
                     mustRefuse(olib, "stray file outside dormant item folder");
                 }
                 // 3. Dormant path depth exceeded (> 8 components).
                 {
                     const auto src = root / "deep-src";
-                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
-                    write(src / "Voicings/1958 B3.ovoicing/a/b/c/d/e/f/too-deep.bin", "x");
+                    write(src / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/a/b/c/d/e/f/too-deep.bin", "x");
                     const auto olib = root / "deep.olib";
-                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad3","name":"Bad3","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad3","version":"1.0.0","name":"Bad3","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad3","name":"Bad3","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad3","version":"1.0.0","name":"Bad3","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}]}]})";
                     writePackage4(olib, m, {src});
                     mustRefuse(olib, "dormant path depth exceeded");
                 }
                 // 4. Reserved Windows device name in dormant item path.
                 {
                     const auto src = root / "reserved-src";
-                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
-                    write(src / "Voicings/1958 B3.ovoicing/NUL.txt", "x");
+                    write(src / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Items/org.oscairn.organ.voicing/1958 B3.ovoicing/NUL.txt", "x");
                     const auto olib = root / "reserved.olib";
-                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad4","name":"Bad4","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad4","version":"1.0.0","name":"Bad4","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad4","name":"Bad4","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad4","version":"1.0.0","name":"Bad4","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Items/org.oscairn.organ.voicing/1958 B3.ovoicing","signatures":[]}]}]})";
                     writePackage4(olib, m, {src});
                     mustRefuse(olib, "reserved component name in dormant item");
                 }

@@ -75,8 +75,8 @@ int main(int argc, char** argv)
         for(uint32_t i = 0; i < count; ++i)
         {
             const auto s = ss::pack(cli, in, i + 1, frames);
-            const auto name = "Samples/" + s.pack.filename().string();
-            fs::create_directories(stage / "Samples");
+            const auto name = "Items/org.oscairn.sample-types.sample/" + s.pack.filename().string();
+            fs::create_directories(stage / "Items/org.oscairn.sample-types.sample");
             fs::rename(s.pack, stage / name);
             p.contents.push_back(name); ids.push_back(s.id);
             records += fs::file_size(stage / name); largest = std::max<uint64_t>(largest, fs::file_size(stage / name));

@@ -80,7 +80,7 @@ const EAGAIN: i32 = 35;
 #[cfg(target_os = "linux")]
 const CLOCKS: (c_int, c_int) = (1, 3); // libstdc++'s steady_clock: CLOCK_MONOTONIC; CLOCK_THREAD_CPUTIME_ID
 #[cfg(target_os = "macos")]
-const CLOCKS: (c_int, c_int) = (8, 16); // libc++'s steady_clock: CLOCK_UPTIME_RAW; CLOCK_THREAD_CPUTIME_ID
+const CLOCKS: (c_int, c_int) = (4, 16); // libc++'s steady_clock: CLOCK_MONOTONIC_RAW; CLOCK_THREAD_CPUTIME_ID
 const CLOCK_STEADY: c_int = CLOCKS.0;
 const CLOCK_THREAD_CPUTIME_ID: c_int = CLOCKS.1;
 pub const SIGABRT: c_int = 6;
@@ -389,17 +389,32 @@ pub fn page_size() -> usize {
 }
 
 /// Waits while word holds value, up to timeout, for another process's wake (the futex, or the address wait); false when
-/// the time ran out.
-pub fn wait_shared(word: &AtomicU32, value: u32, timeout: Duration, _: Event) -> bool {
-    let until = steady_ns().saturating_add(timeout.as_nanos().min(i64::MAX as u128) as i64);
+/// the time ran out. The clock and wait are separate arguments so the deadline loop can be tested with a delayed wake.
+fn wait_shared_with(
+    word: &AtomicU32,
+    value: u32,
+    timeout: Duration,
+    mut now: impl FnMut() -> i64,
+    mut wait: impl FnMut(&AtomicU32, u32, u64),
+) -> bool {
+    let until = now().saturating_add(timeout.as_nanos().min(i64::MAX as u128) as i64);
     while word.load(Acquire) == value {
-        let left = until - steady_ns();
+        let left = until - now();
         if left <= 0 {
             return false;
         }
-        wait_on(word, value, left as u64);
+        wait(word, value, left as u64);
     }
     true
+}
+
+pub fn wait_shared(word: &AtomicU32, value: u32, timeout: Duration, _: Event) -> bool {
+    wait_shared_with(word, value, timeout, steady_ns, wait_on)
+}
+
+/// As wait_shared, but with the short real-time deadline bound on macOS. Control waits use wait_shared's longer bound.
+pub fn wait_shared_realtime(word: &AtomicU32, value: u32, timeout: Duration, _: Event) -> bool {
+    wait_shared_with(word, value, timeout, steady_ns, wait_on_realtime)
 }
 #[cfg(target_os = "linux")]
 fn wait_on(word: &AtomicU32, value: u32, ns: u64) {
@@ -414,6 +429,11 @@ fn wait_on(word: &AtomicU32, value: u32, ns: u64) {
     // SAFETY: FUTEX_WAIT (shared) on our word, with our timeout.
     unsafe { syscall(SYS_FUTEX, word.as_ptr(), 0 as c_int, value, &t as *const Timespec, std::ptr::null::<u32>(), 0 as c_int) };
 }
+
+#[cfg(target_os = "linux")]
+fn wait_on_realtime(word: &AtomicU32, value: u32, ns: u64) {
+    wait_on(word, value, ns);
+}
 #[cfg(target_os = "linux")]
 pub fn wake(word: &AtomicU32, _: Event) {
     extern "C" {
@@ -426,6 +446,10 @@ pub fn wake(word: &AtomicU32, _: Event) {
     // SAFETY: FUTEX_WAKE (shared) of every waiter on our word.
     unsafe { syscall(SYS_FUTEX, word.as_ptr(), 1 as c_int, c_int::MAX, std::ptr::null::<Timespec>(), std::ptr::null::<u32>(), 0 as c_int) };
 }
+#[cfg(target_os = "macos")]
+const OS_SYNC_WAIT_ON_ADDRESS_SHARED: u32 = 1; // os/os_sync_wait_on_address.h
+#[cfg(target_os = "macos")]
+const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32; // os/clock.h
 #[cfg(target_os = "macos")]
 extern "C" {
     fn os_sync_wait_on_address_with_timeout(address: *mut c_void, value: u64, size: usize, flags: u32, clock: u32, timeout: u64) -> c_int;
@@ -442,10 +466,29 @@ pub fn timebase() -> (u64, u64) {
     (u64::from(base[0]), u64::from(base[1].max(1)))
 }
 #[cfg(target_os = "macos")]
+const MACOS_WAIT_SLICE_NS: u64 = 200_000; // RFC 0045's default 200 us spin quantum
+#[cfg(target_os = "macos")]
+const MACOS_LONG_WAIT_NS: u64 = 50_000_000; // replay.rs:522's existing 50 ms control-wait quantum
+#[cfg(target_os = "macos")]
+fn wait_on_bounded(word: &AtomicU32, value: u32, ns: u64, bound: u64) {
+    wait_on_with(ns, bound, |timeout| {
+        // SAFETY: a shared wait on our word (OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME).
+        unsafe { os_sync_wait_on_address_with_timeout(word.as_ptr().cast(), u64::from(value), std::mem::size_of::<u32>(), OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, timeout) };
+    });
+}
+#[cfg(target_os = "macos")]
 fn wait_on(word: &AtomicU32, value: u32, ns: u64) {
-    let (numer, denom) = timebase();
-    // SAFETY: a shared wait on our word (OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME).
-    unsafe { os_sync_wait_on_address_with_timeout(word.as_ptr().cast(), u64::from(value), 4, 1, 32, (ns * denom / numer).max(1)) };
+    wait_on_bounded(word, value, ns, MACOS_LONG_WAIT_NS);
+}
+#[cfg(target_os = "macos")]
+fn wait_on_realtime(word: &AtomicU32, value: u32, ns: u64) {
+    wait_on_bounded(word, value, ns, MACOS_WAIT_SLICE_NS);
+}
+#[cfg(target_os = "macos")]
+fn wait_on_with(ns: u64, bound: u64, wait: impl FnOnce(u64)) {
+    // Both bounds make the Mach-absolute kernel wait sleep-aware: the continuous user clock advances during sleep,
+    // and every wake returns to the user-space deadline check. The long bound avoids a syscall storm on idle sleeps.
+    wait(ns.clamp(1, bound));
 }
 #[cfg(target_os = "macos")]
 pub fn wake(word: &AtomicU32, _: Event) {
@@ -738,5 +781,47 @@ mod tests {
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         f.set_len(bytes).unwrap();
         f
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sleep_and_a_delayed_wake_do_not_extend_the_deadline() {
+        use std::cell::Cell;
+        let word = std::sync::atomic::AtomicU32::new(1);
+        let continuous = Cell::new(0i64);
+        let calls = Cell::new(0);
+        let slept = Cell::new(false);
+        let result = super::wait_shared_with(
+            &word,
+            1,
+            std::time::Duration::from_millis(2),
+            || continuous.get(),
+            |_, _, ns| {
+                super::wait_on_with(ns, super::MACOS_WAIT_SLICE_NS, |timeout| {
+                    calls.set(calls.get() + 1);
+                    if !slept.replace(true) {
+                        // CLOCK_MONOTONIC_RAW advances during sleep; the Mach-absolute timeout does not.
+                        continuous.set(continuous.get() + 10_000_000_000);
+                    }
+                    // The kernel wake is one millisecond late after its bounded timeout.
+                    continuous.set(continuous.get() + timeout as i64 + 1_000_000);
+                });
+            },
+        );
+        assert!(!result);
+        assert_eq!(calls.get(), 1);
+        assert!(continuous.get() <= 10_000_000_000 + super::MACOS_WAIT_SLICE_NS as i64 + 1_000_000);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_slice_handles_zero_and_large_timeouts() {
+        let (slice, long) = (super::MACOS_WAIT_SLICE_NS, super::MACOS_LONG_WAIT_NS);
+        for (input, bound, expected) in [
+            (0, slice, 1), (1, slice, 1), (slice, slice, slice), (slice + 1, slice, slice),
+            (0, long, 1), (long, long, long), (u64::MAX, long, long),
+        ] {
+            let mut got = 0;
+            super::wait_on_with(input, bound, |timeout| got = timeout);
+            assert_eq!(got, expected, "input {input}, bound {bound}");
+        }
     }
 }

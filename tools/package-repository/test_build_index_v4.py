@@ -115,17 +115,17 @@ def main(tool):
         # before the whole package is signed again; the files and listing are the writer's own.
         model_src = src / "models"
         model_doc = b'{"format":"com.example.test.lib.model","info":{"id":"b3","name":"B3"},"drawbars":"888"}'
-        put(model_src / "Models/B3.omodel/model.json", model_doc)
-        put(model_src / "Models/B3.omodel/extra.bin", b"extra")
+        put(model_src / "Items/com.example.test.lib.model/B3.omodel/model.json", model_doc)
+        put(model_src / "Items/com.example.test.lib.model/B3.omodel/extra.bin", b"extra")
         put(model_src / "Types/com.example.test.lib/model.json", json.dumps({
             "format": "oscairn.type", "version": 1, "id": "com.example.test.lib.model", "name": "Model", "plural": "Models",
             "recognize": {"folder": ".omodel", "document": "model.json", "format": "com.example.test.lib.model"},
-            "storage": "managed", "folder": "Models", "identity": "id", "fields": []}))
+            "storage": "managed", "folder": "Items/com.example.test.lib.model", "identity": "id", "fields": []}))
         put(model_src / "Types/com.example.test.lib/waveform.json", json.dumps({
             "format": "oscairn.type", "version": 1, "id": "com.example.test.lib.waveform", "name": "Waveform", "plural": "Waveforms",
-            "recognize": {"extensions": [".owf"]}, "storage": "content", "folder": "Waveforms", "identity": "content",
+            "recognize": {"extensions": [".owf"]}, "storage": "content", "folder": "Items/com.example.test.lib.waveform", "identity": "content",
             "handler": "waveform", "fields": []}))
-        put(model_src / ("Waveforms/" + "a" * 64 + ".owf"), b"wave")
+        put(model_src / ("Items/com.example.test.lib.waveform/" + "a" * 64 + ".owf"), b"wave")
         model_lib = temp / "model-lib.olib"
         out = run(tool, "library-package", "--key", keys / "publisher.key", "--license", "MIT", model_lib, "com.example.test.lib", "Models", model_src)
         assert out.returncode == 0, out.stderr
@@ -133,7 +133,7 @@ def main(tool):
             manifest = json.loads(z.read("library.json"))
             for part in manifest["parts"]:
                 if part["kind"] == "library":
-                    part["items"] = [{"kind": "com.example.test.lib.model", "id": "b3", "name": "B3", "path": "Models/B3.omodel", "signatures": []}]
+                    part["items"] = [{"kind": "com.example.test.lib.model", "id": "b3", "name": "B3", "path": "Items/com.example.test.lib.model/B3.omodel", "signatures": []}]
             entries = {name: z.read(name) for name in z.namelist() if name != "library.sig"}
         entries["library.json"] = json.dumps(manifest, separators=(",", ":")).encode()
         with zipfile.ZipFile(model_lib, "w", zipfile.ZIP_STORED) as z:
@@ -143,7 +143,7 @@ def main(tool):
         assert out.returncode == 0, out.stderr
         submit(repo, model_lib, "1", package_id="com.example.test.lib", license="MIT", platforms=[], source=None, tags=[])
         dependent_src = src / "dependent"
-        put(dependent_src / ("Waveforms/" + "b" * 64 + ".owf"), b"dependent-wave")
+        put(dependent_src / ("Items/com.example.test.lib.waveform/" + "b" * 64 + ".owf"), b"dependent-wave")
         dependent = temp / "dependent.olib"
         out = run(tool, "library-package", "--key", keys / "publisher.key", "--license", "MIT",
                   "--package-dependency", "com.example.test.lib", "1", dependent, "com.example.organ.dependent", "Dependent", dependent_src)

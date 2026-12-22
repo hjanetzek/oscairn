@@ -1076,8 +1076,12 @@ impl Library {
         // Listed read-only so the user sees what the package brought; activate with no reinstall when the type arrives.
         for (folder, library, _lib_name, dormant) in &listed {
             for d in dormant {
-                let Some((top, leaf)) = d.path.split_once('/') else { continue };
-                if top.is_empty() || leaf.is_empty() || leaf.contains('/') || top.starts_with('.') || leaf.starts_with('.') || top.contains('\\') || leaf.contains('\\') {
+                // Items/<kind>/<name> (#775): one folder, never one that climbs out.
+                if d.kind.starts_with('.') || d.kind.contains(['/', '\\']) {
+                    continue;
+                }
+                let Some(leaf) = d.path.strip_prefix("Items/").and_then(|r| r.strip_prefix(d.kind.as_str())).and_then(|r| r.strip_prefix('/')) else { continue };
+                if leaf.is_empty() || leaf.starts_with('.') || leaf.contains(['/', '\\']) {
                     continue;
                 }
                 let item_folder = folder.join(&d.path);
@@ -1512,7 +1516,7 @@ mod tests {
     use super::*;
     use crate::files::item_types::built_in;
 
-    const RECORDINGS: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.recordings","name":"Recording","plural":"Recordings","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Recordings","identity":"payload","extractor":"audio","fields":[{"id":"length","name":"Length"}]}"#;
+    const RECORDINGS: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.recordings","name":"Recording","plural":"Recordings","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/org.example.recordings","identity":"payload","extractor":"audio","fields":[{"id":"length","name":"Length"}]}"#;
 
     /// A data folder with the recordings type installed, a folder of one .wav, and `helper` as the scan helper.
     fn listed_by(name: &str, helper: &str) -> Option<LibraryItem> {

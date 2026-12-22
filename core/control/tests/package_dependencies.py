@@ -78,6 +78,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
             (tree / 'Types' / package_id).mkdir(parents=True)
             manifest = json.loads(types.read_text())
             manifest['id'] = package_id + '.sample'
+            manifest['folder'] = 'Items/' + manifest['id']
             (tree / 'Types' / package_id / 'sample.json').write_text(json.dumps(manifest))
         depends = [a for n in needs for a in ('--package-dependency', n, '1.0.0')]
         run(tool, 'library-package', '--release', '1.0.0', '--license', 'MIT', '--key', temp / 'publisher.key', *depends, olib, package_id, package_id, tree)

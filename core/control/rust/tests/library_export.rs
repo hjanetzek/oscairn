@@ -375,7 +375,7 @@ fn export_enforces_app_connection_permissions() -> Result<(), String> {
     Ok(())
 }
 
-const MODEL_TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#;
+const MODEL_TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#;
 
 /// RFC 0052: a model library installed as a package leaves it, with its type and license texts.
 fn write_model_library(home: &Path) -> Result<(), String> {
@@ -383,10 +383,10 @@ fn write_model_library(home: &Path) -> Result<(), String> {
     let root = home.join("Libraries/org.example");
     write_file(
         &root.join("library.json"),
-        br#"{"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Models/One.omodel","signatures":[]}]}"#,
+        br#"{"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Items/org.example.model/One.omodel","signatures":[]}]}"#,
     )?;
     write_file(
-        &root.join("Models/One.omodel/model.json"),
+        &root.join("Items/org.example.model/One.omodel/model.json"),
         br#"{"format":"org.example.model","version":1,"info":{"id":"same-id","name":"Alpha","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"payload":"one"}"#,
     )?;
     write_file(&root.join("Licenses/LICENSE.txt"), b"model terms")
@@ -473,7 +473,7 @@ fn exports_carry_named_models_and_installs_list_missing_items() -> Result<(), St
         let manifest = Manifest::parse(container.manifest()).map_err(|e| e.to_string())?;
         let lib_part = manifest.parts.iter().find(|p| p.kind == oscairn_package::manifest::Kind::Library).ok_or("no library part")?;
         let kinds: Vec<(&str, &str, &str)> = lib_part.items.iter().map(|i| (i.kind.as_str(), i.id.as_str(), i.path.as_str())).collect();
-        assert_eq!(kinds, [("performance", "1111111111111111", "Performances/With.oscairn"), ("org.example.model", "same-id", "Models/One.omodel")]);
+        assert_eq!(kinds, [("performance", "1111111111111111", "Performances/With.oscairn"), ("org.example.model", "same-id", "Items/org.example.model/One.omodel")]);
         let unpack = out.join("unpacked");
         let pkg = oscairn_package::read::read(&container, &unpack, &Selection::default()).map_err(|e| e.to_string())?;
         let root_of = |kind| {
@@ -483,7 +483,7 @@ fn exports_carry_named_models_and_installs_list_missing_items() -> Result<(), St
             })
         };
         let lib = root_of(oscairn_package::manifest::Kind::Library).ok_or("library part not read")?;
-        assert!(lib.join("Models/One.omodel/model.json").is_file());
+        assert!(lib.join("Items/org.example.model/One.omodel/model.json").is_file());
         assert!(lib.join("Types/org.example/org.example.model.json").is_file());
         let licenses = root_of(oscairn_package::manifest::Kind::Licenses).ok_or("no licenses part")?;
         assert_eq!(fs::read_to_string(licenses.join("org.example/LICENSE.txt")).map_err(|e| e.to_string())?, "model terms");
@@ -497,7 +497,7 @@ fn exports_carry_named_models_and_installs_list_missing_items() -> Result<(), St
             ["Model 'other-id' is not here: it was left out", "org.test.organ 1.0.0 was left out: it is not here"]
         );
         // Without the model here, the Performance goes alone.
-        fs::remove_dir_all(home.path.join("Libraries/org.example/Models")).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(home.path.join("Libraries/org.example/Items/org.example.model")).map_err(|e| e.to_string())?;
         let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
         assert_eq!(
             export(&mut rpc, &mut session, "1111111111111111", &absent)?,

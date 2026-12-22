@@ -103,7 +103,7 @@ int main(int argc, char** argv)
         state_files::TemporaryDirectory temp;
         const auto music = temp.path / "music";
         // A type names one of Oscairn's extractors, for files in place.
-        const std::string type = R"({"format":"oscairn.type","version":1,"id":"com.example.x.track","name":"T","plural":"Ts","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"X","identity":"payload","extractor":"audio"})";
+        const std::string type = R"({"format":"oscairn.type","version":1,"id":"com.example.x.track","name":"T","plural":"Ts","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/com.example.x.track","identity":"payload","extractor":"audio"})";
         auto refused = [](const std::string& m) { try { readItemType(m); return false; } catch(const std::invalid_argument&) { return true; } };
         check(!refused(type) && readItemType(type).extractor == "audio", "a type names the audio extractor");
         check(refused(std::string(type).replace(type.find("\"audio\""), 7, "\"python\"")), "an extractor Oscairn does not have is refused");
@@ -135,7 +135,7 @@ int main(int argc, char** argv)
         {
             state_files::TemporaryDirectory stage;
             write(stage.path / "Types/com.example.tracks/track.json", R"({"format":"oscairn.type","version":1,"id":"com.example.tracks.track","name":"Track","plural":"Tracks",
-                "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Tracks","identity":"payload","extractor":"audio",
+                "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/com.example.tracks.track","identity":"payload","extractor":"audio",
                 "fields":[{"id":"artist","name":"Artist","facet":true},{"id":"bpm","name":"BPM"}]})");
             Package p; p.id = "com.example.tracks"; p.name = "Tracks"; p.kind = "library";
             test::writeLibrary4(temp.path / "Tracks.olib", p, stage.path);

@@ -489,14 +489,14 @@ fn library_delete_warns_for_saved_model_users() -> Result<(), String> {
     let item_id = "model-one";
     write_file(
         &home.path.join("Types/org.example/org.example.model.json"),
-        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#,
     )?;
     write_file(
         &home.path.join("Libraries/models/library.json"),
-        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Items/org.example.model/One.omodel","signatures":[]}]}"#,
     )?;
     write_file(
-        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        &home.path.join("Libraries/models/Items/org.example.model/One.omodel/model.json"),
         br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
     )?;
     let mut session = Session::new(48000.0, 256)?;
@@ -539,14 +539,14 @@ fn package_and_part_removal_warn_for_saved_model_users() -> Result<(), String> {
     let item_id = "model-one";
     write_file(
         &home.path.join("Types/org.example/org.example.model.json"),
-        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#,
     )?;
     write_file(
         &home.path.join("Libraries/models/library.json"),
-        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Items/org.example.model/One.omodel","signatures":[]}]}"#,
     )?;
     write_file(
-        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        &home.path.join("Libraries/models/Items/org.example.model/One.omodel/model.json"),
         br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
     )?;
     write_packages_json(
@@ -587,15 +587,15 @@ fn another_exact_copy_suppresses_removal_warnings() -> Result<(), String> {
     let item_id = "model-one";
     write_file(
         &home.path.join("Types/org.example/org.example.model.json"),
-        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#,
     )?;
     for (library, name, folder) in [("models-a", "Z target", "Z"), ("models-b", "A first", "A")] {
         write_file(
             &home.path.join(format!("Libraries/{library}/library.json")),
-            format!(r#"{{"format":"oscairn.library","version":1,"id":"{library}","name":"{library}","items":[{{"kind":"{kind}","id":"{item_id}","name":"{name}","path":"Models/{folder}.omodel","signatures":[]}}]}}"#).as_bytes(),
+            format!(r#"{{"format":"oscairn.library","version":1,"id":"{library}","name":"{library}","items":[{{"kind":"{kind}","id":"{item_id}","name":"{name}","path":"Items/org.example.model/{folder}.omodel","signatures":[]}}]}}"#).as_bytes(),
         )?;
         write_file(
-            &home.path.join(format!("Libraries/{library}/Models/{folder}.omodel/model.json")),
+            &home.path.join(format!("Libraries/{library}/Items/org.example.model/{folder}.omodel/model.json")),
             format!(r#"{{"format":"{kind}","version":1,"info":{{"id":"{item_id}","name":"{name}","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}},"payload":"same"}}"#).as_bytes(),
         )?;
     }
@@ -627,7 +627,7 @@ fn another_exact_copy_suppresses_removal_warnings() -> Result<(), String> {
     assert!(no_warnings(&preview), "the remaining exact copy is the load-rule pick");
     let removed = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"models-a"}"#)?;
     assert!(no_warnings(&removed), "the remaining exact copy still satisfies the saved reference");
-    assert!(home.path.join("Libraries/models-b/Models/A.omodel/model.json").exists());
+    assert!(home.path.join("Libraries/models-b/Items/org.example.model/A.omodel/model.json").exists());
     Ok(())
 }
 
@@ -639,14 +639,14 @@ fn external_info_names_over_limits_and_nul_are_skipped() -> Result<(), String> {
     let item_id = "model-one";
     write_file(
         &home.path.join("Types/org.example/org.example.model.json"),
-        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Items/org.example.model","identity":"id"}"#,
     )?;
     write_file(
         &home.path.join("Libraries/models/library.json"),
-        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Items/org.example.model/One.omodel","signatures":[]}]}"#,
     )?;
     write_file(
-        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        &home.path.join("Libraries/models/Items/org.example.model/One.omodel/model.json"),
         br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
     )?;
     let mut session = Session::new(48000.0, 256)?;
@@ -693,6 +693,6 @@ fn external_info_names_over_limits_and_nul_are_skipped() -> Result<(), String> {
     let name = as_str(warning.member("name"))?;
     assert_eq!(name.len(), 4096, "C++ text() accepts exactly 4096 bytes");
     assert!(name.bytes().all(|b| b == b'v'));
-    assert!(!home.path.join("Libraries/models/Models/One.omodel").exists());
+    assert!(!home.path.join("Libraries/models/Items/org.example.model/One.omodel").exists());
     Ok(())
 }
