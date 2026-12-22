@@ -39,7 +39,6 @@ impl Drop for Stopped {
 /// Two Basic Synth parts, each a sound of its own, on one shared instance in a worker, with a budget, so the measurements
 /// run at each service. None without the plugin and the worker.
 // OSCAIRN_SHARING puts the parts on one instance, whose worker measuring asks for its sounds.
-// shortcut: made here, not opened from a saved Performance as the C++ does: the Rust load forms no shared instances until #795.
 fn measured() -> Result<Option<(Session, SessionAudio)>, String> {
     let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
     let (Some(synth), Some(worker)) = (var("OSCAIRN_TEST_PLUGIN"), var("OSCAIRN_VERSIONS_WORKER")) else {

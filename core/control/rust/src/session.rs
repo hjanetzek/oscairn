@@ -1118,7 +1118,7 @@ impl Session {
 
     /// Session::add: share an eligible instance when OSCAIRN_SHARING requests it, else add a new one.
     pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
-        self.added_build(path);
+        Self::added_build(path);
         if let Some(source) = self.sharing_source(path, plugin_id) {
             return self.share_instrument(name, source);
         }
@@ -1130,7 +1130,12 @@ impl Session {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
-        let id = self.graph.add_effect_context(source)?;
+        // A context declaring more than the budget leaves is refused before it activates (RFC 0025).
+        let room = self.open_memory_room();
+        let id = match self.graph.node(source).map(|n| n.host.clone()) {
+            Some(host) => performance::in_room(&host, room, || self.graph.add_effect_context(source))?,
+            None => self.graph.add_effect_context(source)?, // its refusal names the node
+        };
         self.nodes.insert(id, name.to_owned());
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
@@ -1184,9 +1189,9 @@ impl Session {
     }
 
     /// Session::presets: a node's presets as `(uri, name)` pairs.
-    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
-        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
-        Ok(n.host.presets())
+    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, oscairn_clap_host::Failure> {
+        let n = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?;
+        n.host.presets()
     }
 
     /// The node's LV2 host, for the properties only LV2 plugins have; none for any other plugin.
@@ -2306,7 +2311,7 @@ impl Session {
         if self.graph.mappings().iter().any(|m| m.source == node || m.target == node) {
             return Err(ReplaceError::Invalid("Remove parameter mappings on this node before replacing its plugin".into()));
         }
-        self.added_build(path);
+        Self::added_build(path);
         let Some(old_hosted) = self.graph.node(node) else {
             return Err(ReplaceError::Invalid("Unknown node".into()));
         };

@@ -468,7 +468,6 @@ fn the_last_performance_comes_back() -> Res {
 /// Where a saved path points tells nothing of what is there: one outside the installed builds reads the same whether or not
 /// anything is, and so does the store's own folder, which holds builds but is none.
 #[test]
-#[ignore = "the Rust load tells a path that exists from one that does not, and a stand-in keeps the document's (#810)"]
 fn a_saved_path_tells_nothing_of_what_is_there() -> Res {
     let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
     let home = Home::new("session-paths")?;

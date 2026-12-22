@@ -1006,7 +1006,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let n = node(session, p.member("node"))?;
             let values: Vec<String> = session
                 .presets(n)
-                .map_err(|e| invalid(&e))?
+                .map_err(|f| if f.kind == oscairn_clap_host::INVALID_ARGUMENT { invalid(&f.message) } else { Failure::new(-32005, f.message) })?
                 .into_iter()
                 .map(|(uri, name)| format!(r#"{{"uri":{},"name":{}}}"#, json::quote(&uri), json::quote(&name)))
                 .collect();

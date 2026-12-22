@@ -551,7 +551,7 @@ impl Host {
         }
     }
 
-    pub fn presets(&self) -> Vec<(String, String)> {
+    pub fn presets(&self) -> Result<Vec<(String, String)>, Failure> {
         match self {
             Host::Direct(h) => h.presets(),
             Host::Pool(p) => p.base().presets(),

@@ -599,12 +599,15 @@ impl Graph {
         self.hosts.iter().map(|(id, h)| (*id, h))
     }
 
-    /// `Graph::effectSource`: another node in the same effect group, excluding `except`.
+    /// `Graph::effectSource`: the first node in the same effect group, excluding `except`: nodes sharing an engine, or a
+    /// native effect's contexts.
     pub fn effect_source(&self, id: u32, except: &[u32]) -> u32 {
-        let Some(source) = self.hosts.get(&id) else { return id };
+        // A shared sound's group is its engine's, however its node was added.
+        let group = |n: &Hosted| n.host.context().map_or(Arc::as_ptr(&n.group).cast(), |c| Arc::as_ptr(&c.engine.group));
+        let Some(source) = self.hosts.get(&id).map(group) else { return id };
         self.hosts
             .iter()
-            .find(|(node, hosted)| !except.contains(node) && Arc::ptr_eq(&hosted.group, &source.group))
+            .find(|(node, hosted)| !except.contains(node) && group(hosted) == source)
             .map(|(node, _)| *node)
             .unwrap_or(id)
     }

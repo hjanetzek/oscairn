@@ -104,7 +104,6 @@ fn eight_parts_share_one_worker() -> Res {
 
 /// With an 80 MiB budget, parts share the instance until the next sound's 16 MiB do not fit.
 #[test]
-#[ignore = "the Rust Session gives a sound beside another no memory room (#810)"]
 fn parts_share_an_instance_up_to_the_budget() -> Res {
     let Some([synth, worker]) = fixtures(["OSCAIRN_TEST_GROWING", "OSCAIRN_VERSIONS_WORKER"]) else { return Ok(()) };
     let _home = Home::new("sound-memory-budget")?;
