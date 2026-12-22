@@ -1,0 +1,17 @@
+// A widget of two feeds (#626): a bar for each of the first 16 numbers of the first, and the second's first number.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+export component Feeds inherits OscairnWidget {
+    in property <[[float]]> data;
+    out property <int> feeds: root.data.length;
+    out property <int> length: root.data[0].length;
+    out property <float> first: root.data[0][0];
+    out property <float> second: root.data[1][0];
+    Rectangle { background: Theme.surface; }
+    for i in 16: Rectangle {
+        x: root.width * i / 16;
+        y: root.height - self.height;
+        width: root.width / 32;
+        height: root.height * max(0, min(1, root.data[0][i] / 4));
+        background: Theme.accent;
+    }
+}

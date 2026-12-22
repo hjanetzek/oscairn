@@ -24,7 +24,7 @@ Checked when built and tested; the sections below say how.
 - [x] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
       limits, fallback, focus stops, theme tokens, accessibility (#624): `ui/src/widgets.rs` and the parameter page
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
-      ctest); `data` is bound but empty until step 6 feeds it
+      ctest)
 - [x] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625). Built:
       the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
@@ -34,7 +34,9 @@ Checked when built and tested; the sections below say how.
       line; it warns of colors the widget's files write and of a change that repaints the whole widget; the plugin check
       runs it on Windows too, where the check limits its own memory by a Job Object
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
-      workers; live positions through RFC 0048's UI channel (#626)
+      workers; live positions through RFC 0048's UI channel (#626). Built: the extension, read in process and from a
+      worker, `widgets.data` in both control layers, and the widgets' `data`
+      ([As built](#data-from-the-plugin)). Left: live positions, which wait for the UI channel (#394)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
       example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
@@ -397,7 +399,7 @@ compiled; it is never compiled while input goes on.
   and may do so only at a value the trial never gives. A text fed by its own longer self, or digits not written in the
   file, is refused. A plugin's value text reaches a widget cut at 256 bytes. A path's commands written as a text have the
   same limit; those written as elements are bounded by the file.
-- `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` is an empty list until step 6.
+- `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` follows the plugin's feeds ([step 6](#data-from-the-plugin)).
 - What a widget compiled to is read before it is tried (the interpreter's object tree, an internal API of the pinned
   Slint, so part of an upgrade's work), until step 5's check does it at install. A widget may not register a font
   (a font is the whole process's, so it would reach the host's own text: refused, not only confined), draw an image
@@ -477,6 +479,24 @@ Two kinds of numbers, two paths, neither new in kind:
 
 A widget gets each feed as one `[float]` in `data`, in its `data` order. How it reads them (pairs, frames) is
 the plugin's and the widget's agreement; the host does not interpret them.
+
+**As built (step 6, #626), feeds only.**
+
+- `core/clap-ext/include/oscairn-clap/widget-data.h`: `feed_count`, `feed`, `feed_read` and the host's `feed_changed`.
+  A plugin has at most 16 feeds of at most 4,096 numbers, 16,384 together, so an answer stays within the control
+  socket's queue. The host asks for the list once, after `init`; a feed past those limits, unnamed, or with a name or
+  an id another has is left out, and a number that is not finite is 0.
+- The CLAP host keeps each feed's last numbers and reads the plugin at most 30 times a second, however many ask: a feed
+  that follows the parameters whenever it is asked for, one that follows the state only after `feed_changed`. Their
+  `revision` is a hash of the numbers, so it holds across a worker's restart, and unchanged numbers are not sent again.
+- From a worker a read has 50 ms, not the 30 s an ordinary request has: past it the feed is left out of the answer and its late
+  reply is dropped when it comes, so a slow feed neither stops the worker nor is taken for another request's answer.
+  Another request to that worker waits for the slow read to end first, as it would for any slow call. In process
+  there is no timeout: a plugin that stalls there stalls the control thread, as in any other call.
+- `widgets.data` ([control protocol](../control-protocol.md)) asks for up to 16 feeds of a node by name. The parameter
+  page asks for what its drawn widgets name, one request at a time, 34 ms after an answer that brought new numbers and
+  up to 250 ms after ones that did not; a value that moves makes it 34 ms again. It asks nothing when its page is not
+  shown.
 
 ### Input without touch
 

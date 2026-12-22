@@ -62,6 +62,7 @@ fn the_check_refuses_each_denied_item_and_limit() {
         ("outside.slint".into(), "W", body("Image { source: @image-url(\"../x.png\"); }"), "outside.slint:2: an image that is not a file"),
         ("font.slint".into(), "W", format!("import \"face.ttf\";\n{}", body("")), "font.slint:1: a widget may not register a font"),
         ("unbounded.slint".into(), "W", format!("{HEAD}export component W inherits OscairnWidget {{ in property <int> n; for i in n: Rectangle {{ }} }}\n"), "unbounded.slint:2: it can make about inf elements, more than 1000"),
+        ("feed.slint".into(), "W", body("in property <[[float]]> data; for v in root.data[0]: Rectangle { width: v * 1px; }"), "feed.slint:2: it can make about 4097 elements, more than 1000"),
         ("grow.slint".into(), "W", body("property <[int]> a; TouchArea { clicked => { a.push(1); } }"), "grow.slint:2: a widget may not call ArrayPush"),
         ("large.slint".into(), "W", body(&format!("/* {} */", "x".repeat(17 * 1024))), "larger than 16384"),
         ("absent.slint".into(), "W", String::new(), "Cannot find requested import"),
@@ -201,6 +202,29 @@ fn the_check_takes_128_parameters_and_tries_each_entry_of_a_selection() {
     assert!(!passed && lines.iter().any(|l| l.contains("a frame took")), "the third entry tried: {lines:#?}");
     let (passed, lines) = bound(4, Some(2));
     assert!(passed, "two entries never reach the third: {lines:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A widget that is slow only once its feeds hold numbers is caught (#626): the trial gives every feed the layout names,
+/// each as long as one may be.
+#[test]
+fn the_check_tries_a_widget_with_its_feeds_full() {
+    let dir = scratch("feeds");
+    let slow = format!(
+        "{HEAD}export component W inherits OscairnWidget {{ in property <[[float]]> data; if root.data[1][4095] != 0: Rectangle {{ for i in 400: Rectangle {{ opacity: 0.99; background: @linear-gradient(i * 1deg, Theme.accent, Theme.surface); }} }} }}\n"
+    );
+    std::fs::write(dir.join("widgets/w.slint"), slow).unwrap();
+    let named = |feeds: &[&str]| {
+        let file = layout(&dir, &[("w.slint", "W")]);
+        let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        doc["pages"][0]["elements"][0]["data"] = json!(feeds);
+        std::fs::write(&file, doc.to_string()).unwrap();
+        widgets::check_layout(&file)
+    };
+    let (passed, lines) = named(&["a", "b"]);
+    assert!(!passed && lines.iter().any(|l| l.contains("a frame took")), "the second feed's last number tried: {lines:#?}");
+    let (passed, lines) = named(&["a"]);
+    assert!(passed, "one feed never reaches the second: {lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

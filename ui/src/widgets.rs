@@ -522,7 +522,7 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
                 Expression::PropertyReference(r) => {
                     most = most.max(match r.name().as_str() {
                         "values" | "texts" | "steps" | "waiting" => params,
-                        "data" => 4096,
+                        "data" => MOST_NUMBERS,
                         _ => longest,
                     })
                 }
@@ -643,6 +643,7 @@ struct Job {
     size: (u32, u32),
     scale: f32,
     params: usize,
+    feeds: usize,
     /// The entries of the selection it shares (0: none), each tried.
     choices: usize,
 }
@@ -829,15 +830,15 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
 }
 
 /// Queues a waiting widget for the idle compile, at the size it will be drawn (logical pixels; the window's scale
-/// makes them physical) with `params` bound parameters, sharing a selection of `choices` entries (0: none).
-pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usize, choices: usize) {
+/// makes them physical) with `params` bound parameters and `feeds` feeds, sharing a selection of `choices` entries (0: none).
+pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usize, feeds: usize, choices: usize) {
     let scale = ui.window().scale_factor();
     let size = (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1));
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.ui = Some(ui.as_weak());
         if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
-            r.queue.push_back(Job { pre: false, key, folder, size, scale, params, choices });
+            r.queue.push_back(Job { pre: false, key, folder, size, scale, params, feeds, choices });
         }
     });
     start_idle();
@@ -863,6 +864,7 @@ pub struct Passed {
     pub folder: PathBuf,
     pub size: (u32, u32),
     pub params: usize,
+    pub feeds: usize,
     pub choices: usize,
 }
 
@@ -875,7 +877,7 @@ pub fn precompile(ui: &Shell, passed: Vec<Passed>) {
         let room = CACHED.saturating_sub(r.cache.len() + r.queue.len());
         let new: Vec<Passed> = passed.into_iter().filter(|p| !r.cache.iter().any(|(k, _)| *k == p.key) && !r.queue.iter().any(|j| j.key == p.key)).take(room).collect();
         for p in new {
-            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params, choices: p.choices });
+            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params, feeds: p.feeds, choices: p.choices });
         }
     });
     start_idle();
@@ -970,7 +972,7 @@ struct Alone {
 }
 
 impl Alone {
-    fn new(definition: &ComponentDefinition, params: usize, size: (u32, u32), scale: f32) -> Result<Alone, String> {
+    fn new(definition: &ComponentDefinition, params: usize, feeds: usize, size: (u32, u32), scale: f32) -> Result<Alone, String> {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
         use slint::platform::WindowAdapter;
         // Repainting only what changed, as the shell's own window does: a frame costs what the shell's would.
@@ -978,7 +980,7 @@ impl Alone {
         window.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
         window.set_size(slint::PhysicalSize::new(size.0, size.1));
         let instance = definition.create_with_existing_window(window.window()).map_err(|e| format!("no instance: {e}"))?;
-        let contract = Contract::new(definition, params);
+        let contract = Contract::new(definition, params, feeds);
         contract.bind(&instance, None);
         instance.show().map_err(|e| format!("not shown: {e}"))?;
         Ok(Alone { window, instance, contract, size, buffer: vec![Rgb565Pixel::default(); size.0 as usize * size.1 as usize], painted: 0 })
@@ -1012,11 +1014,11 @@ impl Alone {
 }
 
 /// The widget tried in a window of its own at its size, with every input the host gives it: each value changing, the
-/// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each, each entry of
-/// the selection it shares chosen. Its elements counted, its frames timed and its stops checked after each change. Its
-/// stops at the first, or why it shows its fallback.
+/// longest value texts, the step counts and a waiting control, each feed as long as one may be and all of it changing,
+/// the cursor on no stop and then on each, each entry of the selection it shares chosen. Its elements counted, its frames
+/// timed and its stops checked after each change. Its stops at the first, or why it shows its fallback.
 fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
-    let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    let mut alone = Alone::new(definition, job.params, job.feeds, job.size, job.scale)?;
     let instance_items = |a: &Alone| i_slint_core::window::WindowInner::from_pub(slint::platform::WindowAdapter::window(&*a.window)).try_component().map(i_slint_core::item_tree::ItemRc::new_root);
     if instance_items(&alone).is_some_and(foreign_item) {
         return Err("an element the widget API does not allow".into());
@@ -1026,8 +1028,9 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     let steps = vec![128; job.params];
     let waiting = vec![0.25; job.params];
     let values = |f: usize| -> Vec<f64> { (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect() };
+    let data = |f: usize| -> Vec<Numbers> { (0..job.feeds.min(MOST_FEEDS)).map(|k| (0..MOST_NUMBERS).map(|i| ((f * 7 + k + i) as f64 * 0.1).sin()).collect()).collect() };
     for f in 0..4 {
-        alone.contract.update(Some(&alone.instance), &values(f), &texts, &steps, &waiting, -1, -1);
+        alone.contract.update(Some(&alone.instance), &values(f), &texts, &steps, &waiting, &data(f), -1, -1);
         alone.checked_frame()?;
         stops(&alone.instance, job.params)?;
     }
@@ -1037,7 +1040,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     for k in 0..stops.len().max(choices) {
         let focused = if k < stops.len() { k as i32 } else { -1 };
         let selected = if choices == 0 { -1 } else { k.min(choices - 1) as i32 };
-        alone.contract.update(Some(&alone.instance), &values(k + 4), &texts, &steps, &waiting, focused, selected);
+        alone.contract.update(Some(&alone.instance), &values(k + 4), &texts, &steps, &waiting, &data(k + 4), focused, selected);
         alone.checked_frame()?;
         self::stops(&alone.instance, job.params)?;
     }
@@ -1050,18 +1053,18 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
 /// shortcut: a layout's widgets share `left` for this, and what is past it is not tried, so the check keeps within its
 /// time; more of it when a layout of many slow widgets matters.
 fn repaints_whole(definition: &ComponentDefinition, job: &Job, left: &mut Duration) -> Result<Option<usize>, String> {
-    let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    let mut alone = Alone::new(definition, job.params, job.feeds, job.size, job.scale)?;
     let texts = vec![TRIAL_TEXT.to_string(); job.params];
     let (steps, waiting) = (vec![0; job.params], vec![-1.; job.params]);
     let mut values = vec![0.3; job.params];
-    alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, -1, -1);
+    alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, &[], -1, -1);
     alone.frame();
     for i in 0..job.params {
         if left.is_zero() {
             break;
         }
         values[i] = 0.7;
-        alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, -1, -1);
+        alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, &[], -1, -1);
         *left = left.saturating_sub(alone.frame());
         if alone.painted * 10 >= u64::from(job.size.0) * u64::from(job.size.1) * 9 {
             return Ok(Some(i));
@@ -1336,6 +1339,8 @@ struct Contract {
     steps: Rc<RowTrackedModel>,
     waiting: Rc<RowTrackedModel>,
     data: Rc<RowTrackedModel>,
+    /// The feeds in `data`, each a model of its own: new numbers redraw only what reads them.
+    feeds: Vec<Rc<RowTrackedModel>>,
 }
 
 fn model(m: &Rc<RowTrackedModel>) -> Value {
@@ -1343,15 +1348,19 @@ fn model(m: &Rc<RowTrackedModel>) -> Value {
 }
 
 impl Contract {
-    fn new(definition: &ComponentDefinition, params: usize) -> Contract {
+    fn new(definition: &ComponentDefinition, params: usize, feeds: usize) -> Contract {
         let declared = definition.properties().map(|(n, _)| n).chain(definition.callbacks()).map(|n| n.replace('_', "-")).collect();
+        let feeds: Vec<_> = (0..feeds.min(MOST_FEEDS)).map(|_| RowTrackedModel::empty()).collect();
+        let data = RowTrackedModel::empty();
+        data.resize_and_reset(feeds.iter().map(model).collect());
         Contract {
             declared,
             values: RowTrackedModel::filled(Value::Number(0.), params),
             texts: RowTrackedModel::filled(Value::String("".into()), params),
             steps: RowTrackedModel::filled(Value::Number(0.), params),
             waiting: RowTrackedModel::filled(Value::Number(-1.), params),
-            data: RowTrackedModel::empty(),
+            data,
+            feeds,
         }
     }
 
@@ -1377,8 +1386,11 @@ impl Contract {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update(&self, instance: Option<&ComponentInstance>, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
+    fn update(&self, instance: Option<&ComponentInstance>, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], data: &[Numbers], focused: i32, selected: i32) {
         self.values.put_numbers(values);
+        for (feed, to) in self.feeds.iter().zip(data) {
+            feed.put_numbers(to);
+        }
         if !texts.is_empty() {
             self.texts.put_strings(texts);
         }
@@ -1453,13 +1465,22 @@ pub fn retheme(ui: &Shell) {
     }
 }
 
-/// A widget's inputs: values, texts, step counts, waiting controls, the stop the cursor is on and the selection's entry.
-type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, i32, i32);
+/// A feed's numbers (`data`), shared: a page's widgets, their shadows and the page hold the same ones.
+pub type Numbers = Rc<[f64]>;
+
+/// The most feeds a widget is given, a plugin's own most (widget-data.h's OSCAIRN_WIDGET_DATA_MAX_FEEDS), and the most
+/// numbers in one (its OSCAIRN_WIDGET_DATA_MAX_LENGTH).
+pub const MOST_FEEDS: usize = 16;
+pub const MOST_NUMBERS: usize = 4096;
+
+/// A widget's inputs: values, texts, step counts, waiting controls, feeds, the stop the cursor is on and the selection's entry.
+type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, Vec<Numbers>, i32, i32);
 
 /// A drawn widget's state, shared with its factory, its callbacks and its watch.
 struct Inner {
     ready: Rc<Ready>,
     params: usize,
+    feeds: usize,
     contract: Contract,
     /// The layout's `palette`.
     palette: Vec<(String, String)>,
@@ -1525,11 +1546,11 @@ impl Inner {
                 let size = tree.geometry().size;
                 let scale = self.ui.upgrade().map_or(1., |ui| ui.window().scale_factor());
                 let physical = (((size.width * scale).round() as u32).max(1), ((size.height * scale).round() as u32).max(1));
-                *self.shadow.borrow_mut() = Some(Alone::new(&self.ready.definition, self.params, physical, scale)?);
+                *self.shadow.borrow_mut() = Some(Alone::new(&self.ready.definition, self.params, self.feeds, physical, scale)?);
             }
             if let Some(shadow) = self.shadow.borrow_mut().as_mut() {
-                let (v, t, s, w, f, c) = self.inputs.borrow().clone();
-                shadow.contract.update(Some(&shadow.instance), &v, &t, &s, &w, f, c);
+                let (v, t, s, w, d, f, c) = self.inputs.borrow().clone();
+                shadow.contract.update(Some(&shadow.instance), &v, &t, &s, &w, &d, f, c);
                 #[cfg(test)]
                 SHADOW_FRAMES.with(|n| n.set(n.get() + 1));
                 shadow.checked_frame()?;
@@ -1547,13 +1568,14 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize, palette: Vec<(String, String)>) -> Live {
+    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize, feeds: usize, palette: Vec<(String, String)>) -> Live {
         let key = ready.key.clone();
-        let contract = Contract::new(&ready.definition, params);
+        let contract = Contract::new(&ready.definition, params, feeds);
         let stops = RefCell::new(ready.stops.clone());
         let inner = Rc::new(Inner {
             ready,
             params,
+            feeds,
             contract,
             palette,
             instance: RefCell::new(None),
@@ -1562,7 +1584,7 @@ impl Live {
             at: RefCell::new(None),
             events: RefCell::default(),
             calling: Default::default(),
-            inputs: RefCell::new((vec![], vec![], vec![], vec![], -1, -1)),
+            inputs: RefCell::new((vec![], vec![], vec![], vec![], vec![], -1, -1)),
             drawn: std::cell::Cell::new(true),
             changed: std::cell::Cell::new(Instant::now()),
             shadow: RefCell::new(None),
@@ -1637,28 +1659,30 @@ impl Live {
         Live { key, factory, inner }
     }
 
-    /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), the
-    /// stop the cursor is on (-1 none) and the entry of the selection it shares (from 0; -1 none).
-    pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
+    /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), each
+    /// feed's numbers, the stop the cursor is on (-1 none) and the entry of the selection it shares (from 0; -1 none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], data: &[Numbers], focused: i32, selected: i32) {
         {
             let cur = self.inner.inputs.borrow();
             if cur.0.as_slice() == values
                 && cur.1.as_slice() == texts
                 && cur.2.as_slice() == steps
                 && cur.3.as_slice() == waiting
-                && cur.4 == focused
-                && cur.5 == selected
+                && cur.4.as_slice() == data
+                && cur.5 == focused
+                && cur.6 == selected
             {
                 return;
             }
         }
-        *self.inner.inputs.borrow_mut() = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused, selected);
+        *self.inner.inputs.borrow_mut() = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), data.to_vec(), focused, selected);
         self.inner.drawn.set(false);
         self.inner.restop.set(true);
         self.inner.changed.set(Instant::now());
         let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
         let done = guard("update", || {
-            self.inner.contract.update(instance.as_ref(), values, texts, steps, waiting, focused, selected);
+            self.inner.contract.update(instance.as_ref(), values, texts, steps, waiting, data, focused, selected);
             Ok(())
         });
         if let Err(why) = done {
@@ -2097,7 +2121,7 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             .filter_map(|((.., key), (_, w))| {
                 let key = key.clone().filter(|k| verdicts(|v| v.get(&verdict_key(k)).is_some_and(String::is_empty)))?;
                 let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len).min(oscairn_layout::WIDGET_PARAMS);
-                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params, choices: choices_of(&doc, w) })
+                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params, feeds: feeds_of(w), choices: choices_of(&doc, w) })
             })
             .collect()
     };
@@ -2267,7 +2291,7 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
     // the shell has long done before it tries one.
     let warm = "export component Warm inherits Window { Text { text: \"Warm 0123\"; } }";
     if let Ok(d) = definition(block_on(compiler(None, Default::default()).build_from_source(warm.into(), PathBuf::from("warm.slint"))), None) {
-        if let Ok(mut alone) = Alone::new(&d, 0, (64, 32), 1.) {
+        if let Ok(mut alone) = Alone::new(&d, 0, 0, (64, 32), 1.) {
             alone.frame();
         }
     }
@@ -2292,7 +2316,7 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         }
         let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
-        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, choices: choices_of(&doc, w) };
+        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, feeds: feeds_of(w), choices: choices_of(&doc, w) };
         let outcome = compile_widget_for(&folder, file, component, params).and_then(|(d, served)| {
             // What a trial refuses is said at the component's line, its stops' at theirs.
             let root = d.root_component().root_element.clone();
@@ -2324,6 +2348,11 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         *l = l.replace(char::is_control, " ");
     }
     (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
+}
+
+/// The feeds a widget names (`data`).
+fn feeds_of(w: &serde_json::Value) -> usize {
+    w.get("data").and_then(serde_json::Value::as_array).map_or(0, Vec::len)
 }
 
 /// The entries of the selection (or rows of the table) a widget shares, as its layout gives them, at most

@@ -69,7 +69,7 @@ What the host sets; the widget only reads them.
 | `texts` | `[string]` | each one's value text, as the plugin writes it |
 | `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits (0 to 1), or -1 |
-| `data` | `[[float]]` | each of the element's `data` feeds; empty until the host feeds them (#626) |
+| `data` | `[[float]]` | the latest numbers of each of the element's `data` feeds, in that order ([Data feeds](#data-feeds)) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
 | `selected` | `int` | the entry chosen of the page's selection the widget shares, from 0, or -1 when it shares none ([A shared selection](#a-shared-selection)) |
 
@@ -77,10 +77,31 @@ The widget's `width` and `height` are the rectangle the host gives it: draw rela
 
 ### Data feeds
 
-The layout's `data` names plugin-computed feeds, and the contract's `data` property is `[[float]]`. In this host the runtime
-currently gives the widget an empty `data` model (`Contract::new` in `ui/src/widgets.rs`): plugin-computed feeds and live
-positions are not implemented yet (#626). Do not expect values or positions from it. `waiting` above is the physical-control
-wait indicator, not a plugin feed.
+A widget has arithmetic but not the plugin's laws. Numbers the plugin computes (an envelope's curve through its own segment
+law, a filter's response, a wavetable's frame) come as **feeds**: the plugin offers them by name with
+`oscairn.widget-data` ([porting guide](plugin-porting.md#data-feeds-for-widgets)), the element names the ones it draws
+(`"data": ["curve", "response"]`, at most 16), and the widget reads them as `data[0]`, `data[1]`. What the numbers mean is
+between the plugin and its widget.
+
+```slint
+in property <[[float]]> data;
+for i in 64: Rectangle {
+    x: parent.width * i / 64;
+    y: parent.height * (1 - root.data[0][i]);
+    width: 2px; height: 2px; background: Theme.accent;
+}
+```
+
+- A feed is empty until the plugin first answers, and a number past its end reads as 0: draw something sensible then.
+- The host asks for the feeds while the widget's page is shown: up to 30 times a second while they or the page's values
+  change, less often (every 250 ms at most) while they do not. A feed that does not answer in time keeps its last numbers.
+- A feed holds up to 4,096 numbers and a widget at most about 1,000 elements, so a repeater over the feed itself
+  (`for v in root.data[0]`) is refused by the check. Count to what you draw (`for i in 64`) and index the feed.
+- The check gives every feed 4,096 changing numbers, so a widget too slow with its feeds full is refused.
+
+Positions that move with the sound (a voice's place on its envelope, a playhead) are not feeds; the channel for them
+([RFC 0048](rfcs/0048-plugin-sdk.md#2-the-ui-to-dsp-channel)) is not built yet (#394). `waiting` above is the
+physical-control wait indicator, not a plugin feed.
 
 ### Out
 
@@ -443,4 +464,4 @@ fallback for any other. A widget keeps importing the library of its version (`@o
 its Slint version, and a new host build checks every installed widget again after it starts. A widget several plugins want can
 become part of the host's vocabulary ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget)).
 
-Not yet: data feeds from the plugin (#626), widgets in the DAW plugin and in a plugin's own desktop window (#627).
+Not yet: live positions (#394), widgets in the DAW plugin and in a plugin's own desktop window (#627).
