@@ -718,11 +718,12 @@ struct Plugin {
                     if (cursor < asset.size() && asset[cursor] == '\x07') ++cursor;
                     asset = asset.substr(cursor);
                 }
-                // Or "\x01" and a file's absolute path: a file it made, kept through oscairn.assets
+                // Or "\x01" and a file's absolute path: a file it makes ("recorded take", if none is there), kept through oscairn.assets
                 // draft 3's create, its state naming the reference from then on.
                 if (asset.size() > 1 && asset[0] == '\x01') {
                     const auto* assets = static_cast<const oscairn_host_assets_t*>(s.host->get_extension(s.host, OSCAIRN_EXT_ASSETS));
                     oscairn_asset_ref_t ref{}; char message[256];
+                    if (!std::ifstream(asset.c_str() + 1)) std::ofstream(asset.c_str() + 1) << "recorded take";
                     if (!assets || !assets->create || !assets->create(s.host, asset.c_str() + 1, &ref, message, sizeof message)) return false;
                     asset = std::string(ref.library) + '\0' + ref.path;
                 }

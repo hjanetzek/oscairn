@@ -930,6 +930,15 @@ foreach(way ${hostile_ways})
     add_test(NAME worker-hostile-${way} COMMAND oscairn-worker-hostile-test $<TARGET_FILE:oscairn-protocol-hostile-worker> $<TARGET_FILE:oscairn-sysex-fixture> ${way})
     set_tests_properties(worker-hostile-${way} PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_REPLY_SECONDS=1;OSCAIRN_WORKER_BUDGET_US=50000")
 endforeach()
+# A root engine's workers and scan helper as users of their own (#648). Skipped unless root: CI runs it again with sudo.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(oscairn-worker-unprivileged-test engine/tests/worker_unprivileged.cpp)
+    target_link_libraries(oscairn-worker-unprivileged-test PRIVATE oscairn_plugin_host)
+    add_test(NAME worker-unprivileged COMMAND oscairn-worker-unprivileged-test $<TARGET_FILE:oscairn-plugin-worker>
+        $<TARGET_FILE:oscairn-protocol-hostile-worker> $<TARGET_FILE:oscairn-plugin-scan> $<TARGET_FILE:kick-clap-fixture-normal>
+        $<TARGET_FILE:oscairn-sysex-fixture> $<TARGET_FILE:kick-clap-fixture-hang>)
+    set_tests_properties(worker-unprivileged PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 ENVIRONMENT OSCAIRN_WORKER_BUDGET_US=50000)
+endif()
 
 # RFC 0032 step 3 and RFC 0033 step 5: the free-running beat and the harmony, as a plugin sees them.
 add_library(oscairn-follower-fixture MODULE engine/tests/follower_fixture.cpp)

@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
         const auto directory = std::filesystem::temp_directory_path() / ("oscairn-helper-watch-" + std::to_string(getpid()));
         std::filesystem::remove_all(directory); std::filesystem::create_directories(directory);
         const auto log = (directory / "asked").string();
+        std::filesystem::permissions(directory, std::filesystem::perms::all); // a root host's scan helper is another user (#648)
         setenv("KICK_FIXTURE_PRESETS_HANG", "1", 1); setenv("KICK_FIXTURE_PRESETS_LOG", log.c_str(), 1);
 #ifdef __linux__
         // The orphaned helper comes to this process, which reaps it: an ended helper is a zombie until its new parent
