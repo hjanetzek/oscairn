@@ -11,7 +11,7 @@ workspace = "../../../core"
 [dependencies]
 oscairn-control = { path = "../../../core/control/rust" }
 oscairn-engine-core = { path = "../../../core/engine/rust" }
-oscairn-audio-host = { path = "../../audio/rust" }
+oscairn-audio-host = { path = "../../audio/rust", default-features = false }
 oscairn-hosts-common = { path = "../../common/rust" }
 
 # As core/CMakeLists.txt builds the engine core (engine_core_features).
