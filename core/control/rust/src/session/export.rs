@@ -4,7 +4,7 @@
 //! `Session::exportArchive` in `core/control/src/performance.cpp`).
 
 use super::performance::{assets_root, bad, pick_item, saved_item_dependencies, sha256_file, AssetRef};
-use super::{LockEntry, Session};
+use super::{LockEntry, PartSource, Session};
 use crate::files::{data_home, info, item_types, library, setlist, signing, write_atomically};
 use crate::json::{self, Value};
 use oscairn_package::rules::{known_platform, platform, plugin_folder_name};
@@ -24,14 +24,6 @@ pub struct ExportSigning {
     pub key: String,
     pub items: bool,
     pub archive: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PartSource {
-    sound: String,
-    revision: String,
-    _name: String,
-    modified: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,12 +210,12 @@ fn hex_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn content_ref(path: &str) -> Option<(&str, &str)> {
+pub(super) fn content_ref(path: &str) -> Option<(&str, &str)> {
     let (handler, id) = path.split_once(':')?;
     ((handler == "sample" || handler == "waveform") && hex_id(id)).then_some((handler, id))
 }
 
-fn assets_of(manifest: &Path) -> Result<Vec<AssetRef>, String> {
+pub(super) fn assets_of(manifest: &Path) -> Result<Vec<AssetRef>, String> {
     let bytes = info::read_bounded(manifest, MAX_DOCUMENT_BYTES)?;
     let doc = json::parse(&bytes).ok_or_else(|| bad(format!("invalid JSON in {}", manifest.display())))?;
     let mut out = Vec::new();
@@ -353,7 +345,7 @@ fn locate_asset_library(root: &Path, directory: &Path) -> Option<String> {
     None
 }
 
-fn resolve_asset(root: &Path, r: &mut AssetRef) -> Result<PathBuf, String> {
+pub(super) fn resolve_asset(root: &Path, r: &mut AssetRef) -> Result<PathBuf, String> {
     check_relative_asset_path(&r.path)?;
     let libraries = load_asset_libraries(root);
     let found = libraries.get(&r.library);
@@ -760,8 +752,7 @@ impl Session {
                 path: generic_string(&folder),
                 signatures: Vec::new(),
             });
-            // shortcut: Part does not track its source Sound (`PartSource`) yet in Rust, so no editedSounds are gathered here.
-            Ok(Vec::new())
+            Ok(session.parts().iter().map(|p| p.from.clone()).collect())
         })
     }
 
@@ -871,7 +862,7 @@ impl Session {
                     from.push(PartSource {
                         sound: text(Some(field(f, "sound")?))?,
                         revision: text(Some(field(f, "revision")?))?,
-                        _name: text(Some(field(f, "name")?))?,
+                        name: text(Some(field(f, "name")?))?,
                         modified: boolean(Some(field(f, "modified")?))?,
                     });
                 }
