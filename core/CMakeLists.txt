@@ -527,6 +527,11 @@ target_include_directories(oscairn-item-choice-test PRIVATE clap-host/tests)
 target_link_libraries(oscairn-item-choice-test PRIVATE oscairn_plugin_host)
 add_test(NAME item-choice COMMAND oscairn-item-choice-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(item-choice PROPERTIES TIMEOUT 30)
+add_executable(oscairn-widget-data-test engine/tests/widget_data.cpp)
+target_include_directories(oscairn-widget-data-test PRIVATE clap-host/tests)
+target_link_libraries(oscairn-widget-data-test PRIVATE oscairn_plugin_host)
+add_test(NAME widget-data COMMAND oscairn-widget-data-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(widget-data PROPERTIES TIMEOUT 30)
 # A worker writing huge sizes into the shared block: the engine keeps its own.
 oscairn_rust_worker(oscairn-size-hostile-worker oscairn_size_hostile_worker_main)
 add_test(NAME worker-host COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker>

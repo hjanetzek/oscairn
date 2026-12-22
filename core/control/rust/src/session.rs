@@ -1857,6 +1857,11 @@ impl Session {
         }
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
     }
+    /// Session::widgetFeed: a feed of oscairn.widget-data, its numbers left out when `known` is their revision. None: no such
+    /// feed, or its worker did not answer in time.
+    pub fn widget_feed(&self, node: u32, name: &str, known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        self.graph.node(node)?.host.widget_feed(name, known)
+    }
     /// Session::sounds: a node's sound context capacity, mode and current contexts.
     #[allow(clippy::unnecessary_cast)]
     pub fn sounds(&self, node: u32) -> Result<Sounds, String> {

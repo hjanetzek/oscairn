@@ -16,6 +16,7 @@
 #include <oscairn-clap/memory.h>
 #include <oscairn-clap/effect-contexts.h>
 #include <oscairn-clap/assets.h>
+#include <oscairn-clap/widget-data.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -148,6 +149,8 @@ struct Plugin {
         }
     };
     Picker pickers[2];
+    const oscairn_host_widget_data_t* widgetHost = nullptr; // set at init, for feed_changed from process()
+    uint32_t framesRead = 0; // main thread: how often the feed "frames" was read
     bool active = false, processing = false, gate = false, held = false, sustain = false;
     // Atomic: CLAP lets the main thread (state save, get_value) read these while
     // the audio thread writes them in process().
@@ -329,6 +332,7 @@ struct Plugin {
             if (s.late.process) s.api = s.late;
             s.check = static_cast<const clap_host_thread_check_t*>(s.host->get_extension(s.host, CLAP_EXT_THREAD_CHECK));
             s.main(); s.host->request_callback(s.host);
+            if (s.kind == 8) s.widgetHost = static_cast<const oscairn_host_widget_data_t*>(s.host->get_extension(s.host, OSCAIRN_EXT_WIDGET_DATA));
             if (auto* timer = static_cast<const clap_host_timer_support_t*>(s.host->get_extension(s.host, CLAP_EXT_TIMER_SUPPORT)))
                 timer->register_timer(s.host, 1, &s.timerId);
             // oscairn.assets draft 5 during plugin->init() (RFC 0052): list items when KICK_FIXTURE_LIST_ON_INIT names a type,
@@ -438,7 +442,7 @@ struct Plugin {
             const auto* value = reinterpret_cast<const clap_event_param_value_t*>(e);
             if (value->param_id == 8) toggle = value->value;
             if (value->param_id == 45) added = value->value;
-            if (value->param_id == 9) { mode = value->value; if (kind == 8) host->request_callback(host); } // the toggle shows or hides with it
+            if (value->param_id == 9) { mode = value->value; if (kind == 8) { host->request_callback(host); if (widgetHost) widgetHost->feed_changed(host, 41); } } // the toggle shows or hides with it
             if (value->param_id == 7) {
                 gain = value->value; if (value->cookie != this) ++threadErrors;
                 if (gain > .9) { host->request_restart(host); host->request_callback(host); }
@@ -924,6 +928,34 @@ struct Plugin {
                 return false;
             }};
         if (!std::strcmp(id, OSCAIRN_EXT_ITEM_CHOICE)) return get(plugin).kind == 8 ? &itemChoice : nullptr;
+        // Two feeds a host takes: "curve", which follows the parameters (the mode, then numbers that are not finite; mode 4
+        // takes 400 ms), and "frames", which follows the state (how often it was read, and a count far past its room). The
+        // rest it must leave out: a name and an id taken, a length of 0 and one too long, no name, and a count of feeds with no end.
+        static const oscairn_plugin_widget_data_t widgetData{
+            [](const clap_plugin_t* p) -> uint32_t { get(p).main(); return UINT32_MAX; },
+            [](const clap_plugin_t* p, uint32_t index, oscairn_feed_info_t* info) -> bool {
+                get(p).main();
+                static const struct { clap_id id; const char* name; uint32_t length, follows; } all[]{
+                    {40, "curve", 4, OSCAIRN_FEED_FOLLOWS_PARAMETERS}, {41, "frames", 8, OSCAIRN_FEED_FOLLOWS_STATE},
+                    {42, "curve", 1, OSCAIRN_FEED_FOLLOWS_PARAMETERS}, {40, "taken", 1, OSCAIRN_FEED_FOLLOWS_PARAMETERS},
+                    {43, "none", 0, OSCAIRN_FEED_FOLLOWS_PARAMETERS}, {44, "long", OSCAIRN_WIDGET_DATA_MAX_LENGTH + 1, OSCAIRN_FEED_FOLLOWS_PARAMETERS},
+                    {45, "", 1, OSCAIRN_FEED_FOLLOWS_PARAMETERS}};
+                if (index >= std::size(all)) return false;
+                *info = {}; info->id = all[index].id; info->max_length = all[index].length; info->follows = all[index].follows;
+                std::strcpy(info->name, all[index].name);
+                return true;
+            },
+            [](const clap_plugin_t* p, clap_id feed, float* out, uint32_t capacity) -> uint32_t {
+                auto& s = get(p); s.main();
+                if (feed == 41) { for (uint32_t i = 0; i < capacity; ++i) out[i] = i ? -1.f : float(s.framesRead + 1); ++s.framesRead; return UINT32_MAX; }
+                if (feed != 40 || capacity < 4) { ++threadErrors; return 0; }
+                const double mode = s.mode;
+                if (mode == 4) std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                out[0] = float(mode); out[1] = std::numeric_limits<float>::quiet_NaN(); out[2] = std::numeric_limits<float>::infinity();
+                return 3;
+            }};
+        static const oscairn_plugin_widget_data_t widgetDataIncomplete{widgetData.feed_count, widgetData.feed, nullptr};
+        if (!std::strcmp(id, OSCAIRN_EXT_WIDGET_DATA)) return get(plugin).kind != 8 ? nullptr : std::getenv("KICK_FIXTURE_FEEDS_INCOMPLETE") ? &widgetDataIncomplete : &widgetData;
         return nullptr;
     }
 };

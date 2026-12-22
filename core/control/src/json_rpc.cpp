@@ -640,7 +640,7 @@ namespace oscairn
                 {"session.hello",Any},{"session.status",Any},{"subscribe",Any},{"unsubscribe",Any},{"hardware.capabilities",Any},{"audio.devices",Any},{"status",Any},
                 {"apps.connect",Any},{"apps.request",Any},{"apps.answer",Any},{"apps.pong",Any},{"memory.reserve",Any},{"memory.unreserve",Any},
                 {"notes.send",Play},{"notes.controller",Play},{"notes.panic",Play},{"transport.set",Play},{"scenes.select",Play},{"controls.set",Play},{"pads.play",Play},{"pads.pressure",Play},
-                {"transport.get",Play|Edit},{"graph.get",Play|Edit},{"params.list",Play|Edit},{"params.get",Play|Edit},{"params.text",Play|Edit},{"pads.get",Play|Edit},
+                {"transport.get",Play|Edit},{"graph.get",Play|Edit},{"params.list",Play|Edit},{"params.get",Play|Edit},{"params.text",Play|Edit},{"widgets.data",Play|Edit},{"pads.get",Play|Edit},
                 {"assignments.get",Play|Edit},{"assignments.link",Edit},{"assignments.latch",Edit},{"assignments.reset",Edit},{"assignments.takeUp",Edit},{"assignments.controls",Play|Edit},{"input.get",Play|Edit},{"input.set",Edit},{"harmony.get",Play|Edit},{"parts.meters",Play|Edit},{"wires.meters",Play|Edit},{"sounds.get",Play|Edit},{"effects.resources",Play|Edit},
                 {"state.info",Play|Edit},{"window.info",Play|Edit},{"presets.list",Play|Edit},{"properties.list",Play|Edit},{"properties.get",Play|Edit},
                 {"transport",Play|Edit},{"params.changed",Play|Edit},{"graph.changed",Play|Edit},{"controls.changed",Play|Edit},
@@ -2535,6 +2535,35 @@ namespace oscairn
                 const auto n = node(c, member(p,"node"));
                 const auto id = parameter(c,n,member(p,"param"));
                 return "{\"text\":" + quote(c.parameterText(n,id,number(member(p,"value")))) + '}';
+            }
+            // RFC 0051: the numbers a plugin computes for its layout's widgets.
+            if( method == "widgets.data" )
+            {
+                fields(p, {"node","feeds"});
+                const auto n = node(c, member(p,"node"));
+                std::vector<std::pair<std::string,std::optional<uint32_t>>> asked;
+                for( auto f : array(member(p,"feeds"),OSCAIRN_WIDGET_DATA_MAX_FEEDS) )
+                {
+                    fields(f, {"name","revision"});
+                    const std::string name( string(member(f,"name")) );
+                    for( const auto& a : asked ) if( a.first == name ) invalid("Duplicate feed");
+                    const auto revision = member(f,"revision");
+                    asked.emplace_back(name, revision ? std::optional(integer(revision)) : std::nullopt);
+                }
+                std::vector<std::string> out;
+                for( const auto& [name, known] : asked )
+                    if( const auto feed = c.widgetFeed(n,name,known) )
+                    {
+                        auto entry = "{\"name\":" + quote(name) + ",\"revision\":" + std::to_string(feed->revision);
+                        if( feed->values )
+                        {
+                            std::vector<std::string> numbers;
+                            for( const float v : *feed->values ) { char text[32]; numbers.emplace_back(text, std::to_chars(text,text+sizeof text,v).ptr); }
+                            entry += ",\"values\":" + join(numbers);
+                        }
+                        out.push_back(entry + '}');
+                    }
+                return "{\"feeds\":" + join(out) + '}';
             }
             if( method == "transport.get" ) { fields(p, {}); return transport(c); }
             // RFC 0004: the accelerators this engine offers plugins, read-only.

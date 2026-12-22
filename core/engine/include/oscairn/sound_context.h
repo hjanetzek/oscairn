@@ -109,6 +109,7 @@ namespace oscairn
         bool hasItemChoice() const noexcept override { return engine_->host->hasItemChoice(); }
         void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override { engine_->host->setItem(picker, type, item); }
         std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override { return engine_->host->getItem(picker); }
+        std::optional<WidgetFeed> widgetFeed(const std::string& name, std::optional<uint32_t> known) const override { return engine_->host->widgetFeed(name, known); }
         std::vector<PresetInfo> presets() override { return engine_->host->presets(); }
         const kick::clap::Descriptor& descriptor() const noexcept override { return engine_->host->descriptor(); }
         const std::vector<kick::clap::Parameter>& parameters() const noexcept override { return engine_->host->parameters(); }
