@@ -253,6 +253,10 @@ What is realistic, and what is not known:
   runner's .NET, Android and Haskell toolchains first; if the runner still runs out, name a larger runner in
   `OSCAIRN_FANTOM_RUNNER` (repository Settings, Variables).
 - The job uses an arm64 runner because the builder container and the bundle have only been built on arm64.
+- The licenses: the bundle holds the text of every license in it (Settings > About > Licenses) and a written offer
+  of the source; beside it the job publishes `oscairn-<version>-fantom-0-sources.tar` (500 MB, made by
+  `os/build.sh sources`), the source of everything in it. The two must stay together wherever the bundle is offered:
+  [os/README.md, "Licenses"](../os/README.md#licenses).
 - Nothing in this job, or in its cache handling, has been run on GitHub yet. The first run is its test.
 
 ## A device's upgrade build

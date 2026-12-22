@@ -9,12 +9,14 @@ OSCAIRN_VERSION = local
 OSCAIRN_SITE = $(BR2_EXTERNAL_OSCAIRN_PATH)/../..
 OSCAIRN_SITE_METHOD = local
 OSCAIRN_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude '/build*' --exclude '/demo'
-OSCAIRN_LICENSE = AGPL-3.0-or-later, MIT (CLAP), MIT (oscairn-clap headers), MIT (miniz), BSD-2-Clause or CC0-1.0 (Monocypher), \
-	Unlicense (json.h), MIT (samplepack, in the oscairn-samplepack package's licenses), \
-	the Rust UI's, audio devices' and core workspace's crates (in the oscairn-ui-crates package's licenses)
-OSCAIRN_LICENSE_FILES = LICENSE core/clap-host/third_party/clap/LICENSE core/clap-ext/LICENSE \
-	core/control/third_party/miniz/LICENSE core/control/third_party/monocypher/LICENCE.md \
-	core/control/third_party/sheredom/json.h
+# No apostrophe here: legal-info writes these to its manifest through a single-quoted shell string. json.h and SQLite
+# are in the public domain and have no license file to show.
+OSCAIRN_LICENSE = AGPL-3.0-or-later, MIT (CLAP), MIT (oscairn-clap headers), MIT or Apache-2.0 (clap-sys), MIT (miniz), \
+	BSD-2-Clause or CC0-1.0 (Monocypher), Unlicense (json.h), Public Domain (SQLite), \
+	MIT (samplepack: see oscairn-samplepack), the Rust crates of crates.io (see oscairn-ui-crates)
+OSCAIRN_LICENSE_FILES = LICENSE CREDITS.md core/clap-host/third_party/clap/LICENSE core/clap-ext/LICENSE \
+	core/clap-host/rust/vendor/clap-sys-0.5.0/LICENSE-MIT \
+	core/control/third_party/miniz/LICENSE core/control/third_party/monocypher/LICENCE.md
 OSCAIRN_DEPENDENCIES = host-pkgconf oscairn-samplepack oscairn-ui-crates
 # The crates.io crates every cargo build here takes, offline: the Rust UI's, the audio devices' and the core workspace's
 # (core/Cargo.lock: the package reader's, which cargo resolves for the engine core too), from the oscairn-ui-crates package.
@@ -85,6 +87,8 @@ endif
 # libxkbcommon, libwayland-client and fontconfig. Installed as /usr/bin/oscairn-ui, with the device's
 # Wayland compositor (ui/compositor) as /usr/bin/oscairn-compositor.
 ifeq ($(BR2_PACKAGE_OSCAIRN_UI),y)
+OSCAIRN_LICENSE += , GPL-3.0 (Slint and its vendored KMS backend), ISC (Lucide icons)
+OSCAIRN_LICENSE_FILES += ui/vendor/i-slint-backend-linuxkms-1.18.1/LICENSES/GPL-3.0-only.txt hosts/standalone/icons/LICENSE
 OSCAIRN_DEPENDENCIES += udev libinput libxkbcommon wayland fontconfig
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI=ON
 # Widgets a plugin ships in its layout files (RFC 0051), drawn on the device too (+5.7 MB, the owner's gate).

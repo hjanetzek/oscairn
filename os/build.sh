@@ -4,6 +4,9 @@
 # apart, or a path, /…, to build in that folder); the first build takes an hour or more.
 #
 #   os/build.sh [defconfig] [make targets...]     default: oscairn_qemu_aarch64_defconfig
+#   os/build.sh sources [defconfig]               the source archive to publish beside the image (its licenses, RFC 0035):
+#                                                 build-os/<defconfig>-sources.tar
+#   os/build.sh cve [defconfig]                   the known vulnerabilities of the image's packages: build-os/cve
 #   os/build.sh test [--no-display]               boot the QEMU image and check Oscairn starts
 #                                                 (without a display: the engine alone, headless);
 #                                                 results in build-os/test
@@ -51,6 +54,14 @@ fi
 if [ "${1:-}" = test ]; then
 	shift
 	run python3 /src/os/scripts/boot-test.py /work/output/oscairn_qemu_aarch64_defconfig/images /out/test "$@"
+	exit
+fi
+if [ "${1:-}" = sources ] || [ "${1:-}" = cve ]; then
+	what=$1
+	shift
+	defconfig=${1:-oscairn_qemu_aarch64_defconfig}
+	[ $# -gt 0 ] && shift
+	run /src/os/scripts/container-build.sh "$defconfig" "$what" "$@"
 	exit
 fi
 defconfig=${1:-oscairn_qemu_aarch64_defconfig}
