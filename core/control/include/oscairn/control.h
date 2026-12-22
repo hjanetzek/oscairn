@@ -1250,6 +1250,11 @@ namespace oscairn
         // Performance's own `transport.tempo` is the default when it is off.
         virtual void setKeepTempo( bool keep ) = 0;
         virtual bool keepTempo() const = 0;
+        // The control that selects scenes by value in every Performance with scenes (issue #15): "fader:8", or empty for none, the default.
+        // System-wide, saved in the engine's config; a Performance's own assignment of that control plays instead. A button or footswitch
+        // has no position to select by and is refused.
+        virtual void setSceneSelect( const std::string& control ) { ( void )control; throw std::invalid_argument( "not supported here" ); }
+        virtual std::string sceneSelect() const { throw std::invalid_argument( "not supported here" ); }
     };
 
     // RFC 0011's target editor: target `target` of control `macro` starts (or ends) where its

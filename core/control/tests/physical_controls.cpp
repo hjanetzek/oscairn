@@ -618,6 +618,56 @@ namespace
         Session u(48000, frames, {}, stereoIn); u.loadPerformance((root / "byvalue").string());
         check(u.assignments().size() == 1 && u.assignments()[0].target == target(Assignment::Kind::Scene, 0), "scene select by value is saved");
     }
+
+    // Issue #15: one control selects scenes by value in every Performance, under each Performance's own assignments.
+    void sceneSelect(const fs::path& root)
+    {
+        ::setenv("OSCAIRN_DATA_HOME", (root / "data").string().c_str(), 1);
+        const std::vector<ControlGroup> groups{{ControlGroup::Role::Assign, "knobs", 2}, {ControlGroup::Role::Assign, "faders", 2}};
+        auto state = [&](Session& s, const std::string& control) {
+            for(const auto& c : s.controlStates(0)) if(c.control == control) return c;
+            throw std::runtime_error("no state for " + control);
+        };
+        auto move = [&](Session& s, double x) { s.controllerControl("fader:2", {ControlInput::Kind::Absolute, x}); run(s); return s.graphState().scene; };
+        const auto first = (root / "First").string(), second = (root / "Second").string();
+        uint32_t verse = 0, chorus = 0;
+        {
+            Session s(48000, frames, {}, stereoIn);
+            check(s.sceneSelect().empty(), "no control selects scenes by default");
+            s.setControllers(groups, {}); s.addPart("One"); s.addPart("Two"); s.commit(); run(s);
+            s.setSceneSelect("fader:2"); run(s);
+            check(state(s, "fader:2").label == "Two level" && state(s, "fader:2").layer == "convention", "in a Performance with no scenes the control keeps its default");
+            verse = s.addScene("Verse"); chorus = s.addScene("Chorus"); s.selectScene(verse); s.commit(); run(s);
+            const auto st = state(s, "fader:2");
+            check(st.label == "Scene by value" && st.layer == "system" && st.status == "default" && st.defaultLayer == "system" && s.assignments().empty(), "with scenes it selects them, the Performance unchanged");
+            check(state(s, "fader:1").layer == "convention", "and no other control does");
+            check(move(s, .9) == chorus && move(s, .1) == verse, "its position picks the scene");
+            for(const char* bad : {"button:1", "footswitch:1", "fader:0", "slider:1", "fader", "fader:2 "}) check(refused([&] { s.setSceneSelect(bad); }), std::string("refused: ") + bad);
+            check(s.sceneSelect() == "fader:2", "a refusal changes nothing");
+            s.savePerformance(first); s.assign("fader:2", target(Assignment::Kind::PartMute, s.graphState().parts[0].id)); s.commit(); run(s);
+            const auto own = state(s, "fader:2");
+            check(own.layer == "override" && own.status == "replaced" && own.defaultLabel == "Scene by value", "a Performance's own assignment plays instead");
+            s.savePerformance(second);
+        }
+        {
+            Session s(48000, frames, {}, stereoIn);
+            check(s.sceneSelect() == "fader:2", "a new engine reads the saved choice");
+            s.setControllers(groups, {}); s.loadPerformance(first); run(s);
+            check(move(s, .9) == chorus, "it selects scenes in a loaded Performance");
+            s.loadPerformance(second); run(s);
+            check(state(s, "fader:2").layer == "override", "each Performance keeps its own assignment over it");
+            s.loadPerformance(first); run(s);
+            check(s.graphState().scene == verse && move(s, .95) == chorus, "after a load the next move selects, though the last Performance was left at the same place");
+            s.setSceneSelect(""); run(s);
+            check(state(s, "fader:2").layer == "convention", "none gives the control back its default");
+        }
+        for(const char* bad : {"button:1\n", "../../x\n", "", "\xff\xfe fader:2\n"})
+        {
+            { std::ofstream(root / "data" / "scene-select", std::ios::binary) << bad; }
+            Session s(48000, frames, {}, stereoIn);
+            check(s.sceneSelect().empty(), "a damaged choice is none");
+        }
+    }
 }
 
 int main(int argc, char** argv)
@@ -632,6 +682,7 @@ int main(int argc, char** argv)
         screen(argv[1], argv[2]);
         coalesced();
         stacking(argv[1], temp.path);
+        sceneSelect(temp.path);
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     if(!failures) std::puts("ok: physical controls resolve in layers and groups, by page, row and mode, and save");

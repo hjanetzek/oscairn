@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <optional>
 #include <ctime>
 #include <iterator>
@@ -83,6 +84,8 @@ namespace oscairn
         }
         // The keep-tempo setting the last engine saved (issue #471), beside the other persistent settings.
         { std::ifstream in( dataHome() / "keep-tempo" ); int flag = 0; in >> flag; keepTempo_ = flag != 0; }
+        // The system-wide scene select (issue #15), beside them; a file that names no such control is none.
+        { std::ifstream in( dataHome() / "scene-select" ); std::string control; in >> std::setw( 32 ) >> control; if( validSceneSelect( control ) ) sceneSelect_ = control; }
         baseline_ = std::make_shared<const Model>( model() );
         // RFC 0043: a library move or undo a crash cut short is finished or rolled back before anything reads the library.
         try { recoverVersionMoves(); } catch( const std::exception& e ) { std::fprintf( stderr, "oscairn: kept moves not settled: %s\n", e.what() ); }
