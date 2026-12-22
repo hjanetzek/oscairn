@@ -379,6 +379,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         if(OSCAIRN_POSIX_HOST)
             list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture>) # a plain instrument, for pool.rs
             list(APPEND control_rust_env OSCAIRN_TEST_EXTRACTOR=$<TARGET_FILE:oscairn-extract-fixture> OSCAIRN_TEST_SCAN=$<TARGET_FILE:oscairn-plugin-scan>) # extractors.rs
+            list(APPEND control_rust_env OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>) # local_stream.rs
         endif()
         list(APPEND control_rust_env OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal>)
         list(APPEND control_rust_env OSCAIRN_TEST_HOSTILE_NOTES=$<$<TARGET_EXISTS:oscairn-hostile-notes-fixture>:$<TARGET_FILE:oscairn-hostile-notes-fixture>>) # for hostile_notes.rs
