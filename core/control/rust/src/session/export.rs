@@ -3,6 +3,7 @@
 //! (`Session::exportLibraryItem`, `Session::exportLibrary`, `Session::stageItem`,
 //! `Session::exportArchive` in `core/control/src/performance.cpp`).
 
+use super::packages_read::asset_library_version;
 use super::performance::{assets_root, bad, pick_item, saved_item_dependencies, sha256_file, AssetRef};
 use super::{LockEntry, PartSource, Session};
 use crate::files::{data_home, info, item_types, library, setlist, signing, write_atomically};
@@ -152,7 +153,7 @@ pub(super) fn bundle_name(path: &str) -> String {
 }
 
 /// `withBuildNames` in `performance.cpp`: rewrites each node's `pathHint` to its build's filename alone.
-fn with_build_names(mut body: String) -> Result<String, String> {
+pub(super) fn with_build_names(mut body: String) -> Result<String, String> {
     let Some(doc) = json::parse(body.as_bytes()) else { return Ok(body) };
     for node in node_list(&doc)? {
         let Some(Value::String(hint)) = node.member("plugin").and_then(|p| p.member("pathHint")) else { continue };
@@ -298,15 +299,6 @@ fn load_asset_index(root: &Path, id: &str) -> BTreeMap<String, AssetIndexEntry> 
         out.insert(path.to_owned(), AssetIndexEntry { sha256: sha256.to_owned() });
     }
     out
-}
-
-fn asset_library_version(root: &Path, id: &str) -> String {
-    if !plain_library_id(id) {
-        return String::new();
-    }
-    let Some(parent) = root.parent() else { return String::new() };
-    let Ok(text) = fs::read_to_string(parent.join("AssetLibraries").join(id).join(".version")) else { return String::new() };
-    text.lines().next().unwrap_or_default().to_owned()
 }
 
 fn asset_library_licenses(root: &Path, id: &str) -> Option<PathBuf> {

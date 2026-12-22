@@ -354,6 +354,62 @@ fn locate(root: &Path, directory: &Path) -> Option<AssetFolder> {
     None
 }
 
+/// Store::registerFolder with the library's own ID, and its name: an installed asset library's tree, its files' hashes known.
+pub(super) fn register_library(root: &Path, folder: &Path, id: &str, name: &str, files: &[(String, String)]) -> Result<(), String> {
+    register(root, folder, Some((id, name)), files).map(drop)
+}
+
+/// Store::registerFolder: every regular file's hash now, so later loads only check sizes and times. Its ID: the one given,
+/// else the one it has, else a new one. `known`: files' hashes that need no reading.
+fn register(root: &Path, folder: &Path, given: Option<(&str, &str)>, known: &[(String, String)]) -> Result<String, String> {
+    let _lock = registry_lock(root)?;
+    let mut libraries = load_libraries(root);
+    let path = std::fs::canonicalize(folder).map_err(|_| format!("folder not found: {}", folder.display()))?;
+    if !path.is_dir() {
+        return Err(format!("folder not found: {}", folder.display()));
+    }
+    let path_str = crate::files::written(&path).to_string_lossy().into_owned(); // as the C++ store writes it
+    if !plain(&path_str) {
+        return Err(format!("folder path contains tabs or line breaks: {path_str}"));
+    }
+    let id = match (given, libraries.iter().find(|(_, l)| l.path == path_str)) {
+        (Some((id, _)), _) => id.to_owned(),
+        (None, Some((existing, _))) => existing.clone(),
+        (None, None) => random_id()?,
+    };
+    let known: BTreeMap<&str, &str> = known.iter().map(|(f, sha)| (f.as_str(), sha.as_str())).collect();
+    let old_entries = load_index(root, &id);
+    let mut files = Vec::new();
+    walk_regular_files(&path, &path, &mut files)?;
+    let mut fresh = BTreeMap::new();
+    for file in files {
+        let Ok(rel) = file.strip_prefix(&path) else { continue };
+        let relative = rel.to_string_lossy().replace('\\', "/");
+        if !plain(&relative) {
+            continue;
+        }
+        let size = std::fs::metadata(&file).map_err(|_| format!("cannot read {}", file.display()))?.len();
+        let time = library::stamp(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
+        let entry = match (known.get(relative.as_str()), old_entries.get(&relative)) {
+            (Some(sha), _) => IndexEntry { size, modified: time, sha256: (*sha).to_owned() },
+            (None, Some(old)) if old.size == size && old.modified == time => old.clone(),
+            _ => IndexEntry { size, modified: time, sha256: sha256_file(&file)? },
+        };
+        fresh.insert(relative, entry);
+    }
+    save_index(root, &id, &fresh)?;
+    let mut hashes: Vec<&str> = fresh.values().map(|e| e.sha256.as_str()).collect();
+    hashes.sort_unstable();
+    let all: String = hashes.concat();
+    let name = match given {
+        Some((_, name)) if !name.is_empty() => name.to_owned(),
+        _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
+    libraries.insert(id.clone(), StoredLibrary { id: id.clone(), name, path: path_str, fingerprint: sha256_hex(all.as_bytes()) });
+    save_libraries(root, &libraries)?;
+    Ok(id)
+}
+
 fn walk_regular_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
     for entry in rd {
@@ -1043,46 +1099,7 @@ impl Session {
         if let Some(found) = locate(&root, Path::new(folder)) {
             return Ok(found);
         }
-        let _lock = registry_lock(&root)?;
-        let mut libraries = load_libraries(&root);
-        let path = std::fs::canonicalize(folder).map_err(|_| format!("folder not found: {folder}"))?;
-        if !path.is_dir() {
-            return Err(format!("folder not found: {folder}"));
-        }
-        let path_str = crate::files::written(&path).to_string_lossy().into_owned(); // as the C++ store writes it
-        if !plain(&path_str) {
-            return Err(format!("folder path contains tabs or line breaks: {path_str}"));
-        }
-        let id = match libraries.iter().find(|(_, l)| l.path == path_str) {
-            Some((existing, _)) => existing.clone(),
-            None => random_id()?,
-        };
-        let old_entries = load_index(&root, &id);
-        let mut files = Vec::new();
-        walk_regular_files(&path, &path, &mut files)?;
-        let mut fresh = BTreeMap::new();
-        for file in files {
-            let Ok(rel) = file.strip_prefix(&path) else { continue };
-            let relative = rel.to_string_lossy().replace('\\', "/");
-            if !plain(&relative) {
-                continue;
-            }
-            let size = std::fs::metadata(&file).map_err(|_| format!("cannot read {}", file.display()))?.len();
-            let time = library::stamp(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
-            let entry = match old_entries.get(&relative) {
-                Some(old) if old.size == size && old.modified == time => old.clone(),
-                _ => IndexEntry { size, modified: time, sha256: sha256_file(&file)? },
-            };
-            fresh.insert(relative, entry);
-        }
-        save_index(&root, &id, &fresh)?;
-        let mut hashes: Vec<&str> = fresh.values().map(|e| e.sha256.as_str()).collect();
-        hashes.sort_unstable();
-        let all: String = hashes.concat();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        libraries.insert(id.clone(), StoredLibrary { id: id.clone(), name, path: path_str, fingerprint: sha256_hex(all.as_bytes()) });
-        save_libraries(&root, &libraries)?;
-        Ok(AssetFolder { library: id, directory: String::new() })
+        Ok(AssetFolder { library: register(&root, Path::new(folder), None, &[])?, directory: String::new() })
     }
 
     /// `Session::importAsset`: copies a regular file into the user asset library and indexes it.

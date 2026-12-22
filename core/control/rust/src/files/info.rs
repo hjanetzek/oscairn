@@ -191,8 +191,12 @@ pub fn info_span(text: &[u8], file: &Path) -> Result<(usize, usize), String> {
 
 /// A document file's content hash: its text without the info block, and the nodes folder beside it.
 pub fn content_hash_file(file: &Path) -> Result<String, String> {
-    let text = read_bounded(file, MAX_FILE)?;
-    let (from, to) = info_span(&text, file)?;
+    content_hash_of(&read_bounded(file, MAX_FILE)?, file)
+}
+
+/// content_hash_file, with `text` as the document `file` holds.
+pub(crate) fn content_hash_of(text: &[u8], file: &Path) -> Result<String, String> {
+    let (from, to) = info_span(text, file)?;
     let rest = [text.get(..from).unwrap_or_default(), text.get(to..).unwrap_or_default()].concat();
     content_hash(&rest, &file.parent().unwrap_or(Path::new("")).join("nodes"))
 }
