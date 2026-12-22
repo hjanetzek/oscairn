@@ -377,19 +377,27 @@ if(NOT CMAKE_CROSSCOMPILING)
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth> OSCAIRN_TEST_EFFECT=$<TARGET_FILE:oscairn_delay>)
         if(OSCAIRN_POSIX_HOST)
-            list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture>) # a plain instrument, for pool.rs
-            list(APPEND control_rust_env OSCAIRN_TEST_EXTRACTOR=$<TARGET_FILE:oscairn-extract-fixture> OSCAIRN_TEST_SCAN=$<TARGET_FILE:oscairn-plugin-scan>) # extractors.rs
-            list(APPEND control_rust_env OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>) # local_stream.rs
+            list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture> OSCAIRN_TEST_VOICES=$<TARGET_FILE:oscairn-voice-fixture>
+                OSCAIRN_TEST_GROWING=$<TARGET_FILE:oscairn-growing-synth>) # the first a plain instrument, for pool.rs
+            list(APPEND control_rust_env OSCAIRN_TEST_EXTRACTOR=$<TARGET_FILE:oscairn-extract-fixture>) # extractors.rs
         endif()
         list(APPEND control_rust_env OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal>)
         list(APPEND control_rust_env OSCAIRN_TEST_HOSTILE_NOTES=$<$<TARGET_EXISTS:oscairn-hostile-notes-fixture>:$<TARGET_FILE:oscairn-hostile-notes-fixture>>) # for hostile_notes.rs
         list(APPEND control_rust_env OSCAIRN_TEST_FIXTURE_V1=$<TARGET_FILE:kick-clap-fixture-normal> OSCAIRN_TEST_FIXTURE_V2=$<TARGET_FILE:kick-clap-fixture-v2> OSCAIRN_TEST_SIGN=${package_sign})
+        list(APPEND control_rust_env OSCAIRN_TEST_CRASH=$<TARGET_FILE:kick-clap-fixture-process_crash> OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>
+            OSCAIRN_TEST_SCAN=$<TARGET_FILE:oscairn-plugin-scan>)
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
     # 8 workspace crates (now including oscairn-hardware-timeline) + integration tests with release LTO (codegen-units=1)
     # — ~1453s on macos-15.
     set_tests_properties(control-rust PROPERTIES TIMEOUT 2400)
+    # RFC 0045's timed blocks alone on the machine, which control-rust leaves out; not timed under a sanitizer (worker_timing).
+    if(control_rust_env)
+        add_test(NAME control-rust-timing COMMAND ${control_rust_env} $<$<BOOL:${worker_timing}>:CI=1> ${control_cargo} --offline --test worker_timing --test worker_deadline -- --include-ignored
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMAND_EXPAND_LISTS)
+        set_tests_properties(control-rust-timing PROPERTIES TIMEOUT 2400 RUN_SERIAL TRUE)
+    endif()
     if(OSCAIRN_CONTROL STREQUAL "rust")
         set(control_replay_driver "${oscairn_replay_rust}")
         set(control_replay_transcripts ${control_rust_transcripts})
