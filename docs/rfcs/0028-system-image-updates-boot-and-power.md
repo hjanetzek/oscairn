@@ -10,7 +10,7 @@ boots into Oscairn), device profiles ([RFC 0024](0024-device-profiles.md)) and r
 Checked when built and tested; the sections below say how.
 
 - [ ] 1. A read-only system partition, with the user's data on its own (#203)
-- [ ] 2. Signed A/B updates, falling back to the previous system if the new one does not start (#217 install methods and #220 user content: [the section below](#install-methods-and-user-content); #218, #264)
+- [ ] 2. Signed A/B updates, falling back to the previous system if the new one does not start (#217 install methods and #220 user content: [the section below](#install-methods-and-user-content); the format and who signs, decided and its reader and writer built, #264: [the update package](#the-update-package); installing one, #218)
 - [ ] 3. Factory reset that keeps or clears the user's data, as asked (#205)
 - [ ] 4. Boot time measured and reduced to each product's target (#207)
 - [ ] 5. Safe power loss: no corrupted data, checked by cutting power in tests (#209)
@@ -48,6 +48,60 @@ was being saved.
 - Plugins and content are not part of the system image: they are packages (RFC 0006), updated
   apart, so a system update does not change a sound.
 - From a USB stick, from a paired computer (RFC 0026), or downloaded when online.
+
+### The update package
+
+Decided by the owner on 2026-12-04 (#264). Built: the reader and the writer
+(`core/package/rust/src/update.rs`) and `oscairn-sign update` and `verify-update`. Not built:
+anything that puts one on a device (#218, #219); no device reads these yet.
+
+An update is one file, `.oupdate`, in the same container as a package
+([version 4](../library-archive.md#version-4)), with a manifest of its own:
+
+| Entry | What it is |
+| --- | --- |
+| `library.json` | The update's manifest, below: at most 64 KiB, no key twice |
+| `library.sig` | Required: one `{key, signature}`, Ed25519 over `oscairn-update-1\0` and the manifest's exact bytes. A package's signature is over another prefix, so neither is ever taken for the other |
+| `blobs/<ab>/<sha256>` | Each file of the system image, whole, named by its SHA-256 |
+
+```json
+{"format": "oscairn.update", "version": 1, "release": "1.2.0", "device": "fantom-07",
+ "files": [{"name": "system", "sha256": "<64 hex digits>", "size": 268435456}]}
+```
+
+- `release`: the system's version, 1 to 64 letters, digits, `.`, `-` and `_`.
+- `device`: the ID of the one device profile (RFC 0024) it is for.
+- `files`: 1 to 16, together at most 16 GiB, each with a `name` of its own (as plain as `release`),
+  its SHA-256 and its size in bytes, not 0. Together they are the whole system for the slot not
+  running; there are no deltas (they may come later). Which partition a name is written to is the
+  device's, settled with its update method (#218).
+
+A field the format does not name is refused, so a later version that adds one changes `version`.
+
+**Reading one.** In this order, refusing at the first that fails: the signature verifies; its key is
+one this device trusts for updates; the manifest is read; it is for this device; the archive holds
+exactly the files listed, at their sizes. Nothing in the manifest is read before its signer is
+trusted. Each file's SHA-256 is known only once its last byte is read, so an installer writes to the
+slot not running and makes it the next to start only when every file has checked.
+The reader reports the release; it does not refuse an older one (open, below).
+
+**Who signs:**
+
+- **Official images:** a project release key, held by the owner, which every device running official
+  Oscairn trusts. It is not made yet; #218 needs it.
+- **A third party's product:** its maker signs its images with the maker's key, which its devices
+  trust. Oscairn does not sign builds it did not make.
+- **The user:** may add a key of their own and install images they built. A device refuses an image
+  signed by no key it trusts, and never one because its signer is not Oscairn or the maker.
+
+Trust for updates is given apart from trust for packages (RFC 0006's scopes): trusting a plugin's
+author does not let them replace the system. The reader takes the keys trusted for updates from its
+caller; where a device keeps them is #218's.
+
+```sh
+oscairn-sign update release.key fantom-07 1.2.0 oscairn-1.2.0.oupdate system=rootfs.img
+oscairn-sign verify-update oscairn-1.2.0.oupdate fantom-07 <public key>
+```
 
 ## Factory reset
 
@@ -136,8 +190,8 @@ is there; a profile without it states nothing (`hosts/standalone/Profile.h`, `Pr
   deleted once the new one is confirmed. It needs room for two, which is what `systems` states.
   Not atomic and not signed: the link is switched after the new one ran under a timer, and the
   steps are by hand.
-- **`ab`:** the signed A/B update above (Updates). Decided, not built (#218); it waits on the
-  package format and signing (#264), which are the owner's.
+- **`ab`:** the signed A/B update above (Updates). Its package and who signs it are
+  decided (#264, [the update package](#the-update-package)); installing one is not built (#218).
 
 Open: a device installed through debug pins or another flashing path (the issue named it): no
 such device is in the lineup yet, so no value for it; it is added to `method` with the first
@@ -206,7 +260,9 @@ as the old one's, with the old bundle's data deleted afterward.
 
 ## Open questions
 
-- The update package format and signing keys: who signs a third party's product's images.
+- Whether an update older than the running system is installed as any other, or asked about first
+  (#219): one signed long ago still verifies, with the faults since fixed.
+- Where a device keeps the keys it trusts for updates, and how the user adds one (#218).
 - Whether the UI process moves off X11 to a direct display path for faster boot (the OS README
   already keeps that open).
 
