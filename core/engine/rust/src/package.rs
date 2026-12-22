@@ -6,8 +6,8 @@
 //!   container at all, or its manifest's format is not `oscairn.package` (a version 3 archive or package folder).
 //! - `{"op":"missing","container","stores","trees","platform","optional","skip"}`: the blobs a download must still
 //!   fetch (read::missing), each `{sha256,size}`.
-//! - `{"op":"read","container","stores","trees","into","platform","optional","skip","keep"}`: everything checked
-//!   and staged into `into`, one folder per part, each part's root and files (path and SHA-256);
+//! - `{"op":"read","container","stores","trees","into","platform","optional","skip","keep","room"}`: everything checked
+//!   and, when it fits the bytes free (`room`, read from the file system without it), staged into `into`, one folder per part, each part's root and files (path and SHA-256);
 //!   each listing read is kept in `keep` as `<sha256>.json` (RFC 0050, "Chunks").
 //!
 //! - `{"op":"write",...}`: writes a package (write_package below), for exports.
@@ -71,7 +71,7 @@ fn selection(r: &Value) -> Selection {
                 })
             })
             .collect(),
-        ..Selection::default()
+        room: r["room"].as_u64(),
     }
 }
 
