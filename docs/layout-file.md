@@ -425,7 +425,8 @@ the JSON path and the problem, when:
 Each `widget` of a valid file is then compiled and tried by the widget check, the UI's own runtime run as
 `oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of memory,
 its stderr kept). It refuses, with a `FAIL:` naming the layout file, the element's JSON path, the widget file and the
-component:
+component, then the file and line of the problem (`envelope.slint:12: a widget may not run a timer`; for one of
+std-widgets' elements, the line that uses it):
 
 - a widget file (or a file it imports) over 16 KiB, a file outside its `widgets/` folder, a link, or one that does
   not compile or does not export `component`;
@@ -442,7 +443,9 @@ component:
 - a `widgets/` folder of more than 32 widget files or 2 MiB of other files (images), or with a link in it.
 
 It warns when a widget binds more parameters than it has focus stops (the rest are reached only on the generated
-editor), and when its `api` is one the host does not draw (its fallback is drawn). Without an `oscairn-ui` built
+editor), when its `api` is one the host does not draw (its fallback is drawn), when its files write colors of their own
+(`#rrggbb`, `red`, `Colors.red`; each is named with its line), and when a change of one bound parameter repaints the
+whole widget (nine tenths of its rectangle or more), which is slow on a device. Without an `oscairn-ui` built
 with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked; on
 Windows it does not run them yet.
 

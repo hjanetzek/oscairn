@@ -34,8 +34,9 @@ enum Name {
     Row(usize),
 }
 
-/// An expression, and the binding it is in (whose arguments and local variables it reads).
-struct Source {
+/// An expression, the binding it is in (whose arguments and local variables it reads), and its element's place.
+struct Source<'a> {
+    at: &'a str,
     to: Vec<Name>,
     inside: Option<(usize, String)>,
     from: Expression,
@@ -129,19 +130,19 @@ fn written(x: &Expression) -> f64 {
 }
 
 /// Everything in `elements` that puts a text in a name, and every other expression of theirs.
-fn sources(elements: &[ElementRc]) -> Vec<Source> {
+fn sources(elements: &[(ElementRc, String)]) -> Vec<Source<'_>> {
     let mut all: Vec<Source> = vec![];
-    for e in elements {
+    for (e, at) in elements {
         visit_element_expressions(e, |x, name, _| {
             let inside = name.map(|n| declared(e, n));
-            all.push(Source { to: inside.clone().map(property).into_iter().collect(), inside, from: x.clone() });
+            all.push(Source { at, to: inside.clone().map(property).into_iter().collect(), inside, from: x.clone() });
         });
         let el = e.borrow();
         // Two names bound both ways hold the same.
         let mut link = |name: &str, other: Name, x: Expression| {
             let own = property(declared(e, name));
-            all.push(Source { to: vec![own], inside: None, from: x });
-            all.push(Source { to: vec![other], inside: None, from: Expression::PropertyReference(NamedReference::new(e, name.into())) });
+            all.push(Source { at, to: vec![own], inside: None, from: x });
+            all.push(Source { at, to: vec![other], inside: None, from: Expression::PropertyReference(NamedReference::new(e, name.into())) });
         };
         for (name, binding) in el.bindings_including_synthetic() {
             for other in &binding.borrow().two_way_bindings {
@@ -162,15 +163,15 @@ fn sources(elements: &[ElementRc]) -> Vec<Source> {
         }
         // A repeater's rows are its model's, and a row written is written there.
         if let Some(repeated) = el.repeated.as_ref().filter(|r| !r.is_conditional_element) {
-            all.push(Source { to: vec![Name::Row(address(e))], inside: None, from: repeated.model.clone() });
-            all.push(Source { to: names(&repeated.model, &None), inside: None, from: Expression::RepeaterModelReference { element: Rc::downgrade(e) } });
+            all.push(Source { at, to: vec![Name::Row(address(e))], inside: None, from: repeated.model.clone() });
+            all.push(Source { at, to: names(&repeated.model, &None), inside: None, from: Expression::RepeaterModelReference { element: Rc::downgrade(e) } });
         }
     }
     // What is written inside those: assignments, local variables, arguments.
     let mut more = vec![];
     for s in &all {
         s.from.visit_recursive(&mut |x| {
-            let mut put = |to: Vec<Name>, from: Expression| more.push(Source { to, inside: s.inside.clone(), from });
+            let mut put = |to: Vec<Name>, from: Expression| more.push(Source { at: s.at, to, inside: s.inside.clone(), from });
             match x {
                 Expression::SelfAssignment { lhs, rhs, op, .. } => {
                     let from = match op {
@@ -195,39 +196,42 @@ fn sources(elements: &[ElementRc]) -> Vec<Source> {
 }
 
 /// Refuses a widget (`root` and all its `elements`) that can build a text of more than `MOST_TEXT` bytes, given value
-/// texts of at most `MOST_VALUE_TEXT`.
-pub fn bounded(root: &ElementRc, elements: &[ElementRc]) -> Result<(), String> {
-    let refused = || Err(format!("it can build a text of more than {MOST_TEXT} bytes"));
+/// texts of at most `MOST_VALUE_TEXT`. Each element comes with its place, which starts the refusal.
+pub fn bounded(root: &ElementRc, elements: &[(ElementRc, String)]) -> Result<(), String> {
+    let refused = |at: &str| Err(format!("{at}it can build a text of more than {MOST_TEXT} bytes"));
     let sources = sources(elements);
     let mut most = HashMap::from([(property(declared(root, "texts")), MOST_VALUE_TEXT as f64)]);
-    let mut settled = false;
+    // Where a name last grew: none once all have settled.
+    let mut grew = None;
     for _ in 0..ROUNDS {
-        settled = true;
+        grew = None;
         for s in sources.iter().filter(|s| !s.to.is_empty()) {
             let n = longest(&s.from, &s.inside, &most);
             if n > MOST_TEXT as f64 {
-                return refused();
+                return refused(s.at);
             }
             for to in &s.to {
                 let held = most.entry(to.clone()).or_insert(0.);
                 if n > *held {
                     *held = n;
-                    settled = false;
+                    grew = Some(s.at);
                 }
             }
         }
-        if settled {
+        if grew.is_none() {
             break;
         }
     }
     // A text built on the way to something else (its length, whether it is empty) is built all the same.
-    let mut over = !settled;
+    let mut over = grew;
     for s in &sources {
         s.from.visit_recursive(&mut |x| {
             if matches!(x, Expression::BinaryExpression { op: '+', .. } | Expression::FunctionCall { function: Callable::Builtin(_), .. }) {
-                over |= longest(x, &s.inside, &most) > MOST_TEXT as f64;
+                if over.is_none() && longest(x, &s.inside, &most) > MOST_TEXT as f64 {
+                    over = Some(s.at);
+                }
             }
         });
     }
-    if over { refused() } else { Ok(()) }
+    over.map_or(Ok(()), refused)
 }
