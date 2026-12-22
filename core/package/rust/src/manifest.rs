@@ -465,6 +465,9 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
                 return Err(refused(format!("a {} part's ID, version or name is wrong: {}", kind.name(), p.id)));
             }
             if kind == Kind::Assets {
+                if p.id.eq_ignore_ascii_case("user") {
+                    return Err(refused("an assets part takes the ID of the user's own sample library"));
+                }
                 p.license = o.str("license")?.to_owned();
                 if p.license.is_empty() || p.license.len() > 256 {
                     return Err(refused(format!("an assets part names no license, or one too long: {}", p.id)));

@@ -410,6 +410,7 @@ fn every_manifest_rule_refuses() {
                 m["parts"][0]["license"] = json!("AGPL-3.0-or-later");
             }),
         ),
+        ("the user's own sample library", change(|m| m["parts"][2]["id"] = json!("User"))),
         ("field the format does not have: assets", change(|m| m["dependencies"] = json!({"assets": []}))),
         ("the package itself", change(|m| m["dependencies"] = json!({"packages": [{"id": "org.example.test", "version": "1"}]}))),
         ("named twice", change(|m| m["dependencies"] = json!({"packages": [{"id": "a.b", "version": "1"}, {"id": "a.b", "version": "2"}]}))),
