@@ -9,7 +9,7 @@
 //! - `controller_ports`: `ControllerPorts.{h,cpp}`'s profiles, choices and MIDI ports;
 //! - `control_surface`: pure Mackie Control mapping and feedback;
 //! - `controller_surfaces`: `ControllerSurfaces.{h,cpp}`'s session and MIDI queue;
-//! - `cpal_backend`: `CpalBackend.cpp`'s device list, capabilities and live streams, on `hosts/audio-device`;
+//! - `cpal_backend`: `CpalBackend.cpp`'s device list, capabilities and live streams, on `hosts/audio-device` (`host`);
 //! - `device_selection`: `DeviceSelection.h`'s device and channel selection rules;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
@@ -34,6 +34,7 @@ pub mod control_loop;
 pub mod control_surface;
 pub mod controller_ports;
 pub mod controller_surfaces;
+#[cfg(feature = "host")]
 pub mod cpal_backend;
 pub mod device_selection;
 pub mod fifo;

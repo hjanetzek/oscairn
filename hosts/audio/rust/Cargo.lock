@@ -890,6 +890,7 @@ dependencies = [
  "oscairn-hardware-timeline",
  "oscairn-layout",
  "oscairn-package",
+ "oscairn-private-file",
  "regex",
  "rusqlite",
  "sha2",
@@ -922,10 +923,18 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "miniz_oxide",
+ "oscairn-private-file",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "oscairn-private-file"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

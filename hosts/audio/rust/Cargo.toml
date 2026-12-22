@@ -14,7 +14,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-oscairn-audio-device = { path = "../../audio-device" }
+oscairn-audio-device = { path = "../../audio-device", optional = true }
 oscairn-control = { path = "../../../core/control/rust", optional = true }
 oscairn-engine-core = { path = "../../../core/engine/rust", optional = true }
 
@@ -23,8 +23,9 @@ libc = { version = "0.2", optional = true } # the program's signals
 
 [features]
 default = ["host"]
-# AudioEngine and its program; without it, the utilities alone (tools/midi-monitor).
-host = ["dep:oscairn-control", "dep:oscairn-engine-core", "dep:libc"]
+# AudioEngine, its program and the device under them; without it, the utilities alone, and no cpal or ALSA to build
+# (tools/midi-monitor, hosts/common/rust, hosts/engine/rust).
+host = ["dep:oscairn-audio-device", "dep:oscairn-control", "dep:oscairn-engine-core", "dep:libc"]
 
 [[bin]]
 name = "oscairn-audio-rust"

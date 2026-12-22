@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // `CpalBackend`'s live streams: cpal's own ALSA thread opened, started, played, closed and opened again on ALSA's `file` and
 // `null` plugins, so nothing reaches a sound card, and every answer compared with CpalBackend.cpp's on the same devices.
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "host"))]
 
 use oscairn_audio_host::cpal_backend::{CpalBackend, CpalStream};
 use oscairn_audio_host::null_backend::{AudioSink, StreamRequest};

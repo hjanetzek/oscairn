@@ -23,7 +23,7 @@ oscairn-control = { path = "../../../core/control/rust" }
 # A profile's hardware section.
 oscairn-hardware-timeline = { path = "../../../core/hardware/rust" }
 # The audio options a profile fills in, and the controls and ports a controller's profile shares with a device's.
-oscairn-audio-host = { path = "../../audio/rust" }
+oscairn-audio-host = { path = "../../audio/rust", default-features = false }
 
 [lints.rust]
 unsafe_code = "deny"
