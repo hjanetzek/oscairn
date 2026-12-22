@@ -6,7 +6,7 @@
 //! Split by thread as the C++ is by convention: `Session` is the control thread's (one owner: Send, not Sync),
 //! `SessionAudio` the audio thread's; they share `Shared`, atomics only, so the audio thread never waits.
 
-use crate::transport::{ClockSource, TempoCurve, Transport};
+use crate::transport::{ClockSource, HostTransport, TempoCurve, Transport};
 use clap_sys::events::{
     clap_event_param_gesture, clap_event_param_value, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
     CLAP_EVENT_PARAM_VALUE,
@@ -309,7 +309,7 @@ impl AtomicF64 {
 struct Shared {
     rate: AtomicF64,
     playing: AtomicBool,
-    stopped: AtomicBool, // set_playing(false) since the last service
+    stopped: AtomicBool, // set_playing(false), or a followed host's stop, since the last service: note effects to stop
     tempo: AtomicF64,    // written by the control thread only (issue #471)
     // A ramp request (target, length: seconds, or beats when negative, curve) under the seqlock ramp_seq.
     ramp_seq: AtomicU32,
@@ -320,6 +320,7 @@ struct Shared {
     status_playing: AtomicBool,
     status_tempo: AtomicF64,
     status_beat: AtomicF64,
+    status_bar: [AtomicF64; 2], // where a bar starts and how long it is, in beats
     // The note queue: one producer (the control thread), one consumer (the audio thread); each event as its words.
     notes: Box<[[AtomicU64; 8]]>,
     note_sources: Box<[AtomicU8]>,
@@ -859,6 +860,7 @@ impl Session {
             status_playing: AtomicBool::new(false),
             status_tempo: AtomicF64::new(120.0),
             status_beat: AtomicF64::new(0.0),
+            status_bar: [AtomicF64::new(0.0), AtomicF64::new(4.0)],
             notes: (0..NOTE_QUEUE).map(|_| Default::default()).collect(),
             note_sources: (0..NOTE_QUEUE).map(|_| AtomicU8::new(0)).collect(),
             note_head: AtomicU64::new(0),
@@ -1595,6 +1597,18 @@ impl Session {
         self.revision
     }
 
+    /// Session::stopNoteEffects: a stop ends what note effects hold (a latched arpeggio), all notes off to each plugin
+    /// whose notes feed another, and to no other part's.
+    fn stop_note_effects(&self) {
+        // shortcut: released, never cut (setStopNoteEffects): no host sets the cut.
+        let effects: BTreeSet<u32> = self.wires.iter().filter(|w| w.kind == WireKind::Notes && w.from != GRAPH_INPUT).map(|w| w.from).collect();
+        for host in effects.iter().filter_map(|&node| self.graph.node(node)).map(|n| &n.host) {
+            for channel in 0..16 {
+                host.send_event(&Event::midi(0xb0 | channel, 123, 0, 0));
+            }
+        }
+    }
+
     /// Session::service, the control tick: plans let go freed, each plugin's main-thread work, what the plugins said of
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
@@ -1604,7 +1618,9 @@ impl Session {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
         self.service_controllers();
-        self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
+        if self.shared.stopped.swap(false, Acquire) {
+            self.stop_note_effects();
+        }
         self.graph.service();
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
@@ -2416,6 +2432,17 @@ impl SessionAudio {
         true
     }
 
+    /// The DAW's transport at the next block's first frame, over the clock source; none: it has none (Transport::follow_host).
+    /// Its stop ends what note effects hold, as the panel's does; playing again before the control tick took the stop
+    /// takes it back, so that it does not end the new notes. Allocates nothing, takes no lock.
+    pub fn follow_host(&mut self, host: Option<HostTransport>) {
+        let played = self.transport.host_playing();
+        self.transport.follow_host(host);
+        if played != self.transport.host_playing() {
+            self.shared.stopped.store(played, Release);
+        }
+    }
+
     /// Session::process for the graph's outputs alone, with no audio inputs, events from outside or MIDI clock.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
         let start = timing::now();
@@ -2571,6 +2598,9 @@ impl SessionAudio {
         s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
         s.status_tempo.store(t.tempo, Relaxed);
         s.status_beat.store(t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
+        let [bar_start, bar_beats] = &s.status_bar;
+        bar_start.store(t.bar_start as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
+        bar_beats.store(f64::from(t.tsig_num) * 4.0 / f64::from(t.tsig_denom), Relaxed);
         let (events, tags) = (self.merged.get(..count).unwrap_or_default(), self.merged_sources.get(..count));
         let frames_before = s.frames_processed.load(Relaxed);
         self.recorder.begin(frames_before, &t);
@@ -2711,6 +2741,28 @@ mod tests {
         assert_eq!(queued, NOTE_QUEUE);
         assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
         Ok(())
+    }
+
+    // A followed host's stop is for the control tick to act on once; playing again before it did takes the stop back.
+    #[test]
+    fn a_hosts_stop_ends_note_effects_unless_it_plays_again() {
+        let mut session = Session::new(48000.0, 256).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        let host = |playing| Some(HostTransport { playing, ..HostTransport::default() });
+        let stopped = |s: &Session| s.shared.stopped.load(SeqCst);
+        audio.follow_host(host(false));
+        audio.follow_host(host(true));
+        assert!(!stopped(&session), "no stop yet");
+        audio.follow_host(host(false));
+        assert!(stopped(&session));
+        session.service().unwrap();
+        audio.follow_host(host(false));
+        assert!(!stopped(&session), "taken once, though it stays stopped");
+        audio.follow_host(host(true));
+        audio.follow_host(None);
+        assert!(stopped(&session), "a transport gone is a stop");
+        audio.follow_host(host(true));
+        assert!(!stopped(&session), "it plays again before the tick");
     }
 
     // input.aftertouch channel: key pressure folds into its channel's, the highest key's, sent only on change
