@@ -127,7 +127,8 @@ any other an optional one.
 
 An item type ([RFC 0023](rfcs/0023-item-types.md)) says how a kind of library item is recognized and where it is kept.
 
-- **Oscairn's own types** keep their top-level folders: `Performances/`, `Sounds/`, `Setlists/` and `Assets/`.
+- **Oscairn's own types** keep their top-level folders: `Performances/`, `Sounds/` and `Setlists/`. `Assets/` holds an
+  archive's loose samples and is no type's.
 - **Every other type's folder is `Items/<type-id>`,** the type's `id` exactly (**checked**: any other folder is refused).
   There are no other top-level type folders, so two types can never claim one.
 
