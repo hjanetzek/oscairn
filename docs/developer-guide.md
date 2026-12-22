@@ -100,7 +100,7 @@ group by area:
 | `worker-host`, `worker-failures`, `worker-recovery`, `handoff-bench*` | Plugin worker processes | default (`handoff-bench` on Unix) |
 | `*-workers` | The same engine and control tests with every plugin in a worker (`OSCAIRN_PLUGIN_WORKER` set) | default |
 | `control-*` | The session, control API, library, Performances, archives, signing (`control-signing`, `control-archives`), budgets (`control-plugin-failures`), physical controls and control surfaces | default |
-| `render-*` | `oscairn-render` output: repeatable and independent of block size | default |
+| `render-*`, `oscairn-render-cargo` | `oscairn-render`: its output repeatable and independent of block size, its plugins told they render offline; its command line and WAV header | default |
 | `engine-process-*` | Starting and reconnecting to an engine process | default, on Unix |
 | `desktop-*`, `midi-monitor` | The desktop app's models and screens, the MIDI monitor | `OSCAIRN_STANDALONE` (`midi-monitor` also with `OSCAIRN_ENGINE`) |
 | `lv2-*`, `*-lv2`, `plugin-state` | LV2 hosting | `OSCAIRN_LV2` |
