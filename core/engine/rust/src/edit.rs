@@ -67,9 +67,9 @@ pub struct Facts {
 }
 #[repr(C)]
 pub struct Tap {
-    key: u32,
-    from: u32,
-    destination: u64,
+    pub(crate) key: u32,
+    pub(crate) from: u32,
+    pub(crate) destination: u64,
 }
 #[repr(C)]
 pub struct Harmony {
@@ -561,7 +561,7 @@ pub(crate) unsafe extern "C" fn check_notes(facts: *const Facts, from: u32, to: 
         }
     }))
 }
-unsafe extern "C" fn check_tap(facts: *const Facts, from: u32, zones: *const Zone, count: u32, channel: u8) -> i32 {
+pub(crate) unsafe extern "C" fn check_tap(facts: *const Facts, from: u32, zones: *const Zone, count: u32, channel: u8) -> i32 {
     // SAFETY: graph_edit.h's contract.
     let (f, zones) = unsafe { (&*facts, slice(zones, count)) };
     let none = no_routes();
@@ -580,7 +580,7 @@ pub(crate) unsafe extern "C" fn check_harmony(zones: *const Zone, count: u32, ro
         0
     }
 }
-unsafe extern "C" fn keep_taps(old: *const Tap, no: u32, next: *const Tap, nn: u32, kept: *mut i32) {
+pub(crate) unsafe extern "C" fn keep_taps(old: *const Tap, no: u32, next: *const Tap, nn: u32, kept: *mut i32) {
     // SAFETY: graph_edit.h's contract.
     let (old, next, kept) = unsafe { (slice(old, no), slice(next, nn), std::slice::from_raw_parts_mut(kept, nn as usize)) };
     // A tap whose chosen destination changed is a different tap: its held notes get their offs with the old settings.

@@ -1554,10 +1554,8 @@ impl Session {
             if id == 0 || !part_ids.insert(id) {
                 return Err(bad("invalid or duplicate part"));
             }
-            if json::parse(br#"{"devices":[],"channel":0}"#).as_ref() != p.member("midiOut") {
-                return Err(unheld("a part's MIDI out"));
-            }
             let input = input_from(field(p, "input")?)?;
+            let midi_out = midi_out_from(field(p, "midiOut")?)?;
             let key = match field(p, "key")? {
                 Value::Null => None,
                 k => Some(key_from(k)?),
@@ -1658,7 +1656,7 @@ impl Session {
                 solo,
                 sends,
                 from,
-                midi_out: Default::default(),
+                midi_out,
                 key,
             });
             next_part = next_part.max(id + 1);
@@ -2419,7 +2417,8 @@ impl Session {
             std::mem::replace(&mut self.off_modes, p.off_modes.clone()),
         );
         let compiled = self.compile(false).and_then(|()| {
-            // without live gains, the master baked (compileWires on next); and the parts' harmonies with the read key
+            // without live gains, the master baked (compileWires on next); the parts' MIDI out, and their harmonies with the read key
+            self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
             let harmonies = self.harmonies(&self.parts, p.key);
             self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())
         });

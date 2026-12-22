@@ -7,9 +7,8 @@
 //! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load); LV2 bundles
 //! too in a graph rendering offline (lv2.rs).
 //!
-//! shortcut: notes, audio routes, parameter lanes (mappings and controls) and a listener; no shared engines or effect
-//! contexts, MIDI taps or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for
-//! step 4).
+//! shortcut: notes, audio routes, parameter lanes (mappings and controls), MIDI taps and a listener; no shared engines or
+//! effect contexts or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -152,6 +151,19 @@ pub struct Hosted {
     group: Arc<u8>,
 }
 
+
+/// Graph::MidiTap: the notes and controllers leaving a node (or GRAPH_INPUT), through zones, sent to hardware MIDI outputs
+/// (`ports`, a bit each) on `channel` (0: each message's own). A `destination` that changed releases the held notes where
+/// they were played; renumbered `ports` alone do not.
+#[derive(Clone, PartialEq)]
+pub struct MidiTap {
+    pub key: u32,
+    pub from: u32,
+    pub zones: Vec<Zone>,
+    pub ports: u64,
+    pub channel: u8,
+    pub destination: u64,
+}
 
 /// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
 pub struct Harmony {
@@ -820,6 +832,45 @@ impl Graph {
         refused(unsafe { edit::disconnect(self.routes, &facts, &route, true) })
     }
 
+    /// Graph::setMidiTaps: what plays to hardware MIDI outputs, staged. A tap whose chosen destination changed is a different
+    /// tap: the next block sends its held notes' offs with the old ports and channel.
+    pub fn set_midi_taps(&mut self, taps: &[MidiTap]) -> Result<(), Refused> {
+        let facts = self.facts();
+        for t in taps {
+            // SAFETY: this graph's facts and the tap's zones, read during the call.
+            refused(unsafe { edit::check_tap(&facts, t.from, t.zones.as_ptr(), t.zones.len() as u32, t.channel) })?;
+        }
+        let old: Vec<edit::Tap> = self.staged_taps().iter().map(|t| edit::Tap { key: t.key, from: t.from, destination: t.destination }).collect();
+        let next: Vec<edit::Tap> = taps.iter().map(|t| edit::Tap { key: t.key, from: t.from, destination: t.destination }).collect();
+        let mut kept = vec![-1i32; next.len()];
+        // SAFETY: the lists above, read during the call; `kept` has an entry for each of `next`.
+        unsafe { edit::keep_taps(old.as_ptr(), old.len() as u32, next.as_ptr(), next.len() as u32, kept.as_mut_ptr()) };
+        let set: Vec<edit_notes::Tap> = taps
+            .iter()
+            .map(|t| edit_notes::Tap {
+                key: t.key,
+                from: t.from,
+                destination: t.destination,
+                ports: t.ports,
+                channel: t.channel,
+                zones: t.zones.as_ptr(),
+                zone_count: t.zones.len() as u32,
+                ledger: null_mut(),
+            })
+            .collect();
+        // SAFETY: this graph's table; the taps and their zones read during the call.
+        unsafe { edit_notes::set_taps(self.notes, set.as_ptr(), set.len() as u32, kept.as_ptr()) };
+        Ok(())
+    }
+    fn staged_taps(&self) -> &[edit_notes::Tap] {
+        let mut data = std::ptr::null();
+        // SAFETY: this graph's table; the list lives until its next edit, after this borrow of self.
+        unsafe {
+            let n = edit_notes::taps(self.notes, &mut data);
+            edit::slice(data, n)
+        }
+    }
+
     /// Graph::setHarmonies: each part's harmony (RFC 0033) for the plugins of its chain, with the chord held at its note
     /// input through its zones, staged. Held keys came through the old input and zones: a harmony whose either changed
     /// starts fresh.
@@ -1411,6 +1462,8 @@ impl Graph {
         let harmony_list = self.staged_harmonies();
         // SAFETY: each harmony's nodes, alive with the table.
         input.harmonies = harmony_list.iter().map(|h| unsafe { edit::slice(h.nodes, h.node_count) }.to_vec()).collect();
+        let tap_list = self.staged_taps();
+        input.taps = tap_list.iter().map(|t| t.from).collect();
         input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
         let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
         input.controls = self
@@ -1657,6 +1710,14 @@ impl Graph {
             .zip(&harmony_zones)
             .map(|(h, z)| oscairn_harmony_source { route: h.ledger, zones: z, input: h.input, root: h.root, scale: h.scale, last: h.last.cast() })
             .collect();
+        // The taps to hardware MIDI outputs, each reading the step of the node it leaves.
+        // SAFETY: each tap's zones, alive with the table.
+        let tap_zones: Vec<Zones> = tap_list.iter().map(|t| Zones::of(unsafe { edit::slice(t.zones, t.zone_count) })).collect();
+        let mut taps = Vec::with_capacity(out.taps.len());
+        for &(tap, step) in &out.taps {
+            let (t, zones) = tap_list.get(tap as usize).zip(tap_zones.get(tap as usize)).ok_or(Refused(plan::Fail::Range.message()))?;
+            taps.push(oscairn_tap { step, route: t.ledger, zones, ports: t.ports, channel: t.channel });
+        }
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -1671,8 +1732,8 @@ impl Graph {
                 out.waves.len() as u32,
                 harmonies.as_ptr(),
                 harmonies.len() as u32,
-                std::ptr::null(),
-                0,
+                taps.as_ptr(),
+                taps.len() as u32,
                 controls.as_ptr(),
                 controls.len() as u32,
             );

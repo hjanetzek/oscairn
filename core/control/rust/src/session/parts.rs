@@ -7,6 +7,7 @@ use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, MASTER_SLOTS};
 use oscairn_engine_core::graph::{self, Connection, Zone};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
@@ -873,6 +874,52 @@ impl Session {
         self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
         Ok(())
+    }
+
+    /// Session::midiTaps: each part's MIDI out as graph taps: the note wires into its instruments (plugins taking notes and
+    /// sending none), or with none, the last plugin in its chain sending notes, else its input. Identical wires (layered
+    /// lanes) send once.
+    pub(super) fn midi_taps(&self) -> Vec<graph::MidiTap> {
+        let mut taps: Vec<graph::MidiTap> = Vec::new();
+        for part in self.parts.iter().filter(|p| !p.midi_out.devices.is_empty()) {
+            let ports = resolve_devices(&part.midi_out.devices, &self.midi_outputs) & !1; // outputs are numbered from 1
+            if ports == 0 {
+                continue;
+            }
+            let mut chosen = DefaultHasher::new();
+            part.midi_out.channel.hash(&mut chosen);
+            for r in &part.midi_out.devices {
+                (r.kind, r.matching, r.port, &r.pattern).hash(&mut chosen);
+            }
+            let destination = chosen.finish();
+            let tap = |from: u32, zones: &[NoteZone]| graph::MidiTap {
+                key: part.id,
+                from,
+                zones: zones.iter().map(NoteZone::engine).collect(),
+                ports,
+                channel: part.midi_out.channel,
+                destination,
+            };
+            let first = taps.len();
+            for w in self.wires.iter().filter(|w| w.owner == WireOwner::Part && w.part == part.id && w.kind == WireKind::Notes && w.connected) {
+                if takes_notes(&self.graph, w.to) && !sends_notes(&self.graph, w.to) {
+                    let t = tap(w.from, &w.zones);
+                    if !taps.iter().skip(first).any(|o| *o == t) {
+                        taps.push(t);
+                    }
+                }
+            }
+            if taps.len() > first {
+                continue;
+            }
+            let sends = |n: u32| n & SPLIT_MARK == 0 && n != GRAPH_INPUT && sends_notes(&self.graph, n);
+            if let Some(last) = part.chain.iter().rev().copied().find(|&n| sends(n)) {
+                taps.push(tap(last, &[]));
+            } else if part.input.kind == InputKind::Notes {
+                taps.push(tap(GRAPH_INPUT, &input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, 0)));
+            }
+        }
+        taps
     }
 
     /// Session::harmonies: each part's harmony (RFC 0033), its key or the Performance's, for every plugin in its chain,

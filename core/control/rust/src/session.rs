@@ -217,8 +217,7 @@ impl Session {
         held
     }
 
-    /// Session::setHostStatus for its MIDI outputs: the clock outputs resolve against them again.
-    // shortcut: the parts' MIDI out selectors are not re-resolved, as the Rust parts send no MIDI out yet (RFC 0049 step 4's parts slice).
+    /// Session::setHostStatus for its MIDI outputs: the clock outputs resolve against them again, and the parts' MIDI out.
     pub fn set_midi_outputs(&mut self, outputs: Vec<MidiEndpoint>) {
         if outputs == self.midi_outputs {
             return;
@@ -226,6 +225,9 @@ impl Session {
         self.midi_outputs = outputs;
         let rules = self.clock_outputs.clone();
         let _ = self.set_clock_outputs(rules); // valid: they were taken before
+        if self.parts.iter().any(|p| !p.midi_out.devices.is_empty()) {
+            self.resolve_selectors();
+        }
     }
 }
 
@@ -1520,10 +1522,10 @@ impl Session {
         })
     }
 
-    /// Session::syncWires: the wires compiled into the graph, with the parts' harmonies, staged.
-    // shortcut: no MIDI taps yet (midiTaps); they come with MIDI out.
+    /// Session::syncWires: the wires compiled into the graph, with the parts' MIDI out and harmonies, staged.
     fn sync_wires(&mut self) -> Result<(), String> {
         self.compile_wires()?;
+        self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
         let harmonies = self.harmonies(&self.parts, self.key);
         self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
@@ -2288,6 +2290,7 @@ impl Session {
         let apply = (|| -> Result<(), String> {
             self.remap_ports(node, &old_inputs, &old_outputs, old_main_in, old_main_out)?;
             self.compile_wires()?;
+            self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
             let harmonies = self.harmonies(&self.parts, self.key);
             self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
             self.graph.commit(false).map_err(|r| r.0.to_owned())?;
