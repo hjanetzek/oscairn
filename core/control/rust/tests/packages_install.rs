@@ -1056,3 +1056,56 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// An update that fails later puts the asset library back whole: its folder, its registry entry and its files' hashes; a
+/// first install that fails leaves none.
+#[test]
+fn a_failed_install_puts_the_asset_library_back() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("assets-undo")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let mut install = |version: &str, bytes: &[u8]| -> Result<Value, String> {
+        let source = home.path.join(format!("src-{version}"));
+        write_file(&source.join("Voicings/a.json"), bytes)?;
+        let manifest = Manifest::parse(
+            format!(
+                concat!(
+                    r#"{{"format":"oscairn.package","version":4,"id":"org.example.voicings","name":"Voicings","release":"{v}","license":"MIT","dependencies":{{"packages":[]}},"#,
+                    r#""plugins":[],"parts":[{{"kind":"assets","role":"required","id":"org.example.voicings","version":"{v}","name":"Voicings","license":"MIT","listing":{{"sha256":"{z}","size":1}},"installed":1}}]}}"#,
+                ),
+                v = version,
+                z = "1".repeat(64),
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        let olib = home.path.join(format!("{version}.olib"));
+        let _ = fs::remove_file(&olib);
+        let _ = oscairn_package::write::write(&olib, &manifest, &[source], None).map_err(|e| e.to_string())?;
+        call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))
+    };
+    let registry = || {
+        let read = |p: &str| fs::read_to_string(home.path.join("assets").join(p)).unwrap_or_default();
+        (read("libraries.tsv"), read("index/org.example.voicings.tsv"))
+    };
+
+    std::env::set_var("OSCAIRN_INSTALL_FAULT", "assets");
+    let first = install("1.0.0", b"{}");
+    std::env::remove_var("OSCAIRN_INSTALL_FAULT");
+    assert!(first?.member("error").is_some(), "the first install fails");
+    assert!(!registry().0.contains("org.example.voicings"), "and registers nothing: {:?}", registry());
+
+    let done = install("1.0.0", b"{}")?;
+    assert!(done.member("result").is_some(), "{done:?}");
+    let before = registry();
+    assert!(before.0.contains("1.0.0") && !before.1.is_empty(), "registered: {before:?}");
+
+    std::env::set_var("OSCAIRN_INSTALL_FAULT", "assets");
+    let update = install("2.0.0", b"[]"); // as long as the first, so only its hash tells
+    std::env::remove_var("OSCAIRN_INSTALL_FAULT");
+    assert!(update?.member("error").is_some(), "the update fails");
+    assert_eq!(registry(), before, "the library is registered as it was");
+    assert!(home.path.join("AssetLibraries/org.example.voicings/1.0.0/Voicings/a.json").is_file());
+    Ok(())
+}
