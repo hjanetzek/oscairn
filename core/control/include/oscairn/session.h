@@ -336,6 +336,8 @@ namespace oscairn
         void recordPlay( uint32_t take ) override;
         void setKeepTempo( bool keep ) override;
         bool keepTempo() const override;
+        void setSceneSelect( const std::string& control ) override;
+        std::string sceneSelect() const override { return sceneSelect_; }
         Recorder& recorder() noexcept { return recorder_; } // its ring length, disk reserve and test hooks
         bool note( bool on, int key, double velocity, int channel = 0, const std::string& input = {} ) override;
         bool controller( int controller, int value, int channel = 0, const std::string& input = {} ) override;
@@ -833,6 +835,7 @@ namespace oscairn
         // A Settings-level option (issue #471), saved in the engine's config: keep the current
         // tempo when switching Performances.
         bool keepTempo_ = false;
+        std::string sceneSelect_; // the system-wide scene select's control (issue #15), saved in the engine's config; empty: none
         AudioPause pause_; // see setSampleRate
         assets::Store assets_; // outlives the graph whose plugins resolve through it
         Graph graph_;

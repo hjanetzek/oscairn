@@ -300,6 +300,7 @@ namespace oscairn
     inline bool pressControl(const std::string& control) { return control.starts_with("button:") || control.starts_with("footswitch:"); } // what Panic may be assigned to
     struct AssignmentOverride { std::string control; Assignment target; uint32_t part = 0; bool passes = false; bool operator==(const AssignmentOverride&) const = default; }; // part: a part's Sound's own; 0 the Performance's; passes (a part's only): the control's own function (pitch bend, CC 1...) also reaches that part's instruments, else this assignment replaces it for the part
     bool validPhysicalControl(const std::string& control); // knob, fader, button, wheel, strip, jog, pedal or footswitch, then a colon and 1 to 999
+    bool validSceneSelect(const std::string& control); // Control::setSceneSelect: a physical control but no button or footswitch, or empty
 
     // A scene: a state of the Performance for a section of a song (RFC 0011's full model). Storing
     // one records all of it: which plugins and wires are off, each part's mute and solo, the mix

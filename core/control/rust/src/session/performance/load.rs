@@ -3426,6 +3426,7 @@ impl Session {
         self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
         self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();
+        self.controller.opened();
         self.set_poly_aftertouch(x.poly_aftertouch);
         self.set_input_controls(x.controls);
         self.observed = observed;

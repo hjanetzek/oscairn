@@ -19,7 +19,8 @@ namespace oscairn
     // RFC 0024), each with a role: notes (keys, pads), screen (playing what the screen shows),
     // assign (playing banks), fixed (a dedicated function: volume, tempo). Assignments resolve in
     // layers, each filling only what the layers above it left empty:
-    //   1. Performance overrides, by the control's logical identity ("knob:1", "fader:3");
+    //   1. Performance overrides, by the control's logical identity ("knob:1", "fader:3"); under them the
+    //      system-wide scene select (Control::sceneSelect), in a Performance with scenes;
     //   2. the sound's own assignments: the selected part's controls, as Assign banks;
     //   3. role banks (Filter, Amp EG, EQ, Levels) from the roles its plugins declare (oscairn.ui),
     //      or for a plugin declaring none, the roles its parameters' names suggest ("Cutoff"); with
@@ -29,7 +30,7 @@ namespace oscairn
     //   5. the effects bank: the main control of each effect in the selected part, in chain order.
     // A bank is as wide as the group playing it: a group of six gets banks of six. Screen knobs
     // play what the screen shows instead: Play's knob row, or an editor page's top parameters.
-    enum class AssignmentLayer { None, Override, Sound, Role, Convention, Effects, Editor };
+    enum class AssignmentLayer { None, Override, Sound, Role, Convention, Effects, Editor, System };
 
     // A parameter as resolution sees it: its role (empty: none declared) and oscairn.ui priority
     // (1 first; 0 none, after the numbered ones).
@@ -47,6 +48,7 @@ namespace oscairn
         std::map<NodeId, AssignableNode> nodes;
         std::vector<AssignmentOverride> overrides;
         std::vector<std::string> momentary; // the switches on only while held (Session::momentary)
+        std::string sceneSelect; // the control selecting scenes by value in every Performance (Control::sceneSelect); empty: none
         ScreenPage screen;
     };
     // From a graph state; `parameters` gives a node's parameters (Control::parameters, or a cache
@@ -171,6 +173,8 @@ namespace oscairn
         std::vector<Action> handle(const AssignmentSource&, const std::vector<ControlGroup>&, uint32_t part, GroupPositions& positions,
                                    const std::string& device, uint32_t port, const uint8_t* bytes, size_t size,
                                    const std::function<double(const Assignment&)>& value);
+        // Another Performance is open: the scenes chosen by value were the last one's, so the next move chooses again.
+        void opened() { byValue_.clear(); }
         // The control by identity ("fader:1", "screen:2", "button:101"), as resolveControls names it.
         std::vector<Action> handle(const AssignmentSource&, const std::vector<ControlGroup>&, uint32_t part, GroupPositions& positions,
                                    const std::string& control, ControlInput in, const std::function<double(const Assignment&)>& value);
