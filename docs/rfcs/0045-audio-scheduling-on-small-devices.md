@@ -56,7 +56,7 @@ Checked when built and tested; the sections below say how.
   - [x] 12c. An instrument's lane limit leaves room for the chain after it
   - [x] 12d. The callback reaching its deadline a trigger, across every lane (a margin by profile)
   - [x] 12e. Effects at their cost awake, and a part's buses on its chain at admission
-  - [ ] 12f. Bursts at note-on: a note's start cost counted when it starts (not done) (#204)
+  - [ ] 12f. Bursts at note-on: a note's start cost counted when it starts (built in the core; not tested on a device yet) (#204)
   - [x] 12g. Step 5 above: "too slow" never restarts a worker making progress (#195)
   - [x] 12h. A chord from silence sounds whole: a voice-budget limit never below the voices admitted on the estimate alone
   - [x] 12i. Limit first: lost blocks and the deadline lower a voice-budget plugin's limit, a fade only as the backstop
@@ -954,6 +954,20 @@ tests' streams kept as recorded vectors in `core/engine/tests/vectors`). Its rul
   before, the instrument's limit 1,811 us; after, 773 us; and by `control-admission`: a part of one
   effect at 40 % sending at 40 % to a bus of one at 40 %: before, longest 40 % and it fits; after,
   80 % and refused (single runs).
+- 12f. Bursts at note-on (2026-12-22, #204). A note costs more in the block it starts in than once it sounds, so a chord
+  the estimate said fit could still lose its block. Each plugin's start cost, per note, is what a block with notes struck
+  in it took past its estimate, the median of the last three such blocks: two teach it, and one held up from outside
+  moves nothing. Its cost per note sounding is measured without it. A lane counts the starts of the block it is in,
+  apart from its estimate: they are over with the block, so the soft limit does not see them and nothing fades for them.
+  Where they alone take the lane past the time before its block is missed, sounding notes are choked, those fading
+  already first, then the least important by the budget's order, just as many as bring it in: from plugins giving up their own
+  voices too, whose new limit would act a block late. Never taken are a note struck in the same block, one of a plugin
+  handed its block already, a MIDI-dialect note (let go, it frees nothing at once), or a part's reserve. And none at all
+  where what may go would not bring the block in with the notes still to start in it: a burst whose starts alone take
+  longer than the block is lost, as before, but takes no held note with it. Limits: a new plan learns the start cost
+  again, and the chain after an instrument's lane (12c) is not counted against a burst. Tested in the core with a modeled
+  plugin (`notes.rs`, a_burst_ and a_start_): ten notes held and eight struck at once, 100 us each to start, lost the
+  block before and now choke six. Not measured on a device yet.
 - 12h. A chord from silence sounds whole (2026-11-15). A plugin giving up its own voices
   (`oscairn.voice-budget`) was held to at most `max(1, ¾ of its voices, voices + room)`, its voices
   those it sounded a block before: eight notes in one block on an idle lane got a limit of 2. Its limit
