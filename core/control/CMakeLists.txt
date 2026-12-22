@@ -467,7 +467,7 @@ if(Python3_Interpreter_FOUND)
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
-    set_tests_properties(control-replay PROPERTIES TIMEOUT 360) # every transcript in one run: reached 172.59 s under TSan on PR #751 (#23), leaving <8 s headroom
+    set_tests_properties(control-replay PROPERTIES TIMEOUT 900) # every transcript in one run: past 360 s under TSan on main (#33), and growing with them
 endif()
 
 add_library(oscairn-control-fixture MODULE tests/control_fixture.cpp)
