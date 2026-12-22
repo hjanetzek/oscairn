@@ -176,7 +176,10 @@ the importance report), a listed held or pedaled voice goes for a new note only 
 plugin's over-limit count and its mismatch check read the voices it keeps; `engine-run.vec` and `engine-audio.vec`
 replay unchanged. `engine-audio.vec` and `engine-run.vec` again at `7097200e` (issue 477): a played change's route
 new into a step in both plans ramps in from 0, where it started at its gain; `engine-core.vec` replays unchanged, and
-with that ramp taken out the other two did as well.
+with that ramp taken out the other two did as well. `engine-core.vec` and `engine-run.vec` again at `bb5843e1` (issue
+204, RFC 0045 12f): what notes cost to start is learned apart from their cost sounding, and a burst that would lose its
+block has notes choked for it; `engine-audio.vec` replays unchanged, and with the start cost held at 0 the other two
+did as well.
 
 The conditions record and replay share: the core is always built `cargo --release`; the tests and `vectors_math.c`
 are built `-ffp-contract=off`; and the test executables define `exp`, `log1p` and `pow` themselves
