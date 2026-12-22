@@ -67,14 +67,13 @@ add_test(NAME control-asset-items-plugin COMMAND oscairn-asset-items-plugin-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib")
 set_tests_properties(control-asset-items-plugin PROPERTIES TIMEOUT 120)
 
-if(UNIX) # extractors run in a process of their own on Linux and macOS (RFC 0023 step 4)
-    add_executable(oscairn-extract-fixture tests/extract_fixture.cpp)
-    add_executable(oscairn-extractors-test tests/extractors.cpp)
-    target_link_libraries(oscairn-extractors-test PRIVATE oscairn_control)
-    target_compile_options(oscairn-extractors-test PRIVATE "${oscairn_warnings}")
-    add_test(NAME control-extractors COMMAND oscairn-extractors-test $<TARGET_FILE:oscairn-extract-fixture> $<TARGET_FILE:oscairn-plugin-scan>)
-    set_tests_properties(control-extractors PROPERTIES TIMEOUT 120)
-endif()
+# Extractors run in a process of their own (RFC 0023 step 4).
+add_executable(oscairn-extract-fixture tests/extract_fixture.cpp)
+add_executable(oscairn-extractors-test tests/extractors.cpp)
+target_link_libraries(oscairn-extractors-test PRIVATE oscairn_control)
+target_compile_options(oscairn-extractors-test PRIVATE "${oscairn_warnings}")
+add_test(NAME control-extractors COMMAND oscairn-extractors-test $<TARGET_FILE:oscairn-extract-fixture> $<TARGET_FILE:oscairn-plugin-scan>)
+set_tests_properties(control-extractors PROPERTIES TIMEOUT 120)
 
 if(OSCAIRN_POSIX_HOST) # RFC 0041: getrusage and file modes
 # RFC 0023 step 5's gate: 50,000 items in place.

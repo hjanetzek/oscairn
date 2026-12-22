@@ -549,13 +549,14 @@ jobs:
   windows:
     # RFC 0041 (#257): what builds with MSVC so far, then its tests. The Rust CLAP host (LoadLibraryExW), the plugin host and
     # the engine build, with their in-process tests, the engine core's (engine-core-cargo among them) and the CLAP host's
-    # fixtures. The plugin worker builds and runs (a Job Object, page-file mappings, events), with its own tests and the
-    # control tests that time it. The control library, its JSON layer and the control socket (LocalServer and LocalClient
-    # over Winsock's AF_UNIX) build too, with their tests. The desktop app (OSCAIRN_STANDALONE, OSCAIRN_ENGINE, OSCAIRN_UI):
+    # (kick-clap-host: isolated scans). The plugin worker and the scan helper build and
+    # run (Job Objects, page-file mappings, events), with their own tests and the control tests that time the worker. The
+    # control library, its JSON layer and the control socket (LocalServer and LocalClient over Winsock's AF_UNIX) build
+    # too, with their tests. The desktop app (OSCAIRN_STANDALONE, OSCAIRN_ENGINE, OSCAIRN_UI):
     # oscairn-ui (Slint on winit) starts and supervises oscairn-engine, which loads the audio device library (cpal's WASAPI,
     # midir's WinMM); the UI's headless tests and desktop-rust-ui (the app on --audio null) run, and the app's folder is kept
-    # as a zip, unsigned. Not ported yet, and switched off here: OSCAIRN_POSIX_HOST (the scanner, the other tests that use the
-    # worker or POSIX processes, hosts/' POSIX tests, the CLAP tools and kick-clap-host, devices/); OSCAIRN_LV2 stays at its
+    # as a zip, unsigned. Not ported yet, and switched off here: OSCAIRN_POSIX_HOST (the other tests that use the
+    # worker or POSIX processes, hosts/' POSIX tests, the CLAP tools, devices/); OSCAIRN_LV2 stays at its
     # default, off. Each port moves a part out of OSCAIRN_POSIX_HOST; the list only shrinks.
     name: windows (MSVC, partial)
     needs: changes

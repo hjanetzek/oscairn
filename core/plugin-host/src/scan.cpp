@@ -5,6 +5,10 @@
 #ifdef __linux__
 #include <sys/resource.h>
 #endif
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
 #define OSCAIRN_SCAN_SANITIZED 1
@@ -25,6 +29,11 @@ int main(int argc,char** argv) {
         // there only the helper's timeout applies.
         const rlimit cap{1ull<<30,1ull<<30};
         if(setrlimit(RLIMIT_AS,&cap)!=0){std::cerr<<"cannot limit scanner memory\n";return 3;}
+#endif
+#ifdef _WIN32
+        // The same cap, on committed memory, in a Job Object that also ends what a plugin started.
+        if(!kick::clap::confineHelper(1ull<<30)){std::cerr<<"cannot limit scanner memory\n";return 3;}
+        _setmode(_fileno(stdout),_O_BINARY); // the answer's bytes as they are, no CR added
 #endif
         if(extract){const auto out=oscairn::extract(argv[2],argv[3]);std::cout.write(out.data(),std::streamsize(out.size()));return 0;}
         const auto result=kick::clap::encodeScan(oscairn::inspectPlugin(argv[2],std::string(argv[1])=="--presets"));

@@ -129,6 +129,9 @@ IsolatedRun runIsolated(const std::vector<std::string>& arguments, uint32_t time
     return taken.run;
 }
 void watchParentPipe() { rust_clap_watch_parent_pipe(); }
+#ifdef _WIN32
+bool confineHelper(uint64_t memory) { return rust_clap_confine_helper(memory); }
+#endif
 
 std::string encodeScan(const ScanResult& result) {
     std::string out = magic;

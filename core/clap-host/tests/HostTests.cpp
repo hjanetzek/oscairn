@@ -30,6 +30,13 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#else
+#define NOMINMAX
+#include <windows.h>
+#define RTLD_NOW 0
+static HMODULE dlopen(const char* file, int) { return LoadLibraryA(file); }
+static void* dlsym(HMODULE library, const char* name) { return reinterpret_cast<void*>(GetProcAddress(library, name)); }
+static void dlclose(HMODULE library) { FreeLibrary(library); }
 #endif
 using namespace kick::clap;
 #include "AllocationGuard.h"
@@ -71,13 +78,14 @@ std::filesystem::path stateOf(const std::string& id, double value) {
 }
 }
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 4 && std::string(argv[1]) == "--launch") { ScanResult listed; std::string why; indexPresetsWithHelper(argv[2], argv[3], 30000, listed, why); return 0; }
+#endif
     check(argc == 6, "fixture paths");
     scratch = std::filesystem::temp_directory_path() / ("kick-clap-host-" + std::to_string(getpid()));
     std::filesystem::remove_all(scratch); std::filesystem::create_directories(scratch);
-#ifndef _WIN32
     auto diagnostics = dlopen(argv[1], RTLD_NOW);
     check(diagnostics != nullptr, "keep fixture diagnostics alive through all unloads");
-#endif
     const auto catalog = inspect(argv[1]);
     check(catalog.failures.empty() && catalog.plugins.size() == 14, "enumerate every descriptor in one binary");
     ScanResult decoded;
@@ -154,6 +162,26 @@ int main(int argc, char** argv) {
         unsetenv("KICK_FIXTURE_PRESETS_HANG"); unsetenv("KICK_FIXTURE_PRESETS_LOG");
         std::filesystem::remove_all(directory);
     }
+#else
+    {
+        // The same on Windows: the launcher is this program with --launch, ended outright.
+        const auto log = scratch / "asked";
+        setenv("KICK_FIXTURE_PRESETS_HANG", "1", 1); setenv("KICK_FIXTURE_PRESETS_LOG", log.c_str(), 1);
+        const auto quoted = [](const char* s) { return "\"" + std::string(s) + "\""; };
+        const auto launcher = HANDLE(_spawnl(_P_NOWAIT, argv[0], quoted(argv[0]).c_str(), "--launch", quoted(argv[2]).c_str(), quoted(argv[1]).c_str(), nullptr));
+        check(launcher != HANDLE(-1), "start a launcher for the hanging preset listing");
+        DWORD pid = 0;
+        for (int i = 0; i < 500 && !pid; ++i) {
+            std::ifstream line(log); std::string word;
+            if (!(line >> word >> pid)) { pid = 0; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+        }
+        const auto helper = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+        check(helper && WaitForSingleObject(helper, 0) == WAIT_TIMEOUT, "the hung listing reached the fixture's provider");
+        TerminateProcess(launcher, 1);
+        check(WaitForSingleObject(helper, 5000) == WAIT_OBJECT_0, "the helper ends itself once its launcher is killed");
+        CloseHandle(helper); CloseHandle(launcher);
+        unsetenv("KICK_FIXTURE_PRESETS_HANG"); unsetenv("KICK_FIXTURE_PRESETS_LOG");
+    }
 #endif
     const auto crashed = scan({argv[3]}, argv[2], 1000);
     check(crashed.failures.size() == 1, "scanner crash isolation");
@@ -167,7 +195,7 @@ int main(int argc, char** argv) {
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define KICK_SCAN_SANITIZED 1
 #endif
-#if defined(__linux__) && !defined(KICK_SCAN_SANITIZED) // same condition as the limit in tools/scan.cpp
+#if defined(_WIN32) || (defined(__linux__) && !defined(KICK_SCAN_SANITIZED)) // same condition as the limit in tools/scan.cpp
     check(scan({argv[5]}, argv[2], 10000).failures.size() == 1, "scanner memory limit stops a plugin allocating 2 GiB");
 #endif
 
@@ -301,7 +329,6 @@ int main(int argc, char** argv) {
     fullBlock.fill(Event::note(true, 60, 1));
     check(second->setParameter(7, .35) && render(*second, out, 128, fullBlock.data(), fullBlock.size()) && left[0] == .35f,
           "a full graph block cannot starve queued controls");
-#ifndef _WIN32
     auto blockProcess = reinterpret_cast<void(*)()>(dlsym(diagnostics, "fixture_block_process"));
     auto enteredProcess = reinterpret_cast<bool(*)()>(dlsym(diagnostics, "fixture_entered_process"));
     auto releaseProcess = reinterpret_cast<void(*)()>(dlsym(diagnostics, "fixture_release_process"));
@@ -317,7 +344,6 @@ int main(int argc, char** argv) {
     const auto gain = bytes(saved);
     double savedGain = 0; if (gain.size() == sizeof(savedGain)) std::memcpy(&savedGain, gain.data(), sizeof(savedGain));
     check(savedAfterProcessing && savedGain == .2, "save waits for dequeued commands to reach DSP");
-#endif
 
     // Buffers may alias when the host is an insert effect.
     h = load(catalog.plugins[1]);
@@ -435,7 +461,6 @@ int main(int argc, char** argv) {
     auto missing = catalog.plugins[0]; missing.id = "missing.id";
     check(!load(missing), "do not substitute another descriptor for missing saved ID");
     h.reset(); second.reset();
-#ifndef _WIN32
     {
         // CLAP gui: the effect floats its own window, so nothing is drawn. The host creates it with
         // the title, shows it, carries out the plugin's requests in service(), and destroys it
@@ -466,6 +491,5 @@ int main(int argc, char** argv) {
     auto users = reinterpret_cast<int(*)()>(dlsym(diagnostics, "fixture_entry_users"));
     check(users && users() == 0, "balanced per-binary entry init/deinit across instances");
     dlclose(diagnostics);
-#endif
     std::cout << "PASS: discovery isolation, descriptors, ports, note dialects, event offsets, state, parameters, lifecycle, concurrent control, overflow, sleep, errors, allocation-free rendering\n";
 }
