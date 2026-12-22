@@ -33,7 +33,7 @@ pub mod controller_surfaces;
 pub mod cpal_backend;
 pub mod device_selection;
 pub mod fifo;
-mod json;
+pub mod json;
 pub mod midi_block;
 pub mod midi_monitor;
 pub mod midi_stream;

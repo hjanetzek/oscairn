@@ -321,7 +321,8 @@ fn passwd_home() -> PathBuf {
     PathBuf::from("/")
 }
 
-fn configuration_folder() -> Result<PathBuf, String> {
+/// `SessionSetup.cpp`'s `configurationFolder`: the user's configuration folder.
+pub fn configuration_folder() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("OSCAIRN_CONFIG_HOME").filter(|home| !home.is_empty()) {
         return Ok(PathBuf::from(home));
     }
