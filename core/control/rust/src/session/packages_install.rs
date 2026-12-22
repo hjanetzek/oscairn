@@ -7,14 +7,15 @@
 //! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
 //! `core/control/src/packages.cpp`.
 
+use super::export::{assets_of, content_ref, resolve_asset};
 use super::packages_read::{
     app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
     read_bounded, read_recorded, recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded,
     InstalledPackage, PackagePartInfo, PluginKey, Recorded, RECORDED_MUTEX,
 };
 use super::packages_uninstall::{format_package4_error, looks_like_zip, open_package4, refuse, OpenedPackage4, Signer};
-use super::performance::{missing_items_of, saved_item_dependencies, ItemDependency};
-use super::Session;
+use super::performance::{assets_root, missing_items_of, saved_item_dependencies, sha256_file, ItemDependency};
+use super::{samples, Session};
 use crate::files::info::{self, Origin};
 use crate::files::item_types::{self, ItemType};
 use crate::files::library::{remove_stale_staging, staging_folder};
@@ -2138,6 +2139,26 @@ impl Session {
             let bytes = read_bounded(&unit.root.join(&i.path).join(&t.document), 4 * 1024 * 1024)?;
             let doc = json::parse(&bytes).ok_or_else(|| bad(format!("invalid JSON in {}", i.path)))?;
             out.missing_items.extend(saved_item_dependencies(&doc)?);
+            // The samples it uses, into the user's samples by their hash, so they stay when a library goes.
+            for mut r in assets_of(&unit.root.join(&i.path).join(&t.document))? {
+                if r.library.is_empty() && r.path.split_once(':').is_some_and(|(t, _)| t.contains('.')) {
+                    continue; // a model item reference (RFC 0052): missing_items says what is not here
+                }
+                let here = |f: &Path| f.is_file() && sha256_file(f).is_ok_and(|h| h == r.sha256);
+                let carried = r.sha256.get(..16).filter(|p| p.bytes().all(|c| c.is_ascii_hexdigit()));
+                let file = carried.and_then(|p| fs::read_dir(unit.root.join("Assets").join(p)).ok()?.flatten().map(|e| e.path()).find(|f| here(f)));
+                let found = if let Some(f) = file {
+                    self.import_asset(&f.to_string_lossy())?;
+                    true
+                } else if let Some((handler, id)) = content_ref(&r.path) {
+                    samples::resolve(&assets_root()?, handler, id).is_ok()
+                } else {
+                    resolve_asset(&assets_root()?, &mut r).is_ok()
+                };
+                if !found {
+                    out.notes.push(format!("{} uses a sample that is not in the archive or on this device: {}", i.name, r.path));
+                }
+            }
         }
         if as_library {
             let root = lib.libraries().join(&part.id);
