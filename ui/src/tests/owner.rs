@@ -313,8 +313,12 @@ fn the_scroll_bar_sits_close_to_the_list() {
 /// A finger on the Library's list as the device delivers it: the shell turns a touch into a press, moves and a release
 /// followed by the pointer leaving (Slint's touch state, `process_ended`); the same events here, `steps` moves from `from` to `to`.
 fn finger(s: &Shelf, from: (f32, f32), to: (f32, f32), steps: usize) {
+    finger_on(&s.ui(), from, to, steps);
+}
+
+/// The same on any screen.
+pub(super) fn finger_on(ui: &Shell, from: (f32, f32), to: (f32, f32), steps: usize) {
     use slint::platform::{PointerEventButton, WindowEvent};
-    let ui = s.ui();
     let w = ui.window();
     let at = |f: f32| slint::LogicalPosition::new(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
     w.dispatch_event(WindowEvent::PointerPressed { position: at(0.), button: PointerEventButton::Left });
