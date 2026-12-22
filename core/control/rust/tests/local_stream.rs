@@ -88,8 +88,17 @@ impl Rig {
         c.local.adopt(client).unwrap();
         c
     }
-    /// A request and its reply; the other clients read nothing meanwhile.
+    /// A request and its reply, asked again when refused as busy (-32009, it did not run: another's save took over 25 ms);
+    /// the other clients read nothing meanwhile.
     fn call(&mut self, c: &mut Client, method: &str, params: &str) -> String {
+        loop {
+            let reply = self.call_once(c, method, params);
+            if !reply.contains("-32009") {
+                return reply;
+            }
+        }
+    }
+    fn call_once(&mut self, c: &mut Client, method: &str, params: &str) -> String {
         // A large request goes in parts, as the server reads.
         let id = std::thread::scope(|scope| {
             let sending = scope.spawn(|| c.send(method, params));
@@ -375,10 +384,16 @@ fn a_flooding_app_costs_only_itself() {
         for i in 0..16 {
             calm.send(if i == 0 { "session.status" } else { "library.types" }, "{}");
         }
-        r.tick();
-        calm.read().unwrap();
-        let answered = std::mem::take(&mut calm.heard).iter().filter(|n| n.contains(r#""result""#)).count();
-        assert_eq!(answered, 16, "an app within its own budget is not refused during another's flood");
+        let mut replies = Vec::new();
+        for _ in 0..1000 {
+            r.tick();
+            calm.read().unwrap();
+            replies.extend(std::mem::take(&mut calm.heard).into_iter().filter(|n| n.contains(r#""id":"#)));
+            if replies.len() == 16 {
+                break;
+            }
+        }
+        assert!(replies.len() == 16 && !replies.iter().any(|n| n.contains("-32010")), "an app within its own budget is not refused during another's flood: {replies:?}");
         assert!(r.call(&mut host, "transport.set", &format!(r#"{{"tempo":{}}}"#, 60 + rounds)).contains(r#""result""#), "nor is the host's control");
         r.skip(Duration::from_millis(100));
     }
@@ -424,25 +439,38 @@ fn one_expensive_request_per_poll() {
     let mut first = r.connection(&mut host, r#"{"app":"com.example.twin","permissions":["library"]}"#);
     let mut second = r.connection(&mut first, "{}");
     r.tick();
-    let answered = |c: &mut Client| {
-        c.read().unwrap();
-        std::mem::take(&mut c.heard).iter().filter(|n| n.contains(r#""result""#)).count()
+    const SAVE: &str = r#"{"name":"twin","new":true}"#;
+    // Until each connection's saves are answered: how many a poll ran. One that came during another's of over 25 ms is
+    // refused as busy, not run, and asked again.
+    let mut ran = |on_first: i32, on_second: i32| {
+        let mut clients = [(&mut first, on_first), (&mut second, on_second)];
+        for (c, n) in &mut clients {
+            for _ in 0..*n {
+                c.send("library.save", SAVE);
+            }
+        }
+        let (mut left, mut most, deadline) = (on_first + on_second, 0, Instant::now() + 30 * SECOND);
+        while left > 0 && Instant::now() < deadline {
+            r.tick();
+            let mut now = 0;
+            for (c, _) in &mut clients {
+                c.read().unwrap();
+                for reply in std::mem::take(&mut c.heard).iter().filter(|n| n.contains(r#""id":"#)) {
+                    if reply.contains("-32009") {
+                        c.send("library.save", SAVE);
+                    } else {
+                        assert!(reply.contains(r#""result""#), "{reply}");
+                        now += 1;
+                    }
+                }
+            }
+            left -= now;
+            most = now.max(most);
+        }
+        (left, most)
     };
-    answered(&mut first);
-    for i in 0..3 {
-        first.send("library.save", &format!(r#"{{"name":"burst {i}","new":true}}"#));
-    }
-    for i in 0..3 {
-        r.tick();
-        assert_eq!(answered(&mut first), 1, "poll {i}");
-    }
-    for c in [&mut first, &mut second] {
-        c.send("library.save", r#"{"name":"twin","new":true}"#);
-    }
-    r.tick();
-    assert_eq!(answered(&mut first) + answered(&mut second), 1, "of two connections");
-    r.tick();
-    assert_eq!(answered(&mut first) + answered(&mut second), 1);
+    assert_eq!(ran(3, 0), (0, 1), "of one connection's");
+    assert_eq!(ran(2, 2), (0, 1), "of two connections'");
 }
 
 /// 16 KiB of line breaks, sent as 2 bytes each and relayed as 6: about 96 KiB a notice.
