@@ -27,6 +27,15 @@ for released user data. Preserve released work through supported upgrades; do no
 today's recreate-the-fixture policy to customers' saved sounds or Performances. This does
 not require preserving experimental pre-release formats now.
 
+## Naming other makers' products
+
+The owner's rule (2026-11-25, [#40](https://github.com/oscairn/oscairn/issues/40)):
+
+> brand and model names are fine on public pages and repositories when they name devices Oscairn runs on (for
+> example FANTOM in issue forms and device docs).
+
+It holds for this repository, the plugin repositories, package summaries and the website.
+
 ## Choose the boundary
 
 | Component | Interface today | Reference |
