@@ -902,6 +902,12 @@ pub fn wait_limits(long: Duration, no_answer: Duration) {
     with_app(0, |a| a.wait.limit(long, no_answer))
 }
 
+/// Tests: a question over the screen shown now, as a screen asks one.
+#[cfg(test)]
+pub fn ask(title: &str, message: &str, choices: &[&str]) {
+    with_app(0, |a| a.open_notice(a.screen, title, message, choices))
+}
+
 /// Tests: the memory the shell tells the engine it holds.
 #[cfg(test)]
 pub fn memory_override(bytes: Option<u64>) {
