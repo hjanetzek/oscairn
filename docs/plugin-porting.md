@@ -385,7 +385,10 @@ An `oscairn.ui` extension without `param_hint` is ignored, not refused.
   the next key latches again). Do not choke there: CC 120 (All Sound Off), a `NOTE_CHOKE` with
   key or channel −1 and `reset()` (the player's Panic) are the cuts. The host's other policy
   (`Session::StopNoteEffects::Cut`) sends that all-notes choke at a stop instead. A note effect
-  also sees the transport's playing flag fall when it was playing; treat both the same.
+  also sees the transport's playing flag fall when it was playing; treat both the same. In the
+  DAW plugin the DAW's stop is the press ([RFC 0047](rfcs/0047-daw-plugin.md#inside-the-daws-process)),
+  and the transport is the DAW's: its position jumps at a loop, can be negative before the
+  song's start, and its time signature can be any.
 - **Hardware MIDI output:** a part can send its MIDI to hardware outputs too ([RFC 0012](rfcs/0012-sync-external-midi-and-multi-device.md#step-1-status)).
   A sequencer's or MIDI effect's note output reaches them as MIDI: notes, pressure (as
   aftertouch) and its MIDI events' channel messages; parameter events and other CLAP events

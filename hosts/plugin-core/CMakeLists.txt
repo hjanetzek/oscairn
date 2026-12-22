@@ -34,12 +34,13 @@ foreach(triple IN LISTS _sp_triples)
 endforeach()
 list(GET _sp_triples 0 triple)
 set(plugin_core_test "${plugin_cargo}/${triple}/release/examples/plugin_core")
+set(plugin_clap_transport_test "${plugin_cargo}/${triple}/release/examples/clap_transport" PARENT_SCOPE) # ../plugin-clap runs it
 list(GET libs 0 lib)
 if(NOT libs STREQUAL lib) # several macOS architectures: one universal library
     set(lib "${plugin_cargo}/liboscairn_plugin_clap.a")
     list(APPEND cmds COMMAND lipo -create ${libs} -output "${lib}")
 endif()
-add_custom_target(oscairn_plugin_rust_build ALL ${cmds} BYPRODUCTS "${lib}" "${plugin_core_test}"
+add_custom_target(oscairn_plugin_rust_build ALL ${cmds} BYPRODUCTS "${lib}" "${plugin_core_test}" "${plugin_cargo}/${triple}/release/examples/clap_transport"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the DAW plugin (${_sp_triples})" VERBATIM)
 add_library(oscairn_plugin_rust STATIC IMPORTED GLOBAL)
 set_target_properties(oscairn_plugin_rust PROPERTIES IMPORTED_LOCATION "${lib}")
@@ -52,7 +53,8 @@ add_dependencies(oscairn_plugin_rust oscairn_plugin_rust_build)
 add_library(oscairn-plugin-core-asset-synth MODULE ../engine/tests/asset_synth.cpp)
 target_link_libraries(oscairn-plugin-core-asset-synth PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-plugin-core-asset-synth PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-set(run "${plugin_core_test}" $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:oscairn-plugin-core-asset-synth>)
+set(run "${plugin_core_test}" $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:oscairn-plugin-core-asset-synth>
+    $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_transpose>)
 add_test(NAME plugin-core-rust COMMAND ${run})
 add_test(NAME plugin-core-workers-rust COMMAND ${run} $<TARGET_FILE:oscairn-plugin-worker>)
 set_tests_properties(plugin-core-rust plugin-core-workers-rust PROPERTIES TIMEOUT 120)

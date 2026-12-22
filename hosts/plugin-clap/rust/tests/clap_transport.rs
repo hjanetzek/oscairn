@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A DAW's transport given to the built Oscairn.clap as a DAW gives it (#305): the block's own and transport events inside
+//! it, at blocks longer than the core's. The Performance is the Step Sequencer playing the Basic Synth on each fourth
+//! beat, so where its note is heard says what beat the plugins were given at which frame.
+//!
+//!   clap_transport Oscairn.clap's-binary basic-synth.clap step-sequencer.clap
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)] // a test: a panic is its failure
+
+use clap_sys::{entry::*, events::*, factory::plugin_factory::*, fixedpoint::*, host::clap_host, plugin::clap_plugin, process::*, version::CLAP_VERSION};
+use clap_sys::audio_buffer::clap_audio_buffer;
+use oscairn_control::session::{ChainPlace, PartInput};
+use oscairn_control::Session;
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+extern "C" {
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+const FRAMES: usize = 4096;
+
+/// A transport playing at this beat and tempo; `at`: its frame, as an event.
+fn playing(at: u32, beats: f64, tempo: f64) -> clap_event_transport {
+    // SAFETY: plain data, all zeros valid.
+    let mut t: clap_event_transport = unsafe { std::mem::zeroed() };
+    t.header = clap_event_header { size: size_of::<clap_event_transport>() as u32, time: at, space_id: CLAP_CORE_EVENT_SPACE_ID, type_: CLAP_EVENT_TRANSPORT, flags: 0 };
+    t.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
+    t.song_pos_beats = (beats * CLAP_BEATTIME_FACTOR as f64) as i64;
+    t.tempo = tempo;
+    t
+}
+fn stopped() -> clap_event_transport {
+    let mut t = playing(0, 0.0, 120.0);
+    t.flags &= !CLAP_TRANSPORT_IS_PLAYING;
+    t
+}
+
+unsafe extern "C" fn count(list: *const clap_input_events) -> u32 {
+    // SAFETY: `block`'s list.
+    unsafe { &*(*list).ctx.cast::<Vec<clap_event_transport>>() }.len() as u32
+}
+unsafe extern "C" fn event(list: *const clap_input_events, i: u32) -> *const clap_event_header {
+    // SAFETY: as above.
+    let events = unsafe { &*(*list).ctx.cast::<Vec<clap_event_transport>>() };
+    std::ptr::from_ref(&events[i as usize]).cast()
+}
+unsafe extern "C" fn refuse(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+    false
+}
+unsafe extern "C" fn no_extension(_: *const clap_host, _: *const c_char) -> *const c_void {
+    null()
+}
+unsafe extern "C" fn no_request(_: *const clap_host) {}
+
+struct Plugin(*const clap_plugin);
+impl Plugin {
+    /// A block of FRAMES: the left channel.
+    fn block(&self, transport: Option<clap_event_transport>, events: Vec<clap_event_transport>) -> Vec<f32> {
+        let (mut left, mut right) = (vec![9f32; FRAMES], vec![9f32; FRAMES]);
+        let mut channels = [left.as_mut_ptr(), right.as_mut_ptr()];
+        let mut out = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+        let input = clap_input_events { ctx: (&raw const events).cast_mut().cast(), size: Some(count), get: Some(event) };
+        let output = clap_output_events { ctx: null_mut(), try_push: Some(refuse) };
+        let block = clap_process {
+            steady_time: -1,
+            frames_count: FRAMES as u32,
+            transport: transport.as_ref().map_or(null(), std::ptr::from_ref),
+            audio_inputs: null(),
+            audio_outputs: &mut out,
+            audio_inputs_count: 0,
+            audio_outputs_count: 1,
+            in_events: &input,
+            out_events: &output,
+        };
+        // SAFETY: an activated plugin, on the one thread that plays it; the block's all outlive the call.
+        let status = unsafe { (*self.0).process.unwrap()(self.0, &block) };
+        assert_eq!(status, CLAP_PROCESS_CONTINUE);
+        assert!(left.iter().chain(&right).all(|x| x.abs() < 8.0), "every sample is written, and sound");
+        left
+    }
+    /// Where the note in one block begins, played after a stop long enough for the last note to end.
+    fn heard(&self, transport: clap_event_transport, events: Vec<clap_event_transport>) -> Option<usize> {
+        (0..30).for_each(|_| _ = self.block(Some(stopped()), vec![]));
+        let quiet = self.block(Some(stopped()), vec![]);
+        assert!(quiet.iter().all(|x| x.abs() < 1e-3), "silence while stopped");
+        self.block(Some(transport), events).iter().position(|x| x.abs() >= 0.05)
+    }
+    fn hears(&self, transport: clap_event_transport, events: Vec<clap_event_transport>, frame: usize, what: &str) {
+        let at = self.heard(transport, events);
+        assert!(at.is_some_and(|at| at.abs_diff(frame) <= 48), "{what}: a note at {frame}, not at {at:?}");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [clap, synth, sequencer] = args.as_slice() else { panic!("usage: clap_transport Oscairn.clap's-binary basic-synth.clap step-sequencer.clap") };
+    let home = std::env::temp_dir().join(format!("oscairn-clap-transport-test-{}", std::process::id()));
+    let bundle = home.join("bundled");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
+    std::env::set_var("OSCAIRN_BUNDLED_PLUGINS", &bundle);
+    for (from, name) in [(synth, "synth.clap"), (sequencer, "sequencer.clap")] {
+        std::fs::copy(from, bundle.join(name)).unwrap();
+    }
+    let mut s = Session::new(48000.0, 512).unwrap();
+    let part = s.add_part("Sequence", PartInput::default(), None).unwrap();
+    for (at, path) in [(0, sequencer), (1, synth)] {
+        let node = s.add(&format!("plugin {at}"), path, "").unwrap();
+        s.insert_into_part(part, at, node, ChainPlace::default()).unwrap();
+        if at == 0 {
+            // step-sequencer/Parameters.h: track 1's steps 2 to 16 off, and track 2 muted.
+            assert!((101..116).all(|step| s.set_parameter(node, step, 0.0).unwrap()));
+            assert!(s.set_parameter(node, 21, 1.0).unwrap());
+        }
+    }
+    s.commit().unwrap();
+    std::env::set_var("OSCAIRN_CLAP_PERFORMANCE", s.save_performance_to_library("Transport", true).unwrap());
+    drop(s);
+
+    let host = clap_host {
+        clap_version: CLAP_VERSION,
+        host_data: null_mut(),
+        name: c"clap_transport".as_ptr(),
+        vendor: c"Oscairn".as_ptr(),
+        url: c"".as_ptr(),
+        version: c"1".as_ptr(),
+        get_extension: Some(no_extension),
+        request_restart: Some(no_request),
+        request_process: Some(no_request),
+        request_callback: Some(no_request),
+    };
+    let path = CString::new(clap.as_str()).unwrap();
+    // SAFETY: the plugin's own entry, factory and calls, in CLAP's order, on this one thread; `host` outlives the plugin.
+    let p = unsafe {
+        let library = dlopen(path.as_ptr(), 2); // RTLD_NOW
+        assert!(!library.is_null(), "{clap} loads");
+        let entry = dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap();
+        assert!(entry.init.unwrap()(path.as_ptr()));
+        let factory = entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>();
+        let p = (*factory).create_plugin.unwrap()(factory, &host, c"org.oscairn.oscairn".as_ptr());
+        assert!((*p).init.unwrap()(p) && (*p).activate.unwrap()(p, 48000.0, 1, FRAMES as u32) && (*p).start_processing.unwrap()(p));
+        Plugin(p)
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    while p.block(Some(playing(0, 0.0, 120.0)), vec![]).iter().all(|x| x.abs() < 0.05) {
+        assert!(Instant::now() < until, "the Performance loads, and plays with the DAW");
+        p.block(Some(stopped()), vec![]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 24000 frames a beat at 120.
+    p.hears(playing(0, 4.0, 120.0), vec![], 0, "the DAW plays from beat 4");
+    p.hears(playing(0, 3.9, 120.0), vec![], 2400, "beat 4 comes inside a long block");
+    p.hears(playing(0, 3.9, 240.0), vec![], 1200, "and sooner at twice the tempo");
+    p.hears(stopped(), vec![playing(1000, 4.0, 120.0)], 1000, "a start inside the block");
+    p.hears(playing(0, 5.0, 120.0), vec![playing(3000, 4.0, 120.0)], 3000, "a loop jump inside the block");
+    p.hears(playing(0, 3.9, 120.0), vec![playing(1200, 3.95, 60.0)], 3600, "a tempo change inside the block");
+    let mut stop = stopped();
+    stop.header.time = 1000;
+    assert_eq!(p.heard(playing(0, 3.9, 120.0), vec![stop]), None, "a stop before the beat");
+
+    // Seconds alone; and values whose flags say they are not there are not read.
+    let mut t = playing(0, 0.0, 120.0);
+    t.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
+    (t.song_pos_beats, t.song_pos_seconds) = (i64::MAX, (1.95 * CLAP_SECTIME_FACTOR as f64) as i64);
+    p.hears(t, vec![], 2400, "1.95 seconds at 120 is beat 3.9");
+    let mut t = playing(0, 3.9, 9.0);
+    t.flags &= !CLAP_TRANSPORT_HAS_TEMPO;
+    p.hears(t, vec![], 2400, "no tempo said: the last one, 120");
+
+    // Nonsense: more events than are kept, out of order, past the block, too short, and values no transport has.
+    let mut many: Vec<_> = (0..200u32).map(|n| playing((n * 7919) % 5000, f64::from(n), if n % 2 == 0 { f64::NAN } else { -1.0 })).collect();
+    for (n, t) in many.iter_mut().enumerate() {
+        match n % 5 {
+            0 => (t.song_pos_beats, t.bar_start, t.bar_number) = (i64::MAX, i64::MIN, i32::MAX),
+            1 => (t.song_pos_beats, t.bar_start, t.bar_number) = (i64::MIN, i64::MAX, i32::MIN),
+            2 => (t.flags, t.tempo) = (u32::MAX, f64::INFINITY),
+            3 => t.header.size = 16,
+            _ => t.header.time = u32::MAX,
+        }
+    }
+    p.block(Some(many[2]), many.clone());
+    p.block(None, many);
+    p.hears(playing(0, 3.9, 120.0), vec![], 2400, "after them the DAW is followed again");
+    // The last of too many is the one kept.
+    let mut many: Vec<_> = (0..100).map(|n| playing(n, 5.0, 120.0)).collect();
+    many.push(playing(2000, 4.0, 120.0));
+    p.hears(playing(0, 5.0, 120.0), many, 2000, "the last of a hundred moves");
+    // No transport: nothing plays, wherever the DAW was.
+    p.heard(playing(0, 5.0, 120.0), vec![]);
+    assert!((0..40).all(|_| p.block(None, vec![]).iter().all(|x| x.abs() < 0.05)), "a DAW with no transport starts nothing");
+
+    // SAFETY: as above.
+    unsafe {
+        (*p.0).stop_processing.unwrap()(p.0);
+        (*p.0).deactivate.unwrap()(p.0);
+        (*p.0).destroy.unwrap()(p.0);
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+    println!("Oscairn.clap follows the DAW's transport");
+}

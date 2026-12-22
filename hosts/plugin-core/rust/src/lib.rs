@@ -9,6 +9,7 @@ mod state;
 use oscairn_control::files::library::LibraryQuery;
 use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, SessionAudio};
 use oscairn_control::Session;
+pub use oscairn_control::transport::HostTransport;
 use oscairn_engine_core::Event;
 use state::State;
 use std::cell::UnsafeCell;
@@ -322,8 +323,8 @@ struct Audio {
     events: [Event; MAX_EVENTS],
 }
 
-/// Threads: the host's main thread calls everything but `process`; one audio thread calls `process`, only between
-/// `activate` and `deactivate`. The engine's Session runs on a control thread of the instance's own, where picks and
+/// Threads: the host's main thread calls everything but `process` and `set_transport`; one audio thread calls those, only
+/// between `activate` and `deactivate`. The engine's Session runs on a control thread of the instance's own, where picks and
 /// restores load while `process` keeps playing the Performance before them (the engine's switch rules: its notes ring out,
 /// the new one starts when ready).
 pub struct Instance {
@@ -333,7 +334,7 @@ pub struct Instance {
     thread: Option<JoinHandle<()>>,
     audio: UnsafeCell<Option<Audio>>, // `process`'s alone until the drop
 }
-// SAFETY: `audio` is reached in `process` alone, whose caller makes one call at a time, and in the drop; the sender is
+// SAFETY: `audio` is reached in `process` and `set_transport` alone, whose caller makes one call at a time, and in the drop; the sender is
 // only used through &self on the main thread and is Sync itself; the rest is.
 unsafe impl Sync for Instance {}
 
@@ -408,12 +409,25 @@ impl Instance {
         self.post(|c| c.shared.active.store(false, Release)); // after an activation still waiting behind a load
     }
 
+    /// Audio thread: no locks, no allocation. The DAW's transport at the next block's first frame: every plugin gets it, with
+    /// its tempo, time signature and position in place of the Performance's own. It moves on by itself through the blocks
+    /// that follow, until set again. None: the DAW has none, and the Performance's tempo plays, stopped.
+    ///
+    /// # Safety
+    /// As `process`: one call to either at a time, and none during the drop.
+    pub unsafe fn set_transport(&self, transport: Option<HostTransport>) {
+        // SAFETY: the caller's one call at a time.
+        if let Some(audio) = unsafe { &mut *self.audio.get() } {
+            audio.session.follow_host(transport);
+        }
+    }
+
     /// Audio thread: no locks, no allocation. `events` sorted by frame, frames within the block; `main` the main stereo bus,
     /// left and right, written whole. False for a block it could not play (no frames or more than `max_frames`, no main bus,
     /// or not active), which then is silence where there is a bus to write.
     ///
     /// # Safety
-    /// One call at a time, and none during the drop; each of `main` is null or holds `frames` writable samples.
+    /// One call at a time, `set_transport`'s too, and none during the drop; each of `main` is null or holds `frames` writable samples.
     pub unsafe fn process(&self, main: [*mut f32; 2], frames: u32, events: &[MidiEvent]) -> bool {
         let bus = main.iter().all(|p| !p.is_null());
         // SAFETY: the caller's one call at a time.
