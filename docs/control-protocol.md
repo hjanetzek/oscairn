@@ -115,7 +115,7 @@ request members.
 | `state.info` | `{"node":"synth"}` | `{"supported":true}` when opaque state export is available |
 | `state.save` | `{"node":"synth","directory":"/path/to/new-state"}` | `{"saved":true}` after publishing a new state directory |
 | `window.info` | `{"node":"synth"}` | `{"available":true}` when the plugin has a window of its own (CLAP's GUI extension) that this engine can show |
-| `window.show` | `node`, `show`, optional `title`: opens the plugin's own window titled `title`, or titles and raises it if open; `show` false closes it. The process hosting the plugin shows it (its worker, as a window of its own); it closes when the node goes away ([RFC 0019](rfcs/0019-adaptive-ui.md#plugin-windows)). `-32005` when the plugin cannot open it | `{"shown":true}` or `{"shown":false}` |
+| `window.show` | `node`, `show`, optional `title`: opens the plugin's own window titled `title`, or titles and raises it if open; `show` false closes it. The process hosting the plugin shows it (its worker, or the engine for a plugin placed there, as a window of its own); it closes when the node goes away ([RFC 0019](rfcs/0019-adaptive-ui.md#plugin-windows)). `-32005` when the plugin cannot open it | `{"shown":true}` or `{"shown":false}` |
 | `presets.list` | `{"node":"synth"}` | `{"presets":[{"uri":"urn:example:preset","name":"Warm"}]}` |
 | `properties.list` | `{"node":"sampler"}` | `properties` entries: `uri`, `name`, `type`, `readable`, `writable` |
 | `properties.get` | `{"node":"sampler","uri":"…"}` | `{"value":null}` or a typed plugin-confirmed value |

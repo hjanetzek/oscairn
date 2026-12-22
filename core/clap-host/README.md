@@ -7,7 +7,7 @@ limits in [`kick_clap/Host.h`](../plugin-host/include/kick_clap/Host.h) and disc
 [`clap_host.h`](../plugin-host/src/clap_host.h). The C++ host it replaced (`src/Host.cpp`) is deleted;
 what it did with the test fixtures is kept in `tests/vectors`, which `clap-host-rust-replay` holds the Rust host to. The
 host's own windows for plugins' editors are Rust too (`rust/src/window.rs`: Cocoa on macOS through the Objective-C
-runtime, none elsewhere yet); the C++ left here is the test fixtures. It has no device or JUCE dependency.
+runtime, X11 on Linux through libxcb opened at run time, none on Windows yet); the C++ left here is the test fixtures. It has no device or JUCE dependency.
 The [shared PluginHost](../plugin-host/include/oscairn/plugin_host.h) and graph build on it;
 new plugin authors should start with the [developer guide](../../docs/developer-guide.md).
 The vendored CLAP SDK revision is in `third_party/clap/upstream.json`.

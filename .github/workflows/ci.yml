@@ -728,7 +728,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema xvfb
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
       - name: Build
