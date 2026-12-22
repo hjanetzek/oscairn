@@ -258,6 +258,12 @@ impl Plugin {
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         each!(self, h => h.sound_contexts())
     }
+    pub fn try_sound_contexts(&self) -> Result<Vec<oscairn_sound_context_info_t>, Failure> {
+        match self {
+            Plugin::Clap(h) => Ok(h.sound_contexts()),
+            Plugin::Worker(h) => h.try_sound_contexts(),
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_sound(
         &self,

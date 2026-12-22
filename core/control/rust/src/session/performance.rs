@@ -86,7 +86,7 @@ pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 #[derive(Default)]
 pub(super) struct State {
     /// Where each node's instance opened from (loaded_): what another Performance may take over.
-    loaded: BTreeMap<u32, load::Loaded>,
+    pub(in crate::session) loaded: BTreeMap<u32, load::Loaded>,
     /// engine.timing's last Performance open (session.h:844).
     pub(in crate::session) last_open: super::timing::Open,
     /// The last Performance's nodes ringing out (leaving_), in the graph beside this one's.

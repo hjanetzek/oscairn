@@ -327,7 +327,7 @@ impl Session {
         let target = self.find_part(part_id)?.clone();
         let types = self.library()?.types.clone();
         let performance = self.sound_performance(&doc, &target, &bytes, &types)?;
-        let prepared = self.read_value(&root, &mut [], false, performance)?;
+        let prepared = self.read_value(&root, &mut [], false, Self::shares_parts(), performance)?;
         // A Performance opens with a silent stand-in for a plugin that refuses its state (#331); a Sound does not load, and
         // the part keeps what it plays (performance.cpp's addNodes).
         for (id, node) in prepared.next.nodes() {

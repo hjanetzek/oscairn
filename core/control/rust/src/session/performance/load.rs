@@ -4,15 +4,13 @@
 //! parts.cpp's ringOut), ported function by function.
 //!
 //! What the Rust Session holds so far is read: nodes with an instance of their own (and their off modes), wires, parts with plain chains, pads
-//! and the transport. shortcut: the budget only refuses an incoming Performance over the CPU budget (budget.cpp's
-//! admission); memory admission is not ported, so every change is seamless and nothing is let go or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
-//! prepared Performances and no auditions. A plugin that is not here, or refuses its saved state, stands in its place
-//! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
-//! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
-//! unlinked and momentary controls, and the input settings. A document using what the Rust Session cannot hold yet
-//! (shared engines) is refused, never opened with it lost. Each comes with its section. Sound assets
-//! are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a
-//! part keeps the Sound it came from.
+//! and the transport. Shared sound contexts, effect contexts, groups formed on their own, and worker-placement identity are also read.
+//! shortcut: the budget only refuses an incoming Performance over the CPU budget (budget.cpp's admission); memory admission is not ported,
+//! so every change is seamless and nothing is let go or faded for it; prepared Performances and auditions are not ported. A plugin that is
+//! not here, or refuses its saved state, stands in its place silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key,
+//! the master, node roles, a part's key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls,
+//! assignments, unlinked and momentary controls, and the input settings. Sound assets are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a part
+//! keeps the Sound it came from.
 
 use super::super::assignments::{press_control, valid_physical_control};
 use super::super::{functions_from, pedals_from, DeviceRule, InputKind, Lane, NoteZone, PartInput, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS};
@@ -20,7 +18,6 @@ use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartSource, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
-use super::super::sharing::same_path;
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::{bad, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
@@ -29,6 +26,7 @@ use crate::transport::ClockSource;
 use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{self, fs_error};
 use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
+use oscairn_engine_core::context::{Engine, SoundContext as SharedSoundContext};
 use oscairn_engine_core::graph::{Graph, Host};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +47,9 @@ pub(in crate::session) struct Loaded {
     pub build: String,
     pub source: String,
 }
+
+/// The plugin identity, build, path and worker placement a node would load (`Want`).
+type PluginWant = (String, String, String, PathBuf, bool);
 
 /// An instance another Performance may take over (Session::Free): kept warm (node 0), or the playing one's.
 pub(in crate::session) struct Free {
@@ -82,6 +83,22 @@ impl Drop for Beside {
         // Prepared and never selected: nothing pins them, so they go at once.
         for &id in &self.fresh {
             let _ = self.host.discard_sound(id, false);
+        }
+    }
+}
+
+/// Sounds prepared on playing engines for a Performance not open yet (`Session::Claimed`).
+#[derive(Default)]
+struct Claimed {
+    contexts: Vec<Arc<SharedSoundContext>>,
+    sounds: Vec<(Arc<Host>, u32)>,
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        // Prepared and never selected: nothing pins them, so they go at once.
+        for (host, id) in self.sounds.drain(..) {
+            let _ = host.discard_sound(id, false);
         }
     }
 }
@@ -143,7 +160,9 @@ pub(in crate::session) struct Prepared {
     next_wire: u32,
     taken: Vec<u32>,
     pub(super) origins: BTreeMap<u32, Loaded>,
+    states: BTreeMap<u32, String>,
     beside: Vec<Beside>,
+    claimed: Claimed,
     held: Vec<(u32, u32)>,
     pub(super) off_modes: BTreeMap<u32, OffMode>,
     pub(super) disabled: BTreeSet<u32>,
@@ -155,7 +174,6 @@ pub(in crate::session) struct Prepared {
     pub(super) notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
     stats: super::super::timing::Open, // engine.timing's open: its counts and the read's times
 }
-
 
 /// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
 #[derive(Default)]
@@ -660,6 +678,194 @@ pub(super) fn check_host_ports(node: &Value, h: &Host) -> Result<(), String> {
 pub(super) fn check_note_ports(node: &Value, h: &Host) -> Result<bool, String> {
     Ok(integer(field(node, "noteInputs")?, 16)? == h.note_input_ports() && integer(field(node, "noteOutputs")?, 16)? == h.note_output_ports())
 }
+/// A saved node's channel and output bus in a shared engine (`soundOf`).
+#[derive(Clone, Copy)]
+struct SoundPlace {
+    channel: u16,
+    bus: u32,
+}
+
+fn sound_of(node: &Value) -> Result<Option<SoundPlace>, String> {
+    let saved = field(node, "sound")?;
+    if matches!(saved, Value::Null) {
+        return Ok(None);
+    }
+    fields(saved, &["channel", "bus"])?;
+    Ok(Some(SoundPlace {
+        channel: integer(field(saved, "channel")?, 15)? as u16,
+        bus: integer(field(saved, "bus")?, 31)?,
+    }))
+}
+/// `performance.cpp:2117-2118`: sibling identity uses the root's saved path hint, not the path it loaded from.
+fn shared_engine_identity(root_id: &str, root_loaded_path: &str, saved_root_path: &str, sibling_id: &str, sibling_path: &str) -> bool {
+    let _ = root_loaded_path; // the root may have loaded from elsewhere
+    root_id == sibling_id && saved_root_path == sibling_path
+}
+
+/// `inRoom`: a plugin's declared memory is checked before it prepares sounds or activates.
+struct MemoryRoom<'a> {
+    host: &'a Host,
+    room: u64,
+}
+
+impl Drop for MemoryRoom<'_> {
+    fn drop(&mut self) {
+        if self.room != 0 {
+            self.host.set_memory_room(0);
+        }
+    }
+}
+
+fn in_room<T, E>(host: &Host, room: u64, prepare: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    if room != 0 {
+        host.set_memory_room(room);
+    }
+    let _room = MemoryRoom { host, room };
+    prepare()
+}
+
+/// `joinEngine`: prepare one node's snapshot beside an engine, discard sounds it cannot use, and
+/// reserve its first free channel and bus. A snapshot selecting more than one sound is refused.
+fn join_engine(
+    engine: &Arc<Engine>,
+    folder: &Path,
+    later: bool,
+    room: u64,
+) -> Result<Option<Arc<SharedSoundContext>>, String> {
+    if engine.room() == 0 {
+        return Ok(None);
+    }
+    let before: BTreeSet<u32> = engine.host.sound_contexts().into_iter().map(|c| c.id).collect();
+    let selected = in_room(&engine.host, room, || {
+        engine.host.prepare_snapshot(&folder.to_string_lossy()).map_err(|f| f.message)
+    });
+    let Ok(selected) = selected else {
+        return Ok(None);
+    };
+    let one = selected.first().is_some_and(|first| selected.iter().all(|id| id == first));
+    for context in engine.host.sound_contexts() {
+        if !before.contains(&context.id) && (!one || selected.first().copied() != Some(context.id)) {
+            engine.host.discard_sound(context.id, false).map_err(|f| f.message)?;
+        }
+    }
+    if !one {
+        return Ok(None);
+    }
+    let channel = engine.free_channel().ok_or_else(|| "a shared engine's channel or output bus is taken or missing".to_owned())?;
+    let bus = engine.free_bus().ok_or_else(|| "a shared engine's channel or output bus is taken or missing".to_owned())?;
+    let sound = selected.first().copied().ok_or_else(|| "no sound is selected on a shared engine's channel".to_owned())?;
+    match SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), later) {
+        Ok(context) => Ok(Some(context)),
+        Err(error) => {
+            let _ = engine.host.discard_sound(sound, false);
+            Err(error)
+        }
+    }
+}
+
+/// `savedSound`: restore the values of one context of a saved engine. With `first`, its engine is
+/// already loaded; otherwise the instance is given the engine's own snapshot first.
+fn saved_sound(
+    node: &Value,
+    folder: &Path,
+    instance: Option<&Arc<Host>>,
+    first: Option<&Arc<Host>>,
+) -> Result<Arc<SharedSoundContext>, String> {
+    let place = sound_of(node)?.ok_or_else(|| bad("a node without a shared engine place"))?;
+    let engine = if let Some(first) = first {
+        first.context().ok_or_else(|| bad("its shared engine is not here"))?.engine.clone()
+    } else {
+        let instance = instance.ok_or_else(|| bad("its shared engine is not here"))?;
+        let bus_parameter = SharedSoundContext::bus_parameter(instance).ok_or_else(|| bad("the plugin cannot share its instance"))?;
+        instance.load_snapshot(&folder.join("engine").to_string_lossy()).map_err(|f| f.message)?;
+        Engine::new(instance.clone(), bus_parameter)
+    };
+    let sound = engine
+        .host
+        .sound_contexts()
+        .into_iter()
+        .filter(|c| c.selected_channels & (1u32 << u32::from(place.channel)) != 0)
+        .map(|c| c.id)
+        .next_back()
+        .ok_or_else(|| bad("no sound is selected on a shared engine's channel"))?;
+    let context = SharedSoundContext::new(engine, place.channel, place.bus, Some(sound), false)?;
+    context.load_snapshot(&folder.to_string_lossy()).map_err(|f| f.message)?;
+    Ok(context)
+}
+
+/// The shared-sibling catch path: memory refusal propagates; every other error becomes a stand-in.
+fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &str) -> Result<Arc<Host>, String> {
+    if memory_refusal(error) {
+        return Err(error.to_owned());
+    }
+    let reason = format!("its shared engine is not here: {error}");
+    Ok(Arc::new(stand_in(node, folder, refs, &reason, false)?))
+}
+
+/// Apart-mode sibling: use the root's engine when it is a sound context; otherwise C++ catches
+/// `savedSound`'s failure and stands the sibling in (performance.cpp:2126-2130). The Boolean says
+/// whether the saved engine context was restored, so the caller knows whether to restore the node.
+fn apart_sibling_host(
+    node: &Value,
+    folder: &Path,
+    root: &Arc<Host>,
+    refs: &BTreeSet<u32>,
+    room: u64,
+) -> Result<(Arc<Host>, bool), String> {
+    let restored = in_room(root, room, || saved_sound(node, folder, None, Some(root)));
+    match restored {
+        Ok(context) => Ok((Arc::new(Host::Context(context)), true)),
+        Err(error) => Ok((sibling_stand_in(node, folder, refs, &error)?, false)),
+    }
+}
+
+/// `freePlace`: the first channel and output bus not already reserved by an engine.
+fn free_place(engine: &Engine) -> Result<(u16, u32), String> {
+    let channel = engine.free_channel().ok_or_else(|| "a shared engine's channel or output bus is taken or missing".to_owned())?;
+    let bus = engine.free_bus().ok_or_else(|| "a shared engine's channel or output bus is taken or missing".to_owned())?;
+    Ok((channel, bus))
+}
+/// `claimedSound`: a node of a saved engine claimed into a playing engine, on a free channel and bus.
+fn claimed_sound(node: &Value, claimed: &(Arc<Engine>, [u32; 16])) -> Result<Arc<SharedSoundContext>, String> {
+    let place = sound_of(node)?.ok_or_else(|| bad("a node without a shared engine place"))?;
+    let (engine, selected) = claimed;
+    let (channel, bus) = free_place(engine)?;
+    let sound = selected.get(usize::from(place.channel)).copied().ok_or_else(|| bad("no sound is selected on a shared engine's channel"))?;
+    SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), true)
+}
+/// Save one sound of a native engine (`PluginHost::saveSound`); pooled instruments cannot form one.
+fn save_sound_on(host: &Host, id: u32, directory: &Path) -> Result<(), String> {
+    match host {
+        Host::Direct(plugin) => plugin.save_sound(id, &directory.to_string_lossy()).map_err(|f| f.message),
+        Host::Context(context) => save_sound_on(&context.engine.host, id, directory),
+        Host::Pool(_) => Err("Plugin cannot save a sound on its own".to_owned()),
+    }
+}
+
+/// `alone`: give `to` the sound its channel selects on `from`, without sharing the engine.
+fn alone(from: &Host, to: &Host, channel: u16, room: u64) -> Result<(), String> {
+    let sound = from
+        .sound_contexts()
+        .into_iter()
+        .filter(|c| c.selected_channels & (1u32 << u32::from(channel)) != 0)
+        .map(|c| c.id)
+        .next()
+        .ok_or_else(|| bad("no sound is selected on a shared engine's channel"))?;
+    let folder = TemporaryDirectory::new()?;
+    let saved = folder.path.join("sound");
+    save_sound_on(from, sound, &saved)?;
+    in_room(to, room, || to.load_snapshot(&saved.to_string_lossy()).map_err(|f| f.message))
+}
+/// A split sibling is given its channel's sound only when it can share; a stand-in stays as saved
+/// (performance.cpp:2123-2126). The Boolean says whether `alone` ran.
+fn split_sibling_alone(host: &Host, alone: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    if SharedSoundContext::bus_parameter(host).is_none() {
+        return Ok(false);
+    }
+    alone()?;
+    Ok(true)
+}
+
 /// A document's lock (readLock).
 pub(super) fn read_lock(d: &Value) -> Result<Vec<LockEntry>, String> {
     let lock = field(d, "lock")?;
@@ -744,6 +950,57 @@ pub(super) fn read_document(root: &Path) -> Result<Value, String> {
 pub(super) fn state_refusal(e: &str) -> bool {
     e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
 }
+/// `memoryRefusal`: a declared-memory refusal is not a state refusal and must not become a stand-in
+/// (performance.cpp:484-486).
+pub(super) fn memory_refusal(e: &str) -> bool {
+    e.contains(" MiB of memory where ")
+}
+/// `performance.cpp:2073`: reset's Boolean result does not gate the saved-state restore.
+fn restore_after_reset(reset: bool, restore: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let _ = reset;
+    restore()
+}
+/// `playingEngines`: unlike `claim`, adoption does not consult the read's `playing` flag;
+/// only an audition or a fresh load disables it (performance.cpp:2004-2005).
+fn playing_engines_allowed(take_playing: bool, fresh: bool, keep_instances: bool) -> bool {
+    let _ = take_playing;
+    !fresh && !keep_instances
+}
+
+/// `readTaking`'s warm-instance choice (performance.cpp:1474), independently of its playing argument.
+fn warm_for_read(fresh: bool, take_warm: bool, warm: &mut Vec<Free>) -> Vec<Free> {
+    let _ = take_warm;
+    if fresh { Vec::new() } else { std::mem::take(warm) }
+}
+
+/// `holding`'s source-or-digest comparison (performance.cpp:1665-1667).
+fn same_saved_state(loaded: &Loaded, source: &str, folder: &Path, saved: Option<&str>) -> bool {
+    if loaded.source == source {
+        return true;
+    }
+    let Some(saved) = saved.filter(|saved| !saved.is_empty()) else { return false };
+    let digest = super::super::budget::state_digest(folder);
+    !digest.is_empty() && digest == saved
+}
+
+/// The playing effect-context capacity and one-adoption-per-source rule (performance.cpp:1881-1887).
+fn effect_adoption_allowed(resources: Option<oscairn_clap_sys::oscairn_effect_resources_t>, claimed: bool, count: u32) -> bool {
+    resources.is_some_and(|resources| {
+        !claimed && resources.prepared.checked_add(count).is_some_and(|needed| resources.capacity >= needed)
+    })
+}
+
+/// A freshly loaded instance is reusable only as an ungrouped, successfully loaded root (performance.cpp:2158-2161).
+fn fresh_origin_allowed(group: u32, failure: &str) -> bool {
+    group == 1 && failure.is_empty()
+}
+
+/// The formation build stored on an engine, without hashing its current path again (performance.cpp:2010).
+fn engine_build(engine: &Engine, current: impl FnOnce() -> String) -> String {
+    let _ = current;
+    engine.build()
+}
+
 /// documentPlacement: RFC 0045's plugin groups, the group each node of a document is placed in, decided from its audio
 /// wires before any plugin loads (a part's instrument alone, its inserts together, each bus and the master their own);
 /// each load of a document its own groups.
@@ -891,8 +1148,10 @@ impl Session {
         if !self.staged {
             self.record(); // an edit not yet a step (a control moved) is one before holding asks whether any was made
         }
+        let mut sharing = Self::shares_parts();
         if self.budget().cpu > 0.0 {
             let estimate = self.estimate(&root.to_string_lossy())?;
+            sharing = estimate.share;
             if !estimate.fits {
                 return Err(bad(format!("this Performance {}", self.too_much(&estimate))));
             }
@@ -916,7 +1175,7 @@ impl Session {
         }
         let mut prepared = match prepared {
             Some(p) => p,
-            None => self.read_taking(&root, !fresh && !keep, !fresh && !keep)?,
+            None => self.read_taking(&root, !fresh && !keep, !fresh && !keep, sharing)?,
         };
         let mut stats = std::mem::take(&mut prepared.stats);
         let publish_began = Instant::now();
@@ -936,7 +1195,7 @@ impl Session {
     }
 
     /// Session::readTaking: read with the instances it may take over: those kept warm, and the playing ones free.
-    pub(super) fn read_taking(&mut self, root: &Path, take_warm: bool, take_playing: bool) -> Result<Prepared, String> {
+    pub(super) fn read_taking(&mut self, root: &Path, take_warm: bool, take_playing: bool, sharing: bool) -> Result<Prepared, String> {
         // A worker that died a moment ago, not yet seen by its supervisor, reads as failed now: no instance of it is taken
         // over (it is loaded afresh, as for one known to have failed), and its supervisor restarts it.
         oscairn_engine_core::check_workers();
@@ -953,7 +1212,7 @@ impl Session {
             }
         };
         stopped_now(self, &mut stopped);
-        let mut free: Vec<Free> = if take_warm { std::mem::take(&mut self.performance.warm) } else { Vec::new() };
+        let mut free: Vec<Free> = warm_for_read(self.performance.fresh, take_warm, &mut self.performance.warm);
         if take_playing {
             let mut more = self.free_instances(&BTreeSet::new());
             // The middle rule (RFC 0021): a playing instance is kept warm instead of taken over while that fits the warm limit.
@@ -972,7 +1231,7 @@ impl Session {
         let mut result;
         loop {
             let failures = oscairn_engine_core::worker_failures();
-            result = self.read(root, &mut free, take_playing);
+            result = self.read(root, &mut free, take_playing, sharing);
             if result.is_ok() {
                 break;
             }
@@ -1046,7 +1305,7 @@ impl Session {
             let Some(loaded) = self.performance.loaded.get(&n) else { continue };
             let Some(node) = self.graph.node(n) else { continue };
             // Engines offering effect contexts go by slice 1.
-            if busy.contains(&n) || node.host.effect_resources().is_some() {
+            if busy.contains(&n) || !node.host.failure().is_empty() || node.host.effect_resources().is_some() {
                 continue;
             }
             out.push(Free { node: n, host: Some(node.host.clone()), loaded: loaded.clone(), keep: false, idle: Instant::now() });
@@ -1056,16 +1315,20 @@ impl Session {
 
     /// Session::holding (issue 330 (A)): an open node whose instance holds this node's saved state as it is, and sounds.
     fn holding(&self, root: &Path, key: &str, id: &str, version: &str, skip: &BTreeSet<u32>) -> Option<u32> {
-        if self.performance.fresh || self.unsaved() {
-            return None; // a fresh load keeps nothing
+        if self.performance.keep_instances || self.performance.fresh || self.unsaved() {
+            return None; // an audition or fresh load keeps nothing
         }
         let source = format!("{}@{}", root.join("nodes").join(key).display(), stamp(root)?);
+        let folder = root.join("nodes").join(key);
         for &n in self.nodes.keys() {
             let Some(loaded) = self.performance.loaded.get(&n) else { continue };
             if skip.contains(&n) || self.performance.edited.contains(&n) {
                 continue;
             }
             let Some(h) = self.graph.node(n).map(|x| &x.host) else { continue };
+            if !h.failure().is_empty() || h.context().is_some() {
+                continue;
+            }
             if h.descriptor(|d| d.id.to_bytes() != id.as_bytes() || d.version.to_bytes() != version.as_bytes()) {
                 continue;
             }
@@ -1075,12 +1338,15 @@ impl Session {
             {
                 continue;
             }
-            if loaded.source != source {
+            if !same_saved_state(loaded, &source, &folder, self.budget.state_of.get(&n).map(String::as_str)) {
                 continue;
             }
             // Silent three seconds: left to take, which compares it with the file. An effect engine is kept as it is.
             let effect = h.effect_resources().is_some();
             if !effect && self.graph.silent(n, (self.rate * 3.0) as u64) {
+                continue;
+            }
+            if effect && (self.graph.effect_source(n, &[n]) != n || loaded.source != source) {
                 continue;
             }
             return Some(n);
@@ -1107,17 +1373,17 @@ impl Session {
     }
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
-    fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
+    fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool) -> Result<Prepared, String> {
         let began = Instant::now();
         validate_tree(root)?;
         let doc = read_document(root)?;
-        let mut prepared = self.read_value(root, free, take_playing, doc)?;
+        let mut prepared = self.read_value(root, free, take_playing, sharing, doc)?;
         prepared.stats.read = began.elapsed().as_secs_f64() * 1000.0;
         Ok(prepared)
     }
 
     /// The same read over an already parsed document (a Sound is read as its one part's Performance shape).
-    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, doc: Value) -> Result<Prepared, String> {
+    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool, doc: Value) -> Result<Prepared, String> {
         let stats = ReadStats::default();
         let d = &doc;
         fields(
@@ -1244,9 +1510,7 @@ impl Session {
             if !name.is_empty() && !used.insert(name.to_owned()) {
                 return Err(bad("duplicate node name"));
             }
-            if text(node.member("engine"))? != key || !matches!(field(node, "sound")?, Value::Null) {
-                return Err(unheld("a shared engine"));
-            }
+            // Shared engines and their per-node sound places are read by the two passes below.
         }
         let refs = parameter_refs(d)?;
         let no_refs = BTreeSet::new();
@@ -1254,8 +1518,50 @@ impl Session {
         let stamped = format!("@{}", stamp(root).unwrap_or(0));
         let source = |key: &str| format!("{}{stamped}", root.join("nodes").join(key).display());
         let sources: BTreeSet<String> = definitions.keys().map(|k| source(k)).collect();
-        // The plugin and build a node would load, which an instance it takes over must be (want, same).
-        let want = |s: &mut Session, plugin: &Value| -> Result<Option<(String, String, String, PathBuf)>, String> {
+        // RFC 0045's shared groups are formed from the document before any instance is adopted.
+        let mut group: BTreeMap<String, u32> = BTreeMap::new();
+        for node in nodes {
+            *group.entry(text(Some(field(node, "engine")?))?.to_owned()).or_default() += 1;
+        }
+        let mut off_main = BTreeSet::new();
+        for wire in array(field(d, "wires")?, MAX_AUDIO_CONNECTIONS)? {
+            if text(Some(field(wire, "kind")?))? != "audio" {
+                continue;
+            }
+            let from = text(Some(field(wire, "from")?))?;
+            let port = integer(field(wire, "fromPort")?, u32::MAX)?;
+            let Some(definition) = definitions.get(from) else { continue };
+            for output in array(field(definition, "outputs")?, MAX_AUDIO_CHANNELS)? {
+                if integer(field(output, "id")?, u32::MAX)? == port && integer(field(output, "flags")?, u32::MAX)? & 1 == 0 {
+                    off_main.insert(from.to_owned());
+                }
+            }
+        }
+        let formable = |node: &Value, key: &str| -> Result<bool, String> {
+            Ok(sharing
+                && text(Some(field(node, "engine")?))? == key
+                && group.get(key).copied() == Some(1)
+                && sound_of(node)?.is_none()
+                && !off_main.contains(key))
+        };
+        let kind = |plugin: &Value| -> Result<String, String> {
+            Ok(format!(
+                "{}\n{}\n{}",
+                text(Some(field(plugin, "id")?))?,
+                text(Some(field(plugin, "version")?))?,
+                text(Some(field(plugin, "pathHint")?))?
+            ))
+        };
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for node in nodes {
+            let key = text(Some(field(node, "key")?))?;
+            if formable(node, key)? {
+                *kinds.entry(kind(field(node, "plugin")?)?).or_default() += 1;
+            }
+        }
+        let mut left = kinds.clone();
+        // The plugin, build, placement and path a node would load, which an instance it takes over must be (want, same).
+        let want = |s: &mut Session, plugin: &Value| -> Result<Option<PluginWant>, String> {
             let (format, id, saved) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("version"))?);
             let Some(wanted) =
                 s.saved_build(text(plugin.member("pathHint"))?).or_else(|| Session::stored_plugin(format, id, saved)).or_else(|| s.bundled_plugin(format, id))
@@ -1263,12 +1569,16 @@ impl Session {
                 return Ok(None);
             };
             let build = s.build_digest(&wanted.to_string_lossy(), false);
-            Ok((!build.is_empty()).then(|| (id.to_owned(), saved.to_owned(), build, wanted)))
+            let policy = s.placement_policy();
+            let worker = format == "clap" && !policy.worker.is_empty() && policy.placement(id) == oscairn_engine_core::PlacementMode::Worker;
+            Ok((!build.is_empty()).then(|| (id.to_owned(), saved.to_owned(), build, wanted, worker)))
         };
-        let same = |w: &(String, String, String, PathBuf), h: &Host, l: &Loaded| {
+        let same = |w: &PluginWant, h: &Host, l: &Loaded| {
             let (id, version, path) =
                 h.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-            id == w.0 && version == w.1 && l.build == w.2 && same_path(&path, &w.3.to_string_lossy())
+            let path_same = crate::session::same_file(Path::new(&path), &w.3);
+
+            id == w.0 && version == w.1 && l.build == w.2 && h.in_worker() == w.4 && path_same
         };
         let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
         let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();
@@ -1278,14 +1588,24 @@ impl Session {
         let (mut off_modes, mut roles, mut disabled) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let mut item_choices = BTreeMap::new();
         let mut holders = BTreeSet::new();
-        if take_playing {
-            for node in nodes {
-                let key = text(node.member("key"))?;
-                let plugin = field(node, "plugin")?;
-                if let Some(n) = self.holding(root, key, text(plugin.member("id"))?, text(plugin.member("version"))?, &holders) {
-                    holds.insert(key.to_owned(), n);
-                    holders.insert(n);
+        // Holding is independent of the read's playing flag (performance.cpp:1930-1936).
+        for node in nodes {
+            let key = text(node.member("key"))?;
+            if text(node.member("engine"))? != key || group.get(key).copied() != Some(1) || sound_of(node)?.is_some() {
+                continue;
+            }
+            let plugin = field(node, "plugin")?;
+            if let Some(n) = self.holding(root, key, text(plugin.member("id"))?, text(plugin.member("version"))?, &holders) {
+                // A possible group leader is not kept as a single instance: its sounds are given last,
+                // after the group has formed (performance.cpp:1988-1990).
+                if formable(node, key)? && kinds.get(&kind(plugin)?).copied().unwrap_or(0) > 1 {
+                    let host = self.graph.node(n).map(|x| x.host.clone());
+                    if host.is_some_and(|h| SharedSoundContext::bus_parameter(&h).is_some()) {
+                        continue;
+                    }
                 }
+                holds.insert(key.to_owned(), n);
+                holders.insert(n);
             }
         }
         let fed = self.unfed(holders);
@@ -1318,10 +1638,31 @@ impl Session {
             }
             oscairn_engine_core::prestart_workers(self.rate, self.frames, starts.saturating_sub(free.len()));
         }
+        let mut engines: Vec<(Arc<Engine>, String)> = Vec::new();
+        let mut engaged = BTreeSet::new();
+        let mut adopted: BTreeMap<String, usize> = BTreeMap::new();
+        let mut claimed = Claimed::default();
+        let mut claimed_engines: BTreeMap<String, (Arc<Engine>, [u32; 16])> = BTreeMap::new();
+        let mut effect_claimed: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut splitting: BTreeMap<String, (u32, Arc<Host>)> = BTreeMap::new();
+        let engine_loaded = |s: &Session, engine: &Arc<Engine>| {
+            Loaded {
+                build: engine_build(engine, || {
+                    let path = engine.host.descriptor(|d| d.path.to_string_lossy().into_owned());
+                    s.build_digest(&path, false)
+                }),
+                source: String::new(),
+            }
+        };
         let result = (|| -> Result<(), String> {
-            for node in nodes {
-                let key = text(node.member("key"))?.to_owned();
-                let _placement = oscairn_engine_core::PlacementScope::new(placed.get(&key).cloned().unwrap_or_default());
+            for siblings in [false, true] {
+                for node in nodes {
+                    let key = text(node.member("key"))?.to_owned();
+                    let engine = text(node.member("engine"))?;
+                    if (key != engine) != siblings {
+                        continue;
+                    }
+                    let _placement = oscairn_engine_core::PlacementScope::new(placed.get(&key).cloned().unwrap_or_default());
                 let plugin = field(node, "plugin")?;
                 fields(plugin, &["format", "id", "version", "pathHint"])?;
                 let (format, id, path) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("pathHint"))?);
@@ -1330,9 +1671,234 @@ impl Session {
                 }
                 let name = text(node.member("name"))?.to_owned();
                 let snapshot = root.join("nodes").join(&key);
-                let one = (|| -> Result<u32, String> {
+                let loaded_ids: Vec<u32> = names.keys().copied().collect();
+                let room = self.memory_room(&next, &loaded_ids);
+                let shared_root = !siblings && sound_of(node)?.is_some();
+                let mut split_sibling = false;
+                let mut claimed_root = None;
+                if shared_root && sharing && !kinds.contains_key(&kind(plugin)?) && playing_engines_allowed(take_playing, fresh, self.performance.keep_instances) {
+                    let needed = group.get(&key).copied().unwrap_or(1);
+                    let mut seen = BTreeSet::new();
+                    let candidates: Vec<u32> = self.nodes.keys().copied().collect();
+                    for n in candidates {
+                        let Some(context) = self.graph.node(n).and_then(|x| x.host.context()) else { continue };
+                        let engine = context.engine.clone();
+                        let pointer = Arc::as_ptr(&engine) as usize;
+                        if !seen.insert(pointer) || !engine.host.failure().is_empty() {
+                            continue;
+                        }
+                        if engaged.contains(&pointer) || engine.room() < needed {
+                            continue;
+                        }
+                        let loaded = engine_loaded(self, &engine);
+                        let Some(w) = want(self, plugin)? else { break };
+                        if !same(&w, &engine.host, &loaded) {
+                            continue;
+                        }
+                        let before: BTreeSet<u32> = engine.host.sound_contexts().into_iter().map(|c| c.id).collect();
+                        let prepared = in_room(&engine.host, room, || {
+                            engine.host.prepare_snapshot(&snapshot.join("engine").to_string_lossy()).map_err(|f| f.message)
+                        });
+                        let Ok(selected) = prepared else { continue };
+                        for context in engine.host.sound_contexts() {
+                            if !before.contains(&context.id) {
+                                claimed.sounds.push((engine.host.clone(), context.id));
+                            }
+                        }
+                        let claimed_engine = (engine.clone(), selected);
+                        claimed_engines.insert(key.clone(), claimed_engine.clone());
+                        engaged.insert(pointer);
+                        let context = claimed_sound(node, &claimed_engine)?;
+                        claimed.contexts.push(context.clone());
+                        stats.add_reused();
+                        claimed_root = Some(context);
+                        break;
+                    }
+                }
+                let mut joined = None;
+                let mut first = false;
+                if formable(node, &key)? {
+                    let plugin_kind = kind(plugin)?;
+                    let rest = left.get(&plugin_kind).copied().unwrap_or(0);
+                    left.insert(plugin_kind.clone(), rest.saturating_sub(1));
+                    if let Some(w) = want(self, plugin)? {
+                        for (engine, build) in &engines {
+                            let loaded = Loaded { build: build.clone(), source: String::new() };
+                            if same(&w, &engine.host, &loaded) {
+                                if let Some(context) = join_engine(engine, &snapshot, false, room)? {
+                                    joined = Some(context);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if joined.is_none() && playing_engines_allowed(take_playing, fresh, self.performance.keep_instances) {
+                        let mut seen = BTreeSet::new();
+                        let candidates: Vec<u32> = self.nodes.keys().copied().collect();
+                        for n in candidates {
+                            let Some(context) = self.graph.node(n).and_then(|x| x.host.context()) else { continue };
+                            let engine = context.engine.clone();
+                            let pointer = Arc::as_ptr(&engine) as usize;
+                            if !seen.insert(pointer) || !engine.host.failure().is_empty() {
+                                continue;
+                            }
+                            let adopted_pointer = adopted.get(&plugin_kind).copied();
+                            if adopted_pointer.is_some_and(|p| p != pointer) {
+                                continue;
+                            }
+                            if adopted_pointer.is_none()
+                                && (engaged.contains(&pointer) || engine.room() < rest.min(u32::MAX as usize) as u32)
+                            {
+                                continue;
+                            }
+                            let loaded = engine_loaded(self, &engine);
+                            let Some(w) = want(self, plugin)? else { break };
+                            if !same(&w, &engine.host, &loaded) {
+                                continue;
+                            }
+                            if let Some(context) = join_engine(&engine, &snapshot, true, room)? {
+                                adopted.insert(plugin_kind.clone(), pointer);
+                                engaged.insert(pointer);
+                                claimed.contexts.push(context.clone());
+                                claimed.sounds.push((engine.host.clone(), context.sound()));
+                                stats.add_reused();
+                                joined = Some(context);
+                                break;
+                            }
+                        }
+                    }
+                    first = joined.is_none() && kinds.get(&plugin_kind).copied().unwrap_or(0) > 1;
+                }
+                let one = if let Some(context) = claimed_root.clone().or_else(|| joined.clone()) {
+                    next.add_host(Arc::new(Host::Context(context)))
+                } else {
+                    (|| -> Result<u32, String> {
+                    if siblings {
+                        let Some(&root_runtime) = ids.get(engine) else { return Err(bad("missing shared engine root")) };
+                        let Some(root_node) = definitions.get(engine).copied() else { return Err(bad("missing shared engine root")) };
+                        if text(root_node.member("engine"))? != engine || !ids.contains_key(engine) {
+                            return Err(bad("missing shared engine root"));
+                        }
+                        let root_plugin = field(root_node, "plugin")?;
+                        if text(root_plugin.member("id"))? != id || text(root_plugin.member("pathHint"))? != path {
+                            return Err(bad("incompatible shared engine identity"));
+                        }
+                        let root_host = next.node(root_runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                        let (root_id, root_path) = root_host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
+                        if text(root_plugin.member("id"))? != id
+                            || !shared_engine_identity(&root_id, &root_path, text(root_plugin.member("pathHint"))?, id, path)
+                        {
+                            return Err(bad("incompatible shared engine identity"));
+                        }
+                        if sound_of(node)?.is_some() {
+                            if !sharing {
+                                if splitting.contains_key(engine) {
+                                    split_sibling = true;
+                                } else {
+                                    let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room)?;
+                                    let mut runtime = next.add_host(host)?;
+                                    if !restored {
+                                        self.restore_or_stand_in(
+                                            &mut next,
+                                            &mut runtime,
+                                            node,
+                                            root,
+                                            refs_of(&key),
+                                            room,
+                                            false,
+                                            false,
+                                            |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                            &stats,
+                                        )?;
+                                    }
+                                    return Ok(runtime);
+                                }
+                            } else {
+                                if let Some(claimed_engine) = claimed_engines.get(engine).cloned() {
+                                    let context = match claimed_sound(node, &claimed_engine) {
+                                        Ok(context) => context,
+                                        Err(error) => {
+                                            let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                                            let mut runtime = next.add_host(host)?;
+                                            self.restore_or_stand_in(
+                                                &mut next,
+                                                &mut runtime,
+                                                node,
+                                                root,
+                                                refs_of(&key),
+                                                room,
+                                                false,
+                                                false,
+                                                |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                                &stats,
+                                            )?;
+                                            return Ok(runtime);
+                                        }
+                                    };
+                                    claimed.contexts.push(context.clone());
+                                    stats.add_reused();
+                                    return next.add_host(Arc::new(Host::Context(context)));
+                                }
+                                let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room)?;
+                                let mut runtime = next.add_host(host)?;
+                                if !restored {
+                                    self.restore_or_stand_in(
+                                        &mut next,
+                                        &mut runtime,
+                                        node,
+                                        root,
+                                        refs_of(&key),
+                                        room,
+                                        false,
+                                        false,
+                                        |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                        &stats,
+                                    )?;
+                                }
+                                return Ok(runtime);
+                            }
+                        }
+                        if sound_of(node)?.is_none() {
+                            let created = in_room(&root_host, room, || next.add_effect_context(root_runtime));
+                            match created {
+                                Ok(runtime) => {
+                                    let mut runtime = runtime;
+                                    self.restore_or_stand_in(
+                                        &mut next,
+                                        &mut runtime,
+                                        node,
+                                        root,
+                                        refs_of(&key),
+                                        room,
+                                        false,
+                                        false,
+                                        |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                        &stats,
+                                    )?;
+                                    return Ok(runtime);
+                                }
+                                Err(error) => {
+                                    let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                                    let mut runtime = next.add_host(host)?;
+                                    self.restore_or_stand_in(
+                                        &mut next,
+                                        &mut runtime,
+                                        node,
+                                        root,
+                                        refs_of(&key),
+                                        room,
+                                        false,
+                                        false,
+                                        |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                        &stats,
+                                    )?;
+                                    return Ok(runtime);
+                                }
+                            }
+                        }
+                    }
                     // keep: its instance as it is, its notes going on (open's takeNotes).
-                    if let Some(&n) = holds.get(&key) {
+                    if let Some(&n) = holds.get(&key).filter(|_| !shared_root && !split_sibling) {
                         let host = self.graph.node(n).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
                         let w = want(self, plugin)?;
                         let loaded = self.performance.loaded.get(&n).cloned().unwrap_or_default();
@@ -1355,14 +1921,16 @@ impl Session {
                         holders.remove(&n);
                     }
                     // claim: a playing instance with the node's sounds prepared beside its own, selected at the cue.
-                    if take_playing && !fresh {
+                    if !fresh && !self.performance.keep_instances && group.get(&key).copied() == Some(1) && !shared_root && !split_sibling {
                         let mut w = None;
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
                         for n in candidates {
                             let Some(loaded) = self.performance.loaded.get(&n).cloned() else { continue };
                             let Some(host) = self.graph.node(n).map(|x| x.host.clone()) else { continue };
                             let keeps = free.iter().any(|f| f.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, &host)) && sources.contains(&f.loaded.source));
-                            if holders.contains(&n) || taken.contains(&n) || keeps || !host.prepares_snapshots() || host.effect_resources().is_some() {
+                            if holders.contains(&n) || taken.contains(&n) || keeps || !host.prepares_snapshots() || !host.failure().is_empty() || host.effect_resources().is_some()
+                                || (first && SharedSoundContext::bus_parameter(&host).is_some())
+                            {
                                 continue;
                             }
                             if w.is_none() {
@@ -1377,7 +1945,7 @@ impl Session {
                             }
                             let old: Vec<u32> = host.sound_contexts().iter().map(|c| c.id).filter(|&id| id != 0).collect();
                             let began = Instant::now();
-                            let prepared = host.prepare_snapshot(&snapshot.to_string_lossy());
+                            let prepared = in_room(&host, room, || host.prepare_snapshot(&snapshot.to_string_lossy()));
                             ReadStats::time(&stats.beside, began);
                             let selected = match prepared {
                                 Ok(s) => s,
@@ -1398,13 +1966,67 @@ impl Session {
                             taken.push(n);
                             beside.push(Beside { was: n, now, host, old, fresh: fresh_ids, selected, chokes: false });
                             stats.add_reused();
+                            first = false;
                             return Ok(now);
                         }
                     }
+                    // playing: adopt a playing effect context when its source has capacity for the whole group.
+                    if !fresh {
+                        let needed = group.get(&key).copied().unwrap_or(1);
+                        let version = text(plugin.member("version"))?;
+                        let candidates: Vec<u32> = self.nodes.keys().copied().collect();
+                        let mut adopted_effect = None;
+                        for n in candidates {
+                            if holders.contains(&n) {
+                                continue;
+                            }
+                            let Some(host) = self.graph.node(n).map(|node| node.host.clone()) else { continue };
+                            let (host_id, host_path, host_version) = host.descriptor(|d| {
+                                (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned())
+                            });
+                            if host_id != id || host_path != path || host_version != version || !host.failure().is_empty() {
+                                continue;
+                            }
+                            let effect_source = self.graph.effect_source(n, &[]);
+                            let claimed = effect_claimed.contains_key(&effect_source);
+                            if !effect_adoption_allowed(host.effect_resources(), claimed, needed) {
+                                continue;
+                            }
+                            adopted_effect = Some((n, effect_source));
+                            break;
+                        }
+                        if let Some((n, effect_source)) = adopted_effect {
+                            let host = self.graph.node(n).map(|node| node.host.clone()).ok_or("no such graph node")?;
+                            let mut runtime = in_room(&host, room, || next.add_effect_context_from(&self.graph, n))?;
+                            effect_claimed.insert(effect_source, needed);
+                            stats.add_reused();
+                            self.restore_or_stand_in(
+                                &mut next,
+                                &mut runtime,
+                                node,
+                                root,
+                                refs_of(&key),
+                                room,
+                                false,
+                                false,
+                                |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                                &stats,
+                            )?;
+                            return Ok(runtime);
+                        }
+                    }
+
                     // take: a free instance of the same plugin and build, one holding this node's state first.
-                    if free.iter().any(|f| f.host.is_some()) {
+                    if group.get(&key).copied() == Some(1) && !shared_root && !split_sibling && free.iter().any(|f| f.host.is_some()) {
                         if let Some(w) = want(self, plugin)? {
-                            let fits = |f: &Free| f.host.as_ref().is_some_and(|h| !holders.contains(&f.node) && same(&w, h, &f.loaded));
+                            let fits = |f: &Free| {
+                                f.host.as_ref().is_some_and(|h| {
+                                    !holders.contains(&f.node)
+                                        && (!first || f.node == 0 || SharedSoundContext::bus_parameter(h).is_none())
+                                        && h.failure().is_empty()
+                                        && same(&w, h, &f.loaded)
+                                })
+                            };
                             let at = free
                                 .iter()
                                 .position(|f| f.loaded.source == source(&key) && fits(f))
@@ -1417,14 +2039,15 @@ impl Session {
                                 let entry = free.get(f).ok_or("no free instance")?;
                                 origins.insert(runtime, Loaded { build: entry.loaded.build.clone(), source: source(&key) });
                                 if entry.node != 0 {
+                                    first = false;
                                     taken.push(entry.node);
                                     later.push((runtime, key.clone(), f)); // playing instances: their state last
                                 } else {
                                     let from = source(&key);
                                     let restoring = |s: &mut Session, next: &mut Graph, n| {
-                                        s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, &stats)
+                                        s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, room, &stats)
                                     };
-                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, refs_of(&key), false, false, restoring, &stats)? {
+                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, refs_of(&key), room, false, false, restoring, &stats)? {
                                         origins.remove(&runtime);
                                     }
                                 }
@@ -1455,7 +2078,7 @@ impl Session {
                         let began = Instant::now();
                         let added = crate::local_socket::load_window(self, || {
                             stats.add_loaded();
-                            next.add(&at, id)
+                            next.add_with_memory(&at, id, room)
                         });
                         ReadStats::time(&stats.load, began);
                         match added {
@@ -1463,10 +2086,22 @@ impl Session {
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
                                     let build = self.build_digest(&at, false);
-                                    origins.insert(n, Loaded { build, source: source(&key) });
+                                    let failure = next.node(n).map(|node| node.host.failure()).unwrap_or_default();
+                                    if !siblings && fresh_origin_allowed(group.get(&key).copied().unwrap_or(1), &failure) {
+                                        origins.insert(n, Loaded { build, source: source(&key) });
+                                    }
                                     let mut n = n;
+                                    let can_share = next.node(n).is_some_and(|x| SharedSoundContext::bus_parameter(&x.host).is_some());
+                                    if (shared_root || split_sibling) && can_share {
+                                        if shared_root && !sharing {
+                                            let host = next.node(n).map(|x| x.host.clone()).ok_or("no such graph node")?;
+                                            in_room(&host, room, || host.load_snapshot(&snapshot.join("engine").to_string_lossy()).map_err(|f| f.message))?;
+                                        }
+                                        origins.remove(&n);
+                                        return Ok(n);
+                                    }
                                     if self
-                                        .restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, true, |s, next, n| s.restore(next, n, node, root, &stats), &stats)?
+                                        .restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), room, false, true, |s, next, n| s.restore_with_room(next, n, node, root, room, &stats), &stats)?
                                     {
                                         origins.remove(&n);
                                     }
@@ -1475,40 +2110,131 @@ impl Session {
                                 next.remove(n);
                                 reason = format!("version {have} installed");
                             }
-                            Err(e) => reason = e,
+                            Err(e) => {
+                                if memory_refusal(&e) {
+                                    return Err(e); // resolvePlugin does not turn a memory refusal into a stand-in
+                                }
+                                reason = e;
+                            }
                         }
                     }
                     // Not here: it stands in its place (RFC 0006), silent, its saved state kept.
                     let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, refs_of(&key), &reason, false)?))?;
-                    self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, true, |s, next, n| s.restore(next, n, node, root, &stats), &stats)?;
+                    self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), room, false, true, |s, next, n| s.restore_with_room(next, n, node, root, room, &stats), &stats)?;
                     Ok(n)
-                })();
+                    })()
+                };
+                let mut runtime = one.map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
+                if split_sibling {
+                    let (_, source) = splitting.get(engine).cloned().ok_or_else(|| bad("missing shared engine root"))?;
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    let place = sound_of(node)?.ok_or_else(|| bad("a node without a shared engine place"))?;
+                    if let Err(error) = split_sibling_alone(&host, || alone(&source, &host, place.channel, room)) {
+                        if memory_refusal(&error) {
+                            return Err(error);
+                        }
+                        let stand_in = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                        origins.remove(&runtime);
+                        next.remove(runtime);
+                        runtime = next.add_host(stand_in)?;
+                        self.restore_or_stand_in(
+                            &mut next,
+                            &mut runtime,
+                            node,
+                            root,
+                            refs_of(&key),
+                            room,
+                            false,
+                            false,
+                            |s, next, n| s.restore_without_window(next, n, node, root, room, &stats),
+                            &stats,
+                        )?;
+                    }
+                    origins.remove(&runtime);
+                }
                 // Its stored mode when off (issue 477), read as part of the node.
-                let runtime = one
-                    .and_then(|n| {
-                        if !boolean(field(node, "enabled")?)? {
-                            disabled.insert(n); // off, and never sounded here
+                let runtime = (|| -> Result<u32, String> {
+                    if !boolean(field(node, "enabled")?)? {
+                        disabled.insert(runtime); // off, and never sounded here
+                    }
+                    if let Some(m) = node.member("offMode") {
+                        off_modes.insert(runtime, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
+                    }
+                    // Its role (RFC 0016), if it has one.
+                    if let Some(r) = node.member("role") {
+                        let role = text(Some(r))?;
+                        if !Session::NODE_ROLES.contains(&role) {
+                            return Err(bad("invalid node role"));
                         }
-                        if let Some(m) = node.member("offMode") {
-                            off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
-                        }
-                        // Its role (RFC 0016), if it has one.
-                        if let Some(r) = node.member("role") {
-                            let role = text(Some(r))?;
-                            if !Session::NODE_ROLES.contains(&role) {
-                                return Err(bad("invalid node role"));
+                        roles.insert(runtime, role.to_owned());
+                    }
+                    let choices = super::item_choices_of(node)?;
+                    if !choices.is_empty() {
+                        item_choices.insert(runtime, choices);
+                    }
+                    Ok(runtime)
+                })()
+                .map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
+                if shared_root && !sharing {
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    if SharedSoundContext::bus_parameter(&host).is_some() {
+                        splitting.insert(key.clone(), (runtime, host));
+                    }
+                }
+                if let Some(context) = &joined {
+                    check_host_ports(node, &context.engine.host)?;
+                    if !check_note_ports(node, &context.engine.host)? {
+                        return Err(bad("note port layout changed"));
+                    }
+                }
+                if (shared_root || siblings) && !split_sibling && (sharing || !shared_root) && sound_of(node)?.is_some() {
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    check_host_ports(node, &host)?;
+                    if !check_note_ports(node, &host)? {
+                        return Err(bad("note port layout changed"));
+                    }
+                }
+                if shared_root && sharing && claimed_root.is_none() {
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    if SharedSoundContext::bus_parameter(&host).is_some() {
+                        let context = in_room(&host, room, || {
+                            let context = saved_sound(node, &snapshot, Some(&host), None)?;
+                            next.share(runtime, Arc::new(Host::Context(context.clone())))?;
+                            Ok::<Arc<SharedSoundContext>, String>(context)
+                        })?;
+                        let engine = context.engine.clone();
+                        let path = host.descriptor(|d| d.path.to_string_lossy().into_owned());
+                        let build = self.build_digest(&path, false);
+                        engine.set_build(build.clone());
+                        engines.push((engine, build));
+                        origins.remove(&runtime);
+                    }
+                }
+                if first && joined.is_none() {
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    if let Some(engine) = SharedSoundContext::lead(&host) {
+                        let context = SharedSoundContext::new(engine.clone(), 0, 0, None, false)?;
+                        next.share(runtime, Arc::new(Host::Context(context)))?;
+                        let path = host.descriptor(|d| d.path.to_string_lossy().into_owned());
+                        let build = self.build_digest(&path, false);
+                        engine.set_build(build.clone());
+                        engines.push((engine, build));
+                        origins.remove(&runtime);
+                        for context in host.sound_contexts() {
+                            if context.id != 0 && context.selected_channels == 0 {
+                                let _ = host.discard_sound(context.id, false);
                             }
-                            roles.insert(n, role.to_owned());
                         }
-                        let choices = super::item_choices_of(node)?;
-                        if !choices.is_empty() {
-                            item_choices.insert(n, choices);
-                        }
-                        Ok(n)
-                    })
-                    .map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
+                    }
+                }
                 ids.insert(key, runtime);
                 names.insert(runtime, name);
+            }
+            }
+            for (key, (_, host)) in &splitting {
+                let root = definitions.get(key).copied().ok_or_else(|| bad("missing shared engine root"))?;
+                let place = sound_of(root)?.ok_or_else(|| bad("a node without a shared engine place"))?;
+                alone(host.as_ref(), host.as_ref(), place.channel, 0)?;
             }
             Ok(())
         })();
@@ -1517,12 +2243,39 @@ impl Session {
                 eprintln!("oscairn: {} not given its own state back: {}", s.host.descriptor(|d| d.id.to_string_lossy().into_owned()), e.message);
             }
         };
+        let mut cleanup_shared = || {
+            for (engine, _) in &engines {
+                let mut played = BTreeSet::new();
+                for n in ids.values() {
+                    if let Some(context) = next.node(*n).and_then(|node| node.host.context()) {
+                        if Arc::ptr_eq(&context.engine, engine) {
+                            played.insert(context.sound());
+                        }
+                    }
+                }
+                for context in engine.host.sound_contexts() {
+                    if context.id != 0 && context.selected_channels == 0 && !played.contains(&context.id) {
+                        let _ = engine.host.discard_sound(context.id, false);
+                    }
+                }
+            }
+            let contexts = &claimed.contexts;
+            claimed.sounds.retain(|(host, id)| {
+                let used = contexts.iter().any(|context| Arc::ptr_eq(&context.engine.host, host) && context.sound() == *id);
+                if !used {
+                    let _ = host.discard_sound(*id, false);
+                }
+                used
+            });
+        };
         if let Err(e) = result {
+            cleanup_shared();
             for s in &saved {
                 put_back(s);
             }
             return Err(e);
         }
+        cleanup_shared();
         let node_of = |v: &Value| -> Result<u32, String> {
             let key = text(Some(v))?;
             ids.get(key).copied().ok_or_else(|| bad(format!("unknown node reference {key}")))
@@ -1777,10 +2530,12 @@ impl Session {
                 let node = definitions.get(&key).copied().ok_or("map::at:  key not found")?;
                 let plugin = field(node, "plugin")?;
                 let from = source(&key);
+                let loaded_ids: Vec<u32> = names.keys().copied().filter(|n| *n != runtime).collect();
+                let room = self.memory_room(&next, &loaded_ids);
                 let restoring =
-                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, &stats);
+                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, room, &stats);
                 let mut n = runtime;
-                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), true, false, restoring, &stats).map_err(|e| {
+                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), room, true, false, restoring, &stats).map_err(|e| {
                     bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
                 })?;
                 if stood {
@@ -1811,6 +2566,18 @@ impl Session {
             ..Default::default()
         };
 
+        let states = if self.budget().cpu > 0.0 {
+            let mut states = BTreeMap::new();
+            for (key, &node) in &ids {
+                if node != GRAPH_INPUT && node != GRAPH_OUTPUT {
+                    states.insert(node, super::super::budget::state_digest(&root.join("nodes").join(key)));
+                }
+            }
+            states
+        } else {
+            BTreeMap::new()
+        };
+
         Ok(Prepared {
             root: root.to_path_buf(),
             stamp: stamp(root),
@@ -1828,7 +2595,9 @@ impl Session {
             next_wire,
             taken,
             origins,
+            states,
             beside,
+            claimed,
             held,
             off_modes,
             disabled,
@@ -2225,27 +2994,38 @@ impl Session {
     }
 
     /// read's restore: a node's saved state into its instance, its ports then as saved.
-    fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, stats: &ReadStats) -> Result<(), String> {
-        self.restore_impl(next, runtime, node, root, stats, true)
+    fn restore_with_room(
+        &mut self,
+        next: &mut Graph,
+        runtime: u32,
+        node: &Value,
+        root: &Path,
+        room: u64,
+        stats: &ReadStats,
+    ) -> Result<(), String> {
+        self.restore_impl(next, runtime, node, root, room, stats, true)
     }
 
     /// A taken-over instance is restored without opening a LoadWindow (performance.cpp:2060-2078,2437).
-    fn restore_without_window(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, stats: &ReadStats) -> Result<(), String> {
-        self.restore_impl(next, runtime, node, root, stats, false)
+    fn restore_without_window(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, room: u64, stats: &ReadStats) -> Result<(), String> {
+        self.restore_impl(next, runtime, node, root, room, stats, false)
     }
 
-    fn restore_impl(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, stats: &ReadStats, window: bool) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn restore_impl(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, room: u64, stats: &ReadStats, window: bool) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
         let snapshot = root.join("nodes").join(key).to_string_lossy().into_owned();
         let began = Instant::now();
         let loaded = if window {
-            crate::local_socket::load_window(self, || super::pool::load(&h, &snapshot))
+            crate::local_socket::load_window(self, || {
+                in_room(&h, room, || super::pool::load(&h, &snapshot).map_err(|f| f.message))
+            })
         } else {
-            super::pool::load(&h, &snapshot)
+            in_room(&h, room, || super::pool::load(&h, &snapshot).map_err(|f| f.message))
         };
         ReadStats::time(&stats.restore, began); // performance.cpp:1785, 1878, 1893, 1912
-        loaded.map_err(|f| f.message)?;
+        loaded?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
@@ -2257,8 +3037,7 @@ impl Session {
     /// Performance: it stands in its place silent, its state kept as saved (#331). Not for a damaged document (ports that
     /// differ). In place (`inplace`), the node keeps its ID; else the stand-in is a new node. True where it stood in, so
     /// the caller forgets where its instance came from.
-    // shortcut: no budget (a memory refusal) or workers (one dying meanwhile) yet; and the notice is not kept, as the Rust
-    // Session has no session.status yet.
+    // A memory refusal is not a stand-in; a worker that died meanwhile makes the caller read again.
     #[allow(clippy::too_many_arguments)]
     fn restore_or_stand_in(
         &mut self,
@@ -2267,6 +3046,7 @@ impl Session {
         node: &Value,
         root: &Path,
         refs: &BTreeSet<u32>,
+        room: u64,
         inplace: bool,
         window: bool,
         restoring: impl FnOnce(&mut Session, &mut Graph, u32) -> Result<(), String>,
@@ -2275,7 +3055,7 @@ impl Session {
         let failed = oscairn_engine_core::worker_failures();
         let Err(e) = restoring(self, next, *runtime) else { return Ok(false) };
         // Not when a worker died meanwhile: read_taking reads again for that.
-        if !state_refusal(&e) || oscairn_engine_core::worker_failures() != failed {
+        if memory_refusal(&e) || !state_refusal(&e) || oscairn_engine_core::worker_failures() != failed {
             return Err(e);
         }
         let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), refs, &e, true)?);
@@ -2286,9 +3066,9 @@ impl Session {
             *runtime = next.add_host(host)?;
         }
         if window {
-            self.restore(next, *runtime, node, root, stats)?;
+            self.restore_with_room(next, *runtime, node, root, room, stats)?;
         } else {
-            self.restore_without_window(next, *runtime, node, root, stats)?;
+            self.restore_without_window(next, *runtime, node, root, room, stats)?;
         }
         Ok(true)
     }
@@ -2308,6 +3088,7 @@ impl Session {
         origins: &mut BTreeMap<u32, Loaded>,
         taken: &mut Vec<u32>,
         saved: &mut Vec<Saved>,
+        room: u64,
         stats: &ReadStats,
     ) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
@@ -2320,6 +3101,11 @@ impl Session {
                 let began = Instant::now();
                 let saved_now = super::pool::save(&h, &at.to_string_lossy());
                 ReadStats::time(&stats.save, began);
+                if let Err(e) = &saved_now {
+                    if memory_refusal(&e.message) {
+                        return Err(e.message.clone()); // performance.cpp:2065-2067
+                    }
+                }
                 let reset = saved_now.is_ok()
                     && same_tree(&at, &root.join("nodes").join(key))
                     && {
@@ -2350,16 +3136,18 @@ impl Session {
         // Cleared first, as a fresh instance starts, which a state load alone need not do.
         if savable {
             let began = Instant::now();
-            let _ = h.reset();
+            let reset = h.reset();
             ReadStats::time(&stats.reset, began);
-            if self.restore_without_window(next, runtime, node, root, stats).is_ok() {
-                return Ok(());
+            match restore_after_reset(reset, || self.restore_without_window(next, runtime, node, root, room, stats)) {
+                Ok(()) => return Ok(()),
+                Err(e) if memory_refusal(&e) => return Err(e),
+                Err(_) => {} // any other failure lets the instance be loaded afresh below
             }
         }
         let (path, id) = h.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
         let began = Instant::now();
         stats.add_loaded();
-        let reloaded = next.reload(runtime, &path, &id);
+        let reloaded = next.reload_with_memory(runtime, &path, &id, room);
         ReadStats::time(&stats.load, began);
         reloaded?;
         stats.reload_taken();
@@ -2367,7 +3155,7 @@ impl Session {
         if entry.node != 0 {
             taken.retain(|&n| n != entry.node);
         }
-        self.restore_without_window(next, runtime, node, root, stats)
+        self.restore_without_window(next, runtime, node, root, room, stats)
     }
 
     /// Session::open: a read Performance published in place of the open one, seamless (RFC 0021).
@@ -2464,7 +3252,18 @@ impl Session {
         }
         // The lanes' controls (RFC 0011).
         p.next.set_control_targets(super::super::controls::deliver(&p.next, &mut p.sections.macros, p.sections.mapping_scene));
+        let claimed_engines: BTreeSet<usize> = p.claimed.contexts.iter().map(|context| Arc::as_ptr(&context.engine) as usize).collect();
+        let outgoing_shared: Vec<Arc<SharedSoundContext>> = self
+            .outgoing()
+            .into_iter()
+            .filter_map(|node| {
+                let context = self.graph.node(node).and_then(|node| node.host.context())?;
+                (claimed_engines.contains(&(Arc::as_ptr(&context.engine) as usize))).then_some(context)
+            })
+            .collect();
+
         let beside = &mut p.beside;
+        let claimed = &p.claimed.contexts;
         self.graph
             .publish_replacement(&mut p.next, || {
                 // Their channels select the incoming sounds, queued for the plugin's next block.
@@ -2483,8 +3282,16 @@ impl Session {
                     }
                     b.fresh.clear();
                 }
+                for context in claimed {
+                    match context.select() {
+                        Ok(true) => {}
+                        Ok(false) => eprintln!("oscairn: an incoming shared sound not selected: the plugin's queue is full"),
+                        Err(e) => eprintln!("oscairn: an incoming shared sound not selected: {}", e.message),
+                    }
+                }
             })
             .map_err(|r| r.0.to_owned())?;
+        p.claimed.sounds.clear(); // selected contexts pin their sounds; an unopened Prepared still discards the rest
         self.publish(ChangeKind::Resync, 0, 0, 0.0, false);
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         self.nodes = std::mem::take(&mut p.names);
@@ -2531,6 +3338,7 @@ impl Session {
         let graph = &self.graph;
         loaded.retain(|n, _| graph.contains(*n));
         self.performance.loaded = loaded;
+        self.budget.state_of = std::mem::take(&mut p.states);
         // The outgoing sounds ring out, then go (retireSounds); those an earlier change left keep their routes, now the
         // incoming node's.
         for b in &p.beside {
@@ -2550,6 +3358,9 @@ impl Session {
             if !b.old.is_empty() || self.graph.ring_out_routes(b.now) != 0 {
                 self.performance.retiring.push(Retiring { host: Arc::downgrade(&b.host), ids: std::mem::take(&mut b.old), node: b.now, older: false });
             }
+        }
+        for context in outgoing_shared {
+            self.retire_shared(&context);
         }
         // Its levels start at its own, as in a new Session: every slot given afresh, the master's too.
         self.fader_slots.clear();
@@ -2593,6 +3404,28 @@ impl Session {
         // engine.timing: the change's first blocks count as startup, the callback's and each worker's.
         self.warm_up_timing();
         Ok(())
+    }
+
+    fn retire_shared(&mut self, context: &SharedSoundContext) {
+        let own = context.sound();
+        if own == 0 {
+            return; // the Default, or already retired
+        }
+        let host = context.engine.host.clone();
+        let mut channels = 0u32;
+        for candidate in host.sound_contexts() {
+            if candidate.id == own {
+                channels |= candidate.selected_channels;
+            }
+        }
+        let used = context.engine.channels.load(std::sync::atomic::Ordering::Relaxed);
+        for channel in 0..16u16 {
+            let bit = 1u32 << channel;
+            if channels & bit != 0 && !(used & bit != 0 && channel != context.channel) {
+                let _ = host.select_sound(0, channel as i16);
+            }
+        }
+        self.performance.retiring.push(Retiring { host: Arc::downgrade(&host), ids: vec![own], node: 0, older: false });
     }
 
     /// Session::retireSounds: the outgoing sounds of instances taken over with sounds beside go once the plugin lets them;
@@ -2718,6 +3551,199 @@ mod tests {
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
         format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank; 8].join(","))
+    }
+    #[test]
+    fn shared_group_identity_uses_the_saved_root_path() {
+        assert!(shared_engine_identity(
+            "org.example.synth",
+            "/loaded/elsewhere.clap",
+            "/saved/root.clap",
+            "org.example.synth",
+            "/saved/root.clap"
+        ));
+        assert!(!shared_engine_identity(
+            "org.example.synth",
+            "/loaded/elsewhere.clap",
+            "/saved/root.clap",
+            "org.example.synth",
+            "/saved/other.clap"
+        ));
+        assert!(!shared_engine_identity(
+            "org.example.other",
+            "/loaded/elsewhere.clap",
+            "/saved/root.clap",
+            "org.example.synth",
+            "/saved/root.clap"
+        ));
+    }
+
+    #[test]
+    fn same_file_recognizes_hard_links() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let original = folder.path.join("original.clap");
+        let linked = folder.path.join("linked.clap");
+        let other = folder.path.join("other.clap");
+        std::fs::write(&original, b"plugin").unwrap();
+        std::fs::hard_link(&original, &linked).unwrap();
+        std::fs::write(&other, b"plugin").unwrap();
+        assert!(super::super::super::same_file(&original, &linked));
+        assert!(super::super::super::same_file(&original, &original));
+        assert!(!super::super::super::same_file(&original, &other));
+    }
+    #[test]
+    fn restore_taken_restores_after_a_failed_reset() {
+        let mut calls = 0;
+        let result = restore_after_reset(false, || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1, "a false reset result still restores the saved state");
+    }
+    #[test]
+    fn apart_stand_in_sibling_is_not_given_another_sound() {
+        let host = Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Default::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 0,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: "missing".into(),
+        }));
+        let mut called = false;
+        let result = split_sibling_alone(&host, || {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(result, Ok(false));
+        assert!(!called, "a stand-in sibling is restored as saved");
+    }
+    #[test]
+    fn apart_sibling_without_a_context_stands_in() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let root = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Default::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 0,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: "missing".into(),
+        })));
+        let node = json::parse(
+            br#"{"name":"sibling","plugin":{"format":"clap","id":"org.example.synth","version":"1","pathHint":"missing.clap"},"inputs":[],"outputs":[],"noteInputs":0,"noteOutputs":0,"sound":{"channel":0,"bus":0}}"#,
+        )
+        .unwrap();
+        let (host, restored) = apart_sibling_host(&node, &folder.path, &root, &BTreeSet::new(), 0).unwrap();
+        assert!(!restored, "the sibling's saved state still has to be restored");
+        assert!(host.context().is_none());
+        assert!(host.failure().contains("its shared engine is not here"), "{}", host.failure());
+    }
+
+    #[test]
+    fn sibling_fallback_preserves_memory_refusal() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let node = json::parse(
+            br#"{"name":"sibling","plugin":{"format":"clap","id":"org.example.synth","version":"1","pathHint":"missing.clap"},"inputs":[],"outputs":[],"noteInputs":0,"noteOutputs":0,"sound":{"channel":0,"bus":0}}"#,
+        )
+        .unwrap();
+        let memory = "Plugin needs 1 MiB of memory where 0 MiB is left";
+        let result = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), memory);
+        assert!(result.is_err(), "a memory refusal must not become a stand-in");
+        let error = result.err().unwrap_or_default();
+        assert_eq!(error, memory);
+        let host = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), "missing sound").unwrap();
+        assert!(host.failure().contains("its shared engine is not here"), "{}", host.failure());
+    }
+
+    #[test]
+    fn outgoing_shared_sound_is_retired() -> Result<(), String> {
+        let mut session = Session::new(48000.0, 256)?;
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Default::default(),
+            inputs: Vec::new(),
+            outputs: vec![Port { id: 1, name: Default::default(), channels: 2, flags: 1 }],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host, 99);
+        let context = SharedSoundContext::new(engine, 0, 0, Some(1), true)?;
+        session.retire_shared(&context);
+        let retiring = session.performance.retiring.first().ok_or("the outgoing sound was not retired")?;
+        assert_eq!(retiring.ids, vec![1]);
+        Ok(())
+    }
+    #[test]
+    fn playing_engine_adoption_ignores_the_read_playing_flag() {
+        assert!(playing_engines_allowed(false, false, false));
+        assert!(playing_engines_allowed(true, false, false));
+        assert!(!playing_engines_allowed(false, true, false));
+        assert!(!playing_engines_allowed(false, false, true));
+    }
+
+    #[test]
+    fn nonplaying_reads_keep_warm_instances() {
+        let free = |warm: &mut Vec<Free>| {
+            warm.push(Free { node: 0, host: None, loaded: Loaded::default(), keep: false, idle: Instant::now() });
+            warm_for_read(false, false, warm)
+        };
+        let mut warm = Vec::new();
+        assert_eq!(free(&mut warm).len(), 1, "a non-fresh read takes warm instances even when not playing");
+        assert!(warm.is_empty());
+        let mut warm = Vec::new();
+        warm.push(Free { node: 0, host: None, loaded: Loaded::default(), keep: false, idle: Instant::now() });
+        assert!(warm_for_read(true, false, &mut warm).is_empty());
+        assert_eq!(warm.len(), 1, "a fresh read leaves warm instances untouched");
+    }
+
+    #[test]
+    fn holding_accepts_the_same_state_digest() {
+        let folder = TemporaryDirectory::new().unwrap();
+        std::fs::write(folder.path.join("snapshot"), b"parameters 1\n1 0.5\n").unwrap();
+        let digest = super::super::super::budget::state_digest(&folder.path);
+        assert!(!digest.is_empty());
+        let loaded = Loaded { build: String::new(), source: "old timestamp".into() };
+        assert!(same_saved_state(&loaded, "new timestamp", &folder.path, Some(&digest)));
+        assert!(!same_saved_state(&loaded, "new timestamp", &folder.path, Some("different")));
+        let exact = Loaded { build: String::new(), source: "new timestamp".into() };
+        assert!(same_saved_state(&exact, "new timestamp", &folder.path, None));
+    }
+
+    #[test]
+    fn effect_adoption_checks_capacity_and_source_claims() {
+        let resources = oscairn_clap_sys::oscairn_effect_resources_t { capacity: 4, prepared: 1, ..Default::default() };
+        assert!(effect_adoption_allowed(Some(resources), false, 3));
+        assert!(!effect_adoption_allowed(Some(resources), false, 4));
+        assert!(!effect_adoption_allowed(Some(resources), true, 0));
+        assert!(!effect_adoption_allowed(None, false, 0));
+        let full = oscairn_clap_sys::oscairn_effect_resources_t { capacity: u32::MAX, prepared: u32::MAX, ..Default::default() };
+        assert!(!effect_adoption_allowed(Some(full), false, 1));
+    }
+
+    #[test]
+    fn fresh_origins_require_a_single_unfailed_root() {
+        assert!(fresh_origin_allowed(1, ""));
+        assert!(!fresh_origin_allowed(2, ""));
+        assert!(!fresh_origin_allowed(1, "worker failed"));
+    }
+
+    #[test]
+    fn engine_identity_uses_the_formation_build() {
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Default::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 0,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host, 99);
+        engine.set_build("formation".into());
+        assert_eq!(engine_build(&engine, || "recomputed".into()), "formation");
     }
 
     // resolvePlugin's "the folder read only when needed": a node whose saved build loads never reads the bundled folder,

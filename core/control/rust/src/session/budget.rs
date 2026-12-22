@@ -6,6 +6,7 @@
 use super::Session;
 use crate::files::{self, repository::older};
 use crate::json::{self, Value};
+use oscairn_engine_core::graph::Graph;
 use clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN;
 use oscairn_package::rules::{platform, plugin_folder_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,6 +130,7 @@ impl Default for Cost {
 pub struct Estimate {
     pub cpu: f64,
     pub memory: u64,
+    pub share: bool,
     pub plugins: Vec<Cost>,
     pub budget: Budget,
     pub fits: bool,
@@ -144,6 +146,7 @@ impl Default for Estimate {
         Self {
             cpu: 0.0,
             memory: 0,
+            share: false,
             plugins: Vec::new(),
             budget: Budget::default(),
             fits: true,
@@ -245,7 +248,7 @@ pub(super) struct State {
     shell: u64,
     measured: BTreeMap<String, Measurement>,
     states: BTreeMap<String, String>,
-    state_of: BTreeMap<u32, String>,
+    pub(in crate::session) state_of: BTreeMap<u32, String>,
     measurements_loaded: bool,
     measurements_changed: bool,
     measurements_saved: Option<Instant>,
@@ -739,6 +742,20 @@ impl Session {
         }
         // shortcut: in-process prepared hosts count estimated_memory, not worker RSS.
         n.saturating_add(self.recording.recorder.committed_bytes())
+    }
+    /// `Session::memoryRoom`: what the incoming graph's declared states may use beside it.
+    pub(crate) fn memory_room(&self, graph: &Graph, beside: &[u32]) -> u64 {
+        let ceiling = if self.budget.budget.cpu > 0.0 { self.memory_ceiling() } else { 0 };
+        if ceiling == 0 {
+            return 0;
+        }
+        let mut used = self.recording.recorder.committed_bytes();
+        for &node in beside {
+            if graph.contains(node) {
+                used = used.saturating_add(self.node_cost_in(graph, node, "", 0).memory);
+            }
+        }
+        if used < ceiling { ceiling - used } else { 1 }
     }
 
     /// `Session::evictOpportunistic`.
@@ -1254,9 +1271,9 @@ impl Session {
         self.save_measurements();
     }
 
-    /// `Session::pluginKey`.
-    fn plugin_key(&self, node: u32) -> Option<String> {
-        let host = self.graph.node(node).map(|n| &n.host)?;
+    /// `Session::pluginKey` in the graph being read.
+    fn plugin_key_in(&self, graph: &Graph, node: u32) -> Option<String> {
+        let host = graph.node(node).map(|n| &n.host)?;
         let (id, version, path) = host.descriptor(|d| {
             (
                 d.id.to_string_lossy().into_owned(),
@@ -1276,6 +1293,10 @@ impl Session {
             key.push_str(&d.to_string());
         }
         Some(key)
+    }
+
+    fn plugin_key(&self, node: u32) -> Option<String> {
+        self.plugin_key_in(&self.graph, node)
     }
 
     /// `Session::measurementFor`.
@@ -1390,16 +1411,37 @@ impl Session {
         }
     }
 
-    /// `Session::nodeCost`.
-    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
-        let Some(host) = self.graph.node(node).map(|n| &n.host) else {
+    /// `Session::nodeCost` in the graph being read.
+    fn node_cost_in(&self, graph: &Graph, node: u32, name: &str, limit: u32) -> Cost {
+        let Some(host) = graph.node(node).map(|n| &n.host) else {
             return Cost { name: name.to_owned(), ..Cost::default() };
         };
         let (id, path) = host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-        let key = self.plugin_key(node).unwrap_or_default();
+        let key = self.plugin_key_in(graph, node).unwrap_or_default();
         let mut c = self.cost_of(&key, name, &id, limit, &path);
         let declared = host.declared_memory();
+        if let Some(context) = host.context().filter(|context| !context.leads()) {
+            let lower = 1u32.checked_shl(u32::from(context.channel)).map_or(u32::MAX, |bit| bit - 1);
+            let rank = (context.engine.channels.load(std::sync::atomic::Ordering::Relaxed) & lower).count_ones();
+            let measured = self.budget.measured.get(&key);
+            let declared_total = declared
+                .map(|d| d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes))
+                .or_else(|| measured.map(|m| m.declared))
+                .unwrap_or(0);
+            if let Some(memory) = further_part(measured, rank, declared_total) {
+                c.memory = memory;
+            }
+            return c;
+        }
         let resources = if declared.is_none() { host.effect_resources() } else { None };
+        if graph.effect_source(node, &[]) != node {
+            if let Some(d) = declared {
+                c.memory = d.context_bytes.saturating_add(d.asset_bytes);
+            } else if let Some(r) = resources {
+                c.memory = r.context_bytes;
+            }
+            return c;
+        }
         let own = if let Some(d) = declared {
             d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes)
         } else if let Some(r) = resources {
@@ -1411,6 +1453,10 @@ impl Session {
             c.memory = if c.measured { c.memory.max(own) } else { own };
         }
         c
+    }
+
+    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
+        self.node_cost_in(&self.graph, node, name, limit)
     }
 
     /// `Session::ringingCost`.
@@ -1680,23 +1726,34 @@ impl Session {
         matches!(std::env::var("OSCAIRN_SHARING").as_deref(), Ok("memory" | "balanced"))
     }
 
+    fn memory_fits_with_recording(ceiling: u64, memory: u64, recording: u64) -> bool {
+        ceiling == 0 || memory.saturating_add(recording) <= ceiling
+    }
+
+    fn keep_apart(apart_share: bool, apart_fits: bool, shared_fits: bool, cpu: f64, directory_empty: bool) -> bool {
+        apart_share || directory_empty || cpu <= 0.0 || apart_fits || !shared_fits
+    }
+
     fn memory_fits(&self, e: &Estimate) -> bool {
-        let ceiling = self.memory_ceiling();
-        ceiling == 0 || e.memory <= ceiling
+        Self::memory_fits_with_recording(self.memory_ceiling(), e.memory, self.recording.recorder.committed_bytes())
     }
 
     /// `Session::estimate` (via `sharing`).
     pub fn estimate(&mut self, directory: &str) -> Result<Estimate, String> {
         let share = Self::shares_parts();
-        let est = self.estimate_with(directory, share)?;
+        let mut est = self.estimate_with(directory, share)?;
+        est.share = share;
         if share || directory.is_empty() || self.budget.budget.cpu <= 0.0 || self.memory_fits(&est) {
             return Ok(est);
         }
-        let shared = self.estimate_with(directory, true)?;
-        if self.memory_fits(&shared) {
-            Ok(shared)
-        } else {
+        let mut shared = self.estimate_with(directory, true)?;
+        let apart_fits = self.memory_fits(&est);
+        let shared_fits = self.memory_fits(&shared);
+        if Self::keep_apart(share, apart_fits, shared_fits, self.budget.budget.cpu, directory.is_empty()) {
             Ok(est)
+        } else {
+            shared.share = true;
+            Ok(shared)
         }
     }
 
@@ -2283,5 +2340,50 @@ mod tests {
         assert!(armed, "memory classes did not arm the PSI trigger");
         assert!(disarmed, "disabling memory classes left the PSI trigger armed");
         Ok(())
+    }
+
+    #[test]
+    fn nonleading_shared_context_uses_further_part_cost() -> Result<(), String> {
+        use oscairn_clap_host::{Descriptor, Instance, Port, StandInPlugin};
+        use oscairn_engine_core::context::{Engine, SoundContext};
+        use oscairn_engine_core::graph::Host;
+
+        let mut session = test_session()?;
+        let (mut graph, _audio) = Graph::new(48000.0, 256).map_err(|e| e.0)?;
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![
+                Port { id: 1, name: Default::default(), channels: 2, flags: 1 },
+                Port { id: 2, name: Default::default(), channels: 2, flags: 0 },
+            ],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host, 99);
+        let first = SoundContext::new(engine.clone(), 0, 0, Some(1), true)?;
+        let second = SoundContext::new(engine, 1, 1, Some(2), true)?;
+        graph.add_host(Arc::new(Host::Context(first)))?;
+        let second = graph.add_host(Arc::new(Host::Context(second)))?;
+        let key = session.plugin_key_in(&graph, second).ok_or("no plugin key")?;
+        session.budget.measured.insert(
+            key,
+            Measurement { declared: 100, memory: 40, sounds: 2, per_context: 30, ..Measurement::default() },
+        );
+        assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sharing_fallback_and_memory_fit_include_all_memory() {
+        assert!(!Session::memory_fits_with_recording(100, 60, 50));
+        assert!(Session::memory_fits_with_recording(100, 40, 50));
+        assert!(Session::memory_fits_with_recording(0, u64::MAX, u64::MAX));
+        assert!(!Session::keep_apart(false, false, true, 1.0, false));
+        assert!(Session::keep_apart(false, true, true, 1.0, false));
+        assert!(Session::keep_apart(false, false, false, 1.0, false));
+        assert!(Session::keep_apart(true, false, true, 1.0, false));
     }
 }

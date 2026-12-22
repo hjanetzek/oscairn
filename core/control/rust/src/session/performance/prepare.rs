@@ -3,9 +3,9 @@
 //! (`preparePerformance`, `preparePerformances`, `prepareNext`, `prepareMore`,
 //! `performanceWarmth`, and `reopenPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: memory accounting uses `estimate()` rather than per-worker RSS. Shared-parts `sharing()` is also
-//! not ported yet, so every prepare reads fresh instances (never taking warm or playing ones,
-//! matching C++ `readTaking(root, false, false, 0, shares)`).
+//! shortcut: memory accounting uses `estimate()` rather than per-worker RSS. Prepare-ahead reads take warm instances
+//! when the load is not fresh, but not playing instances (performance.cpp:1474-1490). The estimate's sharing decision
+//! is passed to the read, including the memory-pressure shared fallback.
 
 use super::load::{field, performance_root, stamp, text, Prepared};
 use super::super::Session;
@@ -45,8 +45,10 @@ impl Session {
         let root = performance_root(directory)?;
         let mut opportunistic = false;
         let mut estimated_memory = 0u64;
+        let mut sharing = Self::shares_parts();
         if self.budget().cpu > 0.0 {
             let e = self.estimate(&root.to_string_lossy())?;
+            sharing = e.share;
             estimated_memory = e.memory;
             if !e.fits {
                 return Err(bad(format!("this Performance {}", self.too_much(&e))));
@@ -65,7 +67,7 @@ impl Session {
                 opportunistic = true;
             }
         }
-        let mut prepared = self.read_taking(&root, false, false)?;
+        let mut prepared = self.read_taking(&root, false, false, sharing)?;
         prepared.estimated_memory = estimated_memory;
         self.graph.reserve_ids(&prepared.next);
         self.performance.prepared = Some(Box::new(prepared));
@@ -168,11 +170,13 @@ impl Session {
     fn prepare_more(&mut self, directory: &str, held: u64) -> Result<Option<Prepared>, String> {
         let root = performance_root(directory)?;
         let mut estimated_memory = 0u64;
+        let mut sharing = Self::shares_parts();
         if self.budget().cpu > 0.0 {
             if !self.memory_classes() {
                 return Ok(None);
             }
             let e = self.estimate(&root.to_string_lossy())?;
+            sharing = e.share;
             estimated_memory = e.memory;
             let b = self.budget();
             let opp_next = self
@@ -192,7 +196,7 @@ impl Session {
                 return Ok(None);
             }
         }
-        let mut prepared = self.read_taking(&root, false, false)?;
+        let mut prepared = self.read_taking(&root, false, false, sharing)?;
         prepared.estimated_memory = estimated_memory;
         self.graph.reserve_ids(&prepared.next);
         Ok(Some(prepared))

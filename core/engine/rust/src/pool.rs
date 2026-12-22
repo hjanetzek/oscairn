@@ -155,7 +155,11 @@ impl Host {
 
     /// RFC 0045's plugin groups: a plugin in a worker that renders its block in the block (not a pool's).
     pub fn groupable(&self) -> bool {
-        matches!(self, Host::Direct(h) if h.groupable())
+        match self {
+            Host::Direct(h) => h.groupable(),
+            Host::Pool(_) => false,
+            Host::Context(c) => c.engine.host.groupable(), // Graph::compile uses the engine host's renders
+        }
     }
 
     /// RFC 0045's extra block: its blocks rendered a block late; a pool's as its first instance's when it was made.
@@ -163,7 +167,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.one_block_late(),
             Host::Pool(p) => p.late,
-            Host::Context(_) => false,
+            Host::Context(c) => c.engine.host.one_block_late(),
         }
     }
 
@@ -678,6 +682,14 @@ impl Host {
             Host::Direct(h) => h.sound_contexts(),
             Host::Pool(p) => p.sound_contexts(),
             Host::Context(c) => c.sound_contexts(),
+        }
+    }
+    /// The checked form used by SoundContext::service; a worker failure is not an empty context list.
+    pub fn try_sound_contexts(&self) -> Result<Vec<oscairn_sound_context_info_t>, Failure> {
+        match self {
+            Host::Direct(h) => h.try_sound_contexts(),
+            Host::Pool(p) => Ok(p.sound_contexts()),
+            Host::Context(c) => c.engine.host.try_sound_contexts(),
         }
     }
 
