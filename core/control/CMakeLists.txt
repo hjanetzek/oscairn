@@ -784,6 +784,17 @@ add_test(NAME control-source-workers COMMAND oscairn-control-source-test $<TARGE
 set_tests_properties(control-source-workers PROPERTIES TIMEOUT 120 ENVIRONMENT "OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")
 endif()
 
+# Motion sequences (#564) in a Performance: the motion sequencer's lanes through controls; again in workers.
+add_executable(oscairn-motion-test tests/motion.cpp)
+target_link_libraries(oscairn-motion-test PRIVATE oscairn_control)
+add_dependencies(oscairn-motion-test oscairn_motion_sequencer)
+add_test(NAME control-motion COMMAND oscairn-motion-test $<TARGET_FILE:oscairn_motion_sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(control-motion PROPERTIES TIMEOUT 120)
+if(OSCAIRN_POSIX_HOST)
+add_test(NAME control-motion-workers COMMAND oscairn-motion-test $<TARGET_FILE:oscairn_motion_sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(control-motion-workers PROPERTIES TIMEOUT 120 ENVIRONMENT "OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")
+endif()
+
 if(OSCAIRN_POSIX_HOST) # RFC 0041: socketpair and mkdtemp; the plugin worker (step 7)
 add_executable(oscairn-controller-input-test tests/controller_input.cpp)
 target_include_directories(oscairn-controller-input-test PRIVATE ../clap-host/tests)
