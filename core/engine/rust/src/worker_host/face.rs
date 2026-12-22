@@ -567,7 +567,11 @@ impl WorkerPlugin {
         Ok(self.node.get_item(picker.as_bytes()).map_err(failure)?.map(|(i, h)| (s(i), s(h))))
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
-        self.node.sound_contexts().unwrap_or_default()
+        self.try_sound_contexts().unwrap_or_default()
+    }
+    /// The worker's context list, or its failure: `SoundContext::service` must not mark a failed read as seen.
+    pub fn try_sound_contexts(&self) -> Result<Vec<oscairn_sound_context_info_t>, Failure> {
+        self.node.sound_contexts().map_err(failure)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_sound(

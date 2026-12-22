@@ -20,11 +20,9 @@ fn descriptor(host: &Host) -> (String, String, String) {
     })
 }
 
+/// `fs::equivalent`, shared with the Performance loader (performance.cpp:1907-1908).
 pub(super) fn same_path(a: &str, b: &str) -> bool {
-    a == b || match (std::fs::canonicalize(Path::new(a)), std::fs::canonicalize(Path::new(b))) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    super::same_file(Path::new(a), Path::new(b))
 }
 
 impl Session {
@@ -93,8 +91,12 @@ impl Session {
             return Ok(None);
         }
         let Some(engine) = SharedSoundContext::lead(&host) else { return Ok(None) };
+        let path = host.descriptor(|d| d.path.to_string_lossy().into_owned());
+        let build = self.build_digest(&path, false);
+        engine.set_build(build);
         let context = SharedSoundContext::new(engine, 0, 0, None, false)?;
         self.graph.share(node, Arc::new(Host::Context(context)))?;
+        self.performance.loaded.remove(&node); // session.cpp:135: a context is not a free single instance.
         self.staged = true; // session.cpp:112
         Ok(self.graph.node(node).and_then(|n| n.host.context()))
     }
