@@ -135,7 +135,8 @@ namespace oscairn
     // next message does); a reader going raises SIGIO too, and the holder drops it at once (or, if
     // it went just before a wait began, at the next message). Returns 0 when stopped, 1 when
     // refused or failed; logs each step. The reference its Rust port is tested against: oscairn-panel-holder runs
-    // the port (rust/src/panel_reader.rs), so a change goes there first.
+    // the port (rust/src/panel_reader.rs), so a change goes there first. Only the port clears dead readers before it
+    // counts eight, says a refusal once and hands the panel over to a newer holder (#29).
     int holdPanel(const std::string& path, const std::string& socket, const std::function<void(const std::string&)>& log, PanelDevice device = {});
 
     // Reads a panel on a thread of its own, so it never blocks anything else; frames its bytes into

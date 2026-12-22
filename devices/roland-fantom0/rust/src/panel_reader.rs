@@ -12,7 +12,7 @@
 //! the pure message logic is all in `PanelStream`.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_int, c_short, c_uint};
+use std::os::raw::{c_int, c_short, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::RawFd;
@@ -52,7 +52,12 @@ mod sys
     pub const SOCK_STREAM: c_int = 1;
     pub const SIG_IGN: usize = 1;
     pub const POLLIN: c_short = 1;
+    pub const SOL_SOCKET: c_int = 1;
+    pub const MSG_CTRUNC: c_int = 8;
     pub type Nfds = c_ulong;
+    /// msghdr's msg_iovlen, then msg_controllen and cmsghdr's cmsg_len.
+    pub type IovLen = usize;
+    pub type ControlLen = usize;
 
     #[repr(C)]
     pub struct SigAction
@@ -105,7 +110,11 @@ mod sys
     pub const SOCK_STREAM: c_int = 1;
     pub const SIG_IGN: usize = 1;
     pub const POLLIN: c_short = 1;
+    pub const SOL_SOCKET: c_int = 0xffff;
+    pub const MSG_CTRUNC: c_int = 0x20;
     pub type Nfds = c_uint;
+    pub type IovLen = c_int;
+    pub type ControlLen = c_uint;
 
     #[repr(C)]
     pub struct SigAction
@@ -144,10 +153,45 @@ struct PollFd
     revents: c_short,
 }
 
+#[repr(C)]
+struct IoVec
+{
+    base: *mut c_void,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr
+{
+    name: *mut c_void,
+    name_len: c_uint,
+    iov: *mut IoVec,
+    iov_len: sys::IovLen,
+    control: *mut c_void,
+    control_len: sys::ControlLen,
+    flags: c_int,
+}
+
+/// Everything a handover passes: the device, the socket and the other readers (fewer than eight).
+const MOST_PASSED: usize = 2 + MOST_READERS;
+
+/// A control message of descriptors (SCM_RIGHTS): cmsghdr with its data, which follows it unpadded here.
+#[repr(C)]
+struct Passed
+{
+    len: sys::ControlLen,
+    level: c_int,
+    kind: c_int,
+    fds: [c_int; MOST_PASSED],
+}
+
+const PASSED_HEADER: usize = std::mem::offset_of!(Passed, fds);
+const SCM_RIGHTS: c_int = 1;
+
 mod ffi
 {
     use super::sys::{SigAction, SigSet};
-    use super::PollFd;
+    use super::{MsgHdr, PollFd};
     use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 
     extern "C" {
@@ -158,6 +202,13 @@ mod ffi
         pub fn accept(fd: c_int, addr: *mut c_void, len: *mut c_uint) -> c_int;
         pub fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
         pub fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+        pub fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+        pub fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+        pub fn geteuid() -> c_uint;
+        #[cfg(target_os = "linux")]
+        pub fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut c_uint) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub fn getpeereid(fd: c_int, uid: *mut c_uint, gid: *mut c_uint) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn close(fd: c_int) -> c_int;
         pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -446,13 +497,15 @@ pub struct PanelDevice
     pub wait: Option<WaitDevice>,
     /// Milliseconds to wait for another holder of the device to let go.
     pub patience: i32,
+    /// Take the panel over from the holder that runs, if one does, instead of refusing beside it.
+    pub take_over: bool,
 }
 
 impl Default for PanelDevice
 {
     fn default() -> Self
     {
-        PanelDevice { open: None, wait: None, patience: 2000 }
+        PanelDevice { open: None, wait: None, patience: 2000, take_over: false }
     }
 }
 
@@ -498,9 +551,178 @@ fn unbind(listener: RawFd, socket: &str)
     }
 }
 
+/// The readers a holder keeps at once.
+const MOST_READERS: usize = 8;
+
+// The handover (docs/fantom-0.md, "The panel holder"), over a reader's connection: the new holder sends HANDOVER, the
+// running one answers OK with its descriptors, the new one says TAKEN once it has them, and the running one says DONE and
+// ends. Until DONE is sent the running one holds the panel, whatever becomes of the other; from then on the new one does.
+const HANDOVER: &[u8] = b"OSCAIRN-PANEL-HANDOVER\n";
+const OK: &[u8] = b"OK\n";
+const TAKEN: &[u8] = b"TAKEN\n";
+const DONE: &[u8] = b"DONE\n";
+
+fn send_all(fd: RawFd, bytes: &[u8]) -> bool
+{
+    unsafe { ffi::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) == bytes.len() as isize }
+}
+
+/// `word`, with the descriptors `fds` in the same message: the receiver gets its own for the same open files.
+fn send_with_fds(conn: RawFd, word: &[u8], fds: &[RawFd]) -> bool
+{
+    let mut passed = Passed { len: 0, level: sys::SOL_SOCKET, kind: SCM_RIGHTS, fds: [-1; MOST_PASSED] };
+    let Some(place) = passed.fds.get_mut(..fds.len()) else {
+        return false;
+    };
+    place.copy_from_slice(fds);
+    passed.len = (PASSED_HEADER + std::mem::size_of_val(fds)) as sys::ControlLen;
+    let mut iov = IoVec { base: word.as_ptr().cast_mut().cast(), len: word.len() };
+    let control_len = passed.len;
+    let message =
+        MsgHdr { name: std::ptr::null_mut(), name_len: 0, iov: &mut iov, iov_len: 1, control: (&mut passed as *mut Passed).cast(), control_len, flags: 0 };
+    // SAFETY: the message, its one buffer and its control data outlive the call, which only reads them.
+    unsafe { ffi::sendmsg(conn, &message, 0) == word.len() as isize }
+}
+
+/// The descriptors that came with `word`, close-on-exec; none for what came without any (a panel message: the holder
+/// at `conn` still counts this end a reader); `None`, with any that came closed, for anything else.
+fn receive_with_fds(conn: RawFd, word: &[u8]) -> Option<Vec<RawFd>>
+{
+    let mut text = [0u8; 64];
+    let mut passed = Passed { len: 0, level: 0, kind: 0, fds: [-1; MOST_PASSED] };
+    let mut iov = IoVec { base: text.as_mut_ptr().cast(), len: text.len() };
+    let mut message = MsgHdr {
+        name: std::ptr::null_mut(),
+        name_len: 0,
+        iov: &mut iov,
+        iov_len: 1,
+        control: (&mut passed as *mut Passed).cast(),
+        control_len: std::mem::size_of::<Passed>() as sys::ControlLen,
+        flags: 0,
+    };
+    // SAFETY: the message's buffers outlive the call and are written within the lengths given.
+    let n = unsafe { ffi::recvmsg(conn, &mut message, 0) };
+    if n <= 0 {
+        return None;
+    }
+    let mut fds = Vec::new();
+    if passed.level == sys::SOL_SOCKET && passed.kind == SCM_RIGHTS {
+        fds.extend(passed.fds.iter().take_while(|&&f| f >= 0)); // the rest are still -1
+    }
+    fds.iter().for_each(|&f| set_cloexec(f));
+    let whole = message.flags & sys::MSG_CTRUNC == 0;
+    if whole && fds.is_empty() {
+        return Some(fds);
+    }
+    if !whole || fds.len() < 2 || !text[..n as usize].ends_with(word) {
+        fds.into_iter().for_each(close_fd);
+        return None;
+    }
+    Some(fds)
+}
+
+/// Whether the other end says `word` within five seconds.
+fn hears(conn: RawFd, word: &[u8]) -> bool
+{
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if poll_fd(conn, 100) != 1 {
+            continue;
+        }
+        let mut said = [0u8; 64];
+        let n = unsafe { ffi::recv(conn, said.as_mut_ptr().cast(), said.len(), 0) };
+        if n > 0 && said[..n as usize].ends_with(word) {
+            return true;
+        }
+        if n == 0 || (n < 0 && !matches!(errno(), sys::EAGAIN | sys::EINTR)) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether the process at the other end runs as this one's user: an abstract socket has no permissions of its own.
+fn same_user(conn: RawFd) -> bool
+{
+    let me = unsafe { ffi::geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        const SO_PEERCRED: c_int = 17;
+        let mut peer: [c_uint; 3] = [0; 3]; // struct ucred: pid, uid, gid
+        let mut size = std::mem::size_of_val(&peer) as c_uint;
+        // SAFETY: writes at most `size` bytes into `peer`.
+        let got = unsafe { ffi::getsockopt(conn, sys::SOL_SOCKET, SO_PEERCRED, peer.as_mut_ptr().cast(), &mut size) };
+        got == 0 && peer[1] == me
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: writes the two integers.
+        unsafe { ffi::getpeereid(conn, &mut uid, &mut gid) == 0 && uid == me }
+    }
+}
+
+/// The running holder's side of the handover: true once the new holder has everything, and this one is to end.
+fn hand_over(conn: RawFd, device: RawFd, listener: RawFd, readers: &[RawFd]) -> bool
+{
+    let fds: Vec<RawFd> = [device, listener].into_iter().chain(readers.iter().copied()).collect();
+    same_user(conn) && send_with_fds(conn, OK, &fds) && hears(conn, TAKEN) && send_all(conn, DONE)
+}
+
+/// The new holder's side: the device, the socket and the readers of the holder at `conn`; `None` when it keeps them.
+fn take_over(conn: RawFd) -> Option<Vec<RawFd>>
+{
+    let mut sent = send_all(conn, HANDOVER);
+    // Asked again (an empty line) five times a second for three: a signal that comes just before the running holder's
+    // wait begins does not end it. A holder older than the handover never answers.
+    for _ in 0..15 {
+        if !sent {
+            return None;
+        }
+        if poll_fd(conn, 200) == 1 {
+            let fds = receive_with_fds(conn, OK)?;
+            if fds.is_empty() {
+                continue;
+            }
+            if send_all(conn, TAKEN) && hears(conn, DONE) {
+                return Some(fds);
+            }
+            fds.into_iter().for_each(close_fd);
+            return None;
+        }
+        sent = send_all(conn, b"\n");
+    }
+    None
+}
+
+/// Drop the readers that have gone: their end of the socket closed. Readers send nothing; anything they do send is read
+/// and dropped, but for a new holder's request, whose connection is left in `asked`.
+fn reap(readers: &mut Vec<RawFd>, asked: &mut Option<RawFd>, say: &mut dyn FnMut(&str))
+{
+    let mut i = 0;
+    while i < readers.len() {
+        let mut junk = [0u8; 64];
+        let n = if poll_fd(readers[i], 0) == 1 { unsafe { ffi::recv(readers[i], junk.as_mut_ptr().cast(), junk.len(), 0) } } else { 1 };
+        let error = if n < 0 { errno() } else { 0 };
+        if n == 0 || (n < 0 && error != sys::EAGAIN && error != sys::EWOULDBLOCK && error != sys::EINTR) {
+            if *asked == Some(readers[i]) {
+                *asked = None; // its number may be the next reader's
+            }
+            close_fd(readers.remove(i));
+            say(&format!("a reader detached ({} left)", readers.len()));
+            continue;
+        }
+        if junk.starts_with(HANDOVER) {
+            *asked = Some(readers[i]);
+        }
+        i += 1;
+    }
+}
+
 /// Hold the panel device `path` and pass each 4-byte message to the readers at `socket`
 /// (panel_reader.cpp's `holdPanel`). Returns 0 when stopped, 1 when refused or failed; logs each
-/// step through `log`.
+/// step through `log`. With `take_over` it first asks the holder that runs for the panel, and returns 1 when that one keeps
+/// it; a holder that handed its panel over returns 0.
 pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut device: PanelDevice) -> i32
 {
     if device.open.is_none() {
@@ -526,19 +748,149 @@ pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut devic
         ffi::sigprocmask(sys::SIG_SETMASK, &none, std::ptr::null_mut());
     }
 
+    let mut readers: Vec<RawFd> = Vec::new();
+    let running = if device.take_over { connect_panel_holder(socket).ok() } else { None };
+    let (listener, fd) = if let Some(conn) = running {
+        let taken = take_over(conn);
+        close_fd(conn);
+        let Some(fds) = taken else {
+            say(&format!("the panel holder that runs did not hand the panel over (one from before the handover cannot); it keeps {path}"));
+            return 1;
+        };
+        readers.extend(&fds[2..]);
+        for &r in &readers {
+            set_owner(r);
+        }
+        say(&format!("took the panel over from the holder that ran, never closed, with {} readers", readers.len()));
+        (fds[1], fds[0])
+    } else {
+        match open_panel(path, socket, &mut device, &mut say) {
+            Ok(opened) => opened,
+            Err(status) => return status,
+        }
+    };
+    set_owner(listener);
+    set_nonblock_async(listener);
+    say(&format!("holding {path}; readers attach at {socket}"));
+
+    let mut dropped: u64 = 0;
+    let mut turned_away = false; // said once, until a reader attaches
+    let mut asked: Option<RawFd> = None;
+    let mut attach = |listeners: RawFd, readers: &mut Vec<RawFd>, asked: &mut Option<RawFd>, say: &mut dyn FnMut(&str)| {
+        loop {
+            let c = unsafe { ffi::accept(listeners, std::ptr::null_mut(), std::ptr::null_mut()) };
+            if c < 0 {
+                break;
+            }
+            if readers.len() >= MOST_READERS {
+                reap(readers, asked, say); // those that have gone do not count
+            }
+            if readers.len() >= MOST_READERS {
+                close_fd(c);
+                if !turned_away {
+                    say("a ninth reader turned away");
+                }
+                turned_away = true;
+                continue;
+            }
+            turned_away = false;
+            set_cloexec(c);
+            set_owner(c);
+            set_nonblock_async(c); // its hang-up raises SIGIO, as an attach does
+            readers.push(c);
+            say(&format!("a reader attached ({} now)", readers.len()));
+        }
+    };
+    let mut status = 0;
+    let mut handed_over = false;
+    while !HOLDER_STOP.load(Ordering::SeqCst) {
+        attach(listener, &mut readers, &mut asked, &mut say);
+        reap(&mut readers, &mut asked, &mut say);
+        if let Some(conn) = asked.take() {
+            if let Some(at) = readers.iter().position(|&r| r == conn) {
+                readers.remove(at);
+                handed_over = hand_over(conn, fd, listener, &readers);
+                close_fd(conn);
+                if handed_over {
+                    break;
+                }
+                say("a handover was asked for and not completed; this holder keeps the panel");
+            }
+            continue;
+        }
+        let waited = match device.wait.as_mut() {
+            Some(wait) => wait(fd),
+            None => default_wait(fd),
+        };
+        if let Err(e) = waited {
+            if e != sys::EINTR {
+                say(&format!("waiting on {path}: {}", strerror_text(e)));
+                status = 1;
+                break;
+            }
+        }
+        if HOLDER_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        attach(listener, &mut readers, &mut asked, &mut say);
+        reap(&mut readers, &mut asked, &mut say);
+        let mut message = [0u8; 4];
+        // The driver copies 4 bytes whatever the count asks.
+        while read_fd(fd, &mut message) == 4 {
+            // One message a read; 0 once none is queued.
+            let mut i = 0;
+            while i < readers.len() {
+                let n = unsafe { ffi::send(readers[i], message.as_ptr().cast(), message.len(), 0) };
+                if n == message.len() as isize {
+                    i += 1;
+                    continue;
+                }
+                let error = if n < 0 { errno() } else { 0 };
+                if n < 0 && (error == sys::EAGAIN || error == sys::EWOULDBLOCK) {
+                    if dropped == 0 {
+                        dropped = 1;
+                        say("a reader is not keeping up; its messages are dropped");
+                    }
+                    i += 1;
+                    continue;
+                }
+                close_fd(readers[i]);
+                readers.remove(i);
+                say(&format!("a reader detached ({} left)", readers.len()));
+            }
+        }
+    }
+    for r in readers {
+        close_fd(r);
+    }
+    close_fd(fd);
+    if handed_over {
+        // The new holder has the same open device and socket, so closing these releases neither.
+        close_fd(listener);
+        say("handed the panel over to a newer holder");
+        return 0;
+    }
+    unbind(listener, socket);
+    say(&format!("released {path}"));
+    status
+}
+
+/// Bind `socket`, then open `path`: the listener and the device, or the status to end with.
+fn open_panel(path: &str, socket: &str, device: &mut PanelDevice, say: &mut dyn FnMut(&str)) -> Result<(RawFd, RawFd), i32>
+{
     // The lock, before the device is touched: one holder per socket, so the device is never opened
     // twice.
     let addr = match socket_address(socket) {
         Ok(a) => a,
         Err(e) => {
             say(&format!("cannot make the socket {socket}: {}", strerror_text(e)));
-            return 1;
+            return Err(1);
         }
     };
     let listener = unsafe { ffi::socket(sys::AF_UNIX, sys::SOCK_STREAM, 0) };
     if listener < 0 {
         say(&format!("cannot make the socket {socket}: {}", strerror_text(errno())));
-        return 1;
+        return Err(1);
     }
     set_cloexec(listener);
     let mut bind_error = 0;
@@ -574,7 +926,7 @@ pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut devic
             say(&format!("cannot bind {socket}: {}", strerror_text(bind_error)));
         }
         close_fd(listener);
-        return 1;
+        return Err(1);
     }
 
     // Opened only while no other process has it: a second open while another holds it fails and, by
@@ -589,7 +941,7 @@ pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut devic
                 let pids = others.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
                 say(&format!("process {pids} holds {path}; not opening it (a second open can crash the kernel)"));
                 unbind(listener, socket);
-                return 1;
+                return Err(1);
             }
         } else {
             let flags = O_RDWR | sys::O_NOCTTY | sys::O_CLOEXEC;
@@ -603,14 +955,14 @@ pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut devic
                     if (e != sys::EFAULT && e != sys::EBUSY) || late {
                         say(&format!("cannot open {path}: {}", strerror_text(e)));
                         unbind(listener, socket);
-                        return 1;
+                        return Err(1);
                     }
                 }
             }
         }
         if HOLDER_STOP.load(Ordering::SeqCst) {
             unbind(listener, socket);
-            return 0;
+            return Err(0);
         }
         unsafe {
             ffi::usleep(50_000);
@@ -619,101 +971,7 @@ pub fn hold_panel(path: &str, socket: &str, mut log: impl FnMut(&str), mut devic
     unsafe {
         ffi::listen(listener, 8);
     }
-    set_owner(listener);
-    set_nonblock_async(listener);
-    say(&format!("holding {path}; readers attach at {socket}"));
-
-    let mut readers: Vec<RawFd> = Vec::new();
-    let mut dropped: u64 = 0;
-    let attach = |listeners: RawFd, readers: &mut Vec<RawFd>, say: &mut dyn FnMut(&str)| {
-        loop {
-            let c = unsafe { ffi::accept(listeners, std::ptr::null_mut(), std::ptr::null_mut()) };
-            if c < 0 {
-                break;
-            }
-            if readers.len() >= 8 {
-                close_fd(c);
-                say("a ninth reader turned away");
-                continue;
-            }
-            set_cloexec(c);
-            set_owner(c);
-            set_nonblock_async(c); // its hang-up raises SIGIO, as an attach does
-            readers.push(c);
-            say(&format!("a reader attached ({} now)", readers.len()));
-        }
-    };
-    let mut status = 0;
-    while !HOLDER_STOP.load(Ordering::SeqCst) {
-        attach(listener, &mut readers, &mut say);
-        let waited = match device.wait.as_mut() {
-            Some(wait) => wait(fd),
-            None => default_wait(fd),
-        };
-        if let Err(e) = waited {
-            if e != sys::EINTR {
-                say(&format!("waiting on {path}: {}", strerror_text(e)));
-                status = 1;
-                break;
-            }
-        }
-        if HOLDER_STOP.load(Ordering::SeqCst) {
-            break;
-        }
-        attach(listener, &mut readers, &mut say);
-        // Readers that have gone: their end of the socket closed. Readers send nothing; anything
-        // they do send is read and dropped.
-        let mut i = 0;
-        while i < readers.len() {
-            let mut p = PollFd { fd: readers[i], events: POLLIN, revents: 0 };
-            let mut junk = [0u8; 64];
-            let n = if unsafe { ffi::poll(&mut p, 1, 0) } == 1 {
-                unsafe { ffi::recv(readers[i], junk.as_mut_ptr().cast(), junk.len(), 0) }
-            } else {
-                1
-            };
-            let error = if n < 0 { errno() } else { 0 };
-            if n == 0 || (n < 0 && error != sys::EAGAIN && error != sys::EWOULDBLOCK && error != sys::EINTR) {
-                close_fd(readers[i]);
-                readers.remove(i);
-                say(&format!("a reader detached ({} left)", readers.len()));
-            } else {
-                i += 1;
-            }
-        }
-        let mut message = [0u8; 4];
-        // The driver copies 4 bytes whatever the count asks.
-        while read_fd(fd, &mut message) == 4 {
-            // One message a read; 0 once none is queued.
-            let mut i = 0;
-            while i < readers.len() {
-                let n = unsafe { ffi::send(readers[i], message.as_ptr().cast(), message.len(), 0) };
-                if n == message.len() as isize {
-                    i += 1;
-                    continue;
-                }
-                let error = if n < 0 { errno() } else { 0 };
-                if n < 0 && (error == sys::EAGAIN || error == sys::EWOULDBLOCK) {
-                    if dropped == 0 {
-                        dropped = 1;
-                        say("a reader is not keeping up; its messages are dropped");
-                    }
-                    i += 1;
-                    continue;
-                }
-                close_fd(readers[i]);
-                readers.remove(i);
-                say(&format!("a reader detached ({} left)", readers.len()));
-            }
-        }
-    }
-    for r in readers {
-        close_fd(r);
-    }
-    close_fd(fd);
-    unbind(listener, socket);
-    say(&format!("released {path}"));
-    status
+    Ok((listener, fd))
 }
 
 struct Shared
