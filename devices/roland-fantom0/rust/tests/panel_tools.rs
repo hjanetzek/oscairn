@@ -36,8 +36,8 @@ fn a_wrong_usage_is_refused() {
     for arguments in [&[][..], &[MAP, "--socket"], &[MAP, "--other", "1"], &[MAP, "--seconds", "1", "x"]] {
         assert_eq!(run(DUMP, arguments), (2, String::new(), "usage: oscairn-panel-dump MAP [--socket NAME] [--seconds N]\n".into()), "{arguments:?}");
     }
-    for arguments in [&[][..], &["a", "b"], &["a", "--socket"], &["a", "--other", "b"], &["a", "--socket", "b", "c"]] {
-        assert_eq!(run(HOLDER, arguments), (2, String::new(), "usage: oscairn-panel-holder DEVICE [--socket NAME]\n".into()), "{arguments:?}");
+    for arguments in [&[][..], &["a", "b"], &["a", "--socket"], &["a", "--other", "b"], &["a", "--socket", "b", "c"], &["--take-over"]] {
+        assert_eq!(run(HOLDER, arguments), (2, String::new(), "usage: oscairn-panel-holder DEVICE [--socket NAME] [--take-over]\n".into()), "{arguments:?}");
     }
     use std::os::unix::ffi::OsStrExt;
     let out = Command::new(HOLDER).arg(std::ffi::OsStr::from_bytes(b"/dev/\xff")).output().expect("runs");

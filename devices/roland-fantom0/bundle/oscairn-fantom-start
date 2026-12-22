@@ -13,7 +13,9 @@
 #      oscairn-panel-holder, which holds it until the system goes down. The panel only keeps
 #      reporting while something holds the device: left unheld for about a minute it went
 #      silent until the next power-on, so the gap between Roland's application letting go and
-#      the holder taking over must stay under about a second. A holder already running is kept.
+#      the holder taking over must stay under about a second. A holder already running is never
+#      stopped: this bundle's own program is kept; another build's is asked to hand the panel to
+#      this bundle's, and kept, with a warning, when it cannot.
 #      Then it clears the stale pids Roland's tickgen module sends signal 42 to
 #      (oscairn-tickgen-reset), logging a failure and going on;
 #   5. holds every CPU at its top frequency (the performance governor) and keeps the kernel's
@@ -145,28 +147,41 @@ fi
 say "Roland's application is not running"
 
 # 4. The panel, at once.
+holder_log=$state/log/oscairn-panel-holder.log
+running="" ours=""
 if holder_running; then
-	say "the panel holder already runs: kept"
+	running=$(named oscairn-panel-h | head -n 1) # the kernel keeps 15 characters of a process's name
+	cmp -s "$proc/${running:-none}/exe" "$root/usr/bin/oscairn-panel-holder" && ours=1
+	running=${running:-unknown}
+fi
+if [ -n "$ours" ]; then
+	say "the panel holder already runs (pid $running, this bundle's): kept"
 else
-	[ -e "$panel" ] || say "the panel device $panel is not here: the panel will not be read"
-	others=$(holding "$panel")
-	[ -z "$others" ] || fail "process $(echo $others) holds $panel; not opening it (a second open can crash the kernel)"
-	say "taking the panel: oscairn-panel-holder $panel"
+	if [ -n "$running" ]; then
+		say "the panel holder that runs (pid $running) is another build's: asking it to hand the panel over"
+	else
+		[ -e "$panel" ] || say "the panel device $panel is not here: the panel will not be read"
+		others=$(holding "$panel")
+		[ -z "$others" ] || fail "process $(echo $others) holds $panel; not opening it (a second open can crash the kernel)"
+		say "taking the panel: oscairn-panel-holder $panel"
+	fi
 	if [ -z "$dry" ]; then
-		: > "$state/log/oscairn-panel-holder.log"
-		"$root/start-chroot.sh" /usr/bin/oscairn-panel-holder "$panel" >> "$state/log/oscairn-panel-holder.log" 2>&1 &
+		: > "$holder_log"
+		"$root/start-chroot.sh" /usr/bin/oscairn-panel-holder "$panel" ${running:+--take-over} >> "$holder_log" 2>&1 &
 		i=0
-		until grep -q "holding $panel" "$state/log/oscairn-panel-holder.log"; do
+		until grep -q "holding $panel" "$holder_log"; do
 			i=$((i + 1))
-			if [ $i -gt 50 ] || ! kill -0 $! 2>/dev/null; then
-				tail -n 5 "$state/log/oscairn-panel-holder.log"
-				fail "the panel holder did not take $panel"
+			if [ $i -gt 150 ] || ! kill -0 $! 2>/dev/null; then
+				tail -n 5 "$holder_log"
+				[ -n "$running" ] && holder_running || fail "the panel holder did not take $panel"
+				say "WARNING: the panel holder of an earlier build keeps the panel until the next power-on (var/oscairn/log/oscairn-panel-holder.log); after many restarts of the engine it may refuse it, until a control on the panel is touched"
+				break
 			fi
 			nap
 		done
-		say "the panel is held (var/oscairn/log/oscairn-panel-holder.log)"
+		grep -q "holding $panel" "$holder_log" && say "the panel is held (var/oscairn/log/oscairn-panel-holder.log)"
 	else
-		say "would run: $root/start-chroot.sh /usr/bin/oscairn-panel-holder $panel"
+		say "would run: $root/start-chroot.sh /usr/bin/oscairn-panel-holder $panel${running:+ --take-over}"
 	fi
 fi
 
