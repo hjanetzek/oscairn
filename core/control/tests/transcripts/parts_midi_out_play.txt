@@ -157,7 +157,7 @@
 < {"jsonrpc":"2.0","id":36,"result":{"accepted":true}}
 > {"jsonrpc":"2.0","id":37,"method":"graph.commit","params":{}}
 < {"jsonrpc":"2.0","id":37,"result":{"revision":15}}
-# with no instrument, the part's own input, from the inputs it chooses
+# with the split gone and its first lane's instrument kept, from the inputs the part chooses
 ! event 4 904064
 ! event 4 804000
 ! render 1 256
@@ -271,3 +271,49 @@
 < {"jsonrpc":"2.0","id":53,"result":{"revision":27}}
 ! render 1 256
 < {"silent":false,"hash":"9993677da3d453eb","midi":["0/0 512 803c00"]}
+# with no instrument, the part's own input
+> {"jsonrpc":"2.0","id":54,"method":"parts.add","params":{"name":"Bare","input":{"kind":"notes","zones":[{"keys":[48,72],"transpose":2}]}}}
+< {"jsonrpc":"2.0","id":54,"result":{"part":3}}
+> {"jsonrpc":"2.0","id":55,"method":"parts.midiOut","params":{"part":3,"midiOut":{"devices":[{"kind":"usbNamed","port":0,"pattern":"volca","match":"contains"}],"channel":4}}}
+< {"jsonrpc":"2.0","id":55,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":56,"method":"graph.commit","params":{}}
+< {"jsonrpc":"2.0","id":56,"result":{"revision":28}}
+! event 8 903c64
+! event 8 805a00
+! render 1 256
+< {"silent":false,"hash":"0c9f0e21c35487bf","midi":["0/0 18446744073709551614 904f64","0/0 512 933e64"]}
+! event 8 803c00
+! render 1 256
+< {"silent":false,"hash":"116c70b4ab91f9d3","midi":["0/0 18446744073709551614 804f00","0/0 512 833e00"]}
+# an input plugged in resolves a sending part's again, no part choosing its inputs
+! input 10 New
+> {"jsonrpc":"2.0","id":57,"method":"graph.commit","params":{}}
+< {"jsonrpc":"2.0","id":57,"result":{"revision":30}}
+# with no instrument but a plugin sending notes, what it sends
+> {"jsonrpc":"2.0","id":58,"method":"graph.add","params":{"name":"bend","path":"<transpose>"}}
+< {"jsonrpc":"2.0","id":58,"result":{"node":11}}
+> {"jsonrpc":"2.0","id":59,"method":"parts.insert","params":{"part":3,"index":0,"node":"bend"}}
+< {"jsonrpc":"2.0","id":59,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":60,"method":"params.set","params":{"values":[{"node":"bend","param":1,"value":-5}]}}
+< {"jsonrpc":"2.0","id":60,"result":{"values":[{"node":11,"param":1,"value":-5}]}}
+> {"jsonrpc":"2.0","id":61,"method":"graph.commit","params":{}}
+< {"jsonrpc":"2.0","id":61,"result":{"revision":31}}
+! render 1 256
+< {"silent":false,"hash":"284b32b0cb6bb86f"}
+! event 8 903c64
+! render 1 256
+< {"silent":false,"hash":"bd7b0a994a15777f","midi":["0/0 18446744073709551614 904f64","0/0 512 933964"]}
+! event 8 803c00
+! render 1 256
+< {"silent":false,"hash":"5c4c7d278fda123b","midi":["0/0 18446744073709551614 804f00","0/0 512 833900"]}
+# played in the first block of a Performance opened
+> {"jsonrpc":"2.0","id":62,"method":"performance.load","params":{"directory":"<data>/out"}}
+< {"jsonrpc":"2.0","id":62,"result":{"loaded":true}}
+! event 8 903c64
+! event 3 904064
+! render 1 256
+< {"silent":false,"hash":"afd3e88671a3e6a3","midi":["0/0 18446744073709551614 804f00","0/0 18446744073709551614 b04000","0/0 18446744073709551614 b14000","0/0 18446744073709551614 b24000","0/0 18446744073709551614 b34000","0/0 18446744073709551614 b44000","0/0 18446744073709551614 b54000","0/0 18446744073709551614 b64000","0/0 18446744073709551614 b74000","0/0 18446744073709551614 b84000","0/0 18446744073709551614 b94000","0/0 18446744073709551614 ba4000","0/0 18446744073709551614 bb4000","0/0 18446744073709551614 bc4000","0/0 18446744073709551614 bd4000","0/0 18446744073709551614 be4000","0/0 18446744073709551614 bf4000","0/0 18446744073709551614 904f64","0/0 18446744073709551614 905364","0/0 512 983c64"]}
+! event 8 803c00
+! event 3 804000
+! render 1 256
+< {"silent":false,"hash":"af433e74fc6750b3","midi":["0/0 18446744073709551614 804f00","0/0 18446744073709551614 805300","0/0 512 883c00"]}
