@@ -34,6 +34,9 @@ Checked when built and tested; the sections below say how.
 - [ ] 6. Backup and restore of the whole device, onto the same device, another model or the desktop (#149)
 - [ ] 7. Secrets in a backup: keys, pairings and network credentials, encrypted with a passphrase (#149)
 - [ ] 8. Factory reset: settings only, or everything, with an erase as thorough as the hardware allows (#205)
+  (begun: both choices, from Settings › About and `system.reset`, [as built](#as-built); left: the
+  hold, the recovery at boot, reformatting the data partition, which needs #203, and the check on
+  the QEMU image)
 
 ## Problem
 
@@ -86,7 +89,7 @@ What the code did on 2026-11-07, before steps 1, 2, 4 and 5 ([Built](#built-logs
   builds; the [architecture](../architecture.md) promises "one bundle format, three scopes: a
   selection, a user export, and a full backup", and RFC 0006 speaks of full backups as a
   retention choice, but nothing gathers settings, the trust store, keys or app data.
-- **Factory reset:** RFC 0028 step 3, not built.
+- **Factory reset:** begun, [as built](#as-built).
 - Not checked here: whether the image runs BusyBox's `syslogd` and `klogd`, and whether its
   `/var/log` is on the root file system or in RAM. Step 1 settles it on the QEMU image.
 
@@ -397,6 +400,29 @@ keep the user's data, a second confirmation to clear it. This RFC fills in the t
   itself.
 - **When the UI cannot start:** a product needs a way to reset from the boot (a key held at
   power-on into a recovery screen). Which key is the product's (an open question per profile).
+
+### As built
+
+`system.reset` asks for a reset; the engine does it at its next start, before it opens the library,
+the settings or a device (`core/factory-reset`). So nothing is refused while playing: what plays
+goes on, and until the restart the reset can be taken back. The request is a file in the data folder
+and goes last, so a power cut in the middle starts it over. An engine that restarts by itself after
+a crash does it too.
+
+- **Reset settings** removes the settings' own files: the theme and the views chosen, the start
+  page, the apps chosen, the audio device, the controllers, the capture length, the Performance last
+  open and the measured plugin costs. Everything else stays: the library with its favorites and
+  folders, samples, takes, installed themes, packages, apps and their data, keys, the trust store,
+  and the package repositories, which the installed packages update from.
+- **Erase everything** empties the data folder and the configuration folder. Preinstalled packages
+  come back at that start, where the image carries them (RFC 0031). A folder that is the user's home
+  or holds it is refused, and links are removed, never followed.
+- **Confirmation:** Settings › About › Factory reset asks which; everything asks a second time, with
+  Cancel first. The three-second hold is not built. An app cannot ask for a reset, whatever it was
+  granted.
+- **What it does not reach:** files outside the two folders. On the FANTOM-0 those are Roland's
+  system, SSH, the boot folder, the bundle's own logs (`var/oscairn/log`), and the data in any other
+  bundle left on the unit. Nothing is overwritten, reformatted or discarded.
 
 ### Secure erase
 

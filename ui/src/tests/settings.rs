@@ -302,7 +302,7 @@ fn a_page_asks_when_shown_and_nothing_at_rest() {
     r.page(Id::Repositories);
     r.page(Id::Keys);
     r.page(Id::About);
-    assert_eq!(r.e.methods(), ["audio.devices", "capture.buffer", "controllers.inputs", "transport.get", "packages.repositories", "keys.list", "packages.preinstalled"]);
+    assert_eq!(r.e.methods(), ["audio.devices", "capture.buffer", "controllers.inputs", "transport.get", "packages.repositories", "keys.list", "packages.preinstalled", "system.reset"]);
     assert!(r.delayed.is_empty(), "nothing is asked again: {:?}", r.delayed);
     r.e.calls.clear();
     r.page(Id::Audio);

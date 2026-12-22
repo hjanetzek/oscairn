@@ -164,6 +164,8 @@ if(Python3_Interpreter_FOUND)
             $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:kick-clap-fixture-normal>)
         set_tests_properties(engine-plugin-window PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
+    add_test(NAME engine-factory-reset COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/factory_reset.py" $<TARGET_FILE:oscairn_engine_host>)
+    set_tests_properties(engine-factory-reset PROPERTIES TIMEOUT 120)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)

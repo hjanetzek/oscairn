@@ -6,7 +6,7 @@
 
 use crate::topbar::{MeterSettings, Show};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// OSCAIRN_CONFIG_HOME, else the platform's place for Oscairn's settings, as Theme.cpp has it.
 pub fn config_dir() -> Option<PathBuf> {
@@ -39,6 +39,16 @@ pub fn data_dir() -> Option<PathBuf> {
     }
     let base = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or(home.join(".local/share"));
     Some(base.join("oscairn"))
+}
+
+/// A factory reset asked for (RFC 0038): the engine does it at its start (core/factory-reset), which may be after this
+/// program has read its settings, so they go here too. The rest, and the request itself, are the engine's to remove.
+pub fn reset_if_asked(data: &Path, config: &Path) {
+    if oscairn_factory_reset::pending(data).is_some() {
+        for why in oscairn_factory_reset::clear_settings(config) {
+            eprintln!("oscairn-ui: factory reset: not removed: {why}");
+        }
+    }
 }
 
 fn read(name: &str) -> Option<String> {
@@ -275,6 +285,25 @@ mod tests {
         assert_eq!(over(profile, &doc), MeterSettings { cpu: Show::Both, ram: Show::Bar });
         let doc: Value = serde_json::from_str(r#"{"ram":"none"}"#).unwrap();
         assert_eq!(over(profile, &doc), MeterSettings { cpu: Show::Bar, ram: Show::None });
+    }
+
+    #[test]
+    fn a_reset_asked_for_clears_the_settings_before_they_are_read_and_leaves_the_rest_to_the_engine() {
+        use oscairn_factory_reset::{pending, request, Mode};
+        let root = std::env::temp_dir().join(format!("oscairn-ui-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, config) = (root.join("data"), root.join("config"));
+        std::fs::create_dir_all(data.join("Performances")).unwrap();
+        std::fs::create_dir_all(config.join("themes")).unwrap();
+        std::fs::write(config.join("appearance.txt"), "evening-glass").unwrap();
+        reset_if_asked(&data, &config);
+        assert!(config.join("appearance.txt").is_file(), "none asked for");
+        request(&data, Some(Mode::Everything)).unwrap();
+        reset_if_asked(&data, &config);
+        assert!(!config.join("appearance.txt").exists());
+        assert!(data.join("Performances").is_dir() && config.join("themes").is_dir(), "an engine may be running");
+        assert_eq!(pending(&data), Some(Mode::Everything), "the engine still does it");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

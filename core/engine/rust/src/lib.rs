@@ -27,6 +27,7 @@ pub mod plugin;
 pub mod pool;
 pub mod process;
 pub mod recorder;
+mod reset;
 mod route;
 mod run;
 #[cfg(test)]

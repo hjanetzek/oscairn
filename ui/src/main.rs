@@ -130,6 +130,10 @@ fn main() -> Result<(), slint::PlatformError> {
         eprintln!("oscairn-ui: {e}");
         std::process::exit(2)
     });
+    // Before any setting is read.
+    if let (Some(data), Some(config)) = (settings::data_dir(), settings::config_dir()) {
+        settings::reset_if_asked(&data, &config);
+    }
     // The frame cap, which the KMS backend (vendor/README.md) reads as it makes the window; one in
     // the environment wins, for measuring. Set before any thread starts.
     if std::env::var_os("SLINT_KMS_MAX_FPS").is_none() && profile.frame_rate() > 0 {

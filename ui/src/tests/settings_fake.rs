@@ -153,6 +153,8 @@ pub struct Settings {
     pub release: String,
     /// `system.rolandNextBoot`: none, the engine does not offer it (a desktop's); else whether the file is there.
     pub roland: Option<bool>,
+    /// `system.reset`: the factory reset waiting for the next start; none, an engine before it.
+    pub reset: Option<String>,
     /// The next this many requests that are not session ones are refused as busy.
     pub busy: u32,
     pub calls: Vec<(String, Value)>,
@@ -212,6 +214,7 @@ impl Settings {
             trust: vec![],
             release: "0.1.0-alpha.1".into(),
             roland: None,
+            reset: None,
             busy: 0,
             calls: vec![],
             notifications: vec![],
@@ -696,6 +699,17 @@ impl Settings {
                     *set = to.as_bool().ok_or_else(|| refused(-32602, "Expected a boolean"))?;
                 }
                 Ok(json!({"supported": true, "set": *set}))
+            }
+            "system.reset" if self.reset.is_some() => {
+                self.fields(p, &["set"])?;
+                if let Some(to) = p.get("set") {
+                    let to = to.as_str().ok_or_else(|| refused(-32602, "Expected a string"))?;
+                    if !["none", "settings", "everything"].contains(&to) {
+                        return Err(refused(-32602, "set is none, settings or everything"));
+                    }
+                    self.reset = Some(to.into());
+                }
+                Ok(json!({"pending": self.reset}))
             }
             "library.libraries" => {
                 self.fields(p, &[])?;
