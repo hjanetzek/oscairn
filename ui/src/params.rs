@@ -2100,15 +2100,18 @@ impl Screen {
     fn step(&mut self, by: i32) {
         self.placed();
         let n = self.laid.tiles.len();
+        let (above, below) = (self.above(), self.below());
         let Some(mut at) = self.at() else {
+            let mut rows = above.iter().chain(&below);
             if n > 0 {
                 self.cursor = Some(if by > 0 { 0 } else { n - 1 });
+            } else if let Some(&row) = if by > 0 { rows.next() } else { rows.next_back() } {
+                self.go(self.selected(row));
             }
             return;
         };
-        let (above, below) = (self.above(), self.below());
-        // Reading order, the tiles (None) among the rows.
-        let order: Vec<Option<Stop>> = above.iter().copied().map(Some).chain([None]).chain(below.iter().copied().map(Some)).collect();
+        // Reading order, the tiles (None) among the rows; a page without tiles (labels only) has the rows alone.
+        let order: Vec<Option<Stop>> = above.iter().copied().map(Some).chain((n > 0).then_some(None)).chain(below.iter().copied().map(Some)).collect();
         for _ in 0..by.abs() {
             let forward = by > 0;
             at = match at {
@@ -2140,7 +2143,7 @@ impl Screen {
                         let next = if forward { order.get(place + 1) } else { place.checked_sub(1).and_then(|p| order.get(p)) };
                         match next {
                             Some(&Some(next)) => self.selected(next),
-                            Some(None) if n > 0 => At::Tile(if forward { 0 } else { n - 1 }),
+                            Some(None) => At::Tile(if forward { 0 } else { n - 1 }),
                             _ => at,
                         }
                     }
@@ -2152,12 +2155,12 @@ impl Screen {
 
     /// The cursor across (dx) or up and down (dy): over the tiles by rows and columns; off their edge onto the innermost row
     /// of tabs on that side (top, left, bottom, right); along a row (across a strip, up and down a rail); across it toward
-    /// the tiles to the next row on its side or the tiles, away from them to the row outer to it.
+    /// the tiles to the next row on its side or the tiles, away from them to the row outer to it. On a page without tiles
+    /// the arrow toward them goes on to the next side with a row (top, left, bottom, right, and round), so each is reached.
     fn arrow(&mut self, dx: i32, dy: i32) {
         self.placed();
         let Some(mut at) = self.at() else {
-            self.cursor = (!self.laid.tiles.is_empty()).then_some(0);
-            return;
+            return self.step(1); // onto the page as the dial goes
         };
         // Each side's rows, outermost first: top, left, bottom, right.
         let stacks: [Vec<Stop>; 4] = [0, 1, 2, 3].map(|side| self.stack(side));
@@ -2166,8 +2169,6 @@ impl Screen {
         let outer = |stop: Stop| place(stop).checked_sub(1).map(|k| stacks[side_of(stop)][k]);
         let inner = |stop: Stop| stacks[side_of(stop)].get(place(stop) + 1).copied();
         let last_tile = self.laid.tiles.len().checked_sub(1).map(At::Tile);
-        let no_tiles = self.laid.tiles.is_empty();
-        let first_tile = |me: At| if no_tiles { me } else { At::Tile(0) };
         let (mut dx, mut dy) = (dx, dy);
         while dx != 0 || dy != 0 {
             let (sx, sy) = if dx != 0 { (dx.signum(), 0) } else { (0, dy.signum()) };
@@ -2196,8 +2197,10 @@ impl Screen {
                         // The next row in, then the tiles: from under them the last, else the first.
                         match inner(stop) {
                             Some(next) => self.selected(next),
-                            None if side == 2 => last_tile.unwrap_or(at),
-                            None => first_tile(at),
+                            None => match last_tile {
+                                Some(last) => if side == 2 { last } else { At::Tile(0) },
+                                None => (1..4).find_map(|k| stacks[(side + k) % 4].last()).map_or(at, |&row| self.selected(row)),
+                            },
                         }
                     } else {
                         outer(stop).map_or(at, |up| self.selected(up))
