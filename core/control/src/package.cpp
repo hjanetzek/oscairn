@@ -42,10 +42,10 @@ namespace oscairn
         using V = const json_value_s*;
         constexpr size_t maxEntries = 1u << 20, maxPath = 1024; // a library of thousands of items, each a few files
         constexpr uint64_t maxEntry = 2ull << 30, maxTotal = 8ull << 30, maxNameBytes = 64ull << 20;
-        // The top-level folders: each item type's (RFC 0023: Performances/, Sounds/, Assets/...), Plugins/ and Licenses/.
+        // The top-level folders: each item type's (RFC 0023: Performances/, Sounds/...), Assets/ (loose samples), Plugins/, Licenses/ and Types/.
         std::set<std::string> tops()
         {
-            std::set<std::string> out{"Plugins", "Licenses", "Types"};
+            std::set<std::string> out{"Assets", "Plugins", "Licenses", "Types"};
             for(const auto& t : itemTypes()) out.insert(t.folder);
             return out;
         }

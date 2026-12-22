@@ -27,9 +27,10 @@ Where this RFC left a choice, the smaller reading was taken:
   document version the library reads (13 for a Performance, 8 for a Sound; absent reads any), as
   each reader refuses a version it does not know. An item's **kind**, which library items, archive
   manifests and actions name, is its type's ID without `oscairn.` for Oscairn's own
-  (`performance`, `sound`) and the whole ID for any other. The sample type is stored by content
-  in `Assets` (its folder in archives); the sample store itself is as it was. An archive's
-  top-level folders are its types' folders, `Plugins` and `Licenses`. A type's folder may not be
+  (`performance`, `sound`) and the whole ID for any other. Step 1 also had a
+  sample type of Oscairn's own, a placeholder that recognized no files; `org.oscairn.sample-types`
+  (**Handlers**, below) replaced it and it is removed (#798). An archive's
+  top-level folders are its types' folders, `Assets` (loose samples), `Plugins` and `Licenses`. A type's folder may not be
   one Oscairn keeps in the data folder (`Plugins`, `Licenses`, `Libraries`, `AssetLibraries`,
   `Keys`, `AppData`, `library`, `assets`), and two types never share a folder, in any letter case.
 - **Step 2.** `library.query` takes `type`, one type ID or a list (any of them); `kind` stays,
