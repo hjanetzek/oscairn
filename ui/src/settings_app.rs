@@ -124,6 +124,8 @@ pub struct Ctx {
     pub placement: Option<crate::TabPlacement>,
     /// The last status the shell saw, so a page opened after it (the status does not repeat) still reads the MIDI outputs.
     pub status: Value,
+    /// The page went to another level, whose list starts over with the cursor on this row (none: on no row).
+    pub level: Option<Option<usize>>,
 }
 
 impl Ctx {
@@ -141,6 +143,10 @@ pub trait Page {
     /// The page is shown (or shown again): it reads what it shows.
     fn open(&mut self, c: &mut Ctx);
     fn rows(&self) -> Vec<SettingData>;
+    /// Lines of text to read in place of the rows (a license's thousands: only those in view are made).
+    fn text(&self) -> Option<&[String]> {
+        None
+    }
     /// The panel: what the row under the cursor (`at`) is and says.
     fn info(&self, at: Option<usize>) -> Vec<InfoLine>;
     fn press(&mut self, at: usize, c: &mut Ctx);
@@ -285,6 +291,12 @@ impl Screen {
         self.start.set_folder(config);
     }
 
+    /// Tests: where the image's licenses are.
+    #[cfg(test)]
+    pub fn set_licenses(&mut self, dir: std::path::PathBuf) {
+        self.about.set_licenses(dir);
+    }
+
     /// Tests: where the theme chooser starts.
     #[cfg(test)]
     pub fn set_files_dir(&mut self, dir: std::path::PathBuf) {
@@ -352,6 +364,10 @@ impl Screen {
     /// What the pages asked of the shell: the requests out. The theme and the bar's meters are taken by `take_look`.
     fn take_up(&mut self) {
         self.out.append(&mut self.ctx.out);
+        if let Some(at) = self.ctx.level.take() {
+            self.b.reset();
+            self.b.cursor.at = at;
+        }
         if let Some(text) = self.ctx.message.take() {
             self.b.say(&text);
         }
@@ -452,12 +468,19 @@ impl Screen {
         if self.tab_at.is_some() {
             self.b.cursor = self.b.cursor.clear();
         }
-        let rows = self.rows();
         let info = self.page().info(self.b.cursor.at);
         let title = self.path().last().cloned().unwrap_or_default();
         let noun = self.page().noun();
         let message = self.page().message();
-        self.b.show("", &title, noun, rows, info);
+        if let Some(lines) = self.page().text() {
+            let count = lines.len();
+            let Some(cursor) = self.b.cursor_for(count) else { return };
+            let shown = cursor.range().filter_map(|i| lines.get(i).map(|l| SettingData { cursor: cursor.at == Some(i), fluid: true, ..row(l.as_str(), "") })).collect();
+            self.b.show_prepared("", &title, noun, count, cursor, shown, info);
+        } else {
+            let rows = self.rows();
+            self.b.show("", &title, noun, rows, info);
+        }
         self.b.say(&message);
     }
 
