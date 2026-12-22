@@ -151,7 +151,8 @@ themed.
 Without touch every level is reached as the others are: the dial reads the rows on top and at the
 left before the controls and those along the bottom and at the right after them; an arrow off the
 controls' edge goes to the row on that side; a press opens the tab under the cursor; the page keys
-step through every page of elements in order.
+step through every page of elements in order. On a page with nothing to put the cursor on (labels only)
+the dial goes from row to row, and an arrow toward the page goes to the next side that has a row.
 
 **How placed controls are drawn.** The rows of cells run down to the last one a page uses, each as high
 as the controls on it need, and share the height left: a row of drawbars or upright sliders all of its
