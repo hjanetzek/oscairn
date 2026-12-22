@@ -22,10 +22,17 @@ namespace oscairn
             }
             void service() override {}
             void reconfigure(double, uint32_t) override {} // nothing here plays
-            // The saved snapshot, kept as it was, every file, and written back unchanged.
+            // The saved snapshot, kept as it was, every file, and written back unchanged. One that cannot be read whole does
+            // not fail the load (oscairn#331: the Performance opens without it), only a save, which would lose it.
             void loadSnapshot(const std::string& directory) override
             {
                 files_.clear();
+                unread_.clear();
+                try { if(fs::exists(directory)) keep(directory); } // a folder that is gone: nothing to keep
+                catch(const std::exception& e) { files_.clear(); unread_ = e.what(); }
+            }
+            void keep(const std::string& directory)
+            {
                 uint64_t bytes = 0;
                 for(const auto& e : fs::recursive_directory_iterator(directory))
                 {
@@ -46,6 +53,7 @@ namespace oscairn
             }
             void saveSnapshot(const std::string& directory) override
             {
+                if(!unread_.empty()) throw std::runtime_error("its saved state could not be read, so a save would lose it: " + unread_);
                 state_files::Bundle bundle(directory);
                 for(const auto& [path, data] : files_)
                 {
@@ -83,6 +91,7 @@ namespace oscairn
             UnavailablePlugin p_;
             std::map<clap_id, double> values_;
             std::map<std::string, std::vector<uint8_t>> files_;
+            std::string unread_; // why the saved snapshot is not in files_; empty when it is
         };
     }
 

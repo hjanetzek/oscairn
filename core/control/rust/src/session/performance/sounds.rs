@@ -328,11 +328,11 @@ impl Session {
         let types = self.library()?.types.clone();
         let performance = self.sound_performance(&doc, &target, &bytes, &types)?;
         let prepared = self.read_value(&root, &mut [], false, Self::shares_parts(), true, performance)?;
-        // A Performance opens with a silent stand-in for a plugin that refuses its state (#331); a Sound does not load, and
+        // A Performance opens with a silent stand-in where a saved state does not load (#331); a Sound does not load, and
         // the part keeps what it plays (performance.cpp's addNodes).
         for (id, node) in prepared.next.nodes() {
             let why = node.host.failure();
-            if load::state_refusal(&why) {
+            if load::stands_in_for_its_state(&why) {
                 return Err(bad(format!("cannot restore {}: {why}", prepared.names.get(&id).map_or("", String::as_str))));
             }
         }

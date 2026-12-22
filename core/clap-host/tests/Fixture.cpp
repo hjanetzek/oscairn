@@ -655,6 +655,8 @@ struct Plugin {
                     { std::ofstream f(nth, std::ios::trunc); f << left - 1; }
                     if (left == 1) return false;
                 }
+                // KICK_FIXTURE_CRASH_STATE=FILE: while the file exists, a state load ends the process (in a worker only).
+                if (const char* crash = std::getenv("KICK_FIXTURE_CRASH_STATE")) if (std::filesystem::exists(crash)) std::_Exit(3);
                 if (const char* refuse = std::getenv("KICK_FIXTURE_REFUSE_STATE")) if (std::filesystem::exists(refuse))
                 {
                     int left = 0; { std::ifstream f(refuse); f >> left; }
