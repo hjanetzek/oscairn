@@ -18,8 +18,9 @@
 //     the pedal, then a new key every 40 blocks, the lane rising from 70 % to some 90 % of its limit: no voice given up while
 //     the lane's measured time stays within its limit. Then with a real overload (a spike past the limit) in the middle: the
 //     limit comes back after it, so the keys struck after it sound.
-// The unit's 43-keys claim also requires the intended chord's rest + per-note estimate to stay within
+// In a sanitizer build the unit's 43-keys claim also requires the intended chord's rest + per-note estimate to stay within
 // the lane limit: admission uses that estimate before the block's median laneTook is measured, and TSan can inflate it.
+// Elsewhere an estimate over the limit with the lane within it is taken as the engine's fault, and fails the claim (#605).
 // In every case no part goes silent and every plugin keeps to its caps. A claim a slow machine could fail by itself is
 // checked only when the guard counted no lost block on the part it is about; that the piano loses nothing for the lead's lane
 // counts only the voices the rules that take across lanes gave up (the device's, the losses', the deadline's), not those its
@@ -214,9 +215,9 @@ int main(int argc,char** argv){try{
         const auto u=measure(Mode::Plugin,Case::Unit,"the unit's take");
         std::printf("  the unit's take: lane at most %.0f of %.0f us, piano %u voices at the end, %llu given up\n",u.laneMost,u.laneLimit,u.pianoLeft,(unsigned long long)u.pianoGave);
         // A note-on's admission uses the intended chord's rest + per-note estimate, which TSan can inflate
-        // while the median laneTook is still within the limit. Check the 43-keys claim only when that
-        // estimate and the measured lane are both within it (and the guard saw no losses or deadline steals).
-        premised(u.calm() && !u.estimateOver && u.laneMost<=u.laneLimit,u.pianoGave==0 && u.pianoLeft==43,"the unit's take: nothing given up with the lane within its limit, all 43 keys sound");
+        // while the median laneTook is still within the limit: only there does an estimate over it leave the claim
+        // unchecked. The estimate is the engine's own: in any other build a wrong one must fail here, not excuse itself.
+        premised(u.calm() && !(oscairn::test::sanitized() && u.estimateOver) && u.laneMost<=u.laneLimit,u.pianoGave==0 && u.pianoLeft==43,"the unit's take: nothing given up with the lane within its limit, all 43 keys sound");
         const auto o=measure(Mode::Plugin,Case::UnitOverload,"the unit's take, overload");
         std::printf("  overload: piano %u voices after it, %u at the end, %llu given up\n",o.pianoAfter,o.pianoLeft,(unsigned long long)o.pianoGave);
         check(o.pianoGave>=1,"the unit's take, overload: the overload gives piano voices up");
