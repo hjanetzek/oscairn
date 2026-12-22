@@ -1040,16 +1040,14 @@ endif()
 
 if(NOT OSCAIRN_POSIX_HOST)
     # RFC 0041: built on Windows but failing there, each for a cause of its own not yet looked into (#257); disabled, so
-    # they show as such in the Windows job. The plugin store opens a build from its first path, not the store's
-    # (plugin-check's "opens from the plugin store"); state-from-state, not yet looked into; a repository's
+    # they show as such in the Windows job. plugin-check-state-from-state, not yet looked into; a repository's
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
     # and the index left open when Python removes the folder (library); the mutation fixture (performance); POSIX-only
     # repositories/moves vectors (/abs paths, flock, chmod 0, ENOENT) in files.txt (files-vectors, #681).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
-        control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
-        control-plugin-check-audio-effect control-plugin-check-state-from-state control-plugin-check-render-offline control-plugin-check-read-only
+        control-package-removal control-preinstall control-plugin-check-state-from-state
         control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
 endif()
 
