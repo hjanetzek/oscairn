@@ -808,8 +808,9 @@ listing those that would do (empty for a method apps may not call at all):
 
 A `subscribe` naming a topic outside the grant is refused whole. **No file paths from apps:** a
 method given a path on the engine's filesystem is refused (`-32008`, "takes no file path from an
-app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
-`budget.estimate`, `library.export`, `.contents`, `.install` and `.removeFolder`, `record.export`, `plugins.addBuild`,
+app"): `performance.save`, `.load`, `.prepare`, `.warmth`, `.contents`, `.import` and `.export`,
+`budget.estimate`, `library.export`, `.exportLibrary`, `.contents`, `.install`, `.addFolder` and `.removeFolder`, `record.export`,
+`packages.list`, `.install` and `.addRepository`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
 `graph.add`, `graph.replace`, a `path` value in `properties.set` and a folder's path as an
 `address` in `packages.setDeviceRepositories`' `repositories`. Nor may an app give
