@@ -16,8 +16,7 @@
 // Asset libraries (RFC 0009 step 4): exports carry them whole, and garbage collection
 // from explicit roots (with the test sampler playing one). A whole library exported carries
 // what its items use from installed libraries, and installs without adding twice what is there.
-//   oscairn-archives-test FIXTURE.clap OSCAIRN-SIGN OSCAIRN-SIGN-4 [SPLITTERS.clap [SAMPLER.clap]]
-// (OSCAIRN-SIGN: the C++ tool, for `key` and `archive`, which only it has until the cutover; OSCAIRN-SIGN-4: the Rust one, which packs)
+//   oscairn-archives-test FIXTURE.clap OSCAIRN-SIGN [SPLITTERS.clap [SAMPLER.clap]]
 #include "oscairn/session.h"
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
@@ -122,11 +121,11 @@ namespace
 
 int main(int argc, char** argv)
 {
-    if(argc < 4) { std::fprintf(stderr, "usage: %s FIXTURE OSCAIRN-SIGN OSCAIRN-SIGN-4 [SPLITTERS.clap [SAMPLER.clap]]\n", argv[0]); return 2; }
+    if(argc < 3) { std::fprintf(stderr, "usage: %s FIXTURE OSCAIRN-SIGN [SPLITTERS.clap [SAMPLER.clap]]\n", argv[0]); return 2; }
     const char* fixture = argv[1];
-    const std::string tool = shell(argv[2]), packer = shell(argv[3]);
-    const char* splitters = argc > 4 ? argv[4] : nullptr;
-    const char* sampler = argc > 5 ? argv[5] : nullptr;
+    const std::string tool = shell(argv[2]);
+    const char* splitters = argc > 3 ? argv[3] : nullptr;
+    const char* sampler = argc > 4 ? argv[4] : nullptr;
     try
     {
         state_files::TemporaryDirectory temp;
@@ -447,7 +446,7 @@ int main(int argc, char** argv)
             Session h(48000, 64);
             h.add("synth", build.string(), "org.kick.test.synth"); h.commit();
             version = h.graphState().topology.nodes.at(0).plugin.version;
-            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
+            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
                   signing::readSignatures(build.string() + ".sig").size() == 1, "oscairn-sign signs a build, beside it");
             const auto mine = h.makeSigningKey("mine");
             struct stat st{};
@@ -592,11 +591,11 @@ int main(int argc, char** argv)
             const auto build = temp.path / "p-build" / "Synth.clap";
             fs::create_directories(build.parent_path());
             fs::copy_file(fixture, build);
-            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
+            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
             const auto package = temp.path / "Synth.olib";
-            const auto packed = run(packer + " plugin-package --license MIT --key " + shell(author) + " " + shell(package) + " clap org.kick.test.synth " + shell(version) + " 'KICK Synth' " + platform() + "=" + shell(build));
+            const auto packed = run(tool + " plugin-package --license MIT --key " + shell(author) + " " + shell(package) + " clap org.kick.test.synth " + shell(version) + " 'KICK Synth' " + platform() + "=" + shell(build));
             check(packed.first == 0 && packed.second.find("with 1 parts, signed by " + signing::keyId(authorKey)) != std::string::npos, "oscairn-sign packs a plugin package: " + packed.second);
-            const auto wrongPlatform = run(packer + " plugin-package --license MIT " + shell(temp.path / "Wrong.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + other + "=" + shell(build) + " 2>&1");
+            const auto wrongPlatform = run(tool + " plugin-package --license MIT " + shell(temp.path / "Wrong.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + other + "=" + shell(build) + " 2>&1");
             check(wrongPlatform.first != 0 && wrongPlatform.second.find("not over this build") != std::string::npos && !fs::exists(temp.path / "Wrong.olib"),
                   "a build whose signature is for another platform is not packed: " + wrongPlatform.second);
             const auto read = readPackage(package, {});
@@ -628,18 +627,18 @@ int main(int argc, char** argv)
             const auto build = temp.path / "c-build" / "Synth.clap";
             fs::create_directories(build.parent_path());
             fs::copy_file(fixture, build);
-            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
+            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
             const auto otherKey = temp.path / "claim-other.key";
             check(run(tool + " key " + shell(otherKey)).first == 0, "another key is made");
             const auto pack = [&](const fs::path& to, const std::string& options) {
-                return run(packer + " plugin-package --license MIT " + options + " --opens-state-from org.kick.test.synth 0.5 --sound-changes org.kick.test.synth 'Notes no longer stick.' " +
+                return run(tool + " plugin-package --license MIT " + options + " --opens-state-from org.kick.test.synth 0.5 --sound-changes org.kick.test.synth 'Notes no longer stick.' " +
                            shell(to) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
             };
             const auto claimed = temp.path / "Claimed.olib", unsignedClaim = temp.path / "UnsignedClaim.olib", otherClaim = temp.path / "OtherClaim.olib";
             check(pack(claimed, "--key " + shell(author)).first == 0 && pack(unsignedClaim, "").first == 0 && pack(otherClaim, "--key " + shell(otherKey)).first == 0, "packed with a claim");
             const auto read = readPackage(claimed, {});
             check(read.plugins.at(0).opensStateFrom == "0.5" && read.plugins[0].soundChanges == "Notes no longer stick.", "the manifest carries the claim");
-            const auto newer = run(packer + " plugin-package --license MIT --opens-state-from org.kick.test.synth 9 " + shell(temp.path / "Newer.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
+            const auto newer = run(tool + " plugin-package --license MIT --opens-state-from org.kick.test.synth 9 " + shell(temp.path / "Newer.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
             check(newer.first != 0 && newer.second.find("newer than its version") != std::string::npos && !fs::exists(temp.path / "Newer.olib"), "a claim newer than the version is refused: " + newer.second);
             const auto installedClaim = [&](const fs::path& home, const fs::path& archive) {
                 device(home);
@@ -665,10 +664,10 @@ int main(int argc, char** argv)
         {
             device(temp.path / "e");
             const auto package = temp.path / "Estimated.olib";
-            const auto packed = run(packer + " plugin-package --license MIT --estimate " + platform() + " 0.95 100663296 " + shell(package) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture));
+            const auto packed = run(tool + " plugin-package --license MIT --estimate " + platform() + " 0.95 100663296 " + shell(package) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture));
             const auto read = readPackage(package, {});
             check(packed.first == 0 && read.plugins.at(0).builds.at(0).cpu == .95 && read.plugins[0].builds[0].memory == 100663296, "the package carries its build's estimate");
-            const auto wild = run(packer + " plugin-package --license MIT --estimate " + platform() + " 99 1 " + shell(temp.path / "Wild.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture) + " 2>&1");
+            const auto wild = run(tool + " plugin-package --license MIT --estimate " + platform() + " 99 1 " + shell(temp.path / "Wild.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture) + " 2>&1");
             check(wild.first != 0 && wild.second.find("estimate is out of range") != std::string::npos && !fs::exists(temp.path / "Wild.olib"), "an estimate past any block is refused: " + wild.second);
             Session e(48000, 64);
             constexpr uint64_t MiB = 1ull << 20;
@@ -728,14 +727,14 @@ int main(int argc, char** argv)
             Session versionProbe(48000, 64); // the build's own version, so a version bump needs no edit here
             versionProbe.add("split", build.string(), "org.oscairn.split"); versionProbe.commit();
             const auto version = versionProbe.graphState().topology.nodes.at(0).plugin.version;
-            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join " + shell(version) + " " + platform() + " " + shell(build));
+            const auto signedBoth = run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join " + shell(version) + " " + platform() + " " + shell(build));
             check(signedBoth.first == 0 && signing::readSignatures(build.string() + ".sig").size() == 2, "the bundle is signed for each plugin: " + signedBoth.second);
             const auto package = temp.path / "Splitters.olib";
             // Under the AGPL: its license text and source travel with it (§6), and it is refused without them.
             const auto copying = temp.path / "s-build" / "COPYING";
             std::ofstream(copying) << "GNU AFFERO GENERAL PUBLIC LICENSE\n";
             const auto pack = [&](const fs::path& to, const std::string& options) {
-                return run(packer + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later " + options + " --plugin org.oscairn.split 'Oscairn Split' --plugin org.oscairn.join 'Oscairn Join' " +
+                return run(tool + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later " + options + " --plugin org.oscairn.split 'Oscairn Split' --plugin org.oscairn.join 'Oscairn Join' " +
                            shell(to) + " clap org.oscairn.splitters " + shell(version) + " 'Oscairn Splitters' " + platform() + "=" + shell(build) + " 2>&1");
             };
             const auto noSource = pack(temp.path / "Without.olib", "--license-file " + shell(copying));
@@ -757,8 +756,8 @@ int main(int argc, char** argv)
             const auto provider = temp.path / "s-provider" / "oscairn-splitters.clap";
             fs::create_directories(provider.parent_path());
             fs::copy(build, provider);
-            run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets " + shell(version) + " " + platform() + " " + shell(provider));
-            const auto extra = run(packer + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters " + shell(version) + " Splitters " + platform() + "=" + shell(provider) + " 2>&1");
+            run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets " + shell(version) + " " + platform() + " " + shell(provider));
+            const auto extra = run(tool + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters " + shell(version) + " Splitters " + platform() + "=" + shell(provider) + " 2>&1");
             check(extra.first != 0 && extra.second.find("is not over this build of any --plugin") != std::string::npos && !fs::exists(temp.path / "Provider.olib"),
                   "a signature over an ID not packed is refused: " + extra.second);
             Session s(48000, 64);
@@ -783,9 +782,9 @@ int main(int argc, char** argv)
             Session probe(48000, 64);
             probe.add("other", otherBuild.string(), "org.kick.test.synth"); probe.commit();
             const auto otherVersion = probe.graphState().topology.nodes.at(0).plugin.version;
-            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(otherVersion) + " " + platform() + " " + shell(otherBuild)).first == 0, "the other plugin is signed");
+            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(otherVersion) + " " + platform() + " " + shell(otherBuild)).first == 0, "the other plugin is signed");
             const auto otherPackage = temp.path / "Other.olib";
-            const auto otherPacked = run(packer + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later --license-file " + shell(copying) +
+            const auto otherPacked = run(tool + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later --license-file " + shell(copying) +
                                          " --source https://example.com/other 1111111111111111111111111111111111111111 " + shell(otherPackage) + " clap org.kick.test.synth " + shell(otherVersion) + " 'KICK Synth' " +
                                          platform() + "=" + shell(otherBuild) + " 2>&1");
             check(otherPacked.first == 0 && s.installArchive(otherPackage.string(), false).code.size() == 1, "a second AGPL plugin package, from another repository: " + otherPacked.second);
@@ -812,11 +811,11 @@ int main(int argc, char** argv)
             const auto build = temp.path / "v-build" / "oscairn-splitters.clap";
             fs::create_directories(build.parent_path());
             fs::copy(splitters, build, fs::copy_options::recursive);
-            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join@0.2.1 0.4.4 " + platform() + " " + shell(build));
+            const auto signedBoth = run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join@0.2.1 0.4.4 " + platform() + " " + shell(build));
             check(signedBoth.first == 0 && signedBoth.second.find("org.oscairn.split 0.4.4") != std::string::npos && signedBoth.second.find("org.oscairn.join 0.2.1") != std::string::npos,
                   "the bundle is signed for each plugin at its own version: " + signedBoth.second);
             const auto package = temp.path / "Versions.olib";
-            const auto packed = run(packer + " plugin-package --key " + shell(author) + " --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join@0.2.1 Join " +
+            const auto packed = run(tool + " plugin-package --key " + shell(author) + " --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join@0.2.1 Join " +
                                     shell(package) + " clap org.oscairn.splitters 0.4.4 Splitters " + platform() + "=" + shell(build) + " 2>&1");
             check(packed.first == 0 && packed.second.find("packed org.oscairn.splitters 0.4.4 with 1 parts") != std::string::npos, "oscairn-sign packs them: " + packed.second);
             const auto read = readPackage(package, {});
@@ -846,7 +845,7 @@ int main(int argc, char** argv)
             std::ofstream(library / ".DS_Store") << "hidden";
             const auto notice = temp.path / "NOTICE"; std::ofstream(notice) << "Factory content";
             const auto pack = [&](const fs::path& to, const std::string& version) {
-                return run(packer + " asset-package --key " + shell(temp.path / "author.key") + " --license GPL-3.0-or-later --license-file " + shell(notice) + " --source https://example.com/factory v1 " + shell(to) +
+                return run(tool + " asset-package --key " + shell(temp.path / "author.key") + " --license GPL-3.0-or-later --license-file " + shell(notice) + " --source https://example.com/factory v1 " + shell(to) +
                            " org.oscairn.sampler.init " + version + " 'Factory content' " + shell(library) + " 2>&1");
             };
             const auto packed = pack(temp.path / "Factory-1.0.olib", "1.0");
@@ -857,7 +856,7 @@ int main(int argc, char** argv)
             // A plugin package that needs it, installed first: it says the library is missing.
             const auto needs = temp.path / "l-build" / "Analog.clap";
             fs::create_directories(needs.parent_path()); fs::copy_file(fixture, needs);
-            check(run(packer + " plugin-package --license MIT --asset-dependency org.oscairn.sampler.init 1.0 " + shell(temp.path / "Analog.olib") + " clap org.kick.test.synth 1 Analog " + platform() + "=" + shell(needs)).first == 0,
+            check(run(tool + " plugin-package --license MIT --asset-dependency org.oscairn.sampler.init 1.0 " + shell(temp.path / "Analog.olib") + " clap org.kick.test.synth 1 Analog " + platform() + "=" + shell(needs)).first == 0,
                   "a plugin package names its asset dependency");
             check(readPackage(temp.path / "Analog.olib", {}).assetDependencies.size() == 1, "and carries it");
             Session l(48000, 64);
@@ -907,7 +906,7 @@ int main(int argc, char** argv)
             check(presets() == "Quiet;Bright;", "without the library, only the plugin's own presets: " + presets());
             fs::create_directories(temp.path / "l-presets" / "Pads");
             std::ofstream(temp.path / "l-presets" / "Pads" / "Warm.kickpreset") << "preset";
-            check(run(packer + " asset-package --license MIT " + shell(temp.path / "Presets.olib") + " org.kick.test.factory 1.2 Presets " + shell(temp.path / "l-presets")).first == 0 &&
+            check(run(tool + " asset-package --license MIT " + shell(temp.path / "Presets.olib") + " org.kick.test.factory 1.2 Presets " + shell(temp.path / "l-presets")).first == 0 &&
                   l.installArchive((temp.path / "Presets.olib").string(), false).added == 1, "an asset library of presets installs");
             const auto found = presets();
             check(found == "Quiet;Bright;Warm;", "with it, the provider's location from library_root is indexed: " + found);
@@ -986,11 +985,11 @@ int main(int argc, char** argv)
             std::ofstream(vendorFiles / "piano.wav", std::ios::binary) << "vendor piano bytes";
             const auto terms = temp.path / "VENDOR-LICENSE", attribution = temp.path / "ATTRIBUTION";
             std::ofstream(terms) << "The vendor's own terms"; std::ofstream(attribution) << "Free sample by its recordist";
-            const auto refused = run(packer + " asset-package --license LicenseRef-Vendor " + shell(temp.path / "NoText.olib") + " org.test.vendor 2 Vendor " + shell(vendorFiles) + " 2>&1");
+            const auto refused = run(tool + " asset-package --license LicenseRef-Vendor " + shell(temp.path / "NoText.olib") + " org.test.vendor 2 Vendor " + shell(vendorFiles) + " 2>&1");
             check(refused.first != 0 && refused.second.find("without a licenses part holding its text") != std::string::npos && !fs::exists(temp.path / "NoText.olib"),
                   "a LicenseRef- asset package without its license text is refused: " + refused.second);
-            check(run(packer + " asset-package --license CC-BY-4.0 --license-file " + shell(attribution) + " " + shell(temp.path / "Free.olib") + " org.test.free 1 Free " + shell(freeFiles)).first == 0 &&
-                  run(packer + " asset-package --license LicenseRef-Vendor --license-file " + shell(terms) + " " + shell(temp.path / "Vendor.olib") + " org.test.vendor 2 'Vendor piano' " + shell(vendorFiles)).first == 0,
+            check(run(tool + " asset-package --license CC-BY-4.0 --license-file " + shell(attribution) + " " + shell(temp.path / "Free.olib") + " org.test.free 1 Free " + shell(freeFiles)).first == 0 &&
+                  run(tool + " asset-package --license LicenseRef-Vendor --license-file " + shell(terms) + " " + shell(temp.path / "Vendor.olib") + " org.test.vendor 2 'Vendor piano' " + shell(vendorFiles)).first == 0,
                   "oscairn-sign packs them");
             // The old `assets.redistribute` mark was version 3's; a package with parts (RFC 0050) has no such field.
             {
@@ -1155,7 +1154,7 @@ int main(int argc, char** argv)
             // A plugin package needing org.test.needed.
             const auto build = temp.path / "q-build" / "Needs.clap";
             fs::create_directories(build.parent_path()); fs::copy_file(fixture, build);
-            check(run(packer + " plugin-package --license MIT --asset-dependency org.test.needed 1 " + shell(temp.path / "Needs.olib") + " clap org.kick.test.needs 1 Needs " + platform() + "=" + shell(build)).first == 0,
+            check(run(tool + " plugin-package --license MIT --asset-dependency org.test.needed 1 " + shell(temp.path / "Needs.olib") + " clap org.kick.test.needs 1 Needs " + platform() + "=" + shell(build)).first == 0,
                   "a plugin package needing a library");
             q.installArchive((temp.path / "Needs.olib").string(), false, {}, true);
             auto users = [&](const std::string& id) { std::string all; for(const auto& u : q.assetLibraryUsers(id)) all += u + ";"; return all; };
@@ -1446,8 +1445,8 @@ int main(int argc, char** argv)
                 const auto build = home / "Synth.clap", otherBuild = home / "other" / "Synth.clap";
                 fs::create_directories(otherBuild.parent_path()); fs::copy_file(fixture, build); fs::copy_file(fixture, otherBuild);
                 std::ofstream(otherBuild, std::ios::binary | std::ios::app) << '\n'; // another platform's build differs: a package holds one copy of identical files
-                check(run(packer + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
-                      run(packer + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + other + " " + shell(otherBuild)).first == 0, "the packer signs its builds");
+                check(run(tool + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
+                      run(tool + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + other + " " + shell(otherBuild)).first == 0, "the packer signs its builds");
                 Session s(48000, 64);
                 const auto part = s.addPart("Synth"); s.insertIntoPart(part, 0, s.add("synth", build.string(), "org.kick.test.synth")); s.commit();
                 if(both) s.addPluginBuild("clap", "org.kick.test.synth", version, other, otherBuild.string());

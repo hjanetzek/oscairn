@@ -244,7 +244,7 @@ Programs in `tools/`, and the ones built beside the tests, for plugin work:
 | `oscairn-render` | `build-dev/hosts/oscairn-render` | Render a chain of plugins offline to a WAV |
 | `oscairn-plugin-worker` | `build-dev/core/oscairn-plugin-worker` | The worker process that runs a plugin outside the engine |
 | `oscairn-plugin-check` | `build-dev/core/control/oscairn-plugin-check` | Check a plugin through the library, an archive and the plugin store ([below](#test-before-publishing-a-plugin)) |
-| `oscairn-sign` (`tools/oscairn-sign`) | `build-dev/core/control/oscairn-sign` | Make a signing key, sign a plugin build or an archive, verify an archive, sign and verify a package repository's files ([below](#signing-keys-and-plugin-builds)) |
+| `oscairn-sign` (`core/package/rust`) | `build-dev/package-cargo/release/oscairn-sign` | Make a signing key, sign a plugin build or an archive, verify an archive, sign and verify a package repository's files ([below](#signing-keys-and-plugin-builds)) |
 | `oscairn-midi-monitor` (`tools/midi-monitor`) | with `OSCAIRN_STANDALONE` or `OSCAIRN_ENGINE` | Print what a MIDI controller sends, for writing its profile |
 | `oscairn-engine-timing` (`tools/engine-timing`) | with `OSCAIRN_STANDALONE` or `OSCAIRN_ENGINE`; installed beside the engine | `oscairn-engine-timing SOCKET [--seconds N] [--no-reset]`: reset a running engine's timing window (`engine.timing`), wait N seconds (10), and print the device callback's duration and lateness and each worker's block round trips, with their parts (when the engine came for the block, the worker's wake-up, its run and the CPU time its audio thread used in it): p50, p99, p99.9 and the maximum, steady and startup apart, a table of the steady histograms, and the deadline misses and underruns over the interval, with each worker's blocks played late and silenced, the silenced ones not handed over because it was busy, the panics after a miss, its audio thread's page faults and involuntary context switches, and its worst block: the run beside the CPU time of that same block and when it was in the window. The app's engine listens on `engine-*.sock` in `OSCAIRN_RUNTIME_DIR` (by default `$XDG_RUNTIME_DIR/oscairn` on Linux, else `/tmp/oscairn-UID`); a device image's headless engine on `/run/oscairn/engine.sock` |
 | `oscairn-handoff-bench` (`tools/worker-bench`) | `build-dev/core/oscairn-handoff-bench`, on Unix | Measure handing audio blocks to worker processes and back |
@@ -441,10 +441,10 @@ side.
 ### Signing keys and plugin builds
 
 ```sh
-build-dev/core/control/oscairn-sign key author.key
-build-dev/core/control/oscairn-sign build author.key clap com.example.synth 1.2.0 macos-arm64 MySynth.clap
-build-dev/core/control/oscairn-sign archive author.key Export.olib
-build-dev/core/control/oscairn-sign verify Export.olib
+build-dev/package-cargo/release/oscairn-sign key author.key
+build-dev/package-cargo/release/oscairn-sign build author.key clap com.example.synth 1.2.0 macos-arm64 MySynth.clap
+build-dev/package-cargo/release/oscairn-sign archive author.key Export.olib
+build-dev/package-cargo/release/oscairn-sign verify Export.olib
 ```
 
 `key` makes an Ed25519 key readable only by you and prints its ID (the first 16 hex digits

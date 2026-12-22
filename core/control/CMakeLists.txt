@@ -310,8 +310,8 @@ list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/t
 if(NOT WIN32)
     list(APPEND control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt")
 endif()
-# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
-# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
+# oscairn-sign (core/package/rust), which makes and checks packages (RFC 0050), built by cargo as the package tests are
+# (core/CMakeLists.txt); the tests that make packages use it.
 # Define it before control_rust_env expands ${package_sign} for the Rust version-move test.
 set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
 # Set the app fixture paths and transcript lists before the replay tests are registered.
@@ -491,13 +491,10 @@ set_tests_properties(control-native-effects PROPERTIES TIMEOUT 30)
 add_test(NAME control-remote-parts COMMAND oscairn-local-socket-test $<TARGET_FILE:oscairn_basic_synth> --parts $<TARGET_FILE:oscairn_delay>)
 set_tests_properties(control-remote-parts PROPERTIES TIMEOUT 30)
 
-add_executable(oscairn-sign ../../tools/oscairn-sign/oscairn_sign.cpp)
-target_link_libraries(oscairn-sign PRIVATE oscairn_control)
-target_compile_options(oscairn-sign PRIVATE "${oscairn_warnings}")
 if(NOT CMAKE_CROSSCOMPILING)
     add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
         ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package ${package_sanitized} --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign (package format 4)" VERBATIM)
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign" VERBATIM)
 endif()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
@@ -523,7 +520,7 @@ if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (
 add_executable(oscairn-archives-test tests/archives.cpp)
 target_include_directories(oscairn-archives-test SYSTEM PRIVATE third_party)
 target_link_libraries(oscairn-archives-test PRIVATE oscairn_control)
-add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> "${package_sign}" $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
+add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> "${package_sign}" $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
