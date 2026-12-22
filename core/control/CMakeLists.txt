@@ -696,6 +696,21 @@ endif()
 endif()
 
 # Given relative to the working folder, as a packager types it.
+# The widget check (RFC 0051, #625) run by the plugin check on every platform (sdk/rust/ has its other cases, POSIX only): one
+# widget passes and one is refused, by its file and line.
+if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS AND NOT CMAKE_CROSSCOMPILING)
+    set(widget_bundle "${CMAKE_CURRENT_BINARY_DIR}/widget-check-bundle")
+    set(widget_head "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\nexport component W inherits OscairnWidget {\n")
+    file(WRITE "${widget_bundle}/Layouts/widgets/plain.slint" "${widget_head}}\n")
+    file(WRITE "${widget_bundle}/Layouts/widgets/ticks.slint" "${widget_head}    Timer { interval: 1s; }\n}\n")
+    set(widget_rest "\"component\":\"W\",\"api\":1,\"parameters\":[{\"id\":7}],\"fallback\":{\"element\":\"knob\",\"parameter\":{\"id\":7}},\"place\":{\"w\":4,\"h\":2,\"y\":0,\"x\"")
+    file(WRITE "${widget_bundle}/Layouts/w.json" "{\"format\":\"oscairn.layout\",\"version\":2,\"screen\":{\"mode\":\"compact\",\"min\":{\"width\":320,\"height\":240}},\"pages\":[{\"id\":\"main\",\"elements\":[{\"element\":\"widget\",\"source\":\"widgets/plain.slint\",${widget_rest}:0}},{\"element\":\"widget\",\"source\":\"widgets/ticks.slint\",${widget_rest}:4}}]}]}")
+    add_test(NAME control-plugin-check-widgets-setup COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kick-clap-fixture-normal> "${widget_bundle}/fixture.clap")
+    add_test(NAME control-plugin-check-widgets COMMAND oscairn-plugin-check "${widget_bundle}/fixture.clap" org.kick.test.synth synth)
+    set_tests_properties(control-plugin-check-widgets-setup PROPERTIES FIXTURES_SETUP widget_bundle)
+    set_tests_properties(control-plugin-check-widgets PROPERTIES FIXTURES_REQUIRED widget_bundle TIMEOUT 120 PASS_REGULAR_EXPRESSION
+        "ok: widget w.json/pages/0/elements/0 widgets/plain.slint \\(W\\) compiles.*FAIL: widget w.json/pages/0/elements/1 widgets/ticks.slint \\(W\\): ticks.slint:3: a widget may not run a timer")
+endif()
 add_test(NAME control-plugin-check-audio-effect COMMAND oscairn-plugin-check ./$<TARGET_FILE_NAME:oscairn_delay> org.oscairn.delay effect
     WORKING_DIRECTORY $<TARGET_FILE_DIR:oscairn_delay>)
 set_tests_properties(control-plugin-check-note-effect control-plugin-check-note-effect-edit control-plugin-check-audio-effect PROPERTIES TIMEOUT 60)

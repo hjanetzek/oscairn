@@ -2028,7 +2028,7 @@ fn key_in(plugin: &str, version: &str, folder: &Path, file: &str, component: &st
 
 /// Checks the widgets of the plugins in the store (`<data>/Plugins/<format>/<id>@<version>/<platform>/`) that are not
 /// checked yet: each layout with a widget by `program --check-widgets` (this program) in a child process, 5 s a widget
-/// file, at most 256 MiB of data on Linux, its stderr kept for the reason when it ends otherwise. Off the UI thread: it
+/// file, at most 256 MiB of memory, its stderr kept for the reason when it ends otherwise. Off the UI thread: it
 /// blocks. The verdicts are kept (`widget-checks.json`), and a refused widget is its fallback from then on, never
 /// compiled in the shell. Returns what was refused now, one line each ("<plugin> <version>: <source>: <why>"), and every
 /// widget that has passed, for `precompile`.
@@ -2164,8 +2164,8 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let start = Instant::now();
-    // Its memory read each tick and the child killed past the limit: RLIMIT_DATA holds on Linux only, so on macOS this
-    // is the limit (its footprint; its resident set on Linux), as the apps host watches an app's.
+    // Its memory read each tick and the child killed past the limit: RLIMIT_DATA holds on Linux only (on Windows the child
+    // limits itself, `limit_memory`), so on macOS this is the limit (its footprint; its resident set on Linux), as the apps host watches an app's.
     let mut big;
     let status = loop {
         #[cfg(unix)]
@@ -2201,6 +2201,27 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
 
 /// The most memory the widget check's child process may use (RFC 0051, Security).
 const CHECK_MEMORY: u64 = 256 << 20;
+/// Holds this process to `CHECK_MEMORY` from now on. On Windows a parent has no limit to give a child as it starts, so the
+/// check puts itself in a job that has one: an allocation past it fails, which ends the check as a crash does.
+#[cfg(windows)]
+pub fn limit_memory() -> std::io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { ProcessMemoryLimit: CHECK_MEMORY as usize, ..Default::default() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    // SAFETY: a job of our own, given its limits by their size; its handle is kept open until the process ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null()
+            || SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) == 0
+            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// The most widget files a plugin's layout folder holds (RFC 0051, Security).
 pub const MOST_FILES: usize = 32;
 /// The most bytes of images (every file in `widgets/` that is not a `.slint` file) a plugin's layout folder holds.

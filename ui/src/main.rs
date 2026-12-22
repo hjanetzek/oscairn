@@ -92,6 +92,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(layout) = arg("--check-widgets") {
         #[cfg(feature = "widgets")]
         {
+            #[cfg(windows)]
+            if let Err(e) = widgets::limit_memory() {
+                eprintln!("no memory limit for the widget check: {e}");
+                std::process::exit(2);
+            }
             let (passed, lines) = widgets::check_layout(std::path::Path::new(&layout));
             lines.iter().for_each(|l| println!("{l}"));
             std::process::exit(if passed { 0 } else { 1 });

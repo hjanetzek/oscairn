@@ -338,6 +338,23 @@ fn the_check_refuses_a_key_given_twice() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The check's own limit on Windows: a process that took it cannot allocate past 256 MiB. The test runs itself again as the
+/// child, so that this process is not limited.
+#[test]
+#[cfg(windows)]
+fn the_check_limits_its_own_memory_on_windows() {
+    const CHILD: &str = "OSCAIRN_TEST_WIDGET_LIMIT";
+    if std::env::var_os(CHILD).is_some() {
+        widgets::limit_memory().unwrap();
+        let small = Vec::<u8>::new().try_reserve_exact(64 << 20).is_ok();
+        let big = Vec::<u8>::new().try_reserve_exact(600 << 20).is_ok();
+        std::process::exit(if small && !big { 42 } else { 43 });
+    }
+    let me = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(me).args(["--exact", "tests::widget_check::the_check_limits_its_own_memory_on_windows"]).env(CHILD, "1").status().unwrap();
+    assert_eq!(status.code(), Some(42), "64 MiB is given and 600 MiB refused");
+}
+
 /// A name the package gives never makes a line of its own: what reads the check's lines would take it for a finding.
 #[test]
 fn a_line_break_in_a_name_forges_no_finding() {
