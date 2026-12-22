@@ -117,3 +117,6 @@ if [ -n "${OSCAIRN_NOTARY_PROFILE:-}" ]; then
 	xcrun stapler staple "$dmg"
 fi
 echo "$dmg ($(du -h "$dmg" | cut -f1))"
+
+# The installer, from the same files (docs/desktop-installer.md).
+"$here/installer/macos.sh" "$stage" "${dmg%.dmg}.pkg"

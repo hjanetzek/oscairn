@@ -66,6 +66,13 @@ if(OSCAIRN_LV2 AND EXISTS "${OSCAIRN_LV2_EXAMPLE_DIR}/eg-fifths.lv2/manifest.ttl
     set_tests_properties(lv2-example-fifths-timing PROPERTIES FIXTURES_REQUIRED "lv2-fifths-512;lv2-fifths-37")
 endif()
 
+# The desktop installers' scripts, on stand-ins (docs/desktop-installer.md); Windows' setup is tried in ci.yml.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(UNIX AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME desktop-installers COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/installer/test_installers.py")
+    set_tests_properties(desktop-installers PROPERTIES TIMEOUT 120)
+endif()
+
 if(UNIX)
     add_subdirectory(plugin-core)
     add_subdirectory(plugin-clap)

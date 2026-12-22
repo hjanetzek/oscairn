@@ -126,7 +126,7 @@ not necessarily first.
 ### The installer
 
 The desktop installer (#292) installs the standalone and lets the user pick the plugin formats
-(all selected by default), each into its standard folder. The release pipeline (#278) builds
+(all selected by default), each into its standard folder ([how](../desktop-installer.md)). The release pipeline (#278) builds
 them (step 14).
 
 ## Decisions

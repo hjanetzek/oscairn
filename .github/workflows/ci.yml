@@ -551,6 +551,20 @@ jobs:
         with:
           name: oscairn-windows-x86_64
           path: build/oscairn-windows-x86_64.zip
+      - name: Build the desktop installer (unsigned)
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(oscairn VERSION ([0-9.]+)').Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DStage=$PWD\build\package" "/DVersion=$version" "/O$PWD\build" tools\installer\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Keep the desktop installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: oscairn-windows-x86_64-setup
+          path: build/Oscairn-*-setup.exe
+          if-no-files-found: error
+      - name: Install, change and uninstall with it (on stand-ins)
+        run: python tools/installer/test_installers.py --setup
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
