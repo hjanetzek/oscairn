@@ -363,11 +363,16 @@ int main(int argc, char** argv)
     check(b->start() && b->settle(), "a second instance plays the saved state's Performance");
     check(b->value(2) == 0.25f && b->value(8) == 1, "with the parameters' values");
 
-    // A torn or foreign state changes nothing.
+    // A torn or foreign state changes nothing. The wrappers answer a value from their own copy, so what the plugin itself
+    // holds is read through another instance.
     b->load({});
     b->load({state.begin(), state.begin() + long(state.size() / 2)});
     b->load(std::vector<uint8_t>(100000, 0xa5));
-    check(b->value(2) == 0.25f && b->play() > 0.01f, "states that are none are refused, and it plays on");
+    check(b->play() > 0.01f, "states that are none are refused, and it plays on");
+    auto c = make();
+    if(c) c->load(b->save());
+    check(c && c->start() && c->settle() && c->value(2) == 0.25f, "and what it saves after them is what it held");
+    c.reset();
     b.reset();
 
     make = nullptr;
