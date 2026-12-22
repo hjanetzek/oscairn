@@ -227,6 +227,14 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker pull "$BASE" || { echo "::error::$BASE is not published: run the FANTOM base workflow first (docs/releasing.md)"; exit 1; }
 
+      - name: The packages repository's signed root, index and revocation list, for the image
+        if: matrix.kind == 'fantom'
+        run: |
+          tools/install-rust.sh
+          version=$(sed -n 's/^set(OSCAIRN_RUST_VERSION \([0-9.]*\))$/\1/p' CMakeLists.txt)
+          (cd core && cargo "+$version" build --release --locked -p oscairn-package --bin oscairn-sign)
+          python3 -I tools/preinstall-fetch.py --oscairn-sign core/target/release/oscairn-sign --list /dev/null --platform linux-arm64 --out build-os/Preinstalled
+
       - name: Build the bundle
         id: bundle
         if: matrix.kind == 'fantom'

@@ -97,6 +97,14 @@ else
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI=OFF
 endif
 
+# The repository snapshot os/scripts/container-build.sh put here, if there is one, where the engine looks: beside
+# the programs (hosts/audio/PreinstalledFolder.h). Replaced whole, so none of an earlier build's is left.
+define OSCAIRN_INSTALL_PREINSTALLED
+	rm -rf $(TARGET_DIR)/usr/bin/Preinstalled
+	[ ! -d $(@D)/os/Preinstalled ] || cp -R $(@D)/os/Preinstalled $(TARGET_DIR)/usr/bin/Preinstalled
+endef
+OSCAIRN_POST_INSTALL_TARGET_HOOKS += OSCAIRN_INSTALL_PREINSTALLED
+
 # The kernel follows the options (RFC 0035). REALTIME_KERNEL makes it real-time (step 2; nothing
 # in Oscairn changes with it). A board's kernel config lists all of its hardware; an option that
 # is off takes that subsystem out (its drivers depend on it), so nothing of it is left behind:

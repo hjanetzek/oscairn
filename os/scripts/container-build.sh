@@ -16,6 +16,13 @@ fi
 rm -rf src && mkdir src
 git config --global --add safe.directory /src
 git -C /src ls-files -z --cached --others --exclude-standard | rsync -a --from0 --files-from=- /src/ src/
+# The official repository's signed root, index and revocation list, for a device that is never online
+# (docs/releasing.md, "The repository in system images"): not in git, so copied when it was fetched.
+if [ -f /src/build-os/Preinstalled/repository.json ]; then
+	cp -R /src/build-os/Preinstalled src/os/Preinstalled
+else
+	echo "container-build: no build-os/Preinstalled; the image ships no revocation list (docs/releasing.md)" >&2
+fi
 
 out=/work/output/$defconfig
 export BR2_DL_DIR=/work/dl BR2_CCACHE_DIR=/work/ccache
