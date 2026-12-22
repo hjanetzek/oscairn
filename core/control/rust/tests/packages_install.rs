@@ -1368,12 +1368,12 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
     let (root_key, index_key, key) = (Key::from_seed(&[20u8; 32]), Key::from_seed(&[21u8; 32]), Key::from_seed(&[22u8; 32]));
     let repo = home.path.join("repo");
     let mib = 1 << 20;
-    let small: Vec<Vec<u8>> = (0..4).map(|n| noise(n, mib + usize::from(n))).collect();
+    let [a, b, c, d] = [0u8, 1, 2, 3].map(|n| noise(n, mib + usize::from(n)));
     let mut long = noise(9, CHUNK + 1000);
     let sha = oscairn_package::sha256;
-    let first_chunk = sha(&long[..CHUNK]);
+    let first_chunk = sha(long.split_at(CHUNK).0);
     let mut published = Vec::new();
-    let files: Vec<(&str, &[u8])> = vec![("a.wav", &small[0]), ("b.wav", &small[1]), ("c.wav", &small[2]), ("long.wav", &long)];
+    let files: Vec<(&str, &[u8])> = vec![("a.wav", &a), ("b.wav", &b), ("c.wav", &c), ("long.wav", &long)];
     published.push(publish_samples(&home.path, &repo, "org.example.piano", "1.0.0", &files, &key)?);
     write_repo_index(&repo, &root_key, &index_key, 1, &published)?;
     let host = Host::serve(&repo);
@@ -1421,7 +1421,7 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
 
     // A damaged blob in the cache refuses the install once, and only once.
     let mut session = Session::new(48000.0, 256)?;
-    fs::write(downloads.join(sha(&small[0])), b"damaged").map_err(|e| e.to_string())?;
+    fs::write(downloads.join(sha(&a)), b"damaged").map_err(|e| e.to_string())?;
     let job = start_install(&mut rpc, &mut session, "org.example.piano")?;
     let ended = finish(&mut rpc, &mut session, job)?;
     assert_eq!(as_str(ended.member("state"))?, "failed", "{ended:?}");
@@ -1435,14 +1435,15 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
 
     // An update: only the chunk that changed; the first is read from the installed file, `d.wav` from the asset store, and
     // `b.wav`, altered on this device since, is fetched after all.
-    let last = long.len() - 1;
-    long[last] ^= 1;
-    let files: Vec<(&str, &[u8])> = vec![("a.wav", &small[0]), ("b.wav", &small[1]), ("d.wav", &small[3]), ("long.wav", &long)];
+    if let Some(last) = long.last_mut() {
+        *last ^= 1;
+    }
+    let files: Vec<(&str, &[u8])> = vec![("a.wav", &a), ("b.wav", &b), ("d.wav", &d), ("long.wav", &long)];
     published = vec![publish_samples(&home.path, &repo, "org.example.piano", "1.1.0", &files, &key)?];
-    let other: Vec<(&str, &[u8])> = vec![("c.wav", &small[2])];
+    let other: Vec<(&str, &[u8])> = vec![("c.wav", &c)];
     published.push(publish_samples(&home.path, &repo, "org.example.drums", "1.0.0", &other, &key)?);
     write_repo_index(&repo, &root_key, &index_key, 2, &published)?;
-    write_file(&home.path.join("assets/store").join(sha(&small[3])), &small[3])?;
+    write_file(&home.path.join("assets/store").join(sha(&d)), &d)?;
     let altered = tree.join("1.0.0/b.wav");
     fs::write(&altered, noise(77, mib + 1)).map_err(|e| e.to_string())?;
     // Left by another package's attempt that failed: gone before this one's.
@@ -1457,10 +1458,10 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
     assert_eq!(as_str(ended.member("state"))?, "done", "{ended:?}");
     let asked = host.asked();
     assert_eq!(asked.len(), 5, "the manifest, its signature, the listing and two blobs: {asked:?}");
-    assert!(asked.contains(&sha(&long[CHUNK..])) && asked.contains(&sha(&small[1])), "the changed chunk and the altered file");
-    assert!(!asked.contains(&first_chunk) && !asked.contains(&sha(&small[3])) && !asked.contains(&sha(&small[0])));
+    assert!(asked.contains(&sha(long.split_at(CHUNK).1)) && asked.contains(&sha(&b)), "the changed chunk and the altered file");
+    assert!(!asked.contains(&first_chunk) && !asked.contains(&sha(&d)) && !asked.contains(&sha(&a)));
     assert!(fs::read(tree.join("1.1.0/long.wav")).is_ok_and(|b| b == long), "made of both");
-    assert!(fs::read(tree.join("1.1.0/d.wav")).is_ok_and(|b| b == small[3]));
+    assert!(fs::read(tree.join("1.1.0/d.wav")).is_ok_and(|bytes| bytes == d));
 
     // Unused for 7 days, a cache goes; a day old, it stays.
     for (days, stays) in [(1u64, true), (8, false)] {
