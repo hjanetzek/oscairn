@@ -278,8 +278,6 @@ void rust_core_audio_carry(oscairn_audio* next, const oscairn_audio* current, ui
 void rust_core_audio_begin(oscairn_audio* audio, const float* const* inputs, uint32_t ni, float* const* outputs, uint32_t no, uint32_t frames);
 void rust_core_audio_mix(oscairn_audio* audio, uint32_t step, float* const* outputs, uint32_t frames, const float* live_from, const float* live_to);
 void rust_core_audio_finish(oscairn_audio* audio, uint32_t step, uint32_t frames, bool processed, bool asleep, uint32_t fade);
-bool rust_core_audio_quiet(const oscairn_audio* audio, uint32_t step, uint32_t frames);
-void rust_core_audio_silence(oscairn_audio* audio, uint32_t step, uint32_t frames);
 oscairn_run* rust_core_run_new(oscairn_notes* notes, oscairn_audio* audio, const oscairn_step* steps, const bool* budgeted, uint32_t count,
                                const uint32_t* waves, uint32_t wave_count,
                                const oscairn_harmony_source* harmonies, uint32_t harmony_count, const oscairn_tap* taps, uint32_t tap_count,

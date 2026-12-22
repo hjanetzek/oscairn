@@ -515,22 +515,6 @@ pub unsafe extern "C" fn rust_core_audio_mix(audio: *mut Audio, step: u32, outpu
 }
 
 /// # Safety
-/// `audio` is live; `step` is one of its steps; `frames` as in rust_core_audio_begin.
-#[no_mangle]
-pub unsafe extern "C" fn rust_core_audio_quiet(audio: *const Audio, step: u32, frames: u32) -> bool {
-    // SAFETY: the caller's contract.
-    unsafe { &*audio }.quiet(step as usize, frames as usize)
-}
-
-/// # Safety
-/// `audio` is live and used by no other call; `step` is one of its steps; `frames` as in rust_core_audio_begin.
-#[no_mangle]
-pub unsafe extern "C" fn rust_core_audio_silence(audio: *mut Audio, step: u32, frames: u32) {
-    // SAFETY: the caller's contract.
-    unsafe { &mut *audio }.silence(step as usize, frames as usize);
-}
-
-/// # Safety
 /// `audio` is live and used by no other call; `step` is one of its steps; `frames` as in rust_core_audio_begin.
 #[no_mangle]
 pub unsafe extern "C" fn rust_core_audio_finish(audio: *mut Audio, step: u32, frames: u32, processed: bool, asleep: bool, fade: u32) {
