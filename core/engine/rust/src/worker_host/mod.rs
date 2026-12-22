@@ -18,7 +18,7 @@ pub(crate) use audio::GroupRoute;
 pub mod ffi;
 mod node;
 #[cfg(unix)]
-mod os;
+pub(crate) mod os;
 #[cfg(windows)]
 #[path = "os_windows.rs"]
 mod os;
@@ -484,6 +484,11 @@ impl Process {
     }
     pub fn lock_control(&self) -> Held<'_, ()> {
         lock(&self.control)
+    }
+    /// The running worker's pid, 0 while it is down.
+    pub fn live_pid(&self) -> i32 {
+        let _control = self.lock_control();
+        if self.reaped.load(SeqCst) { 0 } else { self.pid.load(SeqCst) }
     }
     pub fn doorbell(&self) -> &Doorbell {
         // SAFETY: mapped for the process's life.
@@ -1648,6 +1653,11 @@ pub(crate) fn set_plugin_cost(id: &[u8], share: f64) {
         return;
     }
     lock(&pool::HOSTS).costs.insert(id.to_vec(), share.min(1.0));
+}
+/// The pids of the worker processes running a plugin (the benches').
+#[cfg(unix)]
+pub(crate) fn plugin_processes() -> Vec<i32> {
+    pool::all().iter().filter(|p| !lock(&p.nodes).is_empty()).map(|p| p.live_pid()).filter(|&pid| pid > 0).collect()
 }
 /// The plugin host pool's cost of a process: its plugins' costs, a tenth of the block each one not measured yet. Under HOSTS.
 pub(crate) fn cost(h: &pool::Hosts, p: &Process) -> f64 {

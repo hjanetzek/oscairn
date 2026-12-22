@@ -64,13 +64,9 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
     add_test(NAME engine-midi-rust COMMAND oscairn_midi_engine_rust_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
 endif()
 
-# The engine's audio timing over an interval, from its socket (tools/engine-timing): plain C++, no
-# the audio libraries, installed with the engine.
-add_executable(oscairn-engine-timing ${PROJECT_SOURCE_DIR}/tools/engine-timing/engine_timing.cpp)
-target_include_directories(oscairn-engine-timing PRIVATE ${PROJECT_SOURCE_DIR}/core/plugin-host/include ${PROJECT_SOURCE_DIR}/core/control/src)
-target_include_directories(oscairn-engine-timing SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/core/control/third_party)
-target_compile_options(oscairn-engine-timing PRIVATE -Wall -Wextra)
-install(TARGETS oscairn-engine-timing RUNTIME DESTINATION bin)
+# The engine's audio timing over an interval, from its socket (tools/engine-timing/rust), installed with the engine.
+oscairn_core_program(oscairn-engine-timing oscairn-engine-timing "${CMAKE_CURRENT_BINARY_DIR}/oscairn-engine-timing")
+install(IMPORTED_RUNTIME_ARTIFACTS oscairn-engine-timing RUNTIME DESTINATION bin)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME engine-timing COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine_timing.py"

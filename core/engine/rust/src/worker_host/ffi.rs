@@ -728,14 +728,7 @@ pub unsafe extern "C" fn oscairn_worker_host_plugin_hosts(
     context: *mut c_void,
 ) {
     for p in super::pool::all() {
-        let pid = {
-            let _control = p.lock_control();
-            if p.reaped.load(SeqCst) {
-                0
-            } else {
-                i64::from(p.pid.load(SeqCst))
-            }
-        };
+        let pid = i64::from(p.live_pid());
         let ids: Vec<Vec<u8>> = super::lock(&p.nodes).iter().map(|n| n.get().id().to_vec()).collect();
         let cost = super::cost(&super::lock(&super::pool::HOSTS), &p);
         if let Some(each) = each {
