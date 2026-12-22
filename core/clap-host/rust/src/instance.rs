@@ -10,7 +10,6 @@ use crate::more;
 use crate::state::{self, Bundle};
 use clap_sys::events::clap_event_transport;
 use clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_CLAP;
-use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_clap_sys::*;
 use std::ffi::CString;
 use std::path::Path;
@@ -463,79 +462,16 @@ impl Instance {
         if capacity != 0 && !self.supports_state() {
             return Err(Failure::runtime("Plugin cannot snapshot all native sounds"));
         }
-        let bundle = Bundle::new(directory)?;
-        let mut out = String::new();
-        if self.supports_state() {
-            self.save_state(&bundle.temporary.join("state").to_string_lossy())?;
-            out += "state 1\n";
-        } else {
-            let writable = self.parameters(|p| p.iter().filter(|p| p.flags & CLAP_PARAM_IS_READONLY == 0).map(|p| p.id).collect::<Vec<_>>());
-            if writable.len() > MAX_EVENTS {
-                return Err(Failure::runtime("Parameter-only snapshots support at most 2048 writable parameters"));
-            }
-            out += "parameters 1\n";
-            for id in writable {
-                let value = self.parameter_value(id);
-                if !value.is_finite() {
-                    return Err(Failure::runtime("Nonfinite plugin parameter"));
-                }
-                out += &format!("{id} {}\n", precise(value));
-            }
-        }
-        state::write(&bundle.temporary.join("snapshot"), out.as_bytes())?;
-        bundle.publish()
+        let save = self.supports_state().then_some(|d: &str| self.save_state(d));
+        state::save_snapshot(directory, &self.parameters(<[_]>::to_vec), |id| self.parameter_value(id), save)
     }
     /// PluginHost::loadSnapshot.
     pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
         if let Some(s) = &self.1 {
             return s.load(&self.0, directory);
         }
-        let data = state::read(&Path::new(directory).join("snapshot"), 2 * 1024 * 1024)?;
-        let text = String::from_utf8_lossy(&data);
-        let mut words = text.split_ascii_whitespace();
-        let kind = words.next().unwrap_or_default();
-        if words.next().and_then(|v| v.parse::<u32>().ok()) != Some(1) {
-            return Err(Failure::runtime("Invalid plugin snapshot version"));
-        }
-        if kind == "state" {
-            if words.next().is_some() {
-                return Err(Failure::runtime("Trailing snapshot data"));
-            }
-            return self.load_state(&Path::new(directory).join("state").to_string_lossy());
-        }
-        if kind != "parameters" || self.sound_context_capacity() != 0 {
-            return Err(Failure::runtime("Unsupported parameter-only snapshot"));
-        }
-        let mut values: Vec<(u32, f64)> = Vec::new();
-        let invalid = || Failure::runtime("Invalid parameter snapshot");
-        while let Some(id) = words.next() {
-            let id = id.parse::<u32>().map_err(|_| invalid())?;
-            let value = words.next().and_then(|v| v.parse::<f64>().ok()).ok_or_else(invalid)?;
-            if values.len() >= MAX_EVENTS || !value.is_finite() {
-                return Err(invalid());
-            }
-            let fits = self.parameters(|all| {
-                all.iter().find(|p| p.id == id).is_some_and(|p| {
-                    p.flags & CLAP_PARAM_IS_READONLY == 0
-                        && value >= p.minimum
-                        && value <= p.maximum
-                        && (p.flags & CLAP_PARAM_IS_STEPPED == 0 || value == value.trunc())
-                })
-            });
-            if !fits || values.iter().any(|v| v.0 == id) {
-                return Err(Failure::runtime("Snapshot parameter does not match plugin"));
-            }
-            values.push((id, value));
-        }
-        if values.len() != self.parameters(|p| p.iter().filter(|p| p.flags & CLAP_PARAM_IS_READONLY == 0).count()) {
-            return Err(Failure::runtime("Incomplete parameter snapshot"));
-        }
-        for (id, value) in values {
-            if !self.set_parameter(id, value) {
-                return Err(Failure::runtime("Snapshot parameter queue full"));
-            }
-        }
-        Ok(())
+        let contexts = self.sound_context_capacity() != 0;
+        state::load_snapshot(directory, &self.parameters(<[_]>::to_vec), contexts, |d| self.load_state(d), |id, value| self.set_parameter(id, value))
     }
 
     // ---- The audio thread's, and any thread's reads ----
