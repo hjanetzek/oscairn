@@ -144,6 +144,13 @@ fn elements_of(p: &Path) -> Vec<String> {
     out
 }
 
+/// std::filesystem's has_root_path: joined to a folder it can leave it. On Windows that is more than an
+/// absolute path: "/a" and "C:a" are not absolute there.
+fn rooted(p: &Path) -> bool {
+    use std::path::Component;
+    matches!(p.components().next(), Some(Component::Prefix(_) | Component::RootDir))
+}
+
 /// std::filesystem's lexically_normal: "." gone, "name/.." gone, ".." at the root gone.
 fn lexically_normal(p: &Path) -> PathBuf {
     let mut out: Vec<String> = Vec::new();
@@ -465,7 +472,7 @@ pub fn read_journal(move_id: &str) -> Result<Journal, String> {
             || i.id.contains('/')
             || i.id.starts_with('.')
             || i.path.is_empty()
-            || path.is_absolute()
+            || rooted(path)
             || elements_of(path).iter().any(|c| c == ".." || c == ".")
         {
             return Err(format!("move {move_id} names an item it cannot keep"));
@@ -586,6 +593,15 @@ pub fn settle_undo(j: &mut Journal) -> Result<BTreeSet<String>, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rooted_is_more_than_absolute_on_windows() {
+        assert!(rooted(Path::new("/abs")));
+        assert!(!rooted(Path::new("Library/A")));
+        for p in ["C:abs", r"C:\abs", r"\abs", r"\\server\share\abs"] {
+            assert_eq!(rooted(Path::new(p)), cfg!(windows), "{p}");
+        }
+    }
 
     #[test]
     fn paths_as_std_filesystem_has_them() {
