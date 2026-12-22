@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `hosts/audio/CpalBackend.cpp`: the system's audio devices through cpal. `CpalBackend` calls the Rust API of `hosts/audio-device`
 //! directly, so there is no library to load and no C table between them; a name or an error comes back whole, where the C
-//! table cuts it at 255 bytes. Its MIDI ports are not here yet.
+//! table cuts it at 255 bytes. Its MIDI ports are the same library's (`oscairn_audio_device::midi`).
 //!
 //! `parse_device_list` and `CpalCaps` are the C++'s own conversions, kept beside their differential test.
 
 use crate::buffer_sizes::common_buffer_sizes;
 pub use crate::null_backend::AudioCaps;
-use crate::null_backend::{AudioSink, StreamInfo, StreamRequest, StreamStats};
+use crate::null_backend::{AudioSink, MidiPortInfo, MidiReceive, StreamInfo, StreamRequest, StreamStats};
 use oscairn_audio_device as device;
+pub use oscairn_audio_device::midi::{Input as CpalMidiInput, Output as CpalMidiOutput};
 use std::sync::Arc;
 
 /// The system's audio devices (`CpalBackend.cpp`'s `CpalBackend`).
@@ -38,6 +39,25 @@ impl CpalBackend {
     /// Changes whenever the devices come or go.
     pub fn generation(&self) -> u64 {
         device::generation()
+    }
+
+    /// The MIDI ports of a direction.
+    pub fn midi_ports(&self, input: bool) -> Vec<MidiPortInfo> {
+        device::midi::ports(input).into_iter().map(|(identifier, name)| MidiPortInfo { identifier, name }).collect()
+    }
+
+    /// Changes whenever the MIDI ports come or go.
+    pub fn midi_generation(&self) -> u64 {
+        device::midi::generation()
+    }
+
+    /// `receive` is called on the system's MIDI thread, one message at a time.
+    pub fn open_midi_input(&self, identifier: &str, receive: MidiReceive) -> Result<CpalMidiInput, String> {
+        device::midi::open_input(identifier, move |_, bytes| receive(bytes))
+    }
+
+    pub fn open_midi_output(&self, identifier: &str) -> Result<CpalMidiOutput, String> {
+        device::midi::open_output(identifier)
     }
 
     /// Opens a stream, stopped. A hardware device takes one open at a time: drop its stream before opening it again.

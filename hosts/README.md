@@ -30,6 +30,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   `sequencer`, `synth` and `delay`, which the panel layouts bind to.
   MIDI notes, polyphonic/channel pressure, sustain (CC64), emergency releases (CC120/123)
   and optional MIDI clock enter here.
+  `rust/` is its Rust port (RFC 0049), beside it until it does all it does: the parts, their tests against the C++, and
+  `AudioEngine` (`rust/src/audio_host.rs`), the same adapter on the Rust `Session`. `oscairn-audio-rust` runs it with the
+  control socket (`cargo run --bin oscairn-audio-rust -- --help` in `audio/rust`); no package installs it. What it
+  lacks is listed at the top of those two files.
 - `engine/`: `oscairn-engine`, a console process that owns that audio/MIDI adapter and a
   local JSON-RPC server. No JUCE GUI modules are linked. Closing a connected controller
   does not close the audio engine or reset its transport/held notes.
