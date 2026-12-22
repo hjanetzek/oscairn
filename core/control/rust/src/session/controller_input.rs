@@ -1368,16 +1368,19 @@ impl Session {
     }
 
     /// Session::setHostStatus for its MIDI inputs: a changed list re-resolves the parts' device selectors, applied at
-    /// once unless edits are staged (then with them). shortcut: no MIDI outputs or ignored inputs yet.
+    /// once unless edits are staged (then with them). A part sending MIDI may send its input's.
     pub fn set_midi_inputs(&mut self, inputs: Vec<MidiEndpoint>) {
         if inputs == self.midi_inputs {
             return;
         }
         self.midi_inputs = inputs;
         self.apply_ignored();
-        if !self.parts.iter().any(|p| !p.input.devices.is_empty()) {
-            return;
+        if self.parts.iter().any(|p| !p.input.devices.is_empty() || !p.midi_out.devices.is_empty()) {
+            self.resolve_selectors();
         }
+    }
+    /// The parts' device selectors resolved again, applied at once unless edits are staged (then with them).
+    pub(super) fn resolve_selectors(&mut self) {
         let staged = self.staged;
         // Devices coming and going are not edits. shortcut: the C++ only logs a failure here; so does nothing here.
         let _ = self.quietly(|s| {

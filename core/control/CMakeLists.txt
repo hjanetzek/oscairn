@@ -220,6 +220,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_mix.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_midi_out.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_midi_out_play.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt"
