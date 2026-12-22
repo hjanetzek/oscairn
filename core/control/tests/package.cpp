@@ -391,6 +391,29 @@ int main()
             }
         }
 
+        // Items/<type-id>/ in a version 3 archive (#775): an item, and content a handler keeps, each in its type's two-segment folder.
+        {
+            const std::string model = R"({"format":"oscairn.type","version":1,"id":"org.test.pack.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.test.pack.model"},"storage":"managed","folder":"Items/org.test.pack.model","identity":"id"})";
+            const std::string sample = R"({"format":"oscairn.type","version":1,"id":"org.test.pack.sample","name":"Sample","plural":"Samples","recognize":{"extensions":[".osp"]},"storage":"content","folder":"Items/org.test.pack.sample","identity":"content","handler":"sample"})";
+            using Entries = std::vector<std::pair<std::string, std::string>>;
+            auto pack = [&](const std::string& path, const Entries& more) {
+                Entries entries{{"Types/org.test.pack/model.json", model}, {"Types/org.test.pack/sample.json", sample}, {"Items/org.test.pack.model/One.omodel/model.json", "{}"}};
+                entries.insert(entries.end(), more.begin(), more.end());
+                std::string files;
+                for(const auto& [name, data] : entries) files += (files.empty() ? "\"" : ",\"") + name + "\":\"" + assets::sha256(data) + "\"";
+                entries.insert(entries.begin(), {"library.json", R"({"format":"oscairn.library","version":3,"id":"org.test.pack","name":"Pack","kind":"library","items":[{"kind":"org.test.pack.model","id":"m1","name":"One","path":")" + path + R"("}],"plugins":[],"files":{)" + files + "}}"});
+                return entries;
+            };
+            const std::string one = "Items/org.test.pack.model/One.omodel", kept = "Items/org.test.pack.sample/" + std::string(64, 'a') + ".osp";
+            craft(root / "Items.olib", pack(one, {{kept, "x"}}));
+            const auto held = readPackage(root / "Items.olib", root / "items-out");
+            check(held.items.size() == 1 && held.items[0].path == one && held.contents == std::vector<std::string>{kept} && fs::exists(root / "items-out" / one / "model.json"),
+                  "items and kept content in Items/<type-id>/ are read");
+            refuse("kept content in Items/<type-id>/ not named by its ID", pack(one, {{"Items/org.test.pack.sample/kick.osp", "x"}}));
+            refuse("a folder in Items/ of no known type", pack(one, {{"Items/org.test.pack.other/a.txt", "x"}}));
+            refuse("an item's path that is its type's folder alone", pack("Items/org.test.pack.model", {}));
+        }
+
         // RFC 0052 (#785): model packages, soft modelsFor relation, dormant items, hostile limits, and all install orders.
         {
             const std::string zeroHash(64, '0');
