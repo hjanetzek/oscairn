@@ -130,7 +130,7 @@ fn generic_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn lexically_normal(path: &Path) -> PathBuf {
+pub(super) fn lexically_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

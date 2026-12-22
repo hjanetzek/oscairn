@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! RFC 0021 slice 3 and RFC 0045: shared instrument instances and the `OSCAIRN_SHARING` policy.
 
+use super::performance::in_room;
 use super::{Session, WireKind};
 use oscairn_engine_core::context::SoundContext as SharedSoundContext;
 use oscairn_engine_core::graph::Host;
@@ -31,7 +32,8 @@ impl Session {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
-        let id = self.graph.add(path, plugin_id)?;
+        // One declaring more than is left is refused before it activates (RFC 0025).
+        let id = self.graph.add_with_memory(path, plugin_id, self.open_memory_room())?;
         self.nodes.insert(id, name.to_owned());
         self.observe(id);
         self.staged = true;
@@ -141,10 +143,11 @@ impl Session {
         let channel = engine.free_channel().ok_or_else(|| "the shared engine's channel or output bus is taken or missing".to_owned())?;
         let bus = engine.free_bus().ok_or_else(|| "the shared engine's channel or output bus is taken or missing".to_owned())?;
         let patch = [SoundParameter { id: engine.bus_parameter, value: f64::from(bus) }];
-        let sound = engine
-            .host
-            .prepare_sound(if name.is_empty() { &plugin_name } else { name }, &patch, "", "", "", "", "")
-            .map_err(|f| f.message)?;
+        // Its sound may take what the budget leaves (RFC 0025).
+        let sound = in_room(&engine.host, self.open_memory_room(), || {
+            engine.host.prepare_sound(if name.is_empty() { &plugin_name } else { name }, &patch, "", "", "", "", "")
+        })
+        .map_err(|f| f.message)?;
         let context = match SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), false) {
             Ok(context) => context,
             Err(error) => {
@@ -159,15 +162,10 @@ impl Session {
         Ok(id)
     }
 
-    fn effect_source(&self, node: u32) -> u32 {
-        let Some(context) = self.graph.node(node).and_then(|n| n.host.context()) else { return node };
-        self.graph
-            .nodes()
-            .find(|(id, n)| {
-                !self.performance.leaving.contains(id)
-                    && n.host.context().is_some_and(|c| Arc::ptr_eq(&c.engine.group, &context.engine.group))
-            })
-            .map_or(node, |(id, _)| id)
+    /// The first node of this one's engine, or of its native effect's contexts, that is not leaving.
+    pub(super) fn effect_source(&self, node: u32) -> u32 {
+        let leaving: Vec<_> = self.performance.leaving.iter().copied().collect();
+        self.graph.effect_source(node, &leaving)
     }
 
     /// The `shared` object in graph.get: the lead node, MIDI channel and output bus.

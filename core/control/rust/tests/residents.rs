@@ -259,7 +259,7 @@ fn instances_kept_warm_go_when_replaced_or_when_memory_is_short() -> Result<(), 
     assert_eq!((instances(&mut s, false), instances(&mut s, true)), (BTreeMap::from([(FOUR.to_owned(), 3)]), used), "one let go for the floor");
     let state = s.memory_state();
     assert_eq!((state.available, state.system_available), (GIB, GIB - 1024), "memory.state gives the floor and what is available");
-    available(&saved, 4 * GIB >> 10)?;
+    available(&saved, (4 * GIB) >> 10)?;
     assert_eq!(until_warm(&mut s, &mut audio, 3.5, 0)?, 3, "above the floor the rest stay");
     drop((audio, s));
 

@@ -19,7 +19,8 @@ use super::super::{
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
-use super::{bad, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
+use super::super::export::{bundle_name, lexically_normal};
+use super::{bad, weakly_canonical, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
 use crate::transport::ClockSource;
@@ -28,12 +29,12 @@ use oscairn_clap_host::state::{self, fs_error};
 use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
 use oscairn_engine_core::context::{Engine, SoundContext as SharedSoundContext};
 use oscairn_engine_core::graph::{Graph, Host};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{Acquire, SeqCst};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Instant, SystemTime};
 
 const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
@@ -122,6 +123,7 @@ struct ReadStats {
     reset: Cell<f64>,
     save: Cell<f64>,
     beside: Cell<f64>,
+    notices: RefCell<Vec<String>>, // plugins whose saved state was refused or missing (#331)
 }
 
 impl ReadStats {
@@ -716,7 +718,7 @@ impl Drop for MemoryRoom<'_> {
     }
 }
 
-fn in_room<T, E>(host: &Host, room: u64, prepare: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(in crate::session) fn in_room<T, E>(host: &Host, room: u64, prepare: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     if room != 0 {
         host.set_memory_room(room);
     }
@@ -794,12 +796,12 @@ fn saved_sound(
 }
 
 /// The shared-sibling catch path: memory refusal propagates; every other error becomes a stand-in.
-fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &str) -> Result<Arc<Host>, String> {
+fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &str, bundled: &[PathBuf]) -> Result<Arc<Host>, String> {
     if memory_refusal(error) {
         return Err(error.to_owned());
     }
     let reason = format!("its shared engine is not here: {error}");
-    Ok(Arc::new(stand_in(node, folder, refs, &reason, false)?))
+    Ok(Arc::new(stand_in(node, folder, refs, &reason, false, bundled)?))
 }
 
 /// Apart-mode sibling: use the root's engine when it is a sound context; otherwise C++ catches
@@ -811,11 +813,12 @@ fn apart_sibling_host(
     root: &Arc<Host>,
     refs: &BTreeSet<u32>,
     room: u64,
+    bundled: &[PathBuf],
 ) -> Result<(Arc<Host>, bool), String> {
     let restored = in_room(root, room, || saved_sound(node, folder, None, Some(root)));
     match restored {
         Ok(context) => Ok((Arc::new(Host::Context(context)), true)),
-        Err(error) => Ok((sibling_stand_in(node, folder, refs, &error)?, false)),
+        Err(error) => Ok((sibling_stand_in(node, folder, refs, &error, bundled)?, false)),
     }
 }
 
@@ -834,7 +837,7 @@ fn claimed_sound(node: &Value, claimed: &(Arc<Engine>, [u32; 16])) -> Result<Arc
     SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), true)
 }
 /// Save one sound of a native engine (`PluginHost::saveSound`); pooled instruments cannot form one.
-fn save_sound_on(host: &Host, id: u32, directory: &Path) -> Result<(), String> {
+pub(super) fn save_sound_on(host: &Host, id: u32, directory: &Path) -> Result<(), String> {
     match host {
         Host::Direct(plugin) => plugin.save_sound(id, &directory.to_string_lossy()).map_err(|f| f.message),
         Host::Context(context) => save_sound_on(&context.engine.host, id, directory),
@@ -948,7 +951,11 @@ pub(super) fn read_document(root: &Path) -> Result<Value, String> {
 }
 
 pub(super) fn state_refusal(e: &str) -> bool {
-    e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
+    e.contains("CLAP state restore failed") || state_file_missing(e)
+}
+/// `stateFileMissing`: a saved state file that is gone.
+fn state_file_missing(e: &str) -> bool {
+    e.contains("No such file") && e.contains("filesystem error")
 }
 /// `memoryRefusal`: a declared-memory refusal is not a state refusal and must not become a stand-in
 /// (performance.cpp:484-486).
@@ -1016,10 +1023,13 @@ pub(super) fn document_placement(nodes: &[Value], wires: &[Value]) -> Result<BTr
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
-pub(super) fn stand_in_with_path(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool, path: String) -> Result<Host, String> {
+pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool, bundled: &[PathBuf]) -> Result<Host, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
+    // Where the document said, if that is where an installed build may be; elsewhere only the build's name.
+    let hint = text(plugin.member("pathHint"))?;
+    let path = if may_hold_a_build(&placed(hint), bundled) { hint.to_owned() } else { bundle_name(hint) };
     let descriptor =
         Descriptor { path: c(&path), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
     let ports = |list: &Value| -> Result<Vec<Port>, String> {
@@ -1077,35 +1087,59 @@ pub(super) fn stand_in_with_path(node: &Value, snapshot: &Path, refs: &BTreeSet<
     let reason = format!("{id} {version}{how}{reason}); its place and saved state are kept");
     Ok(Host::direct(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason })))
 }
-/// The existing load stand-in keeps the document's path; import supplies its own C++ path rule.
-pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
-    let hint = text(Some(field(field(node, "plugin")?, "pathHint")?))?;
-    stand_in_with_path(node, snapshot, refs, reason, refused, hint.to_owned())
+/// The builds add() and replace() were given in this process (Session::addedBuild), as written and by canonical path.
+static ADDED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// How a path is written, to place it (build_paths.h's `written`): lexically normal, and plain on Windows.
+fn placed(path: impl AsRef<Path>) -> PathBuf {
+    lexically_normal(&crate::files::written(path.as_ref()))
 }
-/// within: `at` is inside `root` (both canonical).
+/// within: strictly inside `root` (never root itself), as root is written or where it really is.
 fn within(at: &Path, root: &Path) -> bool {
-    std::fs::canonicalize(root).is_ok_and(|r| at.strip_prefix(&r).is_ok_and(|rel| rel.components().next().is_some()))
+    let inside = |root: PathBuf| at.strip_prefix(root).is_ok_and(|rel| rel.components().next().is_some());
+    !root.as_os_str().is_empty() && (weakly_canonical(root).is_some_and(|r| inside(placed(r))) || inside(placed(root)))
+}
+/// buildPlace: where an installed build may be: the store, the bundled folders, the plugin folders this machine scans;
+/// never elsewhere in the data folder.
+fn build_place(at: &Path, bundled: &[PathBuf]) -> bool {
+    let Ok(data) = crate::files::data_home() else { return false };
+    if within(at, &data.join("Plugins")) {
+        return true; // the store: what an install accepted
+    }
+    if within(at, &data) {
+        return false; // libraries, items and recordings are never code
+    }
+    bundled.iter().chain(&oscairn_clap_host::plugin_discovery::plugin_search_paths()).any(|root| within(at, root))
+}
+/// Whether a build may be at an absolute path (`placed`): the caller's own choice, or an installed build's place.
+fn may_hold_a_build(at: &Path, bundled: &[PathBuf]) -> bool {
+    at.is_absolute() && (ADDED.lock().unwrap_or_else(PoisonError::into_inner).contains(at) || build_place(at, bundled))
 }
 
 impl Session {
-    /// Session::addedBuild: a build add() was given in this process, by canonical path.
-    pub(in crate::session) fn added_build(&mut self, path: &str) {
-        if let Ok(at) = std::fs::canonicalize(path) {
-            self.performance.added.insert(at);
-        }
+    /// Session::addedBuild: a build add() was given in this process.
+    pub(in crate::session) fn added_build(path: &str) {
+        let mut added = ADDED.lock().unwrap_or_else(PoisonError::into_inner);
+        added.insert(placed(path));
+        added.extend(std::fs::canonicalize(path).map(placed));
     }
-    /// Session::savedBuild: native code is never loaded from a path a document names (RFC 0006); only from a build
-    /// this process was given, or the plugin store. shortcut: no bundled folder or plugin search paths yet.
+    /// Session::savedBuild: native code is never loaded from a path a document names (RFC 0006): a content-only library or
+    /// a drive could carry it. Placed by its written form first: a path anywhere else (a network share, a stale mount) is
+    /// never touched, nor asked whether it exists.
     pub(in crate::session) fn saved_build(&self, hint: &str) -> Option<PathBuf> {
-        let at = std::fs::canonicalize(hint).ok().filter(|_| !hint.is_empty())?;
-        if self.performance.added.contains(&at) {
-            return Some(at);
+        let (plain, bundled) = (placed(hint), &self.hosts.bundled_plugins);
+        if !may_hold_a_build(&plain, bundled) {
+            return None;
         }
-        let data = crate::files::data_home().ok()?;
-        if within(&at, &data.join("Plugins")) {
-            return Some(at);
-        }
-        self.hosts.bundled_plugins.iter().any(|root| within(&at, root)).then_some(at)
+        let at = std::fs::canonicalize(plain).ok()?;
+        may_hold_a_build(&placed(&at), bundled).then_some(at) // where it really is (a link inside may lead out)
+    }
+    /// resolvePlugin's reason before any build is tried; the same whether or not anything is at the saved path.
+    pub(super) fn not_installed(&self, hint: &str, saved: Option<&Path>) -> String {
+        let at = placed(hint);
+        let elsewhere = saved.is_none() && at.is_absolute() && !build_place(&at, &self.hosts.bundled_plugins);
+        let why = if elsewhere { "; its saved path is not an installed plugin build, and plugins load only from installed builds" } else { "" };
+        format!("not installed{why}")
     }
     /// storedPlugin: this platform's build of the plugin in the store.
     pub(in crate::session) fn stored_plugin(format: &str, id: &str, version: &str) -> Option<PathBuf> {
@@ -1395,13 +1429,14 @@ impl Session {
         let began = Instant::now();
         validate_tree(root)?;
         let doc = read_document(root)?;
-        let mut prepared = self.read_value(root, free, take_playing, sharing, doc)?;
+        let mut prepared = self.read_value(root, free, take_playing, sharing, false, doc)?;
         prepared.stats.read = began.elapsed().as_secs_f64() * 1000.0;
         Ok(prepared)
     }
 
-    /// The same read over an already parsed document (a Sound is read as its one part's Performance shape).
-    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool, doc: Value) -> Result<Prepared, String> {
+    /// The same read over an already parsed document. A `sound` is read as its one part's Performance shape, and plays beside
+    /// the open Performance's nodes: it may join an engine they share, but takes over or keeps none of their instances.
+    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool, sound: bool, doc: Value) -> Result<Prepared, String> {
         let stats = ReadStats::default();
         let d = &doc;
         fields(
@@ -1607,7 +1642,7 @@ impl Session {
         let mut item_choices = BTreeMap::new();
         let mut holders = BTreeSet::new();
         // Holding is independent of the read's playing flag (performance.cpp:1930-1936).
-        for node in nodes {
+        for node in nodes.iter().filter(|_| !sound) {
             let key = text(node.member("key"))?;
             if text(node.member("engine"))? != key || group.get(key).copied() != Some(1) || sound_of(node)?.is_some() {
                 continue;
@@ -1813,7 +1848,7 @@ impl Session {
                                 if splitting.contains_key(engine) {
                                     split_sibling = true;
                                 } else {
-                                    let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room)?;
+                                    let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room, &self.hosts.bundled_plugins)?;
                                     let mut runtime = next.add_host(host)?;
                                     if !restored {
                                         self.restore_or_stand_in(
@@ -1836,7 +1871,7 @@ impl Session {
                                     let context = match claimed_sound(node, &claimed_engine) {
                                         Ok(context) => context,
                                         Err(error) => {
-                                            let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                                            let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error, &self.hosts.bundled_plugins)?;
                                             let mut runtime = next.add_host(host)?;
                                             self.restore_or_stand_in(
                                                 &mut next,
@@ -1857,7 +1892,7 @@ impl Session {
                                     stats.add_reused();
                                     return next.add_host(Arc::new(Host::Context(context)));
                                 }
-                                let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room)?;
+                                let (host, restored) = apart_sibling_host(node, &snapshot, &root_host, refs_of(&key), room, &self.hosts.bundled_plugins)?;
                                 let mut runtime = next.add_host(host)?;
                                 if !restored {
                                     self.restore_or_stand_in(
@@ -1896,7 +1931,7 @@ impl Session {
                                     return Ok(runtime);
                                 }
                                 Err(error) => {
-                                    let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                                    let host = sibling_stand_in(node, &snapshot, refs_of(&key), &error, &self.hosts.bundled_plugins)?;
                                     let mut runtime = next.add_host(host)?;
                                     self.restore_or_stand_in(
                                         &mut next,
@@ -1939,7 +1974,7 @@ impl Session {
                         holders.remove(&n);
                     }
                     // claim: a playing instance with the node's sounds prepared beside its own, selected at the cue.
-                    if !fresh && !self.performance.keep_instances && group.get(&key).copied() == Some(1) && !shared_root && !split_sibling {
+                    if !fresh && !sound && !self.performance.keep_instances && group.get(&key).copied() == Some(1) && !shared_root && !split_sibling {
                         let mut w = None;
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
                         for n in candidates {
@@ -1989,7 +2024,7 @@ impl Session {
                         }
                     }
                     // playing: adopt a playing effect context when its source has capacity for the whole group.
-                    if !fresh && !shared_root && !split_sibling {
+                    if !fresh && !sound && !shared_root && !split_sibling {
                         let needed = group.get(&key).copied().unwrap_or(1);
                         let version = text(plugin.member("version"))?;
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
@@ -2075,11 +2110,8 @@ impl Session {
                     }
                     // Loaded afresh: the build at its saved path, else the store's.
                     let version = text(plugin.member("version"))?;
-                    let mut reason = "not installed".to_owned();
                     let saved_path = self.saved_build(path);
-                    if saved_path.is_none() && Path::new(path).exists() {
-                        reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".into();
-                    }
+                    let mut reason = self.not_installed(path, saved_path.as_deref());
                     for i in 0..3 {
                         // Each candidate read only when the one before did not load: the bundled folder's plugins are each
                         // opened to read their IDs (resolvePlugin's "the folder read only when needed").
@@ -2137,7 +2169,7 @@ impl Session {
                         }
                     }
                     // Not here: it stands in its place (RFC 0006), silent, its saved state kept.
-                    let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, refs_of(&key), &reason, false)?))?;
+                    let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, refs_of(&key), &reason, false, &self.hosts.bundled_plugins)?))?;
                     self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), room, false, true, |s, next, n| s.restore_with_room(next, n, node, root, room, &stats), &stats)?;
                     Ok(n)
                     })()
@@ -2151,7 +2183,7 @@ impl Session {
                         if memory_refusal(&error) {
                             return Err(error);
                         }
-                        let stand_in = sibling_stand_in(node, &snapshot, refs_of(&key), &error)?;
+                        let stand_in = sibling_stand_in(node, &snapshot, refs_of(&key), &error, &self.hosts.bundled_plugins)?;
                         origins.remove(&runtime);
                         next.remove(runtime);
                         runtime = next.add_host(stand_in)?;
@@ -2205,13 +2237,6 @@ impl Session {
                         return Err(bad("note port layout changed"));
                     }
                 }
-                if (shared_root || siblings) && !split_sibling && (sharing || !shared_root) && sound_of(node)?.is_some() {
-                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
-                    check_host_ports(node, &host)?;
-                    if !check_note_ports(node, &host)? {
-                        return Err(bad("note port layout changed"));
-                    }
-                }
                 if shared_root && sharing && claimed_root.is_none() {
                     let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
                     if SharedSoundContext::bus_parameter(&host).is_some() {
@@ -2226,6 +2251,13 @@ impl Session {
                         engine.set_build(build.clone());
                         engines.push((engine, build));
                         origins.remove(&runtime);
+                    }
+                }
+                if (shared_root || siblings) && !split_sibling && (sharing || !shared_root) && sound_of(node)?.is_some() {
+                    let host = next.node(runtime).map(|n| n.host.clone()).ok_or("no such graph node")?;
+                    check_host_ports(node, &host)?;
+                    if !check_note_ports(node, &host)? {
+                        return Err(bad("note port layout changed"));
                     }
                 }
                 if first && joined.is_none() {
@@ -2628,7 +2660,7 @@ impl Session {
             item_choices,
             stats: open,
             sections,
-            notices,
+            notices: { notices.append(&mut stats.notices.borrow_mut()); notices },
         })
     }
 
@@ -3079,7 +3111,13 @@ impl Session {
         if memory_refusal(&e) || !state_refusal(&e) || oscairn_engine_core::worker_failures() != failed {
             return Err(e);
         }
-        let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), refs, &e, true)?);
+        let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), refs, &e, true, &self.hosts.bundled_plugins)?);
+        let (name, id) = (text(node.member("name"))?, text(field(node, "plugin")?.member("id"))?);
+        stats.notices.borrow_mut().push(if state_file_missing(&e) {
+            format!("{name} ({id}) is silent as a stand-in: its saved state is missing (a state file is gone), the rest plays as saved: {e}")
+        } else {
+            format!("{name} ({id}) refused its saved state, so it is silent and its state is kept as saved: {e}")
+        });
         if inplace {
             next.set_host(*runtime, host)?;
         } else {
@@ -3744,7 +3782,7 @@ mod tests {
             br#"{"name":"sibling","plugin":{"format":"clap","id":"org.example.synth","version":"1","pathHint":"missing.clap"},"inputs":[],"outputs":[],"noteInputs":0,"noteOutputs":0,"sound":{"channel":0,"bus":0}}"#,
         )
         .unwrap();
-        let (host, restored) = apart_sibling_host(&node, &folder.path, &root, &BTreeSet::new(), 0).unwrap();
+        let (host, restored) = apart_sibling_host(&node, &folder.path, &root, &BTreeSet::new(), 0, &[]).unwrap();
         assert!(!restored, "the sibling's saved state still has to be restored");
         assert!(host.context().is_none());
         assert!(host.failure().contains("its shared engine is not here"), "{}", host.failure());
@@ -3758,11 +3796,11 @@ mod tests {
         )
         .unwrap();
         let memory = "Plugin needs 1 MiB of memory where 0 MiB is left";
-        let result = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), memory);
+        let result = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), memory, &[]);
         assert!(result.is_err(), "a memory refusal must not become a stand-in");
         let error = result.err().unwrap_or_default();
         assert_eq!(error, memory);
-        let host = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), "missing sound").unwrap();
+        let host = sibling_stand_in(&node, &folder.path, &BTreeSet::new(), "missing sound", &[]).unwrap();
         assert!(host.failure().contains("its shared engine is not here"), "{}", host.failure());
     }
 

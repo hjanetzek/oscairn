@@ -242,7 +242,6 @@ fn a_refused_state_is_never_a_default_sound() -> Res {
 
 /// The first test's opens each say so once in session.status's notices.
 #[test]
-#[ignore = "the Rust load keeps no notice of a refused or missing state (#810)"]
 fn a_refused_state_is_noticed() -> Res {
     let Some([fixture]) = fixtures(["OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = Home::new("refused-notice")?;
@@ -255,10 +254,34 @@ fn a_refused_state_is_noticed() -> Res {
     refuse(&saved.refuse, Some("x"))?;
     s.load_performance(&saved.alone, false)?;
     one_notice(&s, "silent");
+    // From a session of its own: a switch from a failed one says that its plugins had stopped too, as the C++ does.
+    let mut s = session(FRAMES)?;
     s.load_performance(&saved.both, false)?;
     one_notice(&s, "silent");
     refuse(&state_of(&saved.both)?.ok_or("the synth node's state is saved")?.to_string_lossy(), None)?;
+    let mut s = session(FRAMES)?;
     s.load_performance(&saved.both, false)?;
     one_notice(&s, "missing");
+    Ok(())
+}
+
+/// Importing a part whose plugin refuses its state refuses the import, whose other parts are not left behind.
+#[test]
+fn an_import_refused_its_state_adds_nothing() -> Res {
+    let Some([fixture]) = fixtures(["OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = Home::new("refused-import")?;
+    fixture_env("KICK_FIXTURE_REFUSE_STATE", Some(&home.path("refuse")));
+    place("", 0);
+    let saved = save(&home, &fixture)?;
+    let mut s = session(FRAMES)?;
+    part(&mut s, "keep", "Other", &fixture, "org.kick.test.effect")?;
+    refuse(&saved.refuse, Some("x"))?;
+    let why = s.import_performance(&saved.both, &[], &[]).err().unwrap_or_default();
+    assert_eq!(why, "CLAP state restore failed: Plugin rejected state", "the plugin's own refusal");
+    assert!(s.node_id("synth").is_none() && s.node_id("bare").is_none() && s.parts().len() == 1, "nothing it added stays");
+    node(&s, "keep")?;
+    refuse(&saved.refuse, None)?;
+    assert_eq!(s.import_performance(&saved.both, &[], &[])?.parts.len(), 2, "both parts once it takes the state");
+    assert!(failures(&s).is_empty(), "{}", failures(&s));
     Ok(())
 }

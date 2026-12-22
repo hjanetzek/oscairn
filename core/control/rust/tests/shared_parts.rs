@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! shared_parts.cpp on the Rust Session (RFC 0021, RFC 0045): Basic Synth parts sharing one instance, each its own sound,
 //! channel and output bus, sound as parts on instances of their own do, each through its own part, in the engine, in
-//! workers and in plugin hosts: added one by one, shared on request, undone and redone, opened, switched to, and after
-//! their worker restarts. What a Performance's opening shares is #795's; those tests wait for it.
+//! workers and in plugin hosts: added one by one, shared on request, undone and redone, saved, opened, switched to, and
+//! after their worker restarts.
 //! Its own test binary: the environment and the placement policy are the process's.
 mod common;
 use common::*;
@@ -405,7 +405,6 @@ fn a_shared_instance_given_up_does_not_stop_the_session() -> Res {
 }
 
 #[test]
-#[ignore = "the Rust load forms no shared instances yet (#795)"]
 fn a_performance_opens_on_one_instance_and_sounds_the_same() -> Res {
     let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
     let home = begin("shared-open")?;
@@ -470,7 +469,6 @@ fn values(s: &Rig, part: usize) -> Res<(f64, f64)> {
 /// Parts sharing an instance saved as such: the engine's state with its first node, each part its sound. Reopened shared,
 /// apart (the default), switched to, and each part saved as a Sound of its own.
 #[test]
-#[ignore = "the Rust save writes no shared instance, and what it writes does not open (#810)"]
 fn a_shared_instance_is_saved_and_opens_again() -> Res {
     let Some([synth, fixture]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = begin("shared-saved")?;
@@ -542,7 +540,6 @@ fn a_shared_instance_is_saved_and_opens_again() -> Res {
 }
 
 #[test]
-#[ignore = "the Rust load forms no shared instances yet (#795)"]
 fn an_opened_instance_plays_each_part_through_its_own() -> Res {
     let Some([synth, fixture]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = begin("shared-dressed")?;
@@ -585,7 +582,6 @@ fn an_opened_instance_plays_each_part_through_its_own() -> Res {
 /// RFC 0045: the same layout on every load, whatever played before and whatever is loaded already. Saved with the plugin's
 /// path a bare file name, as a Performance converted elsewhere names it.
 #[test]
-#[ignore = "the Rust load forms no shared instances yet (#795)"]
 fn every_load_gives_the_same_layout() -> Res {
     let Some([synth, fixture]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = begin("shared-layout")?;
@@ -635,7 +631,6 @@ fn every_load_gives_the_same_layout() -> Res {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "the Rust load forms no shared instances yet (#795)"]
 fn an_opened_instance_is_restored_when_its_worker_restarts() -> Res {
     let Some([synth, fixture, worker]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_FIXTURE_V1", "OSCAIRN_VERSIONS_WORKER"]) else { return Ok(()) };
     let home = begin("shared-open-restart")?;

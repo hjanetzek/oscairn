@@ -782,6 +782,11 @@ impl Session {
         }
         if used < ceiling { ceiling - used } else { 1 }
     }
+    /// `Session::memoryRoom()`: what a plugin or sound added to the open graph may declare.
+    pub(super) fn open_memory_room(&self) -> u64 {
+        let open: Vec<_> = self.nodes.keys().copied().collect();
+        self.memory_room(&self.graph, &open)
+    }
 
     /// `Session::evictOpportunistic`.
     pub(crate) fn evict_opportunistic(&mut self) {

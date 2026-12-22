@@ -332,6 +332,11 @@ impl SoundContext {
         self.sound.load(Relaxed)
     }
 
+    /// SoundContext::own: this node's own sound, whichever is selected on its channel.
+    pub fn own(&self) -> u32 {
+        self.control().own
+    }
+
     pub fn port(&self) -> &Port {
         &self.port
     }

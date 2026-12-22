@@ -6,8 +6,8 @@
 //! refused; port them from `importPerformance` when the corresponding host support lands.
 
 use super::load::{
-    array, boolean, check_host_ports, check_note_ports, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
-    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in_with_path, state_refusal, text, unheld, wire_ref, zones_from,
+    array, boolean, check_host_ports, check_note_ports, field, fields, has_param, in_room, input_from, integer, key_from, master_from, memory_refusal, midi_out_from, number,
+    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, text, unheld, wire_ref, zones_from,
     Loaded, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
 use super::super::controls::control_paths;
@@ -362,14 +362,6 @@ impl Session {
         Ok(Imported { parts: result_parts, notes, missing_items })
     }
 
-    /// C++ standIn keeps an installed build's hint, but only the bundle name for an unavailable path.
-    fn import_stand_in_path(&self, hint: &str) -> String {
-        if Path::new(hint).is_absolute() && self.saved_build(hint).is_some() {
-            hint.to_owned()
-        } else {
-            super::super::export::bundle_name(hint)
-        }
-    }
     fn add_imported_nodes(
         &mut self,
         d: &Value,
@@ -461,28 +453,28 @@ impl Session {
                     };
                     let snapshot = root.join("nodes").join(key);
                     let node_refs = refs.get(key).unwrap_or(&no_refs);
-                    let mut reason = "not installed".to_owned();
                     let saved_candidate = self.saved_build(path);
+                    let mut reason = self.not_installed(path, saved_candidate.as_deref());
                     let stored_candidate = Session::stored_plugin(format, id, version);
-                    if saved_candidate.is_none() && Path::new(path).exists() {
-                        reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".to_owned();
-                    }
+                    let room = self.open_memory_room(); // RFC 0025: what it declares may be what the budget leaves
                     let mut runtime: Option<u32> = None;
                     let mut loaded_origin: Option<Loaded> = None;
                     if engine != key {
                         let Some(&engine_root) = ids.get(engine) else { return Err(bad("missing shared engine root")) };
-                        match self.graph.add_effect_context(engine_root) {
+                        let first = self.graph.node(engine_root).map(|n| n.host.clone()).ok_or("no such node")?;
+                        match in_room(&first, room, || self.graph.add_effect_context(engine_root)) {
                             Ok(n) => runtime = Some(n),
+                            Err(e) if memory_refusal(&e) => return Err(e),
                             Err(e) => {
                                 let shared_reason = format!("its shared engine is not here: {e}");
-                                let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &shared_reason, false, self.import_stand_in_path(path))?);
+                                let host = Arc::new(stand_in(node, &snapshot, node_refs, &shared_reason, false, &self.hosts.bundled_plugins)?);
                                 runtime = Some(self.graph.add_host(host)?);
                             }
                         }
                     } else {
                         for candidate in [saved_candidate, stored_candidate].into_iter().flatten() {
                             let at = candidate.to_string_lossy().into_owned();
-                            match self.graph.add(&at, id) {
+                            match self.graph.add_with_memory(&at, id, room) {
                                 Ok(n) => {
                                     let have = self
                                         .graph
@@ -494,7 +486,7 @@ impl Session {
                                         let restored = (|| -> Result<(), String> {
                                             let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
                                             let snapshot_name = snapshot.to_string_lossy().into_owned();
-                                            crate::local_socket::load_window(self, || super::pool::load(&h, &snapshot_name)).map_err(|f| f.message)?;
+                                            crate::local_socket::load_window(self, || in_room(&h, room, || super::pool::load(&h, &snapshot_name))).map_err(|f| f.message)?;
                                             check_host_ports(node, &h)?;
                                             if !check_note_ports(node, &h)? {
                                                 return Err(bad("note port layout changed"));
@@ -506,14 +498,9 @@ impl Session {
                                                 loaded_origin = Some(Loaded { build, source: format!("{}{stamped}", snapshot.display()) });
                                                 runtime = Some(n);
                                             }
-                                            Err(e) if state_refusal(&e) => {
-                                                self.graph.remove(n);
-                                                let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &e, true, self.import_stand_in_path(path))?);
-                                                runtime = Some(self.graph.add_host(host)?);
-                                            }
                                             Err(e) => {
                                                 self.graph.remove(n);
-                                                return Err(bad(format!("cannot restore {raw_name} ({id}): {e}")));
+                                                return Err(e); // a state refused too: the import is refused
                                             }
                                         }
                                         break;
@@ -521,6 +508,7 @@ impl Session {
                                     self.graph.remove(n);
                                     reason = format!("version {have} installed");
                                 }
+                                Err(e) if memory_refusal(&e) => return Err(e),
                                 Err(e) => reason = e,
                             }
                         }
@@ -528,13 +516,13 @@ impl Session {
                     let n = match runtime {
                         Some(n) => n,
                         None => {
-                            let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &reason, false, self.import_stand_in_path(path))?);
+                            let host = Arc::new(stand_in(node, &snapshot, node_refs, &reason, false, &self.hosts.bundled_plugins)?);
                             self.graph.add_host(host)?
                         }
                     };
                     if engine != key {
                         let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
-                        super::pool::load(&h, &snapshot.to_string_lossy()).map_err(|f| bad(format!("cannot restore {raw_name} ({id}): {}", f.message)))?;
+                        in_room(&h, room, || super::pool::load(&h, &snapshot.to_string_lossy())).map_err(|f| f.message)?;
                         check_host_ports(node, &h)?;
                         if !check_note_ports(node, &h)? {
                             return Err(bad("note port layout changed"));

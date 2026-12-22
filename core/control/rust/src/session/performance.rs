@@ -79,6 +79,7 @@ mod load;
 mod pool;
 mod prepare;
 mod sounds;
+pub(super) use load::in_room;
 
 pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 
@@ -100,8 +101,6 @@ pub(super) struct State {
     retiring: Vec<load::Retiring>,
     /// A fresh load: every plugin read afresh (fresh_).
     fresh: bool,
-    /// The builds add() was given in this process (addedBuilds), by canonical path.
-    added: std::collections::BTreeSet<PathBuf>,
     pub(super) info: PerformanceInfo,
     /// The folder the open Performance's saved files are in (openRoot_), as given.
     pub(super) open_root: Option<String>,
@@ -897,10 +896,28 @@ impl Session {
             let name = self.nodes.get(&id).cloned().unwrap_or_default();
             let (plugin_id, version, path) =
                 host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-            // shortcut: no shared engines or Sounds yet, so each node saves its own snapshot and is its own engine.
-            if let Err(e) = pool::save(&host, &nodes_folder.join(&k).to_string_lossy()) {
-                return Err(bad(format!("cannot save {name} ({plugin_id}): {}", e.message)));
-            }
+            // RFC 0021 slice 3: a node sharing an engine saves its values, and the engine's first node the engine's state
+            // too. In a Sound each saves its sound on its own instead, as an instance holding it alone, which joins an
+            // engine again when it is loaded.
+            let context = host.context();
+            let (shared, alone) = if sound.is_some() { (None, context.as_ref()) } else { (context.as_ref(), None) };
+            let source = self.effect_source(id);
+            let engine = match (alone, keys.get(&source)) {
+                (Some(_), _) => k.clone(),
+                (None, Some(engine)) => engine.clone(),
+                (None, None) => return Err(bad(format!("{name} shares its engine with a plugin outside the part"))),
+            };
+            let folder = nodes_folder.join(&k);
+            let saved = match alone {
+                Some(context) => load::save_sound_on(&host, context.own(), &folder),
+                None => pool::save(&host, &folder.to_string_lossy()).map_err(|f| f.message),
+            };
+            saved
+                .and_then(|()| match shared.filter(|_| source == id) {
+                    Some(context) => context.engine.host.save_snapshot(&folder.join("engine").to_string_lossy()).map_err(|f| f.message),
+                    None => Ok(()),
+                })
+                .map_err(|e| bad(format!("cannot save {name} ({plugin_id}): {e}")))?;
             // Sound assets are dependencies (RFC 0009): references, never the files. Asked after saving.
             let dependencies = host.asset_dependencies().map_err(|f| f.message)?;
             let mut listed = Vec::new();
@@ -925,16 +942,16 @@ impl Session {
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":{}{}{}{},"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":{}{}{}{},"sound":{}}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
                 quote(&plugin_id)?,
                 quote(&version)?,
                 quote(&path)?,
-                quote(&k)?,
+                quote(&engine)?,
                 host.ports(true, ports),
-                host.ports(false, ports),
+                alone.map_or(&*host, |c| &c.engine.host).ports(false, ports),
                 host.note_input_ports(),
                 host.note_output_ports(),
                 join(&listed),
@@ -945,7 +962,8 @@ impl Session {
                     Some(r) => format!(r#","role":{}"#, quote(r)?),
                     None => String::new(),
                 },
-                choices.as_ref().map_or(String::new(), |c| format!(r#","itemChoices":{}"#, item_choices_json(c)))
+                choices.as_ref().map_or(String::new(), |c| format!(r#","itemChoices":{}"#, item_choices_json(c))),
+                shared.map_or("null".to_owned(), |c| format!(r#"{{"channel":{},"bus":{}}}"#, c.channel, c.bus))
             ));
         }
         // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.

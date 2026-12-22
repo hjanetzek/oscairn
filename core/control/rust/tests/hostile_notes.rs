@@ -64,8 +64,8 @@ fn flood(p: &Plugins, saved: &Path, mode: &str) -> Result<(), String> {
     part(&mut s, p, "midi", synth)?;
     let basic = s.add("basic", &p.basic, "")?;
     part(&mut s, p, "basic", basic)?;
-    s.save_performance(&saved)?;
     shared_part(&mut s, p)?;
+    s.save_performance(&saved)?;
 
     let mut audio = s.take_audio().ok_or("no audio half")?;
     let stop = AtomicBool::new(false);
@@ -111,8 +111,6 @@ fn flood(p: &Plugins, saved: &Path, mode: &str) -> Result<(), String> {
                     }
                     3 => {
                         s.load_performance(&saved, false)?;
-                        // shortcut: made again, not saved with the rest as the C++ does: the Rust load opens no shared instance until #795.
-                        shared_part(&mut s, p)?;
                         extra = None;
                         opened += 1;
                     }
