@@ -16,6 +16,7 @@ pub use oscairn_clap_sys as sys;
 mod ffi;
 mod state;
 pub mod testing;
+pub mod voices;
 
 /// The README's example, compiled.
 #[cfg(doctest)]
