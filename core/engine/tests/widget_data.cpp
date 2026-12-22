@@ -110,7 +110,9 @@ namespace
         const auto waited = std::chrono::duration<double>(Clock::now() - asked).count();
         check(waited < .35, label + ": given up after " + std::to_string(waited) + " s");
         host.service();
-        check(host.parameterText(8, 1) == "1.5 s", label + ": another request gets its own answer after the stall");
+        std::string text;
+        try { text = host.parameterText(8, 1); } catch (const std::exception& e) { text = e.what(); }
+        check(text == "1.5 s", label + ": another request gets its own answer after the stall, got '" + text + "'");
         check(blocks > before, label + ": the audio went on");
         stop = true;
         audio.join();
