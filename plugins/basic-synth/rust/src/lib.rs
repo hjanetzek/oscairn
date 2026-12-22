@@ -1443,6 +1443,7 @@ impl BasicSynth {
             Event::Choke(note) => self.note_off(note, true, false),
             Event::Expression { note, kind, value } => self.apply_expression(note, kind, value),
             Event::Midi { port, data } => self.apply_midi(port, data),
+            _ => {}
         }
     }
 
