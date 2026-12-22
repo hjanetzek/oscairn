@@ -108,6 +108,11 @@ impl Engine {
 
     /// `SoundContext::room`: free output buses, MIDI channels and native sound slots, whichever is least.
     pub fn room(&self) -> u32 {
+        self.room_beside(self.host.sound_contexts().len() as u32)
+    }
+
+    /// The same with the sounds it holds already read (`held`): a worker is not asked again.
+    pub fn room_beside(&self, sounds: u32) -> u32 {
         let ports = self.host.ports(false, |ps| ps.len() as u32);
         let maximum = self.host.parameters(|ps| ps.iter().find(|p| p.id == self.bus_parameter).map(|p| p.maximum));
         let buses = maximum.map_or(0, |maximum| {
@@ -115,7 +120,6 @@ impl Engine {
         });
         let used_buses = self.buses.load(Relaxed).count_ones();
         let used_channels = self.channels.load(Relaxed).count_ones();
-        let sounds = self.host.sound_contexts().len() as u32;
         let capacity = self.host.sound_context_capacity();
         buses
             .saturating_sub(used_buses)

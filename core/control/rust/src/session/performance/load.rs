@@ -34,7 +34,7 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{Acquire, SeqCst};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_AUDIO_CONNECTIONS: usize = 4096; // Graph::maxAudioConnections
@@ -1163,6 +1163,7 @@ impl Session {
                     self.too_much(&estimate)
                 ));
             }
+            self.make_room_for(&estimate);
         }
         let fresh = self.performance.fresh;
         let keep = self.performance.keep_instances;
@@ -1198,6 +1199,7 @@ impl Session {
         stats.publish = publish_began.elapsed().as_secs_f64() * 1000.0;
         self.shared.timing.callback.warm_up();
         self.shared.timing.lateness.warm_up();
+        self.evict_opportunistic();
         if !keep {
             self.remember(&root);
             self.performance.open_root = Some(root.to_string_lossy().into_owned());
@@ -3495,23 +3497,110 @@ impl Session {
         if let Some(host) = self.graph.release(n) {
             self.performance.warm.push(Free { node: 0, host: Some(host), loaded, keep: false, idle: Instant::now() });
         }
-        if self.performance.warm.len() > WARM_LIMIT {
-            self.performance.warm.remove(0); // letGo: the oldest, in this process, at once
+        if !self.memory_classes() && self.performance.warm.len() > WARM_LIMIT {
+            let mut first = true;
+            self.let_go(|_| std::mem::take(&mut first)); // the oldest
         }
     }
 
-    /// The Performance's part of Session::service: instances kept warm serviced once a second (tendResidents), what rang
-    /// out of the last Performance gone (ringOut), and outgoing sounds retired (retireSounds).
-    pub(in crate::session) fn tend_performance(&mut self) {
-        let now = Instant::now();
-        if !self.performance.warm.is_empty() && self.performance.tended.is_none_or(|t| now >= t + Duration::from_secs(1)) {
-            self.performance.tended = Some(now);
-            for w in &self.performance.warm {
-                if let Some(h) = &w.host {
-                    h.service();
-                }
+    /// Session::letGo: the instances kept warm that `which` names, oldest first. A worker takes a while to end, so those in
+    /// one go on a thread of their own.
+    pub(in crate::session) fn let_go(&mut self, mut which: impl FnMut(&Free) -> bool) {
+        let (gone, kept): (Vec<Free>, Vec<Free>) = std::mem::take(&mut self.performance.warm).into_iter().partition(|w| which(w));
+        self.performance.warm = kept;
+        let later: Vec<Arc<Host>> = gone.into_iter().filter_map(|w| w.host).filter(|h| h.in_worker()).collect();
+        self.performance.releasing.retain(|t| !t.is_finished());
+        if !later.is_empty() {
+            // One that cannot start ends them here, as the closure is dropped.
+            self.performance.releasing.extend(std::thread::Builder::new().name("oscairn-release".into()).spawn(move || drop(later)).ok());
+        }
+    }
+
+    /// Session::letGoResidents: instances kept warm whose memory comes to `bytes`, but none of the plugins in `keep`: the
+    /// largest first, the longest idle among equals, so as few as the memory needs. What they held.
+    pub(in crate::session) fn let_go_residents(&mut self, bytes: u64, keep: &BTreeSet<String>) -> u64 {
+        let mut order: Vec<(u64, Instant, *const Host)> = Vec::new();
+        for w in &self.performance.warm {
+            if let Some(h) = w.host.as_ref().filter(|h| !keep.contains(&*h.descriptor(|d| d.id.to_string_lossy().into_owned()))) {
+                order.push((h.resident_bytes(), w.idle, Arc::as_ptr(h)));
             }
         }
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let (mut chosen, mut freed) = (Vec::new(), 0u64);
+        for (size, _, host) in order {
+            if freed >= bytes {
+                break;
+            }
+            chosen.push(host);
+            freed = freed.saturating_add(size);
+        }
+        self.let_go(|w| w.host.as_ref().is_some_and(|h| chosen.contains(&Arc::as_ptr(h))));
+        freed
+    }
+
+    /// Whether an instance's build was replaced on disk since it opened, so no load can take it.
+    pub(in crate::session) fn replaced(&self, w: &Free) -> bool {
+        let Some(h) = &w.host else { return true };
+        !w.loaded.build.is_empty() && self.build_digest(&h.descriptor(|d| d.path.to_string_lossy().into_owned()), false) != w.loaded.build
+    }
+
+    /// Before a Performance loads (openPerformance): instances kept warm whose plugins it does not use go, the largest first,
+    /// as far as its new instances need their memory; those it may take over stay. By the memory classes (RFC 0045), and by
+    /// the memory the system really has (the budget's `available` floor).
+    fn make_room_for(&mut self, e: &super::super::budget::Estimate) {
+        if self.performance.warm.is_empty() {
+            return;
+        }
+        // Its new instances: its estimate less what it may take over instead of loading, at most what it needs of each plugin.
+        let (mut need, mut have): (BTreeMap<String, u64>, BTreeMap<String, u64>) = Default::default();
+        for c in &e.plugins {
+            let n = need.entry(c.plugin.clone()).or_default();
+            *n = n.saturating_add(c.memory);
+        }
+        let busy = self.busy_nodes(&BTreeSet::new());
+        let playing = self.outgoing().into_iter().filter(|n| !busy.contains(n) && self.performance.loaded.contains_key(n));
+        let playing = playing.filter_map(|n| self.graph.node(n).map(|x| &x.host)).filter(|h| h.failure().is_empty());
+        for h in self.performance.warm.iter().filter_map(|w| w.host.as_ref()).chain(playing) {
+            let n = have.entry(h.descriptor(|d| d.id.to_string_lossy().into_owned())).or_default();
+            *n = n.saturating_add(h.resident_bytes());
+        }
+        let taken = need.iter().map(|(plugin, bytes)| *bytes.min(have.get(plugin).unwrap_or(&0))).fold(0, u64::saturating_add);
+        let fresh = e.memory.saturating_sub(taken);
+        let wanted: BTreeSet<String> = need.into_keys().collect();
+        let mib = |n: u64| n >> 20;
+        if self.memory_classes() {
+            let used = self.reserved_memory(false).saturating_add(self.budget().margin).saturating_add(self.committed_memory()).saturating_add(fresh);
+            let (room, bytes) = (self.budget().device.saturating_sub(used), self.warm_memory());
+            let freed = if bytes > room { self.let_go_residents(bytes - room, &wanted) } else { 0 };
+            if freed != 0 {
+                eprintln!(
+                    "oscairn: let go of {} MiB of instances kept warm for the next Performance: {} MiB kept warm, room for {} MiB beside its {} MiB new",
+                    mib(freed),
+                    mib(bytes),
+                    mib(room),
+                    mib(fresh)
+                );
+            }
+        }
+        let have = if self.budget().available == 0 { 0 } else { Self::system_available() };
+        let need = self.budget().available.saturating_add(fresh);
+        if have != 0 && have < need {
+            let freed = self.let_go_residents(need - have, &wanted);
+            if freed != 0 {
+                eprintln!(
+                    "oscairn: let go of {} MiB of instances kept warm for the next Performance: {} MiB available, {} MiB needed (its {} MiB new)",
+                    mib(freed),
+                    mib(have),
+                    mib(need),
+                    mib(fresh)
+                );
+            }
+        }
+    }
+
+    /// The Performance's part of Session::service: what rang out of the last Performance gone (ringOut), and outgoing
+    /// sounds retired (retireSounds).
+    pub(in crate::session) fn tend_performance(&mut self) {
         self.ring_out();
         self.retire_sounds();
     }
@@ -3563,6 +3652,7 @@ impl Session {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     const EMPTY: &str = r#"{"format":"oscairn.performance","version":14,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"dependencies":{"items":[]},"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
 

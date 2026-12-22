@@ -467,6 +467,29 @@ pub(crate) fn state_digest(folder: &Path) -> String {
     format!("{h:016x}")
 }
 
+/// One reading of an instance's memory into its measurement (`Session::measure`): `holds` sounds in it, `again` when another
+/// instance of the plugin was read this tick. With the fewest sounds seen it is the instance's memory; what each sound past
+/// those adds is the most seen, at least a byte (`shared` instances only). Returns whether the measurement changed.
+fn record_memory(m: &mut Measurement, bytes: u64, holds: u32, again: bool, shared: bool) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let was = (m.memory, m.sounds, m.per_context);
+    let bytes = if again && holds == m.sounds { bytes.max(m.memory) } else { bytes };
+    let mut learn = |more: u64, of: u32, fewer: u64, than: u32| {
+        m.per_context = m.per_context.max((more.saturating_sub(fewer) / u64::from(of.saturating_sub(than).max(1))).max(1));
+    };
+    if m.memory != 0 && shared && holds > m.sounds {
+        learn(bytes, holds, m.memory, m.sounds);
+    } else {
+        if m.memory != 0 && shared && holds < m.sounds {
+            learn(m.memory, m.sounds, bytes, holds); // what the figure it replaces says
+        }
+        (m.memory, m.sounds) = (bytes, holds);
+    }
+    was != (m.memory, m.sounds, m.per_context)
+}
+
 /// Further part of a shared instance (`Session::furtherPart`, budget.cpp).
 pub(crate) fn further_part(m: Option<&Measurement>, rank: u32, declared: u64) -> Option<u64> {
     if let Some(m) = m {
@@ -722,8 +745,8 @@ impl Session {
 
     /// `Session::warmMemory`.
     pub(crate) fn warm_memory(&self) -> u64 {
-        // shortcut: in-process plugins report 0 resident bytes (as in C++ performance.cpp's warmMemory).
-        0
+        // shortcut: a plugin in the engine's process reports no memory of its own, so only workers' count; measure in-process plugins by key if they matter.
+        self.performance.warm.iter().filter_map(|w| w.host.as_ref()).map(|h| h.resident_bytes()).fold(0, u64::saturating_add)
     }
 
     /// `Session::committedMemory`.
@@ -767,30 +790,28 @@ impl Session {
         }
         let used = self.reserved_memory(false).saturating_add(self.budget.budget.margin).saturating_add(self.committed_memory());
         let room = self.budget.budget.device.saturating_sub(used);
-        let opp = |s: &Self| {
-            let mut total = s.warm_memory();
-            if let Some(p) = &s.performance.prepared {
-                if s.performance.prepared_opportunistic {
-                    total = total.saturating_add(p.estimated_memory);
-                }
+        let next = self.performance.prepared.as_ref().filter(|_| self.performance.prepared_opportunistic).map_or(0, |p| p.estimated_memory);
+        let more = |s: &Self| s.performance.prepared_more.iter().fold(next, |n, p| n.saturating_add(p.estimated_memory));
+        // The instances kept warm, least recently used first.
+        let (mut bytes, beside) = (self.warm_memory(), more(self));
+        self.let_go(|w| {
+            if bytes.saturating_add(beside) <= room {
+                return false;
             }
-            for p in &s.performance.prepared_more {
-                total = total.saturating_add(p.estimated_memory);
-            }
-            total
-        };
-        if opp(self) > room {
-            self.performance.warm.clear();
+            bytes = bytes.saturating_sub(w.host.as_ref().map_or(0, |h| h.resident_bytes()));
+            true
+        });
+        // The further entries prepared ahead, the farthest first, beside what is still kept warm.
+        while !self.performance.prepared_more.is_empty() && self.warm_memory().saturating_add(more(self)) > room {
+            eprintln!("oscairn: let go of a further entry prepared ahead: its memory is needed");
+            self.performance.prepared_more.pop();
         }
-        while opp(self) > room {
-            if self.performance.prepared_more.pop().is_none() {
-                break;
-            }
+        if next == 0 || self.warm_memory().saturating_add(more(self)) <= room {
+            return;
         }
-        if opp(self) > room && self.performance.prepared_opportunistic {
-            self.performance.prepared = None;
-            self.performance.prepared_opportunistic = false;
-        }
+        eprintln!("oscairn: let go of the next entry prepared to cut: its memory is needed");
+        self.performance.prepared = None;
+        self.performance.prepared_opportunistic = false;
     }
 
     /// `Session::memoryPressure`: one stage let go per report, as the C++: the instances kept warm, else the farthest
@@ -798,7 +819,7 @@ impl Session {
     pub fn memory_pressure(&mut self) -> bool {
         if !self.performance.warm.is_empty() {
             eprintln!("oscairn: memory short: let go of {} plugin instances kept warm", self.performance.warm.len());
-            self.performance.warm.clear();
+            self.let_go(|_| true);
             return true;
         }
         if self.performance.prepared_more.pop().is_some() {
@@ -1104,25 +1125,36 @@ impl Session {
     pub fn release_residents(&mut self) -> Released {
         let instances = self.performance.warm.len().min(u32::MAX as usize) as u32;
         let bytes = self.warm_memory();
-        self.performance.warm.clear();
+        self.let_go(|_| true);
         Released { instances, bytes }
     }
 
-    /// `Session::tendResidents` (budget's `available` floor check).
+    /// `Session::tendResidents`: once a second, the instances kept warm are serviced, one whose build was replaced on disk
+    /// (no load can take it) let go, and as many as bring the system's memory back over the budget's `available` floor.
     pub(super) fn tend_residents(&mut self) {
         let now = Instant::now();
         if self.performance.warm.is_empty() || self.budget.residents_tended.is_some_and(|t| now < t + Duration::from_secs(1)) {
             return;
         }
         self.budget.residents_tended = Some(now);
+        for host in self.performance.warm.iter().filter_map(|w| w.host.as_ref()) {
+            host.service();
+        }
+        let stale: Vec<bool> = self.performance.warm.iter().map(|w| self.replaced(w)).collect();
+        let mut stale = stale.into_iter();
+        self.let_go(|_| stale.next().unwrap_or(false));
         let floor = self.budget.budget.available;
-        if floor == 0 {
+        if floor == 0 || self.performance.warm.is_empty() {
             return;
         }
         let have = Self::system_available();
-        if have != 0 && have < floor {
-            // In-process warm instances report 0 resident bytes; once worker hosts report resident_bytes,
-            // release largest-first until `freed >= floor - have` as in C++ `letGoResidents`.
+        if have == 0 || have >= floor {
+            return;
+        }
+        let freed = self.let_go_residents(floor - have, &BTreeSet::new());
+        if freed != 0 {
+            eprintln!("oscairn: memory short ({} MiB available): let go of {} MiB of instances kept warm", have >> 20, freed >> 20);
+            self.budget.residents_tended = Some(now + Duration::from_secs(2)); // their workers' memory comes back as they end: not let go of twice
         }
     }
 
@@ -1509,6 +1541,21 @@ impl Session {
         0
     }
 
+    /// The voices sounding through a node, whether it is silent, and the sounds on its instance. A shared instance is measured
+    /// once, by its first context, for all its parts' (the outgoing Performance's on it too, which it renders).
+    fn sounding_on(&self, node: u32, host: &oscairn_engine_core::graph::Host, quiet: u64) -> (u32, bool, u32) {
+        let (own, silent) = (self.graph.sounding(node), self.graph.silent(node, quiet));
+        let Some(context) = host.context() else { return (own, silent, 1) };
+        let (mut voices, mut silent) = (0u32, silent);
+        for &n in self.nodes.keys().chain(&self.performance.leaving) {
+            if self.graph.node(n).and_then(|x| x.host.context()).is_some_and(|c| std::sync::Arc::ptr_eq(&c.engine, &context.engine)) {
+                voices = voices.saturating_add(self.graph.sounding(n)); // u32::MAX, not counted yet, stays so
+                silent = silent && self.graph.silent(n, quiet);
+            }
+        }
+        (voices, silent, context.engine.channels.load(std::sync::atomic::Ordering::Relaxed).count_ones().max(1))
+    }
+
     /// `Session::measure`: never throws out of `service()`.
     pub(super) fn measure(&mut self) {
         if self.budget.budget.cpu <= 0.0 {
@@ -1524,19 +1571,27 @@ impl Session {
         let quiet_frames = (QUIET_SECONDS * self.rate) as u64;
         let today = today_days();
         let rate = self.rate;
+        // The plugins whose memory this tick has read: every instance of a plugin counts at its one figure, so that is the most
+        // any of them holds now.
+        let mut memory_read = BTreeSet::new();
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            if !host.failure().is_empty() {
+                self.budget.learning.remove(&node); // a failed plugin, or a stand-in for one not here, costs nothing to learn from
+                continue;
+            }
             let Some(key) = self.plugin_key(node) else { continue };
             let stats = host.statistics();
+            let (voices, silent, sounds) = self.sounding_on(node, &host, quiet_frames);
             let sample = SampleInput {
                 total_blocks: stats.blocks,
                 total_cpu_us: stats.cpu_microseconds,
                 restarts: stats.restarts,
                 deadline_misses: stats.deadline_misses,
-                voices: self.graph.sounding(node),
-                silent: self.graph.silent(node, quiet_frames),
-                sounds: host.sound_contexts().len() as u32,
+                voices,
+                silent,
+                sounds,
             };
             let (rest, voice, voices, cpu) = {
                 let m = self.budget.measured.entry(key.clone()).or_default();
@@ -1559,13 +1614,39 @@ impl Session {
                     }
                 }
             }
-            if let Some(d) = host.declared_memory() {
+            // From its own instance, not an effect context, whose share is its context's.
+            if let Some(d) = host.declared_memory().filter(|_| self.graph.effect_source(node, &[]) == node) {
                 let total = d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes);
-                let m = self.budget.measured.entry(key).or_default();
+                let m = self.budget.measured.entry(key.clone()).or_default();
                 if total != m.declared {
                     m.declared = total;
                     self.budget.measurements_changed = true;
                 }
+            }
+            if !memory_now {
+                continue;
+            }
+            // A shared instance's sounds are asked of its worker once, by its lead node, with its memory: not each tick for
+            // each part (RFC 0045). The worker may have died since the failure was read: its supervisor's to handle.
+            let mut holds = 1;
+            if let Some(context) = host.context() {
+                let engine = &context.engine;
+                let Some(held) = context.leads().then(|| engine.host.try_sound_contexts().ok()).flatten() else { continue };
+                let held = held.len() as u32;
+                let carries = engine.room_beside(held) + engine.buses.load(std::sync::atomic::Ordering::Relaxed).count_ones();
+                let m = self.budget.measured.entry(key.clone()).or_default();
+                if carries != m.contexts {
+                    m.contexts = carries;
+                    self.budget.measurements_changed = true;
+                }
+                holds = held.max(1);
+            }
+            // shortcut: a plugin in the engine's process reports 0, so its memory stays its declaration or the guess (loadedBytes_).
+            let bytes = host.resident_bytes();
+            if bytes != 0 {
+                let again = !memory_read.insert(key.clone());
+                let m = self.budget.measured.entry(key).or_default();
+                self.budget.measurements_changed |= record_memory(m, bytes, holds, again, host.context().is_some());
             }
         }
         let live: BTreeSet<u32> = self.nodes.keys().copied().collect();
@@ -2068,6 +2149,7 @@ impl Drop for Session {
             self.save_measurements();
         }
         self.budget.pressure = None; // Session::~Session: armPressure(false)
+        self.performance.releasing.drain(..).for_each(|t| drop(t.join())); // the workers let go have ended with the Session
         self.item_listing.close();
     }
 }
@@ -2528,6 +2610,23 @@ mod tests {
         assert!(armed, "memory classes did not arm the PSI trigger");
         assert!(disarmed, "disabling memory classes left the PSI trigger armed");
         Ok(())
+    }
+
+    /// An instance's memory is the one with the fewest sounds seen, the most any instance holds in a tick, and what each
+    /// sound past those adds the most seen.
+    #[test]
+    fn an_instances_memory_and_each_further_sounds_are_learned() {
+        let mut m = Measurement::default();
+        assert!(record_memory(&mut m, 100, 3, false, true));
+        assert_eq!((m.memory, m.sounds, m.per_context), (100, 3, 0));
+        assert!(record_memory(&mut m, 160, 5, false, true), "two sounds more");
+        assert_eq!((m.memory, m.sounds, m.per_context), (100, 3, 30));
+        assert!(record_memory(&mut m, 40, 1, false, true), "fewer sounds: the instance's own figure");
+        assert_eq!((m.memory, m.sounds, m.per_context), (40, 1, 30));
+        assert!(!record_memory(&mut m, 30, 1, true, true), "a smaller copy read the same tick");
+        assert!(record_memory(&mut m, 30, 1, false, true));
+        assert_eq!(m.memory, 30, "the next tick's own reading");
+        assert!(!record_memory(&mut m, 0, 1, false, false), "a plugin that reports none");
     }
 
     #[test]
