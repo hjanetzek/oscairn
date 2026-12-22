@@ -203,7 +203,9 @@ On the Performance app's screens (Play, Part, the chain, the sound chooser, the 
 scene's setup) the bar also has the screen's actions after the Performance's name: "Undo <edit>" and
 "Redo <edit>" (`edit.history`, asked on entering a screen and on each `graph.changed`; `edit.undo`,
 `edit.redo`), "Save" (`library.save`: over a Performance in the library at once, else the name asked
-on the text keyboard; the name on the bar is Save As New) and, on Play, "Scene". What an action says
+on the text keyboard; the name on the bar is Save As New) and then the screen's own (`then` in topbar.rs): on Play
+"Scene", "Learn" (where the device has knobs to learn) and, last, "Edit", which opens the Parts list; on the Parts list,
+the Mixer, Controls, Routing and the panel "Play", which goes back to Play. What an action says
 (Saved, the engine's refusal) replaces the Performance's name for four seconds. Without touch the
 bar has a cursor: the third list pane (`move:2`), Tab, or the dial moving up out of the first row of
 Play, Part, the chain or the sounds list; it moves along the name and the actions, Confirm does one,
@@ -276,8 +278,9 @@ normal wait (a fraction of a second to a few seconds; 4 to 20 s for a big one on
 `setlist.rs` and `slint/setlist.slint`, from the prototype, in the owner's layout (2026-11-21): no
 sidebar and no footer.
 
-- **The top bar** is the system's, with the screen's two actions, Play, which opens Play, and Manage (reached by
-  the bar's cursor, `move:2` or Tab, like any screen's actions).
+- **The top bar** is the system's, with the screen's three actions: Play, which opens Play; Edit, which turns the editor
+  mode on and off; and Manage, which opens the setlist management (reached by the bar's cursor, `move:2` or Tab, like any
+  screen's actions).
 - **The setlist bar** is one row directly under it, where the Library has its row but a quarter
   taller than a touch target (`Theme.tall-row`, the touch target times `tall-row-scale`). **Previous**
   and **Next** are at its right end, the theme's small button each; the **setlists' dropdown** (it
