@@ -24,7 +24,7 @@ Checked when built and tested; the sections below say how.
 - [ ] 10. Output buses and routing (#302)
 - [ ] 11. Out-of-process workers and shared samples (#303)
 - [ ] 12. Embedded UI (#304)
-- [ ] 13. Host tempo and transport (#305)
+- [ ] 13. Host tempo and transport (#305): built and tested in the Rust core and CLAP shell; the C++ ones, which ship until RFC 0049's flip, do not follow the host; a run in a real host is left
 - [ ] 14. CI and release builds of the formats (#306)
 
 ## Problem
@@ -95,7 +95,14 @@ be routed to one of them.
 
 - Plugin workers stay out of process, so a crashing plugin cannot take the DAW down.
 - Sample loading is shared between instances, to save memory.
-- The plugin follows the host's tempo and transport.
+- The plugin follows the host's tempo and transport. Every plugin of the Performance gets the
+  host's tempo, time signature, position and play state in place of the Performance's own, from
+  the frame the host gives them at; between two of them the position moves on at the tempo. A
+  value that is no number, or no time signature, is as if not given: the last good one holds, or
+  the Performance's tempo before any. The host's stop ends what note effects hold, as the panel's
+  STOP does, and a scene set to wait for the bar waits for the host's. A host with no transport
+  leaves the Performance at its own tempo, stopped. The Performance's saved tempo is not changed.
+  The host's loop range and its tempo's change per sample are not passed to the plugins.
 
 ### UI
 

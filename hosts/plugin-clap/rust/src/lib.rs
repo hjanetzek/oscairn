@@ -12,6 +12,8 @@
 //!  - Parameters: the core's fixed list (the universal controls), automatable, IDs stable. Only their values are rescanned,
 //!    after a state load. A value from process() or flush() is played by the core's control thread at its next tick (5 ms),
 //!    not at its frame.
+//!  - The transport is followed (#305): the block's, and each transport event at its frame, where the block is cut in two.
+//!    The loop's range and the tempo's change per sample are not passed on: the position and tempo of each block are.
 //!  - Temporary, until the GUI (#304): OSCAIRN_CLAP_PERFORMANCE (a library ID) names the Performance picked at init, and a
 //!    state loaded after that replaces it. OSCAIRN_BUNDLED_PLUGINS is the plugin folder (Config::bundled_plugins).
 #![cfg(unix)] // as the core
@@ -20,6 +22,7 @@ use clap_sys::{
     entry::clap_plugin_entry,
     events::*,
     ext::{audio_ports::*, latency::*, note_ports::*, params::*, state::*, tail::*},
+    fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR},
     factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID},
     host::clap_host,
     id::{clap_id, CLAP_INVALID_ID},
@@ -29,7 +32,7 @@ use clap_sys::{
     stream::{clap_istream, clap_ostream},
     version::CLAP_VERSION,
 };
-use oscairn_plugin_core::{Config, Instance, Load, MidiEvent, Parameter, MAX_EVENTS};
+use oscairn_plugin_core::{Config, HostTransport, Instance, Load, MidiEvent, Parameter, MAX_EVENTS};
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -38,6 +41,8 @@ use std::sync::OnceLock;
 
 /// The most frames one core block takes: a longer host block is played in slices of it.
 const SLICE: u32 = 1024;
+/// The most transport events a block follows; past them, the last one is.
+const MAX_TRANSPORTS: usize = 32;
 /// The most a state is read to: a Performance's files with samples by reference are far smaller.
 const MAX_STATE: usize = 1 << 30;
 const ID: &CStr = c"org.oscairn.oscairn";
@@ -73,7 +78,13 @@ struct Shell {
     host: *const clap_host,
     ready: OnceLock<Ready>, // from init on
     main: UnsafeCell<Vec<u8>>, // main thread: the state a load in progress came from
-    audio: UnsafeCell<[[MidiEvent; MAX_EVENTS]; 2]>, // audio thread: the block's events, and a slice's
+    audio: UnsafeCell<Audio>,
+}
+/// The audio thread's: the block's events, a slice's, and the block's transports, each at its frame.
+struct Audio {
+    events: [MidiEvent; MAX_EVENTS],
+    slice: [MidiEvent; MAX_EVENTS],
+    transports: [(u32, HostTransport); MAX_TRANSPORTS],
 }
 struct Ready {
     instance: Instance,
@@ -110,6 +121,22 @@ fn data7(v: f64, least: u8) -> u8 {
 enum Played {
     Midi(MidiEvent),
     Parameter(clap_id, f64),
+    Transport(u32, HostTransport),
+}
+/// What the host says of its transport, each value only where its flag says it is there.
+fn transport_of(t: &clap_event_transport) -> HostTransport {
+    let has = |flag| t.flags & flag != 0;
+    let beats = |b: i64| b as f64 / CLAP_BEATTIME_FACTOR as f64;
+    let timeline = has(CLAP_TRANSPORT_HAS_BEATS_TIMELINE);
+    HostTransport {
+        playing: has(CLAP_TRANSPORT_IS_PLAYING),
+        tempo: has(CLAP_TRANSPORT_HAS_TEMPO).then_some(t.tempo),
+        beats: timeline.then(|| beats(t.song_pos_beats)),
+        seconds: has(CLAP_TRANSPORT_HAS_SECONDS_TIMELINE).then(|| t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64),
+        time_signature: has(CLAP_TRANSPORT_HAS_TIME_SIGNATURE).then_some((t.tsig_num, t.tsig_denom)),
+        bar_start: if timeline { beats(t.bar_start) } else { 0.0 },
+        bar_number: if timeline { t.bar_number } else { 0 },
+    }
 }
 /// # Safety
 /// `h` is an event of the host's list: its header, and `size` bytes from it.
@@ -147,6 +174,10 @@ unsafe fn read_event(h: *const clap_event_header) -> Option<Played> {
             // SAFETY: as above.
             let e = unsafe { &*h.cast::<clap_event_param_value>() };
             Some(Played::Parameter(e.param_id, e.value))
+        }
+        CLAP_EVENT_TRANSPORT if holds(size_of::<clap_event_transport>()) => {
+            // SAFETY: as above.
+            Some(Played::Transport(header.time, transport_of(unsafe { &*h.cast::<clap_event_transport>() })))
         }
         _ => None,
     }
@@ -239,12 +270,20 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
     // SAFETY: two channels or more (checked).
     let main = unsafe { [*out.data32, *out.data32.add(1)] };
     // SAFETY: the audio thread's alone, one block at a time.
-    let [events, slice] = unsafe { &mut *s.audio.get() };
+    let Audio { events, slice, transports } = unsafe { &mut *s.audio.get() };
+    // SAFETY: null, or the host's for the call; the audio thread's one call at a time.
+    unsafe { ready.instance.set_transport(block.transport.as_ref().map(transport_of)) };
     let frames = block.frames_count;
-    let mut count = 0;
+    let (mut count, mut moves) = (0, 0);
     let played = |event| {
         match event {
             Played::Parameter(id, value) => ready.instance.set_parameter(id, value),
+            Played::Transport(frame, t) => {
+                if let Some(slot) = transports.get_mut(moves.min(MAX_TRANSPORTS - 1)) {
+                    *slot = (frame, t);
+                }
+                moves += 1;
+            }
             Played::Midi(_) if frames == 0 => {}
             Played::Midi(m) => {
                 let Some(slot) = events.get_mut(count) else { return false };
@@ -259,10 +298,16 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
         each_event(block.in_events, played);
         end_notes(block.in_events, block.out_events);
     }
-    // Events come sorted by time (CLAP); each slice takes those inside it.
+    // Events come sorted by time (CLAP); each slice takes those inside it, and ends where the transport moves next.
     let mut left = events.iter().take(count).peekable();
-    for start in (0..frames).step_by(SLICE as usize) {
-        let n = SLICE.min(frames - start);
+    let mut moves = transports.iter().take(moves).peekable();
+    let mut start = 0;
+    while start < frames {
+        while let Some((_, t)) = moves.next_if(|(at, _)| *at <= start) {
+            // SAFETY: the audio thread's one call at a time.
+            unsafe { ready.instance.set_transport(Some(*t)) };
+        }
+        let n = SLICE.min(frames - start).min(moves.peek().map_or(SLICE, |(at, _)| at - start));
         let mut in_slice = 0;
         while let (Some(slot), Some(m)) = (slice.get_mut(in_slice), left.next_if(|m| m.frame < start.saturating_add(n))) {
             *slot = MidiEvent { frame: m.frame.saturating_sub(start), ..*m };
@@ -272,6 +317,7 @@ unsafe extern "C" fn process(p: *const clap_plugin, block: *const clap_process) 
         // False (silence written): not active yet, behind a load that began before activate.
         // SAFETY: the audio thread's one call at a time; the host's channels of `frames` samples.
         unsafe { ready.instance.process(at, n, slice.get(..in_slice).unwrap_or_default()) };
+        start += n;
     }
     CLAP_PROCESS_CONTINUE
 }
@@ -500,7 +546,11 @@ unsafe extern "C" fn factory_create(_: *const clap_plugin_factory, host: *const 
         get_extension: Some(extension),
         on_main_thread: Some(nothing),
     };
-    let audio = UnsafeCell::new([[MidiEvent::default(); MAX_EVENTS]; 2]);
+    let audio = UnsafeCell::new(Audio {
+        events: [MidiEvent::default(); MAX_EVENTS],
+        slice: [MidiEvent::default(); MAX_EVENTS],
+        transports: [(0, HostTransport::default()); MAX_TRANSPORTS],
+    });
     let s = Box::into_raw(Box::new(Shell { plugin, host, ready: OnceLock::new(), main: UnsafeCell::default(), audio }));
     // SAFETY: just made, nothing else names it.
     unsafe {

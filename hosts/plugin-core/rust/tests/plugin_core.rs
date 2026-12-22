@@ -2,15 +2,16 @@
 //! A test host for the DAW plugin's Rust core, tests/plugin_core.cpp's checks and more: it creates an instance, lists the
 //! library, picks a Performance and plays it at the block sizes DAWs use, switches while playing, saves the state, destroys
 //! the instance and restores it in a new one, and restores states naming a plugin that is not installed, a Performance that
-//! does not open and bytes made to do harm. Every block is played under the allocation guard.
+//! does not open and bytes made to do harm, and follows a DAW's transport through a tempo change, a loop jump, a stop and
+//! values no transport has. Every block is played under the allocation guard.
 //!
-//!   plugin_core basic-synth.clap delay.clap asset-synth.clap [oscairn-plugin-worker]
+//!   plugin_core basic-synth.clap delay.clap asset-synth.clap step-sequencer.clap transpose.clap [oscairn-plugin-worker]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)] // a test: a panic is its failure
 
 use oscairn_control::files::library::LibraryQuery;
 use oscairn_control::session::{ChainPlace, PartInput};
 use oscairn_control::Session;
-use oscairn_plugin_core::{Config, Instance, Load, MidiEvent};
+use oscairn_plugin_core::{Config, HostTransport, Instance, Load, MidiEvent};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -109,16 +110,24 @@ struct Library {
     delay: String,
     missing: String,
     assets: String,
+    sequencer: String,
+    latch: String,
 }
 /// The Basic Synth alone, with the Delay after it, naming a plugin installed nowhere, as a project from another machine
-/// would, and the synth heard once its asset resolves.
-fn library(home: &Path, synth: &str, delay: &str, asset_synth: &str) -> Library {
+/// would, the synth heard once its asset resolves, the Step Sequencer playing the synth on each bar's first step alone, and
+/// the Transpose before it, which holds what it plays as a latched arpeggiator does.
+fn library(home: &Path, [synth, delay, asset_synth, sequencer, transpose]: [&str; 5]) -> Library {
     let performance = |plugins: &[&str], name: &str| {
         let mut s = Session::new(RATE, MAX as u32).unwrap();
         let part = s.add_part("Synth", PartInput::default(), None).unwrap();
         for (at, path) in (0..).zip(plugins) {
             let node = s.add(&format!("plugin {at}"), path, "").unwrap();
             s.insert_into_part(part, at, node, ChainPlace::default()).unwrap();
+            if *path == sequencer {
+                // step-sequencer/Parameters.h: track 1's steps 2 to 16 off, and track 2 muted.
+                assert!((101..116).all(|step| s.set_parameter(node, step, 0.0).unwrap()));
+                assert!(s.set_parameter(node, 21, 1.0).unwrap());
+            }
         }
         s.commit().unwrap();
         s.save_performance_to_library(name, true).unwrap()
@@ -128,6 +137,8 @@ fn library(home: &Path, synth: &str, delay: &str, asset_synth: &str) -> Library 
         delay: performance(&[synth, delay], "DAW Synth and Delay"),
         missing: performance(&[synth], "DAW Missing"),
         assets: performance(&[asset_synth], "DAW Assets"),
+        sequencer: performance(&[sequencer, synth], "DAW Sequencer"),
+        latch: performance(&[transpose, synth], "DAW Latch"),
     };
     let mut s = Session::new(RATE, MAX as u32).unwrap();
     let found = s.library_query(&LibraryQuery { kind: "performance".into(), limit: u32::MAX, ..LibraryQuery::default() }).unwrap();
@@ -147,7 +158,7 @@ fn library(home: &Path, synth: &str, delay: &str, asset_synth: &str) -> Library 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [synth, delay, asset_synth, worker @ ..] = args.as_slice() else { panic!("usage: plugin_core basic-synth.clap delay.clap asset-synth.clap [oscairn-plugin-worker]") };
+    let [synth, delay, asset_synth, sequencer, transpose, worker @ ..] = args.as_slice() else { panic!("usage: plugin_core basic-synth.clap delay.clap asset-synth.clap step-sequencer.clap transpose.clap [oscairn-plugin-worker]") };
     let worker = worker.first().cloned().unwrap_or_default();
     let home = std::env::temp_dir().join(format!("oscairn-plugin-core-rust-test-{}", std::process::id()));
     std::fs::create_dir_all(home.join("assets")).unwrap();
@@ -157,10 +168,10 @@ fn main() {
     // calls the first host its module had, which must be the instance's, not the library's below.
     let bundle = home.join("bundled");
     std::fs::create_dir_all(&bundle).unwrap();
-    for plugin in [synth, delay, asset_synth] {
+    for plugin in [synth, delay, asset_synth, sequencer, transpose] {
         std::fs::copy(plugin, bundle.join(Path::new(plugin).file_name().unwrap())).unwrap();
     }
-    let lib = library(&home, synth, delay, asset_synth);
+    let lib = library(&home, [synth, delay, asset_synth, sequencer, transpose]);
     let new = || {
         let bundled_plugins = bundle.clone();
         let i = Instance::new(Config { sample_rate: RATE, max_frames: MAX as u32, bundled_plugins, worker: worker.clone() }).unwrap();
@@ -171,6 +182,7 @@ fn main() {
     let saved = picks(&new(), &lib, !worker.is_empty());
     states(&new(), &lib, &saved);
     hostile(&new(), &lib, &saved);
+    transport(&new(), &lib);
 
     let i = new();
     i.pick(&lib.missing);
@@ -306,6 +318,100 @@ fn states(i: &Instance, lib: &Library, saved: &[u8]) {
     i.set_state(saved).unwrap();
     ready(i, "a state that opens replaces it");
     assert!(i.state().unwrap() != broken);
+}
+
+/// A DAW's transport, given to the instance at each block, and the samples the blocks played.
+struct Daw<'a> {
+    i: &'a Instance,
+    now: HostTransport,
+    heard: Vec<f32>,
+}
+impl Daw<'_> {
+    /// `beats` at the tempo, in blocks of 128 frames, where the notes in them began (from here on, in frames).
+    fn run(&mut self, beats: f64) -> Vec<usize> {
+        let per_beat = RATE * 60.0 / self.now.tempo.unwrap();
+        let from = self.heard.len();
+        let (mut left, mut right) = ([0f32; 128], [0f32; 128]);
+        for _ in 0..(beats * per_beat / 128.0).round() as usize {
+            FORBIDDEN.set(true);
+            // SAFETY: this thread alone plays; two channels of 128 frames.
+            let ok = unsafe {
+                self.i.set_transport(Some(self.now));
+                self.i.process([left.as_mut_ptr(), right.as_mut_ptr()], 128, &[])
+            };
+            FORBIDDEN.set(false);
+            assert!(ok);
+            self.heard.extend(left);
+            if self.now.playing {
+                self.now.beats = self.now.beats.map(|b| b + 128.0 / per_beat);
+            }
+        }
+        // A note begins where it gets loud after 10 ms with no more than the last one's tail.
+        let quiet = |at: usize| self.heard[at.saturating_sub(480)..at].iter().all(|x| x.abs() < 0.05);
+        (from..self.heard.len()).filter(|&at| self.heard[at].abs() >= 0.05 && quiet(at)).map(|at| at - from).collect()
+    }
+}
+/// One note, `frames` in.
+fn one(notes: &[usize], frames: f64, what: &str) {
+    assert!(matches!(notes, [n] if (*n as f64 - frames).abs() <= 48.0), "{what}: a note at {frames} alone, not at {notes:?}");
+}
+
+/// The sequencer plays one note at each fourth beat of the DAW's, wherever the tempo, a loop and a stop put it.
+fn transport(i: &Instance, lib: &Library) {
+    i.pick(&lib.sequencer);
+    ready(i, "the sequencer's Performance loads");
+    assert!(i.status().missing.is_empty(), "{:?}", i.status().missing);
+    let stopped = HostTransport { tempo: Some(120.0), beats: Some(0.0), ..HostTransport::default() };
+    let mut daw = Daw { i, now: stopped, heard: vec![0.0; 480] };
+    assert!(daw.run(5.0).is_empty(), "nothing while the DAW is stopped");
+    daw.now.playing = true;
+    one(&daw.run(2.0), 0.0, "it starts with the DAW");
+    one(&daw.run(3.0), 2.0 * 24000.0, "and plays at its tempo");
+    daw.now.tempo = Some(240.0);
+    one(&daw.run(5.0), 3.0 * 12000.0, "the DAW's tempo doubled, from beat 5 to 8");
+    daw.now.beats = Some(3.0);
+    one(&daw.run(4.0), 12000.0, "a loop jump from beat 10 to 3");
+    daw.now.playing = false;
+    assert!(daw.run(10.0).is_empty(), "it stops with the DAW");
+    daw.now.playing = true;
+    one(&daw.run(2.0), 12000.0, "and goes on from beat 7 when it plays again");
+
+    // What no transport has: nothing breaks, and the DAW's next good word is followed.
+    let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0, 1e300, -1e300, f64::MIN_POSITIVE];
+    for (n, &x) in bad.iter().enumerate() {
+        for &y in &bad {
+            let time_signature = Some([(0, 0), (0, 4), (4, 0), (u16::MAX, u16::MAX), (7, 3), (1, 128)][n % 6]);
+            for (beats, seconds) in [(Some(y), Some(x)), (Some(y), None), (None, Some(y)), (None, None)] {
+                let bar_number = if y > 0.0 { i32::MAX } else { i32::MIN };
+                // SAFETY: this thread alone plays.
+                unsafe { i.set_transport(Some(HostTransport { playing: n % 3 != 0, tempo: Some(x), beats, seconds, time_signature, bar_start: -y, bar_number })) };
+                assert!(block(i, 128, &[]) >= 0.0 && block(i, 1, &[]) >= 0.0);
+            }
+        }
+    }
+    let mut daw = Daw { i, now: stopped, heard: vec![0.0; 480] };
+    daw.run(4.0);
+    daw.now.playing = true;
+    one(&daw.run(2.0), 0.0, "after them it starts with the DAW");
+    // No transport at all: the DAW's position is let go, and nothing plays.
+    // SAFETY: this thread alone plays.
+    unsafe { i.set_transport(None) };
+    (0..100).for_each(|_| _ = block(i, 480, &[]));
+    assert!((0..400).all(|_| block(i, 480, &[]) < 1e-4), "nothing without a transport");
+
+    // A key held through a note effect is let go by the DAW's stop, as by the panel's.
+    i.pick(&lib.latch);
+    ready(i, "the Transpose's Performance loads");
+    let mut daw = Daw { i, now: HostTransport { playing: true, ..stopped }, heard: Vec::new() };
+    daw.run(1.0);
+    block(i, 128, &[note(true, 60, 0)]);
+    daw.run(4.0);
+    assert!(daw.heard[daw.heard.len() - 4800..].iter().any(|x| x.abs() > 0.01), "the held key sounds while the DAW plays");
+    daw.now.playing = false;
+    daw.run(1.0);
+    ticks(i);
+    daw.run(4.0);
+    assert!(daw.heard[daw.heard.len() - 4800..].iter().all(|x| x.abs() < 1e-4), "and is let go when it stops");
 }
 
 /// A project file can hold anything: every state cut short, and lengths, counts and paths made to do harm.
