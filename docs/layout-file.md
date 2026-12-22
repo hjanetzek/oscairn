@@ -446,8 +446,7 @@ It warns when a widget binds more parameters than it has focus stops (the rest a
 editor), when its `api` is one the host does not draw (its fallback is drawn), when its files write colors of their own
 (`#rrggbb`, `red`, `Colors.red`; each is named with its line), and when a change of one bound parameter repaints the
 whole widget (nine tenths of its rectangle or more), which is slow on a device. Without an `oscairn-ui` built
-with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked; on
-Windows it does not run them yet.
+with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked.
 
 The schema below is the same set, machine-readable; the check enforces it directly (and the
 resolution, which the schema cannot, because it depends on the plugin's parameters), so a plugin

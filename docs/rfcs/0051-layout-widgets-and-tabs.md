@@ -1,7 +1,7 @@
 # RFC 0051: Custom widgets in layout files, and tabs the host places
 
 Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); steps
-1 to 4 built ([Progress](#progress)). Tracker: #620.
+1 to 5 built ([Progress](#progress)). Tracker: #620.
 Builds on the layout files of [RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)
 ([format](../layout-file.md)), its focus map and theme tokens ([input](0048-plugin-sdk.md#3-input-on-devices),
 [theming](0048-plugin-sdk.md#theming)) and its UI channel ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)),
@@ -25,14 +25,14 @@ Checked when built and tested; the sections below say how.
       limits, fallback, focus stops, theme tokens, accessibility (#624): `ui/src/widgets.rs` and the parameter page
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
       ctest); `data` is bound but empty until step 6 feeds it
-- [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
+- [x] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625). Built:
       the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
       (`files.txt`, `layout_docs.py`); the check is the runtime's own compile, audit and trial, run as
       `oscairn-ui --check-widgets` in a child process ([As built](#the-contract-widget-api-version-1)); the deny list
       became an allow list of elements and functions, read through the widget's globals too; a refusal names its file and
-      line; it warns of colors the widget's files write and of a change that repaints the whole widget. Left:
-      the plugin check does not run it on Windows
+      line; it warns of colors the widget's files write and of a change that repaints the whole widget; the plugin check
+      runs it on Windows too, where the check limits its own memory by a Job Object
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
