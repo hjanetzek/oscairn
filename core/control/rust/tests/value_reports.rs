@@ -43,10 +43,10 @@ fn values(s: &Session, node: u32) -> Res<BTreeMap<u32, f64>> {
 
 fn many_parameters(mode: &str, fixture: &str, worker: bool) -> Res {
     let count = if worker { 4000 } else { 5000 }; // a worker's most is 4,096 (OSCAIRN_WORKER_MAX_PARAMETERS)
-    std::env::set_var("OSCAIRN_CONTROL_FIXTURE_PARAMETERS", count.to_string());
+    fixture_env("OSCAIRN_CONTROL_FIXTURE_PARAMETERS", Some(&count.to_string()));
     let mut s = session(FRAMES)?;
     let a = s.add("a", fixture, "")?;
-    std::env::remove_var("OSCAIRN_CONTROL_FIXTURE_PARAMETERS");
+    fixture_env("OSCAIRN_CONTROL_FIXTURE_PARAMETERS", None);
     s.connect_notes(GRAPH_INPUT, a)?;
     s.connect_audio(a, GRAPH_OUTPUT)?;
     s.commit()?;

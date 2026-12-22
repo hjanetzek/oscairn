@@ -22,6 +22,25 @@ pub fn fixtures<const N: usize>(names: [&str; N]) -> Option<[String; N]> {
     Some(found.map(Option::unwrap_or_default))
 }
 
+/// Sets (None: removes) a variable a fixture reads, here and in the workers started after. The fixture reads the C runtime's
+/// environment (getenv), which on Windows std::env does not reach.
+pub fn fixture_env(name: &str, value: Option<&str>) {
+    #[cfg(windows)]
+    #[allow(unsafe_code)] // the C runtime's _putenv_s; the crate denies unsafe elsewhere
+    {
+        extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+        }
+        let [name, value] = [name, value.unwrap_or("")].map(|s| std::ffi::CString::new(s).unwrap_or_default()); // "" removes it
+        // SAFETY: both are NUL-terminated and outlive the call; no other thread reads the environment then.
+        assert_eq!(unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) }, 0);
+    }
+    match value {
+        Some(v) => std::env::set_var(name, v),
+        None => std::env::remove_var(name),
+    }
+}
+
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// The test's own data folder, OSCAIRN_DATA_HOME (never the user's), removed when it goes. One test of a binary has one at
 /// a time: the environment and the placement policy are the process's.
