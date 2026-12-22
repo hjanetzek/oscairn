@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Fetches the packages a release ships (RFC 0031, "Preinstalled packages") and lays them out as
 a repository snapshot: the official repository's signed root, index key and index exactly as
-published, and as blobs only the listed packages' pieces for --platform (each one's pieces list,
-what every platform shares and that platform's builds; RFC 0031, "Pieces: the format"), or for a
-package with parts (an index of version 2, RFC 0050) its manifest, signature, and the listings and
-blobs of every part but other platforms' builds. A version 2 index needs the Rust oscairn-sign
-(core/package/rust, built as package-cargo/release/oscairn-sign). The engine
+published, and as blobs only what --platform needs of the listed packages (RFC 0050): each one's
+manifest and signature, and the listings and blobs of every part but other platforms' builds. It
+needs oscairn-sign (core/package/rust, built as package-cargo/release/oscairn-sign). The engine
 installs from it on first run through the normal installer, which checks every signature and hash
 again.
 
@@ -15,9 +13,9 @@ usage: python3 -I tools/preinstall-fetch.py --oscairn-sign PATH --out DIR --plat
 Everything is checked here first, and any failure stops it with a nonzero exit: the root is the
 official root key's (the index key it signed, and the index key signed the root, both checked with
 `oscairn-sign verify-file`); the index is the one the root names by hash; each listed version is in
-the index, stable and not yanked, with a build for --platform when it brings code; each piece and
-pieces list is the size and SHA-256 the index's chain gives, the manifest the one the index names,
-and `oscairn-sign verify --platform` passes on the archive the pieces make for that platform, with
+the index, stable and not yanked, with a build for --platform when it brings code; each blob
+is the size and SHA-256 the index's chain gives, the manifest the one the index names, and
+`oscairn-sign verify --platform` passes on the package the blobs make for that platform, with
 the archive and every build signed by the publisher key the index gives; each asset library a
 listed package needs is listed at the version a device would pick. --licenses writes each package's
 license texts, license and source there, one folder per package. --repository and --root-key read
@@ -25,11 +23,11 @@ another repository (a file:// address for a folder), for testing.
 """
 import argparse
 import gzip
-import tempfile
 import hashlib
 import json
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -160,8 +158,7 @@ def main():
             if not pick or listed.get(need['id']) != pick['version']:
                 fail(f'{what} needs {need["id"]} {need["version"]} or later; list it at {pick["version"] if pick else "(none in the repository)"}')
 
-        # Its pieces: the pieces list, then what every platform shares and this platform's builds,
-        # each from the blob base, else the repository's own blobs/, by the size and SHA-256 named.
+        # Its blobs, each from the blob base, else the repository's own blobs/, by the size and SHA-256 named.
         def blob(sha, size):
             path = f'blobs/{sha[:2]}/{sha}'
             data = None
@@ -172,61 +169,17 @@ def main():
                 except OSError as e:
                     print(f'preinstall-fetch: {url}: {e}; trying the next place', file=sys.stderr)
             if data is None or len(data) != size or hashlib.sha256(data).hexdigest() != sha:
-                fail(f'a piece of {what} is missing or not the one the index names: {path}')
+                fail(f'a blob of {what} is missing or not the one the index names: {path}')
             return keep(path, data)
-        if 'pieces' not in release:  # a package with parts (RFC 0050), in an index of version 2
-            fetch4(a, root, package, release, what, blob, keep)
-            continue
-        pieces_list = json.loads(blob(release['pieces']['sha256'], release['pieces']['size']).read_bytes())
-        if pieces_list.get('format') != 'oscairn.repository-pieces' or pieces_list.get('version') != 1:
-            fail(f'the pieces list of {what} is not format oscairn.repository-pieces, version 1')
-        pieces = [p for p in pieces_list['pieces'] if p.get('platform') in (None, a.platform)]
-        files = {p['sha256']: blob(p['sha256'], p['size']) for p in pieces}
-        size = sum(p['size'] for p in pieces)
-        with tempfile.TemporaryDirectory() as work:
-            # The archive these pieces make, as a ready-made archive for the platform is: what is checked.
-            archive = Path(work) / 'release.olib'
-            with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as out:
-                for p in pieces:
-                    if p['type'] == 'file':
-                        out.write(files[p['sha256']], p['path'])
-                    else:
-                        with zipfile.ZipFile(files[p['sha256']]) as z:
-                            for name in z.namelist():
-                                out.writestr(name, z.read(name))
-            with zipfile.ZipFile(archive) as z:
-                if hashlib.sha256(z.read('library.json')).hexdigest() != release['manifest']['sha256']:
-                    fail(f'the pieces of {what} are not the release the index names')
-            publisher = package['publisher']['key']
-            lines = [l.split() for l in sign(a.oscairn_sign, 'verify', '--platform', a.platform, archive).splitlines()]
-            signed = [l for l in lines if l[0] == 'archive']
-            builds = [l for l in lines if l[0] == 'build']
-            if signed != [['archive', package_id, publisher]] or any(l[-1] != publisher for l in builds):
-                fail(f'{what} is not signed throughout by its publisher\'s key {publisher}: ' + '; '.join(' '.join(l) for l in signed + builds))
-            print(f'{what}: {size} bytes in {len(pieces)} pieces for {a.platform}, signed by {publisher}')
-
-            if a.licenses:
-                folder = a.licenses / package_id
-                folder.mkdir(parents=True)
-                with zipfile.ZipFile(archive) as z:
-                    manifest = json.loads(z.read('library.json'))
-                    for name in z.namelist():
-                        p = PurePosixPath(name)
-                        if len(p.parts) == 2 and p.parts[0] == 'Licenses' and p.parts[1] not in ('.', '..'):
-                            (folder / p.parts[1]).write_bytes(z.read(name))
-                source = manifest.get('source') or {}
-                (folder / 'PACKAGE.txt').write_text(
-                    f'{package["name"]} ({package_id}) {version}, published by {package["publisher"]["name"]} at {REPOSITORY}\n'
-                    f'License: {manifest.get("license") or package.get("license", "")}\n'
-                    + (f'Source: {source["url"]} at {source["revision"]}\n' if source.get('url') else 'Source: not named in the package\n'))
+        fetch4(a, root, package, release, what, blob, keep)
     print(f'{len(wanted)} packages from {root["name"]} serial {root["serial"]} in {a.out}')
 
 
 def fetch4(a, root, package, release, what, blob, keep):
     """A package with parts (RFC 0050): its manifest and signature, the listings of the parts a device
     of --platform installs (every part but other platforms' builds: optional parts are on for a first
-    install), then every pack, file blob and chunk they name, each by its size and SHA-256; then the
-    Rust oscairn-sign verifies the package those blobs make for the platform, and its licenses part
+    install), then every pack, file blob and chunk they name, each by its size and SHA-256; then
+    oscairn-sign verifies the package those blobs make for the platform, and its licenses part
     gives the license texts (a license text over 16 MiB, chunked, is not read here)."""
     manifest_bytes = blob(release['manifest']['sha256'], release['manifest']['size']).read_bytes()
     blob(release['signature']['sha256'], release['signature']['size'])

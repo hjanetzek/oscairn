@@ -24,11 +24,12 @@ so the link survives a move of the hosting. It holds the release's own manifest 
 what every platform shares and that platform's builds, and installs with every check an archive
 gets. There is none for a version over 1,900 MiB, a withdrawn one, or a platform whose build was
 revoked; the Catalog offers only those that exist. Devices never need them: they fetch each
-release in pieces.
+release's blobs by hash.
 
 ## Submitting a package
 
-You need `oscairn-sign`, built with Oscairn (`cmake --build build --target oscairn-sign`).
+You need `oscairn-sign`, built with Oscairn (`cmake --build build --target oscairn_package_sign`,
+which makes `build/package-cargo/release/oscairn-sign`).
 
 1. **Make a key**, once, and keep it safe. It never leaves your machine:
 
@@ -88,12 +89,12 @@ You need `oscairn-sign`, built with Oscairn (`cmake --build build --target oscai
      GitHub accepts in a repository.
 
    The archive is the whole release, signed once: every platform's builds in one archive. On
-   merge, publishing splits it into pieces (its manifest, each item, large samples, and each
-   platform's builds; RFC 0031, "Pieces: the format"), so a device downloads what all platforms
-   share and its own platform's builds only, and assembles from the pieces the
+   merge, publishing stores its blobs by their hash ([below](#package-format-4)), so a device
+   downloads what all platforms share and its own platform's builds only, and assembles from the
+   blobs the
    [ready-made archives](#downloading-a-package-by-hand). Nothing is signed again: an archive
    made for one device carries your manifest and signature unchanged. Such an archive (one that
-   leaves out builds its manifest lists) is not a submission.
+   leaves out builds its manifest lists, which this repository does not hold) is not a submission.
 
 The checks report on the pull request. A maintainer reviews a publisher's first submission and
 any package that newly brings plugin or app code; other submissions are merged once the checks
@@ -237,11 +238,11 @@ hash, archive safety and every signature through `oscairn-sign verify`, the arch
 build signed by the publisher's key, each claimed platform's build, that no build loads a
 library from outside the system and its bundle (a Homebrew library, say), that the record's
 `license`, `source` and `dependencies` are the archive's, that each asset library a release
-needs is here at that version or later, that a package keeps the
+needs is in its package or here at that version or later, that a package keeps the
 publisher of its other releases and that publisher IDs do not nest, and no published version or
-publisher key changed. It splits each release into pieces and assembles each ready-made archive
+publisher key changed. It stores each release's blobs and assembles each ready-made archive
 from them, checking each with `oscairn-sign verify --platform`, as publishing does; publish then
-uploads new pieces to the `blobs-<ab>` releases and the archives to `exports-<package ID>`, and
+uploads new blobs to the `blobs-<ab>` releases and the archives to `exports-<package ID>`, and
 removes archives no longer made. Each check RFC 0031 lists that is not built yet is its own step that says
 so with a warning. Changes outside `publishers/`, `packages/` and `revoked.json` need a
 maintainer's review: a pull request can change the workflows it runs under, so `CODEOWNERS`
@@ -253,13 +254,13 @@ the tag is missing once any release or publisher is recorded: if the tag is lost
 the last published commit. `CODEOWNERS` holds only while `main`'s branch protection requires
 review from Code Owners.
 
-### Package format 4 (being built)
+### Package format 4
 
 Version 4 packages ([RFC 0050](https://github.com/oscairn/oscairn/blob/main/docs/rfcs/0050-packages-with-multiple-part-types.md))
 carry a release's plugin builds, asset libraries, init library, optional example libraries and
-license texts as parts of one signed package. Devices read them from the cutover (#541); until
-then this repository publishes version 3. Pack one with the Rust `oscairn-sign`
-(`core/package/rust` in Oscairn: `cargo build --release -p oscairn-package`):
+license texts as parts of one signed package. A repository holds these alone: a package of an
+earlier format is refused. `plugin-package` and `asset-package` above write one part; `package`
+writes several:
 
 ```sh
 oscairn-sign package --key ~/oscairn/publisher.key --id com.example.organ --name "Example Organ" --release 2.1.1 \
@@ -272,7 +273,7 @@ oscairn-sign package --key ~/oscairn/publisher.key --id com.example.organ --name
     com.example.organ-2.1.1.olib
 ```
 
-`scripts/build-index.py`, given that tool, builds a repository of version 4 releases. It checks
+`scripts/build-index.py` checks
 each release with `oscairn-sign verify --blobs <cache>`: a submission may leave out the blobs the
 repository already holds, such as unchanged builds. It also checks:
 
@@ -285,8 +286,8 @@ repository already holds, such as unchanged builds. It also checks:
 - the record's `release` is the manifest's.
 
 It stores each blob by its hash and writes the index as version 2: each version names its
-`manifest`, `signature` and `parts`, and has no `pieces`. It assembles each platform's
-ready-made archive from the blobs. A repository holds version 3 or version 4 releases, not both.
+`manifest`, `signature` and `parts`. It assembles each platform's ready-made archive from the
+blobs.
 
 ### Keys
 
@@ -314,7 +315,7 @@ new `index.key`; add the old one to `revoked.json`'s `keys`.
 See RFC 0031, "Hosting and cost". Protect `main`: pull requests only, with review from Code
 Owners required, the Check workflow required, and no force pushes.
 
-In `repository-config.json`, `blobBase` is where the pieces are (`<blobBase><ab>/<sha256>`, the
+In `repository-config.json`, `blobBase` is where the blobs are (`<blobBase><ab>/<sha256>`, the
 `blobs-<ab>` releases) and `exportDownload` where the ready-made archives are
 (`<exportDownload><package ID>/<file>`, the `exports-<package ID>` releases); without
 `exportDownload` none is made, and each version says so (`noExport`).

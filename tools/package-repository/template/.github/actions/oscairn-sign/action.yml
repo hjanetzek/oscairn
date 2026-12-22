@@ -8,8 +8,8 @@ inputs:
     description: The full commit to build; it must have `oscairn-sign file`
     required: true
   targets:
-    description: The tools to build, space-separated (oscairn-sign, oscairn-plugin-check)
-    default: oscairn-sign
+    description: The tools to build, space-separated (oscairn_package_sign, which is oscairn-sign; oscairn-plugin-check)
+    default: oscairn_package_sign
 outputs:
   path:
     description: The built oscairn-sign
@@ -30,7 +30,7 @@ runs:
           echo "::error::OSCAIRN_COMMIT is not set to a full commit of Oscairn (see README.md, Setting up)"
           exit 1
         fi
-        if ! [[ "$TARGETS" =~ ^[a-z-]+( [a-z-]+)*$ ]]; then
+        if ! [[ "$TARGETS" =~ ^[a-z_-]+( [a-z_-]+)*$ ]]; then
           echo "::error::targets is not a list of tool names"
           exit 1
         fi
@@ -58,10 +58,16 @@ runs:
         cd "$RUNNER_TEMP/oscairn"
         git fetch -q --depth 1 "https://github.com/$REPOSITORY.git" "$COMMIT"
         git checkout -q FETCH_HEAD
+        # The Rust release Oscairn pins, which oscairn-sign is built with
+        tools/install-rust.sh
+        export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
         cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
         cmake --build build --target $TARGETS
         mkdir -p "$RUNNER_TEMP/oscairn-tools"
-        for target in $TARGETS; do cp "build/core/control/$target" "$RUNNER_TEMP/oscairn-tools/"; done
+        for target in $TARGETS; do
+          if [ "$target" = oscairn_package_sign ]; then built=build/package-cargo/release/oscairn-sign; else built="build/core/control/$target"; fi
+          cp "$built" "$RUNNER_TEMP/oscairn-tools/"
+        done
 
     - name: Save the tools
       if: steps.cache.outputs.cache-hit != 'true'

@@ -1,6 +1,6 @@
 # Publishes the repository on every merge (RFC 0031, "Submitting, with no server"): builds the
-# index, splitting each release into pieces, signs the root with the index key, uploads new
-# pieces as release assets and the ready-made archives per platform as release assets of their
+# index, storing each release's blobs by hash, signs the root with the index key, uploads new
+# blobs as release assets and the ready-made archives per platform as release assets of their
 # own, and deploys the signed index and the archives' pages to GitHub Pages. Merges publish one
 # at a time.
 name: Publish
@@ -74,7 +74,7 @@ jobs:
           repository: ${{ env.OSCAIRN_REPOSITORY }}
           commit: ${{ env.OSCAIRN_COMMIT }}
 
-      - name: Restore fetched archives and their pieces
+      - name: Restore fetched archives and their blobs
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/cache
@@ -97,7 +97,7 @@ jobs:
           if [[ "$index" =~ ^index/[0-9a-f]{64}\.json\.gz$ ]]; then curl -fsSL "${site%/}/$index" -o ".published/$index" || true; fi
 
       - name: Build the index
-        # Splits each release into pieces in the cache and assembles the ready-made archives from
+        # Stores each release's blobs in the cache and assembles the ready-made archives from
         # them into $RUNNER_TEMP/exports (RFC 0031).
         run: >
           python3 -I scripts/build-index.py
@@ -145,7 +145,7 @@ jobs:
         # One release per package, exports-<package ID>, each asset a ready-made archive named
         # <package ID>-<version>-<platform>.olib (or <package ID>-<version>.olib), which the page at
         # exports/<package ID>/<version>/<file>/ on the Pages site sends a browser on to. They are
-        # derived from the pieces, so one there already is kept. One no longer made (a withdrawn
+        # derived from the blobs, so one there already is kept. One no longer made (a withdrawn
         # version, a revoked key's package, a revoked build's platform) is removed. A release holds
         # at most 1000 assets: versions times platforms, per package.
         env:
@@ -154,7 +154,7 @@ jobs:
           while read -r id file; do
             tag="exports-$id"
             if ! gh release view "$tag" > /dev/null 2>&1; then
-              gh release create "$tag" --title "$tag" --notes "Ready-made archives of $id, one per version and platform, made from the published pieces (RFC 0031). Do not edit by hand."
+              gh release create "$tag" --title "$tag" --notes "Ready-made archives of $id, one per version and platform, made from the published blobs (RFC 0031). Do not edit by hand."
             fi
             if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qxF "$file"; then
               continue
