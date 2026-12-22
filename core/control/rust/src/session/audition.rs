@@ -39,14 +39,6 @@ pub enum AuditionError {
     Failed(String),
 }
 
-impl AuditionError {
-    pub fn into_message(self) -> String {
-        match self {
-            AuditionError::Invalid(m) | AuditionError::Failed(m) => m,
-        }
-    }
-}
-
 pub(super) struct Auditioning {
     what: Audition,
     before: Arc<undo::Model>,
