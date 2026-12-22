@@ -81,6 +81,26 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(engine-worker-given-up PROPERTIES TIMEOUT 90)
     add_test(NAME engine-reopen-last COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_last.py" $<TARGET_FILE:oscairn_engine_host>)
     set_tests_properties(engine-reopen-last PROPERTIES TIMEOUT 120)
+    if(OSCAIRN_CONTROL STREQUAL "rust" AND NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+        # RFC 0049: the engine's shell in Rust (rust/), null device only and not installed until hosts/audio's devices are
+        # Rust too; held to the C++ shell's own tests. Not under a sanitizer, whose runtime its workers' programs have, not it.
+        oscairn_core_program(oscairn-engine-rust oscairn-engine-host "${CMAKE_CURRENT_BINARY_DIR}/oscairn-engine-rust" ENV
+            OSCAIRN_PLUGIN_DIR=$<TARGET_FILE_DIR:oscairn_step_sequencer>
+            OSCAIRN_PLUGIN_WORKER_PATH=$<TARGET_FILE:oscairn-plugin-worker>
+            OSCAIRN_PLUGIN_SCAN_PATH=${engine_scan})
+        add_dependencies(oscairn-engine-rust oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+        function(engine_shell_test name script)
+            add_test(NAME engine-shell-${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/${script}" $<TARGET_FILE:oscairn-engine-rust> ${ARGN})
+            set_tests_properties(engine-shell-${name} PROPERTIES TIMEOUT 120)
+        endfunction()
+        engine_shell_test(timing engine_timing.py $<TARGET_FILE:oscairn-engine-timing>)
+        engine_shell_test(worker-given-up worker_given_up.py $<TARGET_FILE:oscairn_basic_synth>)
+        engine_shell_test(reopen-last reopen_last.py)
+        engine_shell_test(session rust_session.py)
+        engine_shell_test(managed managed.py)
+    endif()
+    add_test(NAME engine-managed COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/managed.py" $<TARGET_FILE:oscairn_engine_host>)
+    set_tests_properties(engine-managed PROPERTIES TIMEOUT 120)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
