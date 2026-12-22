@@ -72,9 +72,6 @@ fn fetch(url: &str, from: u64, sink: &mut dyn FnMut(i32, &[u8]) -> bool, limits:
     if !web_address(url) || url.bytes().any(|c| c < b' ' || c == 127) {
         return Err(format!("cannot reach {url:?}: not an http:// or https:// address"));
     }
-    if from > limits.body {
-        return Err(format!("cannot reach {url}: {TOO_LARGE}"));
-    }
     let address = std::ffi::CString::new(url).map_err(|_| format!("cannot reach {url:?}"))?;
     system::fetch(url, &address, from, sink, limits)
 }

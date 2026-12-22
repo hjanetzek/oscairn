@@ -50,7 +50,6 @@ fn serve(mut to: TcpStream, log: &Log) -> std::io::Result<()> {
         "/empty" => send("200 OK", 0, b"")?,
         "/missing" => send("404 Not Found", 7, b"nothing")?,
         "/broken" => send("503 Service Unavailable", 0, b"")?,
-        "/disk" => send("302 Found\r\nLocation: file:///etc/hosts", 0, b"")?,
         "/headers" => send(&format!("200 OK\r\nX-Long: {}", "x".repeat(4000)), 2, b"ok")?,
         "/silent" => std::thread::sleep(Duration::from_secs(30)),
         "/drip" => {
@@ -60,6 +59,7 @@ fn serve(mut to: TcpStream, log: &Log) -> std::io::Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        to if to.starts_with("/to/") => send(&format!("302 Found\r\nLocation: {}", &to[4..]), 0, b"")?,
         _ => {
             let left: u32 = path.strip_prefix("/hop/").and_then(|n| n.parse().ok()).unwrap_or(0);
             send(&format!("302 Found\r\nLocation: /hop/{}", left.saturating_sub(1)), 3, b"hop")?
@@ -104,6 +104,7 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 fn ours(url: &str, from: u64, stop: bool) -> String {
     let (mut seen, mut body) = (-1, String::new());
     let got = transport().expect("a transport")(url, from, &mut |status, data| {
+        assert!(!stop || seen == -1, "the sink is called again after it stopped");
         seen = status;
         if !stop {
             data.iter().for_each(|b| write!(body, "{b:02x}").unwrap());
@@ -195,8 +196,14 @@ fn only_web_addresses_are_fetched() {
     for url in ["file:///etc/hosts", "ftp://127.0.0.1/", "data:,x", "", "http", "://", "http://a/\0", "http://a/\r\nX: y"] {
         refused(limited(url, 0, &LIMITS), "not an http:// or https:// address");
     }
-    let got = limited(&format!("{}/disk", server().base), 0, &LIMITS);
-    assert!(got.0.is_err() && got.1 == 0, "a redirect to a file: {got:?}");
+    let server = server();
+    let ftp = TcpListener::bind("127.0.0.1:0").expect("a local port");
+    ftp.set_nonblocking(true).expect("nonblocking");
+    for to in ["file:///etc/hosts".into(), "data:text/plain,x".into(), format!("ftp://{}/x", ftp.local_addr().expect("its address"))] {
+        let got = limited(&format!("{}/to/{to}", server.base), 0, &Limits { idle: 2, ..LIMITS });
+        assert!(got.0.is_err() && got.1 == 0, "a redirect to {to}: {got:?}");
+    }
+    assert!(ftp.accept().is_err(), "the redirect to ftp:// is not followed");
 }
 
 #[test]
@@ -213,7 +220,6 @@ fn a_body_past_the_limit_is_refused() {
     refused(limited(&url("/file"), 60_000, &limits(99_999)), TOO_LARGE);
     assert_eq!(limited(&url("/whole"), 60_000, &limits(100_000)), (Ok(200), 100_000));
     refused(limited(&url("/file"), 1001, &limits(1000)), TOO_LARGE);
-    assert!(limited(&url("/file"), u64::MAX, &LIMITS).0.is_err());
 }
 
 #[test]

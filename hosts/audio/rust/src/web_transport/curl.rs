@@ -17,9 +17,8 @@ const MAXREDIRS: c_int = 68;
 const NOSIGNAL: c_int = 99;
 const TIMEOUT_MS: c_int = 155;
 const CONNECTTIMEOUT_MS: c_int = 156;
-// The bit masks, not the _STR options that replace them: those are 7.85's, and Ubuntu 22.04 has 7.81.
+// The bit mask, not the _STR option that replaces it: that is 7.85's, and Ubuntu 22.04 has 7.81.
 const PROTOCOLS: c_int = 181;
-const REDIR_PROTOCOLS: c_int = 182;
 const HTTP_AND_HTTPS: c_long = 1 | 2;
 const WRITEDATA: c_int = 10001;
 const URL: c_int = 10002;
@@ -123,8 +122,7 @@ pub(super) fn fetch(url: &str, address: &CStr, from: u64, sink: &mut dyn FnMut(i
         (FOLLOWLOCATION, 1), // release downloads redirect to another host
         (MAXREDIRS, c_long::from(limits.redirects)),
         (NOSIGNAL, 1),
-        (PROTOCOLS, HTTP_AND_HTTPS),
-        (REDIR_PROTOCOLS, HTTP_AND_HTTPS),
+        (PROTOCOLS, HTTP_AND_HTTPS), // redirects too
     ];
     // SAFETY: a live handle, each option with the type it takes (a long; a string, which libcurl copies; a callback; a
     // pointer to `download`, which outlives the transfer).
