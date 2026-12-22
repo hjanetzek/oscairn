@@ -662,14 +662,26 @@ namespace
             }
             else if( word == "plugin-store" ) // install a fixture build into the version store used by parts.useVersion
             {
-                std::string format, id, version, key, more;
-                words >> format >> id >> version >> key;
-                if( format.empty() || id.empty() || version.empty() || key.empty() || ( words >> more ) || !fixtures.contains(key) )
-                    throw std::runtime_error("plugin-store FORMAT ID VERSION FIXTURE");
+                std::string format, id, version, key, layouts, more;
+                words >> format >> id >> version >> key >> layouts;
+                if( format.empty() || id.empty() || version.empty() || key.empty() || ( words >> more ) || !fixtures.contains(key) || ( !layouts.empty() && !fixtures.contains(layouts) ) )
+                    throw std::runtime_error("plugin-store FORMAT ID VERSION FIXTURE [LAYOUTS]");
                 const auto source = fixtures.at(key);
                 const auto folder = fs::path(fixtures.at("data")) / "Plugins" / format / oscairn::pluginFolderName(id,version) / oscairn::platform();
                 fs::create_directories(folder);
                 fs::copy_file(source,folder / fs::path(source).filename(),fs::copy_options::overwrite_existing);
+                if( !layouts.empty() )
+                {
+                    fs::create_directories(folder / "Layouts" / id);
+                    fs::copy(fs::path(fixtures.at(layouts)).parent_path() / "Layouts" / id,folder / "Layouts" / id);
+                }
+                mark(text);
+            }
+            else if( word == "version-job" ) // wait for a version job's thread, so the next versions.job answers its end
+            {
+                uint64_t job = 0;
+                if( !( words >> job ) ) throw std::runtime_error("version-job JOB");
+                while( control().versionJob(job).state == "running" ) std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 mark(text);
             }
             else if( word == "claim" ) // sign both builds of a version claim and trust its fixed test key

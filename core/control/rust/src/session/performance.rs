@@ -277,6 +277,11 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
     normalized_item_dependencies(out)
 }
 
+/// A document's `dependencies` member, written from what its nodes hold (performance.cpp's documentDependenciesJson).
+pub(crate) fn document_dependencies_json(document: &json::Value) -> Result<String, String> {
+    item_dependencies_json(item_dependencies_of(document)?)
+}
+
 // RFC 0052's itemChoices: a node's last choice per picker and filter value, at most 64, each a dependencies.items entry.
 /// A node's saved itemChoices (performance.cpp's itemChoicesOf): at most 64, each a whole value, a lowercase picker
 /// word and an item reference, no picker and value twice.

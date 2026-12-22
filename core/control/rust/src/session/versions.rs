@@ -442,6 +442,22 @@ fn compare_models(
     Ok(())
 }
 
+/// Whether a move keeps a saved item choice (RFC 0052): its picker is in the new version, of the same type, and its value
+/// is one the picker's filter parameter still takes.
+fn keeps_choice(choice: &Value, pickers: &[super::item_choice::LayoutPicker], newer: &oscairn_engine_core::graph::Host) -> bool {
+    let id = fv::text(choice.member("picker"));
+    let Some(picker) = pickers.iter().find(|p| p.id == id) else { return false };
+    if picker.kind != fv::text(choice.member("type")) {
+        return false;
+    }
+    if picker.param == u32::MAX {
+        return true; // no filter
+    }
+    let Some(Value::Number(value)) = choice.member("value") else { return false };
+    let Ok(value) = value.parse::<f64>() else { return false };
+    newer.parameters(|ps| ps.iter().find(|p| p.id == picker.param).is_some_and(|p| value >= p.minimum && value <= p.maximum))
+}
+
 /// Write a parsed JSON document minified, replacing exact nodes keyed by pointer address.
 fn write_with(out: &mut String, v: &Value, with: &BTreeMap<usize, String>) {
     let key = (v as *const Value) as usize;
@@ -539,6 +555,9 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
             None => BTreeMap::new(),
         };
         let mut with: BTreeMap<usize, String> = BTreeMap::new();
+        // RFC 0052: the pickers the new version's layouts still have, whose itemChoices the move keeps.
+        let pickers = if t.do_move { super::item_choice::layout_pickers(&t.build, &t.plugin.id) } else { Vec::new() };
+        let mut choices_dropped = false;
         for node in &using {
             let key = fv::text(node.member("key"));
             if key.is_empty() || key.contains('/') || key.starts_with('.') {
@@ -613,6 +632,19 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
                     }
                     compare_models(&older, &fresh, &key, &old_pickers, &new_pickers, &mut out.item.models)?;
                 }
+                if let Some(choices) = node.member("itemChoices").filter(|_| t.do_move) {
+                    let mut kept = Vec::new();
+                    for c in fv::elements(Some(choices)) {
+                        if keeps_choice(c, &pickers, &fresh) {
+                            let mut text = String::new();
+                            write_with(&mut text, c, &BTreeMap::new());
+                            kept.push(text);
+                        } else {
+                            choices_dropped = true;
+                        }
+                    }
+                    with.insert((choices as *const Value) as usize, format!("[{}]", kept.join(",")));
+                }
                 if t.do_move {
                     let written = dir
                         .parent()
@@ -673,6 +705,13 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
         }
         let mut rewritten = String::new();
         write_with(&mut rewritten, &doc, &with);
+        if let Some(dependencies) = doc.member("dependencies").filter(|_| choices_dropped) {
+            // dependencies.items holds the nodes' itemChoices (RFC 0052): written again from what the move kept.
+            let moved = crate::json::parse(rewritten.as_bytes()).ok_or("the moved document does not read back")?;
+            with.insert((dependencies as *const Value) as usize, super::performance::document_dependencies_json(&moved)?);
+            rewritten.clear();
+            write_with(&mut rewritten, &doc, &with);
+        }
         rewritten.push('\n');
         let file = copy.join(&ty.document);
         write_atomically(&file, &rewritten)?;
