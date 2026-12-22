@@ -842,7 +842,7 @@ code from an unknown source and the refusal for a revoked key, Install anyway); 
 (`export.rs`: edited parts' Sounds, signature or a new key, written beside and renamed over an old file); the Libraries
 menu (`libraries.rs`: folders indexed in place, a hidden tag shown again, plugins in the store with builds and removal,
 a library uninstalled); the Catalog (`catalog.rs`, `catalog_flow.rs`: repositories read with `packages.list` jobs polled
-by `packages.job`, tabs, a package's details, install and update, trust questions); importing parts and scenes
+by `packages.job`, tabs, a package's details and optional parts, install, update and cancel, trust questions); importing parts and scenes
 (`import.rs`). Long requests go through `jobs.rs`, each asked again while the engine is busy.
 
 ## Settings

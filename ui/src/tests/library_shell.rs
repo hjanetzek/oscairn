@@ -320,7 +320,7 @@ fn a_package_is_chosen_installed_and_canceled_by_the_dial() {
     s.serve();
     row_press("examples");
     assert!(!rows(&ui)[1].on, "the checkbox is turned off");
-    (s.e.progress, s.e.job_polls) = (Some((12 << 20, 340 << 20)), u32::MAX);
+    (s.e.progress, s.e.job_polls) = (Some((12 << 20, 340 << 20)), 60);
     row_press("Install");
     s.serve_until(|_| footer(&ui).0.contains("MB"));
     assert_eq!(footer(&ui).0, "Installing org.example.organ 1.0.0... 12.0 MB of 340.0 MB");
