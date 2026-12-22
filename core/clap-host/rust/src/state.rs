@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! StateFiles.h (core/plugin-host/src): a state bundle made in a private folder beside its destination and renamed
 //! into place whole, and size-limited reads; failures worded as the C++ throws them.
-use crate::host::Failure;
+use crate::host::{Failure, Parameter, MAX_EVENTS};
+use crate::instance::precise;
+use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use std::ffi::{c_char, c_int};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -170,6 +172,90 @@ pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
         return Err(Failure::runtime(format!("Cannot read state file: {}", path.display())));
     }
     Ok(data)
+}
+
+/// PluginHost::saveSnapshot: the whole state where the plugin saves one (`save_state`), else its writable parameters as
+/// text, in a bundle published at `directory`.
+pub fn save_snapshot(
+    directory: &str,
+    parameters: &[Parameter],
+    value_of: impl Fn(u32) -> f64,
+    save_state: Option<impl FnOnce(&str) -> Result<(), Failure>>,
+) -> Result<(), Failure> {
+    let bundle = Bundle::new(directory)?;
+    let mut out = String::new();
+    if let Some(save) = save_state {
+        save(&bundle.temporary.join("state").to_string_lossy())?;
+        out += "state 1\n";
+    } else {
+        let writable: Vec<u32> = parameters.iter().filter(|p| p.flags & CLAP_PARAM_IS_READONLY == 0).map(|p| p.id).collect();
+        if writable.len() > MAX_EVENTS {
+            return Err(Failure::runtime("Parameter-only snapshots support at most 2048 writable parameters"));
+        }
+        out += "parameters 1\n";
+        for id in writable {
+            let value = value_of(id);
+            if !value.is_finite() {
+                return Err(Failure::runtime("Nonfinite plugin parameter"));
+            }
+            out += &format!("{id} {}\n", precise(value));
+        }
+    }
+    write(&bundle.temporary.join("snapshot"), out.as_bytes())?;
+    bundle.publish()
+}
+/// PluginHost::loadSnapshot; a plugin with sound `contexts` takes no parameter-only snapshot.
+pub fn load_snapshot(
+    directory: &str,
+    parameters: &[Parameter],
+    contexts: bool,
+    load_state: impl FnOnce(&str) -> Result<(), Failure>,
+    set_parameter: impl Fn(u32, f64) -> bool,
+) -> Result<(), Failure> {
+    let data = read(&Path::new(directory).join("snapshot"), 2 * 1024 * 1024)?;
+    let text = String::from_utf8_lossy(&data);
+    let mut words = text.split_ascii_whitespace();
+    let kind = words.next().unwrap_or_default();
+    if words.next().and_then(|v| v.parse::<u32>().ok()) != Some(1) {
+        return Err(Failure::runtime("Invalid plugin snapshot version"));
+    }
+    if kind == "state" {
+        if words.next().is_some() {
+            return Err(Failure::runtime("Trailing snapshot data"));
+        }
+        return load_state(&Path::new(directory).join("state").to_string_lossy());
+    }
+    if kind != "parameters" || contexts {
+        return Err(Failure::runtime("Unsupported parameter-only snapshot"));
+    }
+    let mut values: Vec<(u32, f64)> = Vec::new();
+    let invalid = || Failure::runtime("Invalid parameter snapshot");
+    while let Some(id) = words.next() {
+        let id = id.parse::<u32>().map_err(|_| invalid())?;
+        let value = words.next().and_then(|v| v.parse::<f64>().ok()).ok_or_else(invalid)?;
+        if values.len() >= MAX_EVENTS || !value.is_finite() {
+            return Err(invalid());
+        }
+        let fits = parameters.iter().find(|p| p.id == id).is_some_and(|p| {
+            p.flags & CLAP_PARAM_IS_READONLY == 0
+                && value >= p.minimum
+                && value <= p.maximum
+                && (p.flags & CLAP_PARAM_IS_STEPPED == 0 || value == value.trunc())
+        });
+        if !fits || values.iter().any(|v| v.0 == id) {
+            return Err(Failure::runtime("Snapshot parameter does not match plugin"));
+        }
+        values.push((id, value));
+    }
+    if values.len() != parameters.iter().filter(|p| p.flags & CLAP_PARAM_IS_READONLY == 0).count() {
+        return Err(Failure::runtime("Incomplete parameter snapshot"));
+    }
+    for (id, value) in values {
+        if !set_parameter(id, value) {
+            return Err(Failure::runtime("Snapshot parameter queue full"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
