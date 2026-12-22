@@ -2958,4 +2958,44 @@ mod tests {
         let answer = rpc.dispatch(&mut engine, br#"{"jsonrpc":"2.0","id":2,"method":"graph.get"}"#).unwrap();
         assert!(answer.contains(r#""audioOutputs":[{"id":0,"name":"Device outputs""#), "{answer}");
     }
+    #[test]
+    fn save_sound_returned_id_feeds_from_sound() {
+        struct TempHome(std::path::PathBuf);
+        impl Drop for TempHome {
+            fn drop(&mut self) {
+                crate::files::TEST_DATA_HOME.set(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let home = std::env::temp_dir().join(format!("oscairn-rpc-sound-round-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::files::TEST_DATA_HOME.set(Some(home.clone()));
+        let _home = TempHome(home);
+
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let part = session.add_part("Lead", PartInput::default(), None).unwrap();
+        session.commit().unwrap();
+        let mut rpc = JsonRpc::new();
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"parts.saveSound","params":{{"part":{part},"name":"Check","new":true}}}}"#
+        );
+        let saved = rpc.dispatch(&mut session, request.as_bytes()).unwrap();
+        let document = json::parse(saved.as_bytes()).unwrap();
+        let id = document
+            .member("result")
+            .and_then(|result| result.member("id"))
+            .and_then(|value| match value {
+                Value::String(id) => Some(id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!id.is_empty(), "saveSound returned no Sound ID: {saved}");
+
+        let request = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"parts.fromSound","params":{{"id":"{id}"}}}}"#);
+        let loaded = rpc.dispatch(&mut session, request.as_bytes()).unwrap();
+        assert!(loaded.contains(r#""result":{"part":"#), "fromSound refused the returned ID {id}: {loaded}");
+        assert_eq!(session.parts().len(), 2, "the returned ID made a second part");
+        assert_eq!(session.parts().last().unwrap().from.sound, id, "the new part keeps the returned Sound ID");
+    }
 }
