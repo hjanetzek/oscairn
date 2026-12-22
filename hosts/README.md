@@ -43,6 +43,7 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
 - `common/`: what the engine and the apps share, apart from any UI: device profiles (`Profile`, `profiles/`),
   session setup (`SessionSetup`), app manifests (`AppManifest`), `Executable.h`, the built-in themes (`themes/`,
   which the Rust UI embeds) and their tests (`common-profile`, `common-executable-file`). They use the core's JSON and `std::filesystem`, no JUCE.
+  `common/rust` is their Rust port (#23), checked against the C++ by `common-rust-differential`; the C++ engine still uses the C++.
 - `standalone/`: the desktop app's build: no program of its own. `oscairn-ui` ([Rust UI](../docs/rust-ui.md), "On a computer")
   is the app; it starts `oscairn-engine` from beside it, restarts it when it ends, and stops it on quit. The folder holds
   the CMake target that puts them together (the macOS bundle `Oscairn.app`, or a folder), the bundle's `Info.plist.in`, the
