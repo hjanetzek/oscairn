@@ -19,8 +19,6 @@ mod event;
 pub mod lv2;
 pub mod math;
 pub mod graph;
-#[cfg(feature = "lv2")]
-mod lv2;
 mod notes;
 #[cfg(feature = "package")]
 mod package;
