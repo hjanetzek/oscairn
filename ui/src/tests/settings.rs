@@ -116,16 +116,21 @@ impl Rig {
         panic!("the screen never stopped asking");
     }
 
+    /// Answers what was asked later, once.
+    pub fn later(&mut self) {
+        for send in std::mem::take(&mut self.waiting) {
+            self.answer(send);
+        }
+        self.settle();
+    }
+
     /// Answers what was asked later, and what that makes it ask, until nothing is waiting.
     pub fn later_all(&mut self) {
         for _ in 0..80 {
             if self.waiting.is_empty() {
                 return;
             }
-            for send in std::mem::take(&mut self.waiting) {
-                self.answer(send);
-            }
-            self.settle();
+            self.later();
         }
         panic!("the screen kept asking later");
     }

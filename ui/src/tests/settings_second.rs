@@ -1048,6 +1048,27 @@ fn canceling_an_install_asks_nothing() {
     assert!(rows(r.ui()).iter().all(|x| !x.off), "the rows are not left faint");
 }
 
+// An install under way says the bytes as they arrive, and Cancel stops it: the rows come back, and it says so (RFC 0050).
+#[test]
+fn an_install_says_its_bytes_and_is_canceled() {
+    let mut r = available();
+    (r.e.progress, r.e.job_polls) = (Some((12 << 20, 340 << 20)), 3);
+    r.act(Action::Move { pane: None, by: 1 });
+    r.act(Action::Move { pane: None, by: 1 }); // Beta Pack
+    r.tool("Update");
+    r.answer_notice("Update");
+    assert!(r.c.bar_tools().iter().all(|t| t.label != "Cancel install"), "nothing to cancel before the job says so");
+    r.later();
+    assert_eq!(r.said(), "Installing Beta Pack 2.5.0... 12.0 MB of 340.0 MB");
+    r.tool("Refresh");
+    assert!(r.e.called("packages.cancel").is_empty(), "the other actions wait");
+    r.tool("Cancel install");
+    r.later_all();
+    assert_eq!(r.e.called("packages.cancel").len(), 1);
+    assert!(r.danger_lines().join(" ").contains("Canceled. Nothing was installed."), "{:?}", r.danger_lines());
+    assert!(r.c.bar_tools().iter().all(|t| t.label != "Cancel install") && rows(r.ui()).iter().all(|x| !x.off), "the page is as before");
+}
+
 // A failed install says the engine's words, the rows come back, nothing is read again (P).
 #[test]
 fn a_failed_install_says_the_engines_words() {
