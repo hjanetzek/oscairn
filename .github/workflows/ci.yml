@@ -68,40 +68,15 @@ jobs:
             echo "ui=true" >> "$GITHUB_OUTPUT"
           fi
 
-  choose-macos-runner:
-    # Where this run's macOS jobs go: the self-hosted Mac mini when one of its runners is idle, else GitHub's macos-15
-    # (also when the API does not answer). Never the mini for a pull request from another repository: its code is
-    # untrusted. The matrices keep saying macos-15, which names the jobs and the artifacts.
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {}
-    outputs:
-      runner: ${{ steps.choose.outputs.runner }}
-    steps:
-      - name: Choose the macOS runner
-        id: choose
-        env:
-          GH_TOKEN: ${{ secrets.ORG_RUNNERS_READ_TOKEN }}
-          # not only fork == true: a pull request whose fork was deleted has no head repository
-          UNTRUSTED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-        run: |
-          runner='["macos-15"]'
-          if [ "$UNTRUSTED" = false ] && [ -n "$GH_TOKEN" ] &&
-            idle=$(timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '[.runners[] | select(.status == "online" and .busy == false and any(.labels[]; .name == "oscairn-mini"))] | length') &&
-            [ "$idle" -gt 0 ]; then
-            runner='["self-hosted","macOS","ARM64","oscairn-mini"]'
-          fi
-          echo "runner=$runner" | tee -a "$GITHUB_OUTPUT"
-
   build:
     name: build (${{ matrix.os }})
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -122,7 +97,7 @@ jobs:
 
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
-        run: brew list ccache ninja lilv lv2 > /dev/null 2>&1 || brew install ccache ninja lilv lv2
+        run: brew install ccache ninja lilv lv2
 
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
@@ -164,7 +139,7 @@ jobs:
   build-and-test:
     # Shard 0 of each OS also runs the checks that need the build but no test number (the production tests below).
     name: build-and-test (${{ matrix.os }}, shard ${{ matrix.shard }} of ${{ matrix.shards }})
-    needs: [build, choose-macos-runner]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -177,7 +152,7 @@ jobs:
           - { os: macos-15, shards: 4, shard: 1 }
           - { os: macos-15, shards: 4, shard: 2 }
           - { os: macos-15, shards: 4, shard: 3 }
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -195,25 +170,17 @@ jobs:
 
       - name: Install the test tools (macOS)
         if: runner.os == 'macOS'
-        run: brew list lilv lv2 > /dev/null 2>&1 || brew install lilv lv2
+        run: brew install lilv lv2
 
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
 
       - name: Take the build from the build job
-        id: tree
         uses: ./.github/actions/tree-handoff
         with:
           phase: unpack
           name: build-${{ matrix.os }}
           dir: build
-
-      - name: Build here (the build job's workspace had another path)
-        # Only on self-hosted runners, whose workspaces differ; configured as the build job does on macOS.
-        if: steps.tree.outputs.moved == 'true'
-        run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_LV2=ON
-          cmake --build build
 
       - name: Fetch the core workspace's crates
         # The tests run cargo offline (engine-core-cargo, engine-core-bench, package-rust), and cargo resolves core/Cargo.lock's
@@ -339,13 +306,13 @@ jobs:
     # desktop-rust-ui test, which starts the real oscairn-ui with no window (--no-window) and watches it start, restart
     # and stop the engine. macOS only. The engine runs on the null audio device (--audio null), so the runner needs no
     # audio hardware.
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ${{ fromJSON(needs.choose-macos-runner.outputs.runner) }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
-        run: brew list ccache ninja > /dev/null 2>&1 || brew install ccache ninja
+        run: brew install ccache ninja
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
 
@@ -490,13 +457,13 @@ jobs:
     # on the C++ shell's and on the Rust one's (rust/), until RFC 0049's flip leaves one. Windows waits for the plugin
     # core's port (RFC 0041): it is not built there yet. The bundles are kept as an artifact, unsigned, to try by hand.
     name: daw-formats (${{ matrix.os }})
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja (Linux)
@@ -504,7 +471,7 @@ jobs:
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
-        run: brew list ninja > /dev/null 2>&1 || brew install ninja
+        run: brew install ninja
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
       - name: Configure
@@ -515,16 +482,12 @@ jobs:
         run: ctest --test-dir build-formats -R "^plugin-(vst3|auv2)" --output-on-failure
       - name: auval
         if: runner.os == 'macOS'
-        # auval finds only installed units; the registrar is restarted so it sees the new folder at once. The home
-        # folder is left as it was: a self-hosted runner's is a real user's, who may have the unit installed.
+        # auval finds only installed units; the registrar is restarted so it sees the new folder at once (a throwaway runner)
         run: |
-          unit=~/Library/Audio/Plug-Ins/Components/Oscairn.component
-          mkdir -p "${unit%/*}"
-          if [ -e "$unit" ]; then mv "$unit" "$RUNNER_TEMP/kept.component"; fi
-          trap 'rm -rf "$unit"; if [ -e "$RUNNER_TEMP/kept.component" ]; then mv "$RUNNER_TEMP/kept.component" "$unit"; fi' EXIT
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
           for shell in . rust; do
-            rm -rf "$unit"
-            cp -R build-formats/hosts/plugin-clap/$shell/Oscairn.component "$unit"
+            rm -rf ~/Library/Audio/Plug-Ins/Components/Oscairn.component
+            cp -R build-formats/hosts/plugin-clap/$shell/Oscairn.component ~/Library/Audio/Plug-Ins/Components/
             killall -9 AudioComponentRegistrar || true
             for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
             auval -strict -v aumu Oscr Oscn
@@ -631,13 +594,13 @@ jobs:
     # and worker-vectors-record makes new vectors from them, kept as the artifact worker-vectors-<os> (for a reviewed change
     # of behavior). Windows builds what the windows job does of the plugin host (OSCAIRN_POSIX_HOST off).
     name: worker vectors (${{ matrix.os }})
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja (Linux)
@@ -645,7 +608,7 @@ jobs:
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libsndfile1-dev libsamplerate0-dev python3-jsonschema
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
-        run: brew list ninja > /dev/null 2>&1 || brew install ninja
+        run: brew install ninja
       - name: MSVC developer environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -727,7 +690,7 @@ jobs:
     # was cancelled or never ran for another reason. The one name a branch rule requires.
     name: CI result
     if: always()
-    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, thread-sanitizer-build, thread-sanitizer, clap-host-replay-arm, worker-replay, control-rust]
+    needs: [changes, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, thread-sanitizer-build, thread-sanitizer, clap-host-replay-arm, worker-replay, control-rust]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed or was skipped
