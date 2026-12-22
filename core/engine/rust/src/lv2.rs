@@ -128,8 +128,8 @@ impl Lv2Plugin {
     }
     #[allow(clippy::mut_from_ref)]
     fn host_mut(&self) -> &mut Host {
-        // SAFETY: the calls plugin_host.h allows at once are the host's to keep apart, as in lv2-host/rust/src/ffi.rs, which
-        // reaches it the same way (and tracks moving the host to interior mutability).
+        // SAFETY: not fully upheld: plugin_host.h allows calls from two threads at once, so two &mut can exist, as in
+        // lv2-host/rust/src/ffi.rs. The fields those calls share are the host's to keep apart; interior mutability is the fix.
         unsafe { &mut *self.host.get() }
     }
 
