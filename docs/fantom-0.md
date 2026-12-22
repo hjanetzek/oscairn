@@ -1371,7 +1371,9 @@ has no uinput); not yet run on the unit. MENU held at power-on is still read on 
 
 ### What it does not do yet
 
-- **Lamps:** none is set; they go over `/dev/ttyGS0` (Lamps), which Oscairn only reads.
+- **The lamps of DEC and INC:** their numbers are not known. On the unit (2026-11-28) none of the
+  lamps 0 to 131 was theirs; higher numbers were tried too, but not watched closely enough to rule
+  out. The map gives them none, so `panel.lamps` answers `dec` and `inc` in `unknown`.
 - **Fixed controls** (the VALUE dial, cursor, ENTER, EXIT, transport and the rest) decode and show
   in the dump, and WRITE, MENU and TEMPO reach the engine from `gpio-keys`, but the engine has
   nothing to give most of them to: the controller layer plays assignable controls only. PLAY and
