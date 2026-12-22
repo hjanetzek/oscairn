@@ -250,6 +250,8 @@ fn retagging_a_file_keeps_its_identity() {
         let run = run(name, bytes);
         let output = String::from_utf8(run.output).unwrap();
         assert_eq!(run.outcome, Outcome::Exited, "{name}: {output}{}", run.stderr_tail);
+        let rust = oscairn_package::extract::extract("audio", &folder.0.join(name)).unwrap();
+        assert_eq!(String::from_utf8(rust).unwrap(), output, "{name}: the Rust extractor answers as the helper does");
         let answer = json::parse(output.as_bytes()).unwrap();
         let string = |v: Option<&Value>| if let Some(Value::String(s)) = v { s.clone() } else { String::new() };
         (string(answer.member("identity")), string(answer.member("fields").and_then(|f| f.member("title"))), output)
