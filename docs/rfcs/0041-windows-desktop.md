@@ -136,14 +136,17 @@ documentation, which gains a Windows paragraph.
 
 `makeRealtime` (`core/plugin-host/src/Worker.cpp:60-71`) gains its third branch:
 `AvSetMmThreadCharacteristics` with the `Pro Audio` task, and `AvSetMmThreadPriority` above the
-pool threads. The engine's and worker's block pacing asks Windows to hold the system timer at
-1 ms while playing (`timeBeginPeriod`; how that behaves on current Windows 11, where the
-kernel's timer granularity changed, is to check at step 4). Page locking (`mlockall`,
-`core/plugin-host/src/plugin_host.cpp:254-262`, and the recorder's `mlock`) becomes best-effort
-`VirtualLock`, reported as "memory not locked" exactly as today when it fails. `oom_score_adj`
-has no Windows equivalent and is reported as not done, which the code's existing
-return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
-`core/plugin-host/include/oscairn/plugin_host.h:171`).
+pool threads.
+
+Built, not yet run on a Windows machine (#167): the engine and each worker hold the system timer
+at 1 ms from their start (`timeBeginPeriod`, per process since Windows 10 2004), and tell Windows
+not to take that or the processor's speed back from a process with no window in sight
+(`SetProcessInformation`, `ProcessPowerThrottling`), which Windows 11 otherwise may. At the
+reliability levels that ask for it, `applyMemoryPolicy` locks the memory the process has then
+(`VirtualLock`, the working set's minimum raised for it, since that bounds what can be locked) and
+says what it could not lock; Windows has no `mlockall` for memory allocated later and no
+`oom_score_adj`, and it says that too. The Rust recorder's ring is locked the same way, at every
+level and best effort, as with `mlock`. All of it is in `core/engine/rust/src/worker/sys_windows.rs`.
 
 ### Plugin loading, scanning and windows
 
@@ -167,7 +170,8 @@ return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
   (`SHGetKnownFolderPath(FOLDERID_RoamingAppData)`), with `OSCAIRN_DATA_HOME` still winning
   (`core/control/src/library.cpp:95`). `%LOCALAPPDATA%` for the plugin store would split one
   library across two roots; it stays one folder.
-- Names: `Library::newFolder` already maps everything outside letters, digits, space, `-` and
+- Names (the Rust Library does all of this; the C++ one, which the shipped engine still uses, only
+  the mapping): `Library::newFolder` already maps everything outside letters, digits, space, `-` and
   `_` to `_` (`core/control/src/library.cpp:371-372`), so no Sound or Performance folder made by
   Oscairn holds a Windows-forbidden character. Three gaps remain and are fixed at the same place:
   Windows reserved device names (`CON`, `PRN`, `NUL`, `COM1`… case-insensitive) collide with the
@@ -219,8 +223,10 @@ return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
 - Whether to enable JUCE's ASIO support in the desktop app (the ASIO SDK has its own license
   terms, to check against the AGPL), and what the Settings app's Audio page shows
   when a device offers both WASAPI and ASIO.
-- Whether the job-object commit limit or a per-allocation cap matches RFC 0025's resident-memory
-  budget better; measure against `worker-bench` at step 3.
+- How well the supervisor's reading of a worker's commit matches RFC 0025's resident-memory
+  budget; measure with `worker-bench`. The supervisor holds a worker to its limit. A Job Object of
+  the worker's own refuses what it commits past four times that, for allocations faster than the
+  supervisor; it follows the limit as the plugins' declarations move it.
 - 32-bit and ARM64 Windows: only x86_64 is planned; whether ARM64 matters enough to keep the
   layer free of x86 assumptions costs one extra CI job, not a design change.
 

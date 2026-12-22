@@ -20,6 +20,7 @@
 #include <thread>
 #ifdef _WIN32
 #include "posix_win32.h"
+#include "worker_host.h"
 #include <psapi.h>
 #else
 #include <unistd.h>
@@ -429,6 +430,12 @@ namespace oscairn
         // The vDSO's clock data page cannot be locked and is mapped into the process at its first read: a
         // worker whose first clock read was its audio thread's took a fault there. Read now, at the start.
         (void)std::chrono::steady_clock::now();
+#ifdef _WIN32
+        // The Rust worker's, which holds the process's timer at 1 ms too, at any level.
+        std::string notDone;
+        oscairn_worker_host_apply_memory_policy(oomScoreAdj, [](void* to, const char* bytes, size_t size) { static_cast<std::string*>(to)->assign(bytes, size); }, &notDone);
+        return notDone;
+#else
         const char* level=std::getenv("OSCAIRN_RELIABILITY");
         if(!level || (std::string(level)!="instrument" && std::string(level)!="pass-through"))return {};
 #ifdef __linux__
@@ -482,6 +489,7 @@ namespace oscairn
 #else
         (void)oomScoreAdj;
         return "memory locking and the out-of-memory order are Linux only";
+#endif
 #endif
     }
 

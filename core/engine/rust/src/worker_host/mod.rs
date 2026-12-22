@@ -929,8 +929,9 @@ impl Process {
     }
 
     // RFC 0025, Linux: with a delegated cgroup v2 subtree (OSCAIRN_CGROUP, which the session makes, RFC 0028), each worker in
-    // a cgroup of its own whose memory.max is its limit, with no swap. Elsewhere, or without one, the supervisor's reading
-    // alone limits it.
+    // a cgroup of its own whose memory.max is its limit, with no swap. On Windows each has a Job Object of its own, which
+    // refuses what it commits past four times its limit. Elsewhere, or without a subtree, the supervisor's reading alone
+    // limits it.
     fn join_cgroup(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -946,6 +947,8 @@ impl Process {
             self.ctl().cgroup = cgroup;
             self.limit_cgroup();
         }
+        #[cfg(windows)]
+        self.limit_cgroup();
     }
     fn limit_cgroup(&self) {
         #[cfg(target_os = "linux")]
@@ -956,6 +959,8 @@ impl Process {
                 os::put(&c.join("memory.max"), &if limit != 0 { limit.to_string() } else { "max".into() });
             }
         }
+        #[cfg(windows)]
+        os::limit_memory(self.pid.load(SeqCst), self.memory_limit.load(SeqCst));
     }
     /// Once its process is reaped.
     fn leave_cgroup(&self) {

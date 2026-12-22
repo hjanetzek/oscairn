@@ -716,6 +716,16 @@ pub unsafe extern "C" fn oscairn_worker_host_prestart(
     let program = String::from_utf8_lossy(unsafe { bytes(program, size) }).into_owned();
     super::prestart(&program, rate, frames, memory_limit, chain, count);
 }
+/// applyMemoryPolicy on Windows: what could not be done goes to `to`.
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_apply_memory_policy(oom_score_adj: i32, to: Keep, context: *mut c_void) {
+    let missed = crate::worker::sys::apply_memory_policy(oom_score_adj);
+    if let Some(to) = to {
+        // SAFETY: the caller's callback; our bytes for the call.
+        unsafe { to(context, missed.as_ptr(), missed.len()) };
+    }
+}
 #[no_mangle]
 pub extern "C" fn oscairn_worker_host_drop_spares() {
     super::drop_spares();

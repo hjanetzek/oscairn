@@ -122,6 +122,9 @@ int64_t oscairn_worker_host_service_interval(void);
 void oscairn_worker_host_set_plugin_cost(const char* id, size_t size, double share);
 size_t oscairn_worker_host_check_workers(void);
 void oscairn_worker_host_prestart(const char* program, size_t size, double rate, uint32_t frames, uint64_t memory_limit, bool chain, size_t count);
+#ifdef _WIN32
+void oscairn_worker_host_apply_memory_policy(int32_t oom_score_adj, oscairn_worker_keep keep, void* to); /* applyMemoryPolicy: what it could not do */
+#endif
 void oscairn_worker_host_drop_spares(void);
 void oscairn_worker_host_plugin_hosts(void (*each)(void*, int64_t pid, bool pooled, double cost), void (*each_plugin)(void*, const char*, size_t), void* to);
 }

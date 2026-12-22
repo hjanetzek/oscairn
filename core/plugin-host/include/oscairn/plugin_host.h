@@ -276,12 +276,13 @@ namespace oscairn
     // bytes its loadable segments map from `program`, page-rounded; 0 on macOS (its footprint leaves clean code
     // out) or where the file cannot be read.
     uint64_t workerCodeBytes(const std::string& program);
-    // RFC 0025, Linux only: what the reliability level in OSCAIRN_RELIABILITY (set by the app from
+    // RFC 0025, Linux and Windows: what the reliability level in OSCAIRN_RELIABILITY (set by the app from
     // its profile; workers inherit it) asks of an Oscairn process at its start. At instrument and
     // pass-through: every page locked (mlockall; future pages too only under an unlimited
     // RLIMIT_MEMLOCK, since a finite one would turn later allocations into failures), and the process's place in
     // the out-of-memory killer's order (oom_score_adj: the engine -999, a worker 300). Returns what
-    // could not be done, empty when everything asked was done or nothing was asked.
+    // could not be done, empty when everything asked was done or nothing was asked. On Windows: the memory there is at
+    // the call, and at every level the process's timer held at 1 ms.
     std::string applyMemoryPolicy(int oomScoreAdj);
     // Linux only: ignores signal 42 (SIGRTMIN + 8), first thing in an Oscairn process's main. See
     // docs/fantom-0.md, "Signal 42": Roland's tickgen module keeps sending it to a stale pid.
