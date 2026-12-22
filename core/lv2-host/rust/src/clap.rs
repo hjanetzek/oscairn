@@ -336,6 +336,3 @@ pub enum ProcessingMode {
 }
 
 pub use crate::patch::PropertyInfo as HostPropertyInfo;
-pub type HostPropertyValue = PropertyValue;
-pub type HostPropertyType = PropertyType;
-pub type HostPropertyInfoAlias = PropertyInfo;
