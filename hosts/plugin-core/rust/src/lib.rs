@@ -276,6 +276,11 @@ impl Control {
             s.performance.name = self.session.performance_info().name;
         }
         *self.shared.status() = s;
+        // The panel's controls find the new Performance's targets in a service: before `play`, or what the DAW moved during
+        // the load would play nothing.
+        if let Err(e) = quietly(|| self.session.service()) {
+            eprintln!("oscairn plugin: {e}");
+        }
         true
     }
 

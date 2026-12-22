@@ -341,6 +341,12 @@ fn hostile(i: &Instance, lib: &Library, saved: &[u8]) {
     i.set_state(&clash).unwrap();
     assert!(!settle(i).0 && i.state().unwrap() == clash);
     i.pick(&lib.synth);
+    // Automation that comes while a load runs plays once it is there.
+    i.set_parameter(8, 0.0);
     ready(i, "and the instance still loads");
+    ticks(i);
+    assert!(play(i, &[480, 480], 60) < 0.001, "slider 1 moved down during the load silences part 1");
+    i.set_parameter(8, 1.0);
+    ticks(i);
     assert!(play(i, &[480, 480], 60) > 0.01);
 }
