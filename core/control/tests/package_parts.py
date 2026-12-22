@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         put(folder / f'{kind.capitalize()}s' / name / f'{kind}.json', json.dumps({'format': f'oscairn.{kind}', 'version': version, 'info': {'id': item_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': item_id, 'parent': '', 'hash': '', 'origin': None}, 'dependencies': {'items': []}, 'nodes': [], **(extra or {})}, separators=(',', ':')))
 
     def package(out, package_id='com.example.organ', release='2.1.0', plugin_id='com.example.organ', voicings='{"drawbars":"888000000"}', voicings_version='1.0.0',
-                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0', library_id=None):
+                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0', library_id=None, build_text='not really a plugin'):
         src = temp / 'src' / out.stem
         for platform in (here, other):
             build = src / platform / 'Organ.clap'
@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
                 build.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(fixture, build)
             else:
-                put(build, f'not really a plugin for {platform}')
+                put(build, f'{build_text} for {platform}')
             run(tool, 'build', temp / f'{key}.key', 'clap', plugin_id, plugin_version, platform, build)
         put(src / 'COPYING', 'GNU GENERAL PUBLIC LICENSE\n')
         put(src / 'layouts' / 'organ.json', '{"format":"oscairn.layout","version":1}')
@@ -392,14 +392,18 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         (repo / 'repository-config.json').write_text(json.dumps(config))
         put(repo / 'publishers' / 'com.example.json', json.dumps({'format': 'oscairn.repository-publisher', 'version': 1, 'id': 'com.example', 'name': 'Example Audio',
                                                                   'key': keys['publisher'][1], 'verification': 'https://example.com/.well-known/oscairn-publisher.json'}))
-        folder = repo / 'packages' / 'com.example.organ'
-        folder.mkdir(parents=True)
-        shutil.copyfile(organ, folder / '2.1.0.olib')
-        data = organ.read_bytes()
-        put(folder / '2.1.0.json', json.dumps({'format': 'oscairn.repository-release', 'version': 1, 'id': 'com.example.organ', 'release': '2.1.0', 'publisher': 'com.example',
-                                               'summary': 'An organ', 'license': 'GPL-3.0-or-later', 'tags': [], 'platforms': sorted([here, other]),
-                                               'source': {'url': 'https://example.com/organ.git', 'revision': 'v2.1.0'},
-                                               'archive': {'path': '2.1.0.olib', 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}))
+        # Another plugin ID whose builds are the organ's, byte for byte, so both build parts have one listing hash (#585).
+        twin = temp / 'twin.olib'
+        package(twin, package_id='com.example.twin', plugin_id='com.example.twin', assets_id='com.example.twin.voicings')
+        for package_id, olib in (('com.example.organ', organ), ('com.example.twin', twin)):
+            folder = repo / 'packages' / package_id
+            folder.mkdir(parents=True)
+            shutil.copyfile(olib, folder / '2.1.0.olib')
+            data = olib.read_bytes()
+            put(folder / '2.1.0.json', json.dumps({'format': 'oscairn.repository-release', 'version': 1, 'id': package_id, 'release': '2.1.0', 'publisher': 'com.example',
+                                                   'summary': 'An organ', 'license': 'GPL-3.0-or-later', 'tags': [], 'platforms': sorted([here, other]),
+                                                   'source': {'url': 'https://example.com/organ.git', 'revision': 'v2.1.0'},
+                                                   'archive': {'path': '2.1.0.olib', 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}))
         site = temp / 'site'
         built = run(sys.executable, '-I', builder, '--repo', repo, '--oscairn-sign', tool, '--cache', temp / 'cache', '--out', site, '--serial', '1', '--exports', temp / 'exports', ok=False)
         assert built.returncode == 0, built.stderr
@@ -407,6 +411,11 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         for blob in (site / 'blobs.txt').read_text().split():
             (site / 'blobs' / blob[:2]).mkdir(parents=True, exist_ok=True)
             shutil.copyfile(temp / 'cache' / blob, site / 'blobs' / blob[:2] / blob)
+        import gzip
+
+        def site_index():
+            return json.loads(gzip.decompress((site / json.loads((site / 'repository.json').read_text())['index']['path']).read_bytes()))
+
         start()
         rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
 
@@ -434,9 +443,26 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         state = job('packages.install', {'source': str(site), 'id': 'com.example.organ'})
         check(state['state'] == 'done' and libraries() == ['com.example.organ.examples', 'com.example.organ.init'], 'an update keeps the optional parts chosen')
 
-        # A skipped build part must not let a package claim another installed plugin via unverified manifest builds (#745).
+        # Identical builds under two plugin IDs: each has its own entry, and installing one never stands for the other (#585).
+        def build_listings(olib):
+            with zipfile.ZipFile(olib) as z:
+                return {q['platform']: q['listing']['sha256'] for q in json.loads(z.read('library.json'))['parts'] if q['kind'] == 'build'}
+        check(build_listings(organ) == build_listings(twin), 'the two packages\' build parts have the same listing hashes')
+        entries = {q['id']: [x['id'] for x in q['versions'][0]['plugins']] for q in site_index()['packages']}
+        check(entries == {'com.example.organ': ['com.example.organ'], 'com.example.twin': ['com.example.twin']}, 'the index gives each plugin ID its own entry: ' + json.dumps(entries))
+        for what in ('installs beside the first', 'installs again'):  # again: both records now hold that listing, and its own must be found
+            state = job('packages.install', {'source': str(site), 'id': 'com.example.twin', 'optional': []})
+            recorded = {r['id']: [x['id'] for x in r['plugins']] for r in json.loads((home / 'packages.json').read_text())['packages']}
+            check(state['state'] == 'done' and stored() and stored('com.example.twin') and recorded == {'com.example.organ': ['com.example.organ'], 'com.example.twin': ['com.example.twin']},
+                  f'a second plugin ID with the same builds {what}, each recorded with its own: ' + json.dumps(state)[:400] + json.dumps(recorded))
+        rpc('packages.uninstall', {'id': 'com.example.organ'})
+        check(not stored() and stored('com.example.twin'), 'removing the first leaves the second\'s build')
+        job('packages.install', {'source': str(site), 'id': 'com.example.organ'})
+
+        # A held build part's listing must not let a package claim another installed plugin via unverified manifest builds (#745):
+        # it names other builds, so it is read (#585), and its builds are not that listing's.
         other_pkg = temp / 'other-plugin.olib'
-        package(other_pkg, package_id='com.example.other', plugin_id='com.example.other', library_id='com.example.other.init', assets_id='com.example.other.voicings')
+        package(other_pkg, package_id='com.example.other', plugin_id='com.example.other', library_id='com.example.other.init', assets_id='com.example.other.voicings', build_text='not surely a plugin')  # other bytes, the same size
         rpc('library.install', {'file': str(other_pkg), 'asLibrary': True})
         with zipfile.ZipFile(organ) as z:
             organ_manifest = json.loads(z.read('library.json'))
@@ -469,7 +495,6 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
             for n in z.namelist():
                 if n.startswith('blobs/'):
                     put(spoof_site / n, z.read(n))
-        import gzip
         repo_meta = json.loads((spoof_site / 'repository.json').read_text())
         repo_index = json.loads(gzip.decompress((spoof_site / repo_meta['index']['path']).read_bytes()))
         repo_index['serial'] = 2
@@ -491,8 +516,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         run(tool, 'file', temp / 'index.key', spoof_site / 'repository.json', spoof_site / 'repository.sig')
         spoof_state = job('packages.install', {'source': str(spoof_site), 'id': 'com.example.spoof', 'acceptUnsignedCode': True})
         recorded_now = json.loads((home / 'packages.json').read_text())['packages']
-        check(spoof_state['state'] == 'failed' and 'does not match' in spoof_state['error'] and not any(r['id'] == 'com.example.spoof' for r in recorded_now),
-              'a skipped build part claiming another installed plugin is refused and never recorded: ' + json.dumps(spoof_state))
+        check(spoof_state['state'] == 'failed' and 'that is not what the manifest says' in spoof_state['error'] and not any(r['id'] == 'com.example.spoof' for r in recorded_now),
+              'a held listing claiming another installed plugin is refused and never recorded: ' + json.dumps(spoof_state))
 
         # Preinstalled (the device image's snapshot, RFC 0031): tools/preinstall-fetch.py takes this platform's parts from a
         # version 2 index, checks them with oscairn-sign, and a first start installs them through the same installer.

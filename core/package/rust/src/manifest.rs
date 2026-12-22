@@ -119,6 +119,13 @@ pub struct Part {
     pub signatures: Vec<Signature>,
 }
 
+impl Part {
+    /// Whether it holds exactly these builds (format, ID, version), in any order: none, for a part that is not a build.
+    pub fn holds_builds(&self, builds: &[(String, String, String)]) -> bool {
+        self.builds.len() == builds.len() && self.builds.iter().all(|b| builds.iter().any(|(f, i, v)| (f, i, v) == (&b.format, &b.id, &b.version)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsFor {
     pub id: String,

@@ -650,7 +650,8 @@ fn stored_signed_by(format: &str, id: &str, version: &str, public_key: &str) -> 
 }
 
 /// `verifiedHeldBuilds` (`performance.cpp:3539`, `#745`): verified plugins belonging to a held
-/// build part matching `part`'s full 5-field identity and listing.
+/// build part matching `part`'s full identity, listing and builds: another plugin ID's identical
+/// build has the same listing, and is not this one (`#585`).
 pub(super) fn verified_held_builds(records: &[Recorded], part: &Part) -> Vec<PluginKey> {
     if part.kind != Kind::Build {
         return Vec::new();
@@ -665,7 +666,7 @@ pub(super) fn verified_held_builds(records: &[Recorded], part: &Part) -> Vec<Plu
                 continue;
             }
             let builds = r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins);
-            if !builds.is_empty() && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some()) {
+            if !builds.is_empty() && part.holds_builds(builds) && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some()) {
                 return builds.clone();
             }
         }
@@ -1483,6 +1484,7 @@ fn restore4(
                         version: q.version.clone(),
                         platform: q.platform.clone(),
                         listing: q.listing.clone(),
+                        builds: Vec::new(),
                     });
                 }
             }
@@ -1791,7 +1793,7 @@ impl Session {
     }
 
     /// `Session::heldListings` (`performance.cpp:3957`): parts currently installed on this device,
-    /// carrying their full 5-field `SkipPart` identity (`kind`, `id`, `version`, `platform`, `listing`).
+    /// carrying their full `SkipPart` identity (`kind`, `id`, `version`, `platform`, `listing`, `builds`).
     pub fn held_listings(&self) -> Result<Vec<SkipPart>, String> {
         let lib = open_library()?;
         let libraries = lib.installed();
@@ -1833,6 +1835,7 @@ impl Session {
                             version: q.version.clone(),
                             platform: q.platform.clone(),
                             listing: listing.clone(),
+                            builds: if kind == Kind::Build { r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins).clone() } else { Vec::new() },
                         });
                     }
                 }
@@ -2474,13 +2477,7 @@ impl Session {
             if part.kind != Kind::Build || part.platform != this_platform || !matches!(state, PartState::Absent) {
                 continue;
             }
-            let mut verified = verified_held_builds(&records, part);
-            let mut claimed: Vec<PluginKey> = part.builds.iter().map(|b| (b.format.clone(), b.id.clone(), b.version.clone())).collect();
-            verified.sort();
-            verified.dedup();
-            claimed.sort();
-            claimed.dedup();
-            if verified.is_empty() || verified != claimed {
+            if verified_held_builds(&records, part).is_empty() {
                 return Err(InstallError::Failed(refuse("a build part does not match the build installed here")));
             }
         }

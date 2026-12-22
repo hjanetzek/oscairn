@@ -3799,7 +3799,8 @@ bool present(const Recorded& r,const std::vector<Control::InstalledLibrary>& lib
     if(r.package.kind=="asset")return assets.libraryVersion(r.package.id)==r.package.version;
     return std::any_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();});
 }
-// Verified plugins belonging to a held build part matching `part`'s full identity and listing.
+// Verified plugins belonging to a held build part matching `part`'s full identity, listing and builds: another plugin
+// ID's identical build has the same listing, and is not this one (#585).
 std::vector<std::tuple<std::string,std::string,std::string>> verifiedHeldBuilds(const std::vector<Recorded>& records,const Package4::Part& part){
     for(const auto& r:records){
         if(r.package.otherBuild)continue;
@@ -3807,7 +3808,7 @@ std::vector<std::tuple<std::string,std::string,std::string>> verifiedHeldBuilds(
             const auto& q=r.package.parts[i];
             if(q.kind!="build" || q.id!=part.id || q.version!=part.version || q.platform!=part.platform || r.listings[i]!=part.listing)continue;
             const auto& builds=(i<r.partBuilds.size() && !r.partBuilds[i].empty())?r.partBuilds[i]:r.plugins;
-            if(!builds.empty() && std::all_of(builds.begin(),builds.end(),[](const auto& b){return !storedPlugin(std::get<0>(b),std::get<1>(b),std::get<2>(b)).empty();}))
+            if(!builds.empty() && holdsBuilds(part,builds) && std::all_of(builds.begin(),builds.end(),[](const auto& b){return !storedPlugin(std::get<0>(b),std::get<1>(b),std::get<2>(b)).empty();}))
                 return builds;
         }
     }
@@ -3939,12 +3940,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     // Skipped build parts: verify their manifest build claims against the held part's verified installed builds.
     for(const auto& part:p.parts){
         if(part.kind!="build" || part.platform!=platform() || (!part.root.empty() && part.root!="-"))continue;
-        auto verified=verifiedHeldBuilds(records,part);
-        std::vector<std::tuple<std::string,std::string,std::string>> claimed;
-        for(const auto& b:part.builds)claimed.push_back({b.format,b.id,b.version});
-        std::sort(verified.begin(),verified.end());verified.erase(std::unique(verified.begin(),verified.end()),verified.end());
-        std::sort(claimed.begin(),claimed.end());claimed.erase(std::unique(claimed.begin(),claimed.end()),claimed.end());
-        if(verified.empty() || verified!=claimed)refuse("a build part does not match the build installed here");
+        if(verifiedHeldBuilds(records,part).empty())refuse("a build part does not match the build installed here");
     }
     // Apps (RFC 0022, "Packaging"): this device's build of each, judged against the keys trusted for apps; a revoked key's
     // never goes in. A version here already is left as it is (one version, one set of files). An update is held to the one
@@ -4238,7 +4234,7 @@ std::vector<HeldPart> Session::heldListings() {
                         q.kind=="build"?!r.package.otherBuild && q.platform==platform() && [&]{const auto& builds=(i<r.partBuilds.size() && !r.partBuilds[i].empty())?r.partBuilds[i]:r.plugins;return !builds.empty() && std::all_of(builds.begin(),builds.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();});}():
                         q.kind=="app"?q.platform==platform() && [&]{const auto a=appRecord(q.id,q.version);return a.read && a.listing==r.listings[i];}():
                         false; // a licenses part goes beside each new build, so it is always read
-        if(here && !r.listings[i].empty())out.push_back({q.kind,q.id,q.version,q.platform,r.listings[i]});
+        if(here && !r.listings[i].empty())out.push_back({q.kind,q.id,q.version,q.platform,r.listings[i],q.kind!="build"?BuildKeys{}:i<r.partBuilds.size() && !r.partBuilds[i].empty()?r.partBuilds[i]:r.plugins});
     }
     return out;
 }

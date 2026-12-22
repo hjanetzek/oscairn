@@ -303,7 +303,7 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
     for(const auto& q:manifest->parts)
         if(const auto a=assetVersions.find(q.id);q.kind=="assets" && a!=assetVersions.end() && repository::older(q.version,a->second))skip.push_back({q.kind,q.id,q.version,q.platform,q.listing});
     auto isSkipped=[&](const Package4::Part& q){
-        return std::any_of(skip.begin(),skip.end(),[&](const HeldPart& h){return h.kind==q.kind && h.id==q.id && h.version==q.version && h.platform==q.platform && h.listing==q.listing;});
+        return std::any_of(skip.begin(),skip.end(),[&](const HeldPart& h){return h.kind==q.kind && h.id==q.id && h.version==q.version && h.platform==q.platform && h.listing==q.listing && holdsBuilds(q,h.builds);});
     };
     for(int round=0;;++round){
         const auto missing=missingBlobs(source,platform(),optional,skip);
