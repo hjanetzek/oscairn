@@ -851,10 +851,34 @@ owner adds to Roland's start script, ahead of Roland's own ([Starting at
 power-on](#starting-at-power-on)); it runs `oscairn-fantom-boot` through the link
 `/home/root/oscairn-current`, which names the bundle in use. Nothing of Roland's is replaced,
 flashed or removed, and the hook is the only change to a Roland file. There is no installer
-yet: every step below is done by hand, as root, with scripts that are not in this repository.
-How an update becomes an official, signed process is open ([#219](https://github.com/oscairn/oscairn/issues/219)).
+yet for the first bundle: that is done by hand, as root ([Bringing up a fresh unit](#bringing-up-a-fresh-unit)).
 
-**An update is a bundle swap, as it is done today:**
+**The signed update** (built, tested off the unit, not yet run on one;
+[RFC 0028](rfcs/0028-system-image-updates-boot-and-power.md#installing-one-on-the-fantom)) needs the
+[data folder outside the bundle](#the-data-folder-outside-the-bundle), and a key it trusts: no official
+key exists yet, so put yours in `/home/root/oscairn-boot/update-keys/<name>.pub` (the public key
+`oscairn-sign key` prints). Then, as root, outside the chroot:
+
+```sh
+cd /home/root/oscairn-current
+./oscairn-fantom-update usb                  # the newest update on a mounted USB drive
+./oscairn-fantom-update install FILE         # or this one; --older for one not newer than what runs
+./oscairn-fantom-update check                # is there a newer release? download installs it
+./oscairn-fantom-update status               # what runs, what is tried next, how the last one went
+./oscairn-fantom-update previous             # back to the bundle before, at the next power-on
+```
+
+Oscairn plays on meanwhile, and nothing changes until the next power-on, which tries the new bundle and
+goes back to the old one if it does not start or does not keep running for a minute. The old bundle
+stays until the next update needs its room. Installing again right after an update may be refused
+because the old bundle is still mounted: power-cycle first. Whether Roland's system mounts a drive on
+USB MEMORY while Oscairn runs is not known; mount it by hand and give its folder to `usb` if not. To make an update from a bundle:
+
+```sh
+oscairn-sign update my.key fantom-07 0.1.0 oscairn-fantom-07.oupdate system=build-os/oscairn-fantom-bundle.tar.gz
+```
+
+**An update by hand is a bundle swap, as it is done today,** with scripts that are not in this repository:
 
 1. The new bundle's tarball (`os/fantom-bundle.sh` builds it) is copied to the unit and its
    SHA-256 compared with the build's.
@@ -882,12 +906,31 @@ and `stock-next-boot` that choose how the next power-on starts) and Roland's own
 inside the bundle and not content, so replaced with it: the programs, the plugins and the
 profile built into them, `etc/default`, and `var/oscairn` (the logs and the running state).
 Removing the old bundle removes the data folder in it: the delete comes only after the copy was
-compared and the new bundle ran. The folder `/home/root/oscairn-data` on the unit is empty and
-no script or program of Oscairn uses it. The design of one data folder outside every bundle, and
-the step that makes the scripts honor it, is in [RFC 0028](rfcs/0028-system-image-updates-boot-and-power.md#install-methods-and-user-content).
+compared and the new bundle ran. The folder `/home/root/oscairn-data` on the unit is empty until
+[the data folder is moved there](#the-data-folder-outside-the-bundle); why it should be is in
+[RFC 0028](rfcs/0028-system-image-updates-boot-and-power.md#install-methods-and-user-content).
 `devices/roland-fantom0/tests/fantom_start.sh` checks that the start, stop and restart scripts
 leave the data folder as it was, and that the copy of step 3 gives a new bundle's start the same
 content as the old one's.
+
+### The data folder outside the bundle
+
+`start-chroot.sh` mounts the folder that `/home/root/oscairn-boot/data-folder` names as the bundle's
+data folder, and `stop-chroot.sh` unmounts it first; then every bundle uses the one folder and an update
+copies nothing. Not yet done on a unit. The move, once, with Oscairn stopped (`oscairn-fantom-stop --panel`,
+which unmounts everything), on a bundle whose `start-chroot.sh` knows the file:
+
+```sh
+cd /home/root && in=oscairn-current/root/.local/share/oscairn
+rmdir oscairn-data                      # fails, and stop there, if it is not empty
+mv $in oscairn-data && mkdir $in        # a rename in one file system: no copy, no room needed
+echo /home/root/oscairn-data > oscairn-boot/data-folder && sync
+```
+
+Power-cycle and check that the Performances and libraries are there. To go back: stop Oscairn the same way,
+remove `data-folder`, `rmdir $in` and move `oscairn-data` back to `$in`. With the mount in place never
+delete a bundle's folder by hand without `./stop-chroot.sh` first: the delete would go through the mount
+into the content. A bundle whose own data folder holds content does not start while `data-folder` is there.
 
 ### Bringing up a fresh unit
 

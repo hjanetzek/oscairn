@@ -226,6 +226,10 @@ Buildroot 2026.08.1 in the builder container (`os/docker/Dockerfile`, built on t
 in a folder (`OSCAIRN_OS_VOLUME` as a path, in place of the Docker volume `os/build.sh` uses by default).
 The result is the root filesystem tarball, the one copied to the unit by USB memory and unpacked there.
 
+Not made yet (issue 219; it waits for the owner's release key): the signed update of it. A unit looks at the latest
+release for two assets, `oscairn-fantom-07.release`, one line with the release, and `oscairn-fantom-07.oupdate`
+([RFC 0028](rfcs/0028-system-image-updates-boot-and-power.md#installing-one-on-the-fantom)).
+
 What is realistic, and what is not known:
 
 - The maintainer's cold build is "an hour or more" on a many-core Mac; a GitHub runner has four cores, and the
