@@ -1400,12 +1400,8 @@ impl Library {
     /// Adds a folder indexed in place; refuses one that is not a folder.
     pub fn add_folder(&mut self, folder: &str) -> Result<(), String> {
         let path = std::fs::canonicalize(folder).ok().filter(|p| is_dir(p)).ok_or_else(|| format!("not a folder: {folder}"))?;
-        let path = path.to_string_lossy().into_owned();
-        // std::filesystem::canonical gives a drive path without the verbatim prefix Rust's has.
-        let path = match path.strip_prefix(r"\\?\") {
-            Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive.to_owned(),
-            _ => path,
-        };
+        // std::filesystem::canonical gives a path without the verbatim prefix Rust's has.
+        let path = super::written(&path).to_string_lossy().into_owned();
         if self.folders.contains(&path) {
             return Ok(());
         }

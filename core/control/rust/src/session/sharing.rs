@@ -20,7 +20,7 @@ fn descriptor(host: &Host) -> (String, String, String) {
     })
 }
 
-fn same_path(a: &str, b: &str) -> bool {
+pub(super) fn same_path(a: &str, b: &str) -> bool {
     a == b || match (std::fs::canonicalize(Path::new(a)), std::fs::canonicalize(Path::new(b))) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

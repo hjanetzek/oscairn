@@ -4,6 +4,7 @@
 #include "sheredom/json.h"
 #include "JsonInput.h"
 #include "dependencies.h"
+#include "build_paths.h"
 #include "CurveJson.h"
 #include "oscairn/discovery.h"
 #include "oscairn/item_types.h"
@@ -226,24 +227,12 @@ fs::path bundledPlugin(const fs::path& folder,const std::string& format,const st
 }
 // The builds add() and replace() were given in this process (Session::addedBuild), by canonical path.
 std::mutex addedMutex;std::set<fs::path> addedBuilds;
-// How a path is written, to place it: lexically normal, and on Windows without the extended-length prefix the Rust host's
-// canonical paths carry (\\?\D:\..., \\?\UNC\server\...), which no root is written with.
-fs::path written(const std::string& path){
-#ifdef _WIN32
-    auto w=fs::path(path).native();
-    if(w.rfind(LR"(\\?\UNC\)",0)==0)w=LR"(\\)"+w.substr(8);
-    else if(w.rfind(LR"(\\?\)",0)==0)w=w.substr(4);
-    return fs::path(w).lexically_normal();
-#else
-    return fs::path(path).lexically_normal();
-#endif
-}
+using detail::inside;using detail::realFolder;using detail::written; // build_paths.h
 // Strictly inside root (never root itself), as root is written or where it really is.
 bool within(const fs::path& at,const fs::path& root){
     if(root.empty())return false;
-    auto inside=[&](const fs::path& r){const auto rel=at.lexically_relative(r);return !rel.empty() && rel!="." && *rel.begin()!="..";};
     std::error_code e;const auto r=fs::weakly_canonical(root,e);
-    return (!e && inside(r)) || inside(root.lexically_normal());
+    return (!e && inside(at,r)) || inside(at,root.lexically_normal());
 }
 // Where an installed build may be: the store, the bundled folder, the plugin folders this machine scans; never elsewhere in the data folder.
 bool buildPlace(const fs::path& at,const fs::path& bundled){
@@ -3415,8 +3404,8 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
                 if(const auto at=there.find(build.platform);at!=there.end()){
                     if(!replace || bundleDigest(at->second)==build.sha256)continue;
                     // Never under the open Performance, as plugins.remove refuses; by real paths, as a host loads by its own.
-                    std::error_code e;const auto here=fs::weakly_canonical(storeFolder(plugin.format,plugin.id,plugin.version)/platform(),e).string()+"/";
-                    if(build.platform==platform())for(const auto& n:nodes_)if(fs::weakly_canonical(graph_.host(n.first).descriptor().path,e).string().rfind(here,0)==0 && graph_.host(n.first).failure().empty())
+                    const auto here=realFolder(storeFolder(plugin.format,plugin.id,plugin.version)/platform());
+                    if(build.platform==platform())for(const auto& n:nodes_)if(inside(realFolder(graph_.host(n.first).descriptor().path),here) && graph_.host(n.first).failure().empty())
                         bad("the open Performance plays "+plugin.name+" "+plugin.version+"; remove it from the Performance or open another before replacing its build");
                     replaced.insert({plugin.id,build.platform});
                 }
@@ -4454,12 +4443,12 @@ std::vector<Control::InstalledPlugin> Session::installedPlugins() {
                 else for(const auto& f:fs::recursive_directory_iterator(build,e))if(f.is_regular_file())p.bytes+=f.file_size();
             }
             for(const auto& [name,plugins]:uses)if(plugins.count({p.format,p.id,p.version}))p.usedBy.push_back(name);
-            const auto here=(entry.path()/platform()).string()+"/";
-            for(const auto& n:nodes_)if(graph_.host(n.first).descriptor().path.rfind(here,0)==0 && graph_.host(n.first).failure().empty())p.open=true; // a stand-in plays nothing
+            const auto here=realFolder(entry.path()/platform());
+            for(const auto& n:nodes_)if(inside(written(graph_.host(n.first).descriptor().path),here) && graph_.host(n.first).failure().empty())p.open=true; // a stand-in plays nothing
             // What keeps it (RFC 0043): the items using it, the open Performance, Performances saved outside the library, kept moves, a keep mark.
             for(const auto& name:p.usedBy)p.keptBy.push_back({"item",name});
             if(p.open)p.keptBy.push_back({"open","the open Performance"});
-            auto among=[&](const std::set<std::string>& paths){return std::any_of(paths.begin(),paths.end(),[&](const auto& x){return x.rfind(here,0)==0;});};
+            auto among=[&](const std::set<std::string>& paths){return std::any_of(paths.begin(),paths.end(),[&](const auto& x){return inside(written(x),here);});};
             if(among(undoing))p.keptBy.push_back({"undo","the open Performance's undo history"});
             if(among(setAside))p.keptBy.push_back({"audition","the Performance set aside for an audition"});
             for(const auto& [folder,plugins]:outside)if(plugins.count({p.format,p.id,p.version}))p.keptBy.push_back({"outside",folder});
@@ -4513,8 +4502,8 @@ void Session::removePlugin(const std::string& format,const std::string& id,const
         for(const auto& h:holders)refuseDependents(*this,h.id,h.version,h.kind);
     }
     if(forPlatform.empty() || forPlatform==platform()){
-        const auto here=(folder/platform()).string()+"/";
-        for(const auto& n:nodes_)if(graph_.host(n.first).descriptor().path.rfind(here,0)==0 && graph_.host(n.first).failure().empty())
+        const auto here=realFolder(folder/platform());
+        for(const auto& n:nodes_)if(inside(written(graph_.host(n.first).descriptor().path),here) && graph_.host(n.first).failure().empty())
             bad("the open Performance plays "+(p.name.empty()?id:p.name)+"; remove it from the Performance or open another first");
     }
     std::error_code e;
@@ -4534,7 +4523,7 @@ void Session::removePlugin(const std::string& format,const std::string& id,const
 // for the package and for each of its dependencies once it and the unused before it are gone.
 Control::PackageRemoval Session::packageRemoval(const std::string& id,const std::string& version) {
     using Key=std::tuple<std::string,std::string,std::string>;
-    struct Unit { PackagePart part; bool listed=true; std::set<Key> plugins; std::vector<std::string> folders; std::set<std::string> hashes; std::vector<std::pair<std::string,std::string>> needs;
+    struct Unit { PackagePart part; bool listed=true; std::set<Key> plugins; std::vector<fs::path> folders; std::set<std::string> hashes; std::vector<std::pair<std::string,std::string>> needs;
                   std::set<std::string> assetIds = {}, libraryIds = {}, appIds = {}; }; // the asset libraries, libraries and apps it holds: its own ID, or a format 4 package's parts
     struct Use { std::string library,name; std::set<Key> plugins; std::vector<assets::Ref> refs; bool unknown=false; };
     using Going=std::vector<std::pair<std::string,std::string>>; // packages leaving: an ID, at a version or (empty) every one
@@ -4556,7 +4545,7 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             // A format 4 package's asset libraries are held by every package carrying them: each counts as its own.
             for(const auto& q:p.parts){if(q.kind=="assets")u.assetIds.insert(q.id);if(q.kind=="library")u.libraryIds.insert(q.id);if(q.kind=="app")u.appIds.insert(q.id);}
             for(const auto& a:u.assetIds){const auto held=assets_.hashes(a);u.hashes.insert(held.begin(),held.end());}
-            for(const auto& [f,i,v]:u.plugins)u.folders.push_back((storeFolder(f,i,v)/platform()).string()+"/");
+            for(const auto& [f,i,v]:u.plugins)u.folders.push_back(realFolder(storeFolder(f,i,v)/platform()));
             units.push_back(std::move(u));
         }
     }
@@ -4569,7 +4558,7 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             if(needs.empty())continue;
             const auto p=storedIdentity(entry.path());const Key key{p.format,p.id,p.version};
             auto holder=std::find_if(units.begin(),units.end(),[&](const Unit& u){return u.plugins.count(key)>0;});
-            if(holder==units.end()){units.push_back({{p.id,p.version,"plugin",p.name.empty()?p.id:p.name},false,{key},{(entry.path()/platform()).string()+"/"}});holder=units.end()-1;}
+            if(holder==units.end()){units.push_back({{p.id,p.version,"plugin",p.name.empty()?p.id:p.name},false,{key},{realFolder(entry.path()/platform())}});holder=units.end()-1;}
             holder->needs.insert(holder->needs.end(),needs.begin(),needs.end());
         }
 
@@ -4610,7 +4599,8 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             return refs(x.refs) || std::any_of(it.begin(),it.end(),[&](const Unit* u){return std::any_of(u->plugins.begin(),u->plugins.end(),[&](const Key& k){return x.plugins.count(k)>0;});});
         };
         auto loaded=[&](const PluginHost& h){
-            return refs(h.assetDependencies()) || std::any_of(it.begin(),it.end(),[&](const Unit* u){return std::any_of(u->folders.begin(),u->folders.end(),[&](const std::string& f){return h.descriptor().path.rfind(f,0)==0;});});
+            const auto build=written(h.descriptor().path);
+            return refs(h.assetDependencies()) || std::any_of(it.begin(),it.end(),[&](const Unit* u){return std::any_of(u->folders.begin(),u->folders.end(),[&](const fs::path& f){return inside(build,f);});});
         };
         // A need another version of it that stays still meets is no dependence on this one.
         auto met=[&](const std::string& least){return std::any_of(units.begin(),units.end(),[&](const Unit& u){

@@ -8,7 +8,7 @@ use crate::files::item_types;
 use crate::files::library::{InstalledLibrary, Library};
 use crate::files::packages::{self, Lists, Withdrawal};
 use crate::files::repository;
-use crate::files::{data_home, write_atomically};
+use crate::files::{build_inside, data_home, real_folder, write_atomically};
 use crate::json::{self, quote, Value};
 use oscairn_package::rules::{known_platform, platform, plugin_folder_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1014,7 +1014,7 @@ impl Session {
             part: PackagePart,
             listed: bool,
             plugins: BTreeSet<PluginKey>,
-            folders: Vec<String>,
+            folders: Vec<PathBuf>,
             hashes: BTreeSet<String>,
             needs: Vec<(String, String)>,
             asset_ids: BTreeSet<String>,
@@ -1083,7 +1083,7 @@ impl Session {
                     u.hashes.extend(asset_hashes(&assets, a));
                 }
                 for (f, i, v) in &u.plugins {
-                    u.folders.push(format!("{}/", store_folder(f, i, v)?.join(&here).to_string_lossy()));
+                    u.folders.push(real_folder(&store_folder(f, i, v)?.join(&here)));
                 }
                 units.push(u);
             }
@@ -1122,7 +1122,7 @@ impl Session {
                         },
                         listed: false,
                         plugins,
-                        folders: vec![format!("{}/", entry.path().join(&here).to_string_lossy())],
+                        folders: vec![real_folder(&entry.path().join(&here))],
                         hashes: BTreeSet::new(),
                         needs,
                         asset_ids: BTreeSet::new(),
@@ -1233,7 +1233,7 @@ impl Session {
                 refs_match(&x.refs) || it.iter().any(|u| u.plugins.iter().any(|k| x.plugins.contains(k)))
             };
             let loaded_match = |h: &LoadedHost| {
-                refs_match(&h.assets) || it.iter().any(|u| u.folders.iter().any(|f| h.path.starts_with(f)))
+                refs_match(&h.assets) || it.iter().any(|u| u.folders.iter().any(|f| build_inside(&h.path, f)))
             };
             let met = |least: &str| {
                 units.iter().any(|u| {
