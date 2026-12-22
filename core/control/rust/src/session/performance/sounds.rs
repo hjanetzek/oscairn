@@ -327,7 +327,16 @@ impl Session {
         let target = self.find_part(part_id)?.clone();
         let types = self.library()?.types.clone();
         let performance = self.sound_performance(&doc, &target, &bytes, &types)?;
-        self.read_value(&root, &mut [], false, performance)
+        let prepared = self.read_value(&root, &mut [], false, performance)?;
+        // A Performance opens with a silent stand-in for a plugin that refuses its state (#331); a Sound does not load, and
+        // the part keeps what it plays (performance.cpp's addNodes).
+        for (id, node) in prepared.next.nodes() {
+            let why = node.host.failure();
+            if load::state_refusal(&why) {
+                return Err(bad(format!("cannot restore {}: {why}", prepared.names.get(&id).map_or("", String::as_str))));
+            }
+        }
+        Ok(prepared)
     }
     fn merge_sound(&mut self, part_id: u32, mut p: Prepared) -> Result<Vec<String>, String> {
         self.performance.notices = std::mem::take(&mut p.notices); // this Sound's notices replace the last load's
