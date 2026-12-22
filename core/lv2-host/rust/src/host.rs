@@ -10,6 +10,7 @@ use crate::state_bridge::{AssetReference, AssetResolver, LV2_Feature, LV2_State_
 use crate::state_files::TemporaryDirectory;
 use crate::worker::Worker;
 use crate::Urids;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -28,19 +29,37 @@ pub(crate) struct Timed {
     pub order: u32,
 }
 
+/// What only the audio thread touches: the block's events, in and out. Not under `gate`: a block refused while the control
+/// thread holds the gate still answers with its own output events.
+pub(crate) struct Block {
+    pub ordered: Vec<Timed>,
+    pub emitted: [Event; MAX_BLOCK_EVENTS],
+    pub emitted_count: u32,
+    pub input_panic: bool,
+    pub output_panic: bool,
+}
+
 /// The C++ `Lv2Host` (`Host.cpp:47-743`).
+///
+/// Every call after the load takes `&self`: one control thread and one audio thread call at once. A plain field is written
+/// by the load only. The rest is shared by atomics, or in a cell with one owner:
+/// - `block`: the audio thread.
+/// - `ports`: whoever holds `gate`, the audio thread for a block or the control thread for a state (`Quiescent`).
+/// - `commands`: a queue from the control thread to the gate's holder, by `head` and `tail`.
+/// - the `Cell`s and `RefCell`s: the control thread.
 pub struct Host {
     pub(crate) world: *mut LilvWorld,
     pub(crate) instance: *mut LilvInstance,
-    pub(crate) active: bool,
+    pub(crate) active: Cell<bool>,
     pub(crate) plugin: *const LilvPlugin,
     pub(crate) state: *const LV2_State_Interface,
-    pub(crate) state_port_error: bool,
+    pub(crate) state_port_error: Cell<bool>,
     pub(crate) scratch: TemporaryDirectory,
-    pub(crate) assets: Option<*mut dyn AssetResolver>,
-    pub(crate) state_assets: BTreeMap<Vec<u8>, AssetReference>,
+    pub(crate) assets: Cell<Option<*mut dyn AssetResolver>>,
+    pub(crate) state_assets: RefCell<BTreeMap<Vec<u8>, AssetReference>>,
     pub(crate) patch: Option<Box<Patch>>,
     pub(crate) patch_input: u32,
+    pub(crate) patch_bytes: u32, // the patch input port's atom_bytes, which the control thread reads without the gate
     pub(crate) atom_object: u32,
     pub(crate) atom_blank: u32,
     pub(crate) gate: AtomicBool,
@@ -52,7 +71,8 @@ pub struct Host {
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) inputs: Vec<crate::clap::Port>,
     pub(crate) outputs: Vec<crate::clap::Port>,
-    pub(crate) ports: Vec<Port>,
+    pub(crate) ports: UnsafeCell<Vec<Port>>,
+    pub(crate) toggles: Vec<bool>, // each port's toggle, which the control thread reads without the gate
     pub(crate) values: Vec<AtomicU64>,
     pub(crate) note_inputs: u32,
     pub(crate) note_outputs: u32,
@@ -86,14 +106,10 @@ pub struct Host {
     pub(crate) free_path: LV2_State_Free_Path,
     pub(crate) features: [LV2_Feature; 9],
     pub(crate) feature_pointers: [*const LV2_Feature; 10],
-    pub(crate) commands: [Event; MAX_EVENTS],
+    pub(crate) commands: [UnsafeCell<Event>; MAX_EVENTS],
     pub(crate) head: AtomicUsize,
     pub(crate) tail: AtomicUsize,
-    pub(crate) ordered: Vec<Timed>,
-    pub(crate) emitted: [Event; MAX_BLOCK_EVENTS],
-    pub(crate) emitted_count: u32,
-    pub(crate) input_panic: bool,
-    pub(crate) output_panic: bool,
+    pub(crate) block: UnsafeCell<Block>,
     pub(crate) blocks: AtomicU64,
     pub(crate) drops: AtomicU64,
     pub(crate) errors: AtomicU64,
@@ -104,35 +120,30 @@ pub struct Host {
 }
 
 /// `Lv2Host::Quiescent` (`Host.cpp:80-94`): rendering excluded, the worker joined and offline.
-pub(crate) struct Quiescent {
-    host: *mut Host,
-}
+pub(crate) struct Quiescent<'a>(&'a Host);
 
-impl Quiescent {
-    pub(crate) unsafe fn new(host: *mut Host) -> Self {
-        let h = &*host;
+impl<'a> Quiescent<'a> {
+    pub(crate) fn new(h: &'a Host) -> Self {
         h.state_busy.store(true, Ordering::SeqCst);
         while h.gate.swap(true, Ordering::Acquire) {
             std::thread::sleep(Duration::from_micros(50));
         }
         crate::tsan::acquire(&h.gate);
         h.worker.quiesce();
-        Quiescent { host }
+        Quiescent(h)
     }
 }
 
-impl Drop for Quiescent {
+impl Drop for Quiescent<'_> {
     fn drop(&mut self) {
-        unsafe {
-            let h = &*self.host;
-            if catch_unwind(AssertUnwindSafe(|| h.worker.resume())).is_err() {
-                h.faulted.store(true, Ordering::SeqCst);
-                h.errors.fetch_add(1, Ordering::Relaxed);
-            }
-            crate::tsan::release(&h.gate);
-            h.gate.store(false, Ordering::Release);
-            h.state_busy.store(false, Ordering::SeqCst);
+        let h = self.0;
+        if catch_unwind(AssertUnwindSafe(|| h.worker.resume())).is_err() {
+            h.faulted.store(true, Ordering::SeqCst);
+            h.errors.fetch_add(1, Ordering::Relaxed);
         }
+        crate::tsan::release(&h.gate);
+        h.gate.store(false, Ordering::Release);
+        h.state_busy.store(false, Ordering::SeqCst);
     }
 }
 
@@ -165,8 +176,8 @@ impl Host {
     pub fn supports_state(&self) -> bool {
         !self.state.is_null()
     }
-    pub fn service(&mut self) {
-        if let Some(patch) = self.patch.as_mut() {
+    pub fn service(&self) {
+        if let Some(patch) = self.patch.as_ref() {
             let errors = patch.service() as u64;
             self.errors.fetch_add(errors, Ordering::Relaxed);
         }
@@ -174,29 +185,21 @@ impl Host {
     pub fn properties(&self) -> Vec<PropertyInfo> {
         self.patch.as_ref().map_or_else(Vec::new, |p| p.properties())
     }
-    pub fn set_property(&mut self, uri: &str, value: &PropertyValue) -> bool {
-        if self.patch_input == u32::MAX {
-            return false;
-        }
-        let bytes = self.ports[self.patch_input as usize].atom_bytes();
-        self.patch.as_mut().is_some_and(|p| p.request(uri, Some(value), bytes))
+    pub fn set_property(&self, uri: &str, value: &PropertyValue) -> bool {
+        self.patch_input != u32::MAX && self.patch.as_ref().is_some_and(|p| p.request(uri, Some(value), self.patch_bytes))
     }
-    pub fn request_property(&mut self, uri: &str) -> bool {
-        if self.patch_input == u32::MAX {
-            return false;
-        }
-        let bytes = self.ports[self.patch_input as usize].atom_bytes();
-        self.patch.as_mut().is_some_and(|p| p.request(uri, None, bytes))
+    pub fn request_property(&self, uri: &str) -> bool {
+        self.patch_input != u32::MAX && self.patch.as_ref().is_some_and(|p| p.request(uri, None, self.patch_bytes))
     }
     pub fn property_value(&self, uri: &str) -> Option<PropertyValue> {
         self.patch.as_ref().and_then(|p| p.value(uri))
     }
-    pub fn set_assets(&mut self, assets: Option<*mut dyn AssetResolver>) {
-        self.assets = assets;
+    pub fn set_assets(&self, assets: Option<*mut dyn AssetResolver>) {
+        self.assets.set(assets);
     }
     pub fn asset_dependencies(&self) -> Vec<AssetReference> {
         let mut out: Vec<AssetReference> = Vec::new();
-        for reference in self.state_assets.values() {
+        for reference in self.state_assets.borrow().values() {
             if !out.iter().any(|r| r.library == reference.library && r.path == reference.path) {
                 out.push(reference.clone());
             }
@@ -228,14 +231,17 @@ impl Host {
     pub fn parameter_gesture(&self, id: clap_id, _begin: bool) -> bool {
         self.writable(id)
     }
-    pub fn pop_output(&mut self) -> bool {
+    pub fn pop_output(&self) -> bool {
         false
     }
     pub fn output_event_drops(&self) -> u64 {
         0
     }
+    /// The last block's, for the audio thread, until its next `process`.
     pub fn output_events(&self) -> &[Event] {
-        &self.emitted[..self.emitted_count as usize]
+        // SAFETY: the audio thread's own cell, which only its next process writes.
+        let block = unsafe { &*self.block.get() };
+        &block.emitted[..block.emitted_count as usize]
     }
     pub fn statistics(&self) -> Statistics {
         Statistics {
@@ -265,7 +271,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.worker.finish();
-        if self.active {
+        if self.active.get() {
             unsafe { instance_deactivate(self.instance) };
         }
         if !self.instance.is_null() {
