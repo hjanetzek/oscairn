@@ -839,6 +839,11 @@ the screen's `"ui"` option and `OSCAIRN_UI` are gone) makes
 - The panel moves the Rust UI's cursors as it does the JUCE app's ([the panel in lists](#the-panel-in-lists)):
   the engine counts the map's `navigate` controls and the shell reads the totals.
 
+With `OSCAIRN_COMPOSITOR=1` in `etc/default/oscairn-engine` the UI runs in
+[the device's compositor](rust-ui.md#the-devices-compositor) instead, which can show other programs'
+windows; off by default, not yet run on a unit. If it can show nothing the UI goes straight on the
+display at once.
+
 `oscairn-fantom-stop` ends the Rust UI and its keeper with the rest.
 
 ## Installing and updating Oscairn

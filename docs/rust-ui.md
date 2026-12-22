@@ -54,8 +54,9 @@ How (a) works:
   whole on a device), through `[patch.crates-io]`; its README says where it came from and what
   changed.
 - Backends: Slint's ordinary windowed backend (winit) on macOS and Linux desktops, so the same
-  screens run on a computer; `linuxkms` (no seat daemon: `backend-linuxkms-noseat`) for a device,
-  the cargo feature `kms`. (The panel needs no code of the device's in the UI: the engine reads
+  screens run on a computer; for a device, the cargo feature `kms`: winit on Wayland, as the client
+  of [the device's compositor](#the-devices-compositor), and `linuxkms` (no seat daemon:
+  `backend-linuxkms-noseat`) straight on the display. `SLINT_BACKEND` picks. (The panel needs no code of the device's in the UI: the engine reads
   it and counts what it does to lists, below.)
 - CMake: `-DOSCAIRN_UI=ON` builds it with cargo and installs `bin/oscairn-ui`; off by default,
   as the JUCE options are, because cargo downloads its crates on the first build. The device
@@ -64,10 +65,10 @@ How (a) works:
 - The device bundle: `/usr/bin/oscairn-ui`, built by the bundle's Buildroot
   `oscairn` package with `BR2_PACKAGE_OSCAIRN_UI` (on in `oscairn_fantom_bundle_defconfig`). It
   links the bundle's own `libxkbcommon` (Buildroot's package, MIT/X11, new to the bundle, which
-  the option selects), `libinput` (MIT), `libudev` (eudev, LGPL-2.1+) and `fontconfig` (the
+  the option selects), opens `libwayland-client` (MIT, selected too) in the compositor, and links `libinput` (MIT), `libudev` (eudev, LGPL-2.1+) and `fontconfig` (the
   fontconfig license), already in the bundle for X, and nothing of a GPU.
-  Its crates are the `oscairn-ui-crates` package: every crate `ui/Cargo.lock` names (531, about
-  90 MB to download, 700 MB unpacked), each a Buildroot extra download from crates.io checked
+  Its crates are the `oscairn-ui-crates` package: every crate `ui/Cargo.lock` and the other
+  locks the image builds from name (`ui/compositor`, `hosts/audio-device`, `core`, the MIDI monitor; 618), each a Buildroot extra download from crates.io checked
   against the lock's own checksum in the package's `.hash`, unpacked as a cargo directory source;
   cargo then runs `--offline` (`OSCAIRN_UI_VENDOR`). Buildroot's own cargo vendoring needs a
   downloaded source archive, which `ui/` in this tree is not. The list and hashes come from
@@ -929,6 +930,42 @@ the todo list, including window structure"); none of this is built:
 12. **Screens still JUCE**: Recordings and the Plugins window (above), handed over. (The JUCE Groovebox was removed, #358.)
 13. **Quitting**: the Rust UI has no question about unsaved changes of its own; the JUCE window
     asks it when the Rust window closes.
+
+## The device's compositor
+
+`ui/compositor` is `oscairn-compositor` (#263), a small Wayland compositor on
+[Smithay](https://github.com/Smithay/smithay): on a device it has the display (DRM, in memory the
+processor paints, no GPU) and the touch screen, mouse and keyboard (libinput), and shows the UI and
+other programs' windows. It is a package of its own, Linux only, installed as `/usr/bin/oscairn-compositor`
+by the same option as the UI.
+
+- **How it starts.** The start script runs `oscairn-compositor --rotation DEGREES -- oscairn-ui ...`. It
+  opens the display, starts the UI as its client over a connection it made beforehand, and ends when
+  the UI ends, with the UI's status. Its status 69 says it could show nothing: no display it may use,
+  no picture from the UI within 8 seconds (`OSCAIRN_FIRST_FRAME_SECS`), or the display lost. The start
+  script then runs the UI straight on the display, as before there was a compositor.
+- **Where it runs.** On the images with the common session (`qemu-aarch64`, `imx8mm-evk`) always. On the
+  FANTOM only with `OSCAIRN_COMPOSITOR=1` in `etc/default/oscairn-engine` or the environment: neither its
+  cost to the audio nor its touch has been measured on a unit.
+- **An app** is any Wayland client of `$XDG_RUNTIME_DIR/wayland-0` (`/run/oscairn/wayland-0`, a folder only
+  root can open) with an xdg-shell window; the apps the UI starts (`ui/src/apps/host.rs`) inherit its name
+  as `WAYLAND_DISPLAY`. It gets the screen below the UI's top bar, and comes to the front with its first
+  picture. When it ends, the UI is there again.
+- **The way back, without touch too.** EXIT on the panel (the Super key on a computer's keyboard), or a
+  press on the top bar, brings the UI back; the app stays open as a tile at the end of Home, which
+  brings it to the front again. The panel's other navigation reaches the app in front as keys.
+- **What the UI and it say to each other** goes over a private socket the UI inherits
+  (`OSCAIRN_COMPOSITOR_FD`, JSON, `ui/compositor/src/control.rs`): the top bar's height, the frame rate,
+  which window is in front, a key; and back, the open windows. No app has it.
+- **Clients are not trusted.** At most 32 windows and 32 clients; a client that breaks the protocol or cuts
+  its shared memory short is ended, and the rest run on.
+- **Not there yet:** popups are dismissed as they open, subsurfaces and buffer scales are not drawn, a
+  sheet over the asker (RFC 0022) and X11 programs have no place, and no installed app draws a window yet:
+  #390 brings the first plugin interfaces and the measurements on the FANTOM.
+
+`cargo test` in `ui/compositor` runs real Wayland clients against it with memory as the display (on Linux;
+elsewhere only the painting and the messages are tested). `os/build.sh test` starts a second program on a
+QEMU image and checks that it shows below the top bar and that the UI comes back.
 
 ## On a device: the run recipe (not yet run on a unit)
 

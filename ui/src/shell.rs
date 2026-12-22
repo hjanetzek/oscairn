@@ -228,6 +228,9 @@ pub struct App {
     /// What the player waits on, and what is wrong (wait_glue.rs).
     wait: wait_glue::Wait,
     screen: Screen,
+    /// The device's compositor, when this UI is its client.
+    #[cfg(unix)]
+    compositor: crate::compositor::Compositor,
     home: Home,
     tiles: Rc<VecModel<TileData>>,
     /// The panel's navigation totals as last read.
@@ -668,6 +671,8 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             watchdog: slint::Timer::default(),
             wait: wait_glue::Wait::default(),
             screen: Screen::Home,
+            #[cfg(unix)]
+            compositor: Default::default(),
             knobs: Rc::new(slint::VecModel::default()),
             home,
             tiles,
@@ -760,6 +765,22 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
 }
 
 /// One of the client's events, on the UI thread.
+/// The device's compositor at the other end of `socket` (compositor.rs): told the frame rate and the top bar's height.
+#[cfg(unix)]
+pub fn attach_compositor(socket: std::os::unix::net::UnixDatagram, frame_rate: u32) -> std::io::Result<()> {
+    let mut done = Ok(());
+    with_app(0, |a| {
+        let post = a.post.clone();
+        let heard = move |params| apps_glue::post(&post, Event::Notification { method: apps_glue::SURFACES.into(), params });
+        done = crate::compositor::Compositor::attach(socket, heard).map(|c| {
+            a.compositor = c;
+            a.compositor.frame_rate(frame_rate);
+            a.tell_bar();
+        });
+    });
+    done
+}
+
 /// The window was closed, or the desktop app asked this UI to end: ask about unsaved changes first.
 pub fn quit_requested() {
     // The question is over Home's window, brought forward from behind the app windows.
@@ -1002,6 +1023,8 @@ impl App {
             Event::Notification { method, params } => match method.as_str() {
                 "status" => self.status(&params),
                 apps_glue::ANSWERED => self.app_answered(&params),
+                #[cfg(unix)]
+                apps_glue::SURFACES => self.surfaces(&params),
                 apps_glue::STOPPED => self.say(params["text"].as_str().unwrap_or_default()),
                 "engine.busy" => self.busy_over(),
                 "record" => {
@@ -1075,7 +1098,7 @@ impl App {
                     // DEC and INC: on the Setlist (nothing over it) the bank before or after; elsewhere the move they always were.
                     match self.totals.take_steps() {
                         0 => {}
-                        by if self.screen == Screen::Setlist && self.keyboard.is_none() && self.piano.is_none() && self.question.is_none() && self.menu.is_none() => {
+                        by if self.screen == Screen::Setlist && !self.app_in_front() && self.keyboard.is_none() && self.piano.is_none() && self.question.is_none() && self.menu.is_none() => {
                             self.on_setlist(|s| s.turn_bank(by))
                         }
                         by => self.act(Action::Move { pane: None, by }),
@@ -1603,9 +1626,13 @@ impl App {
     /// numbers follow: how many tiles fit the window, where the view starts (the dial and cursor keep the cursor's
     /// row on a shown one), how many there are in all.
     fn show_home(&mut self) {
-        for (n, &i) in self.home.tiles.iter().enumerate() {
-            let app = &home::APPS[i];
-            let tile = TileData { name: app.name.into(), line: self.line(app).into(), icon: app.icon, cursor: self.home.cursor.at == Some(n) };
+        let apps = self.home.tiles.iter().map(|&i| &home::APPS[i]).map(|app| (app.name.into(), self.line(app).into(), app.icon));
+        let open = self.home.open().iter().map(|(_, title)| (title.into(), "Open".into(), home::OPEN_ICON));
+        while self.tiles.row_count() > self.home.count() {
+            self.tiles.remove(self.tiles.row_count() - 1);
+        }
+        for (n, (name, line, icon)) in apps.chain(open).enumerate() {
+            let tile = TileData { name, line, icon, cursor: self.home.cursor.at == Some(n) };
             match self.tiles.row_data(n) {
                 Some(was) if was == tile => {}
                 Some(_) => self.tiles.set_row_data(n, tile),
@@ -1620,7 +1647,7 @@ impl App {
             self.home.view = ui.global::<HomeState>().get_rows_view().max(1) as usize;
             self.home.clamp_view();
             ui.global::<HomeState>().set_offset(self.home.offset());
-            ui.global::<HomeState>().set_total(self.home.tiles.len() as i32);
+            ui.global::<HomeState>().set_total(self.home.count() as i32);
         }
     }
 
@@ -1663,6 +1690,10 @@ impl App {
     fn act(&mut self, action: Action) {
         #[cfg(feature = "widgets")]
         crate::widgets::input(); // the dial, a knob, a key: a widget is compiled only once the person pauses
+        #[cfg(unix)]
+        if self.app_in_front() {
+            return self.compositor.act(action);
+        }
         if self.keyboard.is_some() {
             return self.keyboard_act(action);
         }
@@ -1692,6 +1723,10 @@ impl App {
             (Screen::Home, _) => {
                 if let Some(ui) = self.ui() {
                     self.home.columns = ui.get_home_columns().max(1) as usize;
+                }
+                #[cfg(unix)]
+                if let (Action::Confirm(_), Some(id)) = (action, self.home.cursor.at.and_then(|at| self.home.surface(at))) {
+                    return self.compositor.show(id);
                 }
                 let open = self.home.act(action);
                 self.show_home();
@@ -2243,6 +2278,10 @@ impl App {
         }
         let open = self.home.tap(tile.max(0) as usize);
         self.show_home();
+        #[cfg(unix)]
+        if let Some(id) = self.home.surface(tile.max(0) as usize) {
+            return self.compositor.show(id);
+        }
         if let Some(app) = open {
             self.open(app);
         }

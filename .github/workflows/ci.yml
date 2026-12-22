@@ -305,7 +305,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the libraries the desktop backend builds against
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libinput-dev libudev-dev xkb-data
       - name: Install Rust 1.95.0 (ui/rust-toolchain.toml's release)
         run: tools/install-rust.sh
       - name: Restore cargo
@@ -327,6 +327,13 @@ jobs:
         if: matrix.shard == 0
         working-directory: ui
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: The device's compositor (ui/compositor), tests and clippy
+        if: matrix.shard == 0
+        working-directory: ui/compositor
+        # in ui/target, which the cache below keeps
+        run: |
+          cargo test --locked --target-dir ../target
+          cargo clippy --locked --no-deps --all-targets --target-dir ../target -- -D warnings
       - name: Save cargo
         if: ${{ !cancelled() && matrix.shard == 0 && steps.cargo.outputs.cache-hit != 'true' && github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
         uses: actions/cache/save@v4

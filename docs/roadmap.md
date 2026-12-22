@@ -252,6 +252,9 @@ Decided 2026-11-08, from what the milestone test found:
      - [x] the other images (kick, ignite, imx8mm-evk, qemu-aarch64, modx-m): imx8mm-evk's and
        qemu-aarch64's `oscairn-session` (board/common/session) starts the Rust UI on KMS, as the
        FANTOM bundle's does; kick, ignite and modx-m have no image yet
+     - [x] the device's Wayland compositor (#263): the images' UI runs in it and other programs show
+       windows beside it ([status](rust-ui.md#the-devices-compositor)); on the FANTOM behind a setting
+       until it is measured on a unit (#390)
      - [ ] the desktop's window structure and the rest of [Desktop: still to do](rust-ui.md#desktop-still-to-do):
        separate windows where the JUCE app opens them, resizable and responsive; plugin editor
        windows; one app, not two processes; native scaling checked on Retina and non-Retina
