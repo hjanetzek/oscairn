@@ -72,14 +72,14 @@ fn reverse_dns(id: &str) -> bool {
     id.len() <= 128 && id.contains('.') && id.split('.').all(lower_word)
 }
 
-/// A folder in the data folder and in archives: a plain name, never one Oscairn keeps there for itself.
-fn plain_folder(f: &str) -> bool {
-    const RESERVED: [&str; 8] = ["Plugins", "Licenses", "Libraries", "AssetLibraries", "Keys", "AppData", "library", "assets"];
-    !f.is_empty()
-        && f.len() <= 64
-        && f.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && f.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        && !RESERVED.contains(&f)
+/// Built-in types keep their top-level folders (`Performances`, `Sounds`, `Setlists`, `Assets`);
+/// every other item type lives under `Items/<type-id>`.
+fn type_folder_ok(folder: &str, id: &str) -> bool {
+    if id.starts_with("oscairn.") {
+        matches!(folder, "Performances" | "Sounds" | "Setlists" | "Assets")
+    } else {
+        folder.strip_prefix("Items/") == Some(id)
+    }
 }
 
 /// C's strtoul in base 10 on a JSON number's text, as the C++ reads a document version, with a 64-bit
@@ -165,8 +165,8 @@ pub fn read_item_type(manifest: &[u8]) -> Result<ItemType, String> {
     if !["id", "content", "payload", "path"].contains(&t.identity.as_str()) {
         return Err(bad("its identity is not id, content, payload or path"));
     }
-    if !plain_folder(&t.folder) {
-        return Err(bad(&format!("its folder is not a plain name: {}", t.folder)));
+    if !type_folder_ok(&t.folder, &t.id) {
+        return Err(bad(&format!("its folder is not Items/{}: {}", t.id, t.folder)));
     }
     let r = match member("recognize") {
         Some(r @ Value::Object(_)) => r,
@@ -312,5 +312,15 @@ mod tests {
         let types = built_in();
         assert_eq!(types.iter().map(ItemType::kind).collect::<Vec<_>>(), ["performance", "sound", "setlist", "sample"]);
         assert_eq!(item_type(&types, "oscairn.sound").map(|t| t.version), Some(9));
+    }
+
+    #[test]
+    fn items_type_id_folder_is_accepted_and_mismatch_refused() {
+        let ok = r#"{"format":"oscairn.type","version":1,"id":"org.oscairn.va.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.oscairn.va.model","version":1},"storage":"managed","folder":"Items/org.oscairn.va.model","identity":"id","fields":[]}"#;
+        assert_eq!(read_item_type(ok.as_bytes()).map(|t| t.folder), Ok("Items/org.oscairn.va.model".into()));
+        let wrong = ok.replace("Items/org.oscairn.va.model", "Items/org.oscairn.other.model");
+        assert!(read_item_type(wrong.as_bytes()).is_err());
+        let reserved = ok.replace("Items/org.oscairn.va.model", "Items");
+        assert!(read_item_type(reserved.as_bytes()).is_err());
     }
 }
