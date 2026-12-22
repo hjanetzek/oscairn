@@ -393,7 +393,7 @@ namespace oscairn
         void addAssignment( const std::string& control, const Assignment& target ) override;
         void resetControl( const std::string& control ) override;
         std::vector<ControlState> controlStates( uint32_t part = 0 ) override;
-        uint32_t takeUp( uint32_t part ) override;
+        uint32_t takeUp( uint32_t part, NodeId node = 0 ) override;
         std::vector<std::string> unlinked() const override { return unlinked_; }
         void link( const std::string& control, bool linked ) override;
         void syncUnlinked(); // the controllers' copy of unlinked_

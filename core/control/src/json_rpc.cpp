@@ -2152,8 +2152,11 @@ namespace oscairn
             }
             if( method == "assignments.takeUp" )
             {
-                fields(p,{"part"});
-                try { return "{\"added\":" + std::to_string(c.takeUp(integer(member(p,"part")))) + '}'; }
+                fields(p,{"part","node"});
+                const auto part = integer(member(p,"part"));
+                const auto one = member(p,"node");
+                const NodeId only = one ? node(c,one) : 0;
+                try { return "{\"added\":" + std::to_string(c.takeUp(part,only)) + '}'; }
                 catch( const std::invalid_argument& e ) { throw Failure{-32003,e.what()}; }
             }
             if( method == "assignments.controls" )

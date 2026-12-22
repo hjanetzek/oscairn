@@ -2786,6 +2786,7 @@ impl App {
         self.params.open(node, name);
         let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
         self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
+        self.params.set_part(self.edit.part);
         // Its layout files, beside its build on this machine (RFC 0048 tier 2), its id's own in a bundle of several; none:
         // the generated editor.
         let plugin = found.map(|n| &n["plugin"]);

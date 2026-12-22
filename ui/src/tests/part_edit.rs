@@ -287,6 +287,39 @@ fn part_edit_add_menu_by_the_dial_and_touch() {
     assert_eq!(at(&ui).2, "Send to Reverb", "the new send chosen");
 }
 
+// A plugin's page takes its panel mapping up to the Performance in one action of the bar (#287), reached by the dial and
+// a press alone; the PART page has none.
+#[test]
+fn part_edit_takes_a_plugins_mapping_up_by_the_dial() {
+    let graph = super::part::part_graph();
+    let mut f = super::bar::play_on_the_shell("part-edit-take-up", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    let mut saw = Vec::new();
+    serve(&mut f, &graph, &mut saw);
+    let ui = f.screen.ui.clone_strong();
+    let place = |ui: &Shell| ui.global::<Bar>().get_actions().iter().position(|a| a.label == "Take up");
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(place(&ui), None, "the PART page is no plugin's");
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 2 });
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
+    assert!(place(&ui).is_some());
+    // The bar's cursor, stepped onto the action, then a press.
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    for _ in 0..20 {
+        if ui.global::<Bar>().get_actions().iter().any(|a| a.label == "Take up" && a.cursor) {
+            break;
+        }
+        shell::act(Action::Move { pane: None, by: 1 });
+    }
+    shell::act(Action::Confirm(None));
+    serve(&mut f, &graph, &mut saw);
+    let sent: Vec<_> = saw.iter().filter(|(m, _)| m == "assignments.takeUp").map(|(_, p)| p.clone()).collect();
+    assert_eq!(sent, [json!({"part": 10, "node": 1})]);
+    assert_eq!(ui.global::<crate::GridState>().get_message(), "Nothing new to take up", "the answer is said on the page");
+}
+
 // The keyboard's bar (1280x720 at 1.55, 826 across) has no room for the part switcher, Routing, Undo, Redo, Save,
 // Record and Capture even as icons, so by the bar's rule they fold into "More": there the switcher says what it does,
 // and the dial and a touch reach the next part and Routing through it.
@@ -364,11 +397,11 @@ fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
     shell::act(Action::Confirm(None));
     f.screen.frame();
     let rows = menu_rows(&ui);
-    assert_eq!(rows[..3].iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Routing", true), ("Move up", false), ("Move down", true)]);
+    assert_eq!(rows[..4].iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Take up", true), ("Routing", true), ("Move up", false), ("Move down", true)]);
     f.screen.frame();
     png(&f.screen, "part-edit-move-fantom-more");
     saw.clear();
-    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Move { pane: None, by: 2 }); // past Routing; Move up is greyed
     shell::act(Action::Confirm(None));
     serve(&mut f, &graph, &mut saw);
     assert_eq!(sent(&saw), [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))]);
