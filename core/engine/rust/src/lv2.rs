@@ -12,13 +12,13 @@ pub use oscairn_lv2_host::patch::{FilePath, PropertyInfo, PropertyType, Property
 use oscairn_lv2_host::clap as lv2;
 use oscairn_lv2_host::state_bridge::{AssetError, AssetReference, AssetResolver};
 use oscairn_lv2_host::{load_lv2_plugin, Host};
-use std::cell::UnsafeCell;
+use std::cell::Cell;
 use std::ffi::{c_char, CString};
 
 pub struct Lv2Plugin {
     // Dropped before `assets`, which it points to.
-    host: UnsafeCell<Box<Host>>,
-    assets: UnsafeCell<Option<Box<StoreAssets>>>,
+    host: Box<Host>,
+    assets: Cell<Option<Box<StoreAssets>>>, // the control thread's
     descriptor: Descriptor,
     parameters: Vec<Parameter>,
     inputs: Vec<Port>,
@@ -26,8 +26,8 @@ pub struct Lv2Plugin {
     offline: bool,
 }
 
-// SAFETY: the host's threads are plugin_host.h's: one control thread and one audio thread, which it keeps apart itself
-// (Quiescent, its atomics), as the C ABI (lv2-host/rust/src/ffi.rs) has them call it.
+// SAFETY: the callers' threads are plugin_host.h's: one control thread and one audio thread, which call what is theirs below.
+// Host keeps the two apart behind &self (its struct says whose each cell is); `assets` is the control thread's.
 unsafe impl Send for Lv2Plugin {}
 // SAFETY: as above.
 unsafe impl Sync for Lv2Plugin {}
@@ -120,17 +120,7 @@ impl Lv2Plugin {
             .collect();
         let ports = |list: &[lv2::Port]| list.iter().map(|p| Port { id: p.id, name: c(&p.name), channels: p.channels, flags: p.flags }).collect();
         let (inputs, outputs) = (ports(host.input_ports()), ports(host.output_ports()));
-        Ok(Lv2Plugin { host: UnsafeCell::new(host), assets: UnsafeCell::new(None), descriptor, parameters, inputs, outputs, offline })
-    }
-    fn host(&self) -> &Host {
-        // SAFETY: as host_mut.
-        unsafe { &*self.host.get() }
-    }
-    #[allow(clippy::mut_from_ref)]
-    fn host_mut(&self) -> &mut Host {
-        // SAFETY: not fully upheld: plugin_host.h allows calls from two threads at once, so two &mut can exist, as in
-        // lv2-host/rust/src/ffi.rs. The fields those calls share are the host's to keep apart; interior mutability is the fix.
-        unsafe { &mut *self.host.get() }
+        Ok(Lv2Plugin { host, assets: Cell::new(None), descriptor, parameters, inputs, outputs, offline })
     }
 
     /// The mode it was loaded in, for a pool's later instances.
@@ -148,61 +138,60 @@ impl Lv2Plugin {
     }
     /// mainAudioPorts: every port of a bus of one or two (LV2 has a port a channel); else ambiguous.
     pub fn main_ports(&self, input: bool) -> Result<Vec<u32>, String> {
-        self.host().main_audio_ports(input)
+        self.host.main_audio_ports(input)
     }
     pub fn note_input_ports(&self) -> u32 {
-        self.host().note_input_ports()
+        self.host.note_input_ports()
     }
     pub fn note_output_ports(&self) -> u32 {
-        self.host().note_output_ports()
+        self.host.note_output_ports()
     }
     pub fn supports_state(&self) -> bool {
-        self.host().supports_state()
+        self.host.supports_state()
     }
     pub fn service(&self) {
-        self.host_mut().service();
+        self.host.service();
     }
     pub fn set_assets(&self, assets: Option<oscairn_clap_assets>) {
         let mut next = assets.map(|a| Box::new(StoreAssets(a)));
-        self.host_mut().set_assets(next.as_deref_mut().map(|a| a as *mut dyn AssetResolver));
-        // SAFETY: the control thread's alone; the host has let go of the old one.
-        unsafe { *self.assets.get() = next };
+        self.host.set_assets(next.as_deref_mut().map(|a| a as *mut dyn AssetResolver));
+        self.assets.set(next); // the host has let go of the old one
     }
     pub fn presets(&self) -> Vec<(String, String)> {
-        self.host_mut().presets().into_iter().map(|p| (p.uri, p.name)).collect()
+        self.host.presets().into_iter().map(|p| (p.uri, p.name)).collect()
     }
     pub fn load_preset(&self, uri: &str) -> Result<(), Failure> {
-        self.host_mut().load_preset(uri).map_err(|m| if m == "Unknown LV2 preset" { Failure::invalid(m) } else { Failure::runtime(m) })
+        self.host.load_preset(uri).map_err(|m| if m == "Unknown LV2 preset" { Failure::invalid(m) } else { Failure::runtime(m) })
     }
     pub fn properties(&self) -> Vec<PropertyInfo> {
-        self.host().properties()
+        self.host.properties()
     }
     pub fn set_property(&self, uri: &str, value: &PropertyValue) -> bool {
-        self.host_mut().set_property(uri, value)
+        self.host.set_property(uri, value)
     }
     pub fn request_property(&self, uri: &str) -> bool {
-        self.host_mut().request_property(uri)
+        self.host.request_property(uri)
     }
     pub fn property_value(&self, uri: &str) -> Option<PropertyValue> {
-        self.host().property_value(uri)
+        self.host.property_value(uri)
     }
     pub fn parameter_value(&self, id: u32) -> f64 {
-        self.host().parameter_value(id)
+        self.host.parameter_value(id)
     }
     pub fn parameter_text(&self, id: u32, value: f64) -> Vec<u8> {
-        self.host().parameter_text(id, value).into_bytes()
+        self.host.parameter_text(id, value).into_bytes()
     }
     pub fn set_parameter(&self, id: u32, value: f64) -> bool {
-        self.host_mut().set_parameter(id, value)
+        self.host.set_parameter(id, value)
     }
     pub fn parameter_gesture(&self, id: u32, begin: bool) -> bool {
-        self.host().parameter_gesture(id, begin)
+        self.host.parameter_gesture(id, begin)
     }
     pub fn save_state(&self, directory: &str) -> Result<(), Failure> {
-        self.host_mut().save_state(directory).map_err(Failure::runtime)
+        self.host.save_state(directory).map_err(Failure::runtime)
     }
     pub fn load_state(&self, directory: &str) -> Result<(), Failure> {
-        self.host_mut().load_state(directory).map_err(Failure::runtime)
+        self.host.load_state(directory).map_err(Failure::runtime)
     }
     pub fn save_snapshot(&self, directory: &str) -> Result<(), Failure> {
         let save = self.supports_state().then_some(|d: &str| self.save_state(d));
@@ -213,10 +202,10 @@ impl Lv2Plugin {
     }
     pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-        Ok(self.host().asset_dependencies().iter().map(|r| (text(&r.library), text(&r.path), text(&r.sha256), r.optional)).collect())
+        Ok(self.host.asset_dependencies().iter().map(|r| (text(&r.library), text(&r.path), text(&r.sha256), r.optional)).collect())
     }
     pub fn statistics(&self) -> Statistics {
-        let s = self.host().statistics();
+        let s = self.host.statistics();
         Statistics {
             blocks: s.blocks,
             dropped_events: s.dropped_events,
@@ -233,15 +222,15 @@ impl Lv2Plugin {
 
     // ---- The audio thread's ----
     pub fn panic(&self) {
-        self.host().panic();
+        self.host.panic();
     }
     pub fn output_events(&self) -> &[Event] {
-        let events = self.host().output_events();
+        let events = self.host.output_events();
         // SAFETY: the same 64 bytes, 8-aligned (asserted above).
         unsafe { std::slice::from_raw_parts(events.as_ptr().cast(), events.len()) }
     }
     pub fn output_event_drops(&self) -> u64 {
-        self.host().output_event_drops()
+        self.host.output_event_drops()
     }
     /// # Safety
     /// Its one audio thread; buffers and events as Host.h says.
@@ -258,7 +247,7 @@ impl Lv2Plugin {
         transport: *const clap_event_transport,
     ) -> bool {
         // SAFETY: the caller's; events and transports are the same in both (asserted above); the pointers to outputs are read only.
-        unsafe { self.host_mut().process(inputs, ni, outputs.cast_mut(), no, frames, events.cast(), count, transport.cast()) }
+        unsafe { self.host.process(inputs, ni, outputs.cast_mut(), no, frames, events.cast(), count, transport.cast()) }
     }
 
     // ---- PluginHost's defaults ----

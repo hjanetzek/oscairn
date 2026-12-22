@@ -180,7 +180,7 @@ fn unhex(hex: &str) -> Vec<u8> {
 /// What the Rust Patch prints for `script`, in the oracle's format.
 fn run_rust(properties: &[PropertyInfo], script: &str) -> String {
     let urids = Urids::new();
-    let mut patch = Patch::new(properties.to_vec(), &urids);
+    let patch = Patch::new(properties.to_vec(), &urids);
     let mut out = String::new();
     let mut port_bytes = 4096u32;
     for line in script.lines() {

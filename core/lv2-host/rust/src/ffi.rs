@@ -7,16 +7,14 @@
 //! `rust_lv2_output_event_drops`, `rust_lv2_statistics`, `rust_lv2_panic`) perform no allocations
 //! and take no locks.
 //!
-//! Note: several `Host` methods (`process`, `set_parameter`, `service`, `save_state`, `load_state`)
-//! currently take `&mut self` and coordinate concurrently via atomics and `Quiescent` (matching
-//! `Host.cpp`). Moving those fields to `UnsafeCell`-backed interior mutability is tracked separately.
+//! The control and the audio thread call at once, so no call makes a `&mut` of the handle: `Host`'s take `&self`.
 #![allow(non_camel_case_types)]
 
 use crate::clap::{clap_event_transport_t, Event, Lv2BufferLimits, ProcessingMode, Statistics};
 use crate::patch::{FilePath, PropertyType, PropertyValue};
 use crate::state_bridge::{AssetError, AssetReference, AssetResolver};
 use crate::{load_lv2_plugin, Host};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -27,7 +25,7 @@ pub const OSCAIRN_LV2_INVALID_ARGUMENT: c_int = 2;
 /// raw `*mut dyn AssetResolver` stored inside `host` never dangles during teardown.
 pub struct oscairn_lv2_host {
     host: Box<Host>,
-    assets: Option<Box<CAssetResolver>>,
+    assets: Cell<Option<Box<CAssetResolver>>>, // the control thread's
 }
 
 #[repr(C)]
@@ -443,7 +441,7 @@ pub unsafe extern "C" fn rust_lv2_new(
         let mode = if offline { ProcessingMode::Offline } else { ProcessingMode::Realtime };
         let rust_limits = Lv2BufferLimits { default_bytes: lim.default_bytes, max_port_bytes: lim.max_port_bytes, max_total_bytes: lim.max_total_bytes };
         match load_lv2_plugin(bundle_str, id_str, rate, frames, mode, rust_limits) {
-            Ok(host) => Box::into_raw(Box::new(oscairn_lv2_host { host, assets: None })),
+            Ok(host) => Box::into_raw(Box::new(oscairn_lv2_host { host, assets: Cell::new(None) })),
             Err(msg) => {
                 let kind = if msg == "Invalid LV2 host configuration" || msg == "Invalid LV2 Atom buffer limits" {
                     OSCAIRN_LV2_INVALID_ARGUMENT
@@ -574,7 +572,7 @@ pub unsafe extern "C" fn rust_lv2_set_property(
     uri_len: usize,
     value: *const oscairn_lv2_property_value,
 ) -> bool {
-    let (Some(h), Some(raw)) = (host.as_mut(), value.as_ref()) else { return false };
+    let (Some(h), Some(raw)) = (host.as_ref(), value.as_ref()) else { return false };
     let Ok(uri_str) = str_from_raw(uri, uri_len) else { return false };
     let Some(val) = property_value_from_raw(raw) else { return false };
     catch_unwind(AssertUnwindSafe(|| h.host.set_property(uri_str, &val))).unwrap_or(false)
@@ -584,7 +582,7 @@ pub unsafe extern "C" fn rust_lv2_set_property(
 /// `host` must be valid; `uri` must be valid for `uri_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_request_property(host: *mut oscairn_lv2_host, uri: *const c_char, uri_len: usize) -> bool {
-    let Some(h) = host.as_mut() else { return false };
+    let Some(h) = host.as_ref() else { return false };
     let Ok(uri_str) = str_from_raw(uri, uri_len) else { return false };
     catch_unwind(AssertUnwindSafe(|| h.host.request_property(uri_str))).unwrap_or(false)
 }
@@ -615,15 +613,15 @@ pub unsafe extern "C" fn rust_lv2_property_value(
 /// outlives the resolver registration.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_set_assets(host: *mut oscairn_lv2_host, assets: *const oscairn_lv2_assets) {
-    let Some(h) = host.as_mut() else { return };
+    let Some(h) = host.as_ref() else { return };
     if assets.is_null() {
         h.host.set_assets(None);
-        h.assets = None;
+        h.assets.set(None);
     } else {
         let mut boxed = Box::new(CAssetResolver(*assets));
         let ptr: *mut dyn AssetResolver = &mut *boxed;
         h.host.set_assets(Some(ptr));
-        h.assets = Some(boxed);
+        h.assets.set(Some(boxed));
     }
 }
 
@@ -649,7 +647,7 @@ pub unsafe extern "C" fn rust_lv2_asset_dependencies(
 /// `host` must be valid; `directory` must be valid for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_save_state(host: *mut oscairn_lv2_host, directory: *const c_char, len: usize) -> bool {
-    let Some(h) = host.as_mut() else {
+    let Some(h) = host.as_ref() else {
         set_error(OSCAIRN_LV2_INVALID_ARGUMENT, "Invalid LV2 host");
         return false;
     };
@@ -674,7 +672,7 @@ pub unsafe extern "C" fn rust_lv2_save_state(host: *mut oscairn_lv2_host, direct
 /// `host` must be valid; `directory` must be valid for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_load_state(host: *mut oscairn_lv2_host, directory: *const c_char, len: usize) -> bool {
-    let Some(h) = host.as_mut() else {
+    let Some(h) = host.as_ref() else {
         set_error(OSCAIRN_LV2_INVALID_ARGUMENT, "Invalid LV2 host");
         return false;
     };
@@ -703,7 +701,7 @@ pub unsafe extern "C" fn rust_lv2_presets(
     cb: Option<unsafe extern "C" fn(ctx: *mut c_void, uri: *const c_char, uri_len: usize, name: *const c_char, name_len: usize)>,
     ctx: *mut c_void,
 ) {
-    let (Some(h), Some(cb)) = (host.as_mut(), cb) else { return };
+    let (Some(h), Some(cb)) = (host.as_ref(), cb) else { return };
     for p in h.host.presets() {
         let (uri, uri_len) = str_parts(&p.uri);
         let (name, name_len) = str_parts(&p.name);
@@ -715,7 +713,7 @@ pub unsafe extern "C" fn rust_lv2_presets(
 /// `host` must be valid; `id` must be valid for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_load_preset(host: *mut oscairn_lv2_host, id: *const c_char, len: usize) -> bool {
-    let Some(h) = host.as_mut() else {
+    let Some(h) = host.as_ref() else {
         set_error(OSCAIRN_LV2_INVALID_ARGUMENT, "Invalid LV2 host");
         return false;
     };
@@ -792,7 +790,7 @@ pub unsafe extern "C" fn rust_lv2_parameter_text(
 /// `host` must be null or a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_set_parameter(host: *mut oscairn_lv2_host, id: u32, value: f64) -> bool {
-    let Some(h) = host.as_mut() else { return false };
+    let Some(h) = host.as_ref() else { return false };
     h.host.set_parameter(id, value)
 }
 
@@ -807,7 +805,7 @@ pub unsafe extern "C" fn rust_lv2_parameter_gesture(host: *const oscairn_lv2_hos
 /// `host` must be null or a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn rust_lv2_pop_output(host: *mut oscairn_lv2_host) -> bool {
-    let Some(h) = host.as_mut() else { return false };
+    let Some(h) = host.as_ref() else { return false };
     h.host.pop_output()
 }
 
@@ -871,6 +869,6 @@ pub unsafe extern "C" fn rust_lv2_process(
     count: u32,
     transport: *const clap_event_transport_t,
 ) -> bool {
-    let Some(h) = host.as_mut() else { return false };
+    let Some(h) = host.as_ref() else { return false };
     catch_unwind(AssertUnwindSafe(|| h.host.process(inputs, ni, outputs, no, frames, events, count, transport))).unwrap_or(false)
 }

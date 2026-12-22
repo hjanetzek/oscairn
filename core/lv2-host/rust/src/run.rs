@@ -4,10 +4,10 @@
 
 use crate::clap::*;
 use crate::events::append;
-use crate::host::{Host, Timed};
+use crate::host::{Block, Host, Timed};
 use crate::lilv::{instance_connect_port, instance_run};
 use crate::patch::Packet;
-use crate::ports::Kind;
+use crate::ports::{Kind, Port};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -35,27 +35,28 @@ fn silence(outputs: *mut *mut f32, no: u32, frames: u32) {
 
 impl Host {
     /// `Lv2Host::queue` (`Host.cpp:202-208`).
-    pub(crate) fn queue(&mut self, event: &Event) -> bool {
+    pub(crate) fn queue(&self, event: &Event) -> bool {
         let head = self.head.load(Ordering::Relaxed);
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) == MAX_EVENTS {
             return false;
         }
         crate::tsan::acquire(&self.tail);
-        self.commands[head % MAX_EVENTS] = *event;
+        // SAFETY: the control thread's slot until head's store below gives it to the reader.
+        unsafe { *self.commands[head % MAX_EVENTS].get() = *event };
         crate::tsan::release(&self.head);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
 
-    /// `Lv2Host::apply` (`Host.cpp:209-217`).
-    pub(crate) fn apply(&mut self, event: &Event) {
+    /// `Lv2Host::apply` (`Host.cpp:209-217`), by the gate's holder.
+    pub(crate) fn apply(&self, ports: &mut [Port], event: &Event) {
         let e: clap_event_param_value_t = event.get();
         let (minimum, maximum, flags, toggle) = match self.parameter(e.param_id) {
             None => {
                 self.drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            Some(p) => (p.minimum, p.maximum, p.flags, self.ports[p.id as usize].toggle),
+            Some(p) => (p.minimum, p.maximum, p.flags, self.toggles[p.id as usize]),
         };
         if flags & CLAP_PARAM_IS_READONLY != 0
             || !e.value.is_finite()
@@ -75,12 +76,12 @@ impl Host {
             value = if truncated < minimum { minimum } else if truncated > maximum { maximum } else { truncated };
         }
         let id = e.param_id as usize;
-        self.ports[id].control = value as f32;
+        ports[id].control = value as f32;
         self.values[id].store(value.to_bits(), Ordering::Relaxed);
     }
 
     /// `Lv2Host::setParameter` (`Host.cpp:686-698`).
-    pub fn set_parameter(&mut self, id: clap_id, value: f64) -> bool {
+    pub fn set_parameter(&self, id: clap_id, value: f64) -> bool {
         if !self.writable(id) || !value.is_finite() {
             return false;
         }
@@ -89,7 +90,7 @@ impl Host {
                 Some(p) => p,
                 None => return false,
             };
-            (p.minimum, p.maximum, p.flags, self.ports[p.id as usize].toggle)
+            (p.minimum, p.maximum, p.flags, self.toggles[p.id as usize])
         };
         let mut value = if value < minimum { minimum } else if value > maximum { maximum } else { value };
         if toggle {
@@ -120,22 +121,23 @@ impl Host {
         self.queue(&event)
     }
 
-    fn release_outputs(&mut self) {
-        if self.note_outputs != 0 && (self.emitted_count as usize) < self.emitted.len() {
-            let at = self.emitted_count as usize;
-            self.emitted[at] = Event::note(false, -1, 0.0, 0, -1, -1, -1);
-            self.emitted_count += 1;
+    fn release_outputs(&self, block: &mut Block) {
+        if self.note_outputs != 0 && (block.emitted_count as usize) < block.emitted.len() {
+            let at = block.emitted_count as usize;
+            block.emitted[at] = Event::note(false, -1, 0.0, 0, -1, -1, -1);
+            block.emitted_count += 1;
         }
     }
 
     /// `Lv2Host::process` (`Host.cpp:719-742`).
     ///
     /// # Safety
+    /// Only one thread at a time calls this, with nothing of the last `output_events` still in use.
     /// `inputs` (if `ni > 0`), `outputs` (if `no > 0`), `events` (if `count > 0`), and `t` (if
     /// non-null) must point to valid memory for `frames` samples / `count` events.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn process(
-        &mut self,
+        &self,
         inputs: *const *const f32,
         ni: u32,
         outputs: *mut *mut f32,
@@ -145,8 +147,10 @@ impl Host {
         count: u32,
         t: *const clap_event_transport_t,
     ) -> bool {
-        self.emitted_count = 0;
-        self.output_panic = false;
+        // SAFETY: the one audio thread's own cell, by this function's contract.
+        let block = unsafe { &mut *self.block.get() };
+        block.emitted_count = 0;
+        block.output_panic = false;
         if frames == 0 {
             return true;
         }
@@ -157,22 +161,24 @@ impl Host {
         }
         if self.state_busy.load(Ordering::SeqCst) || self.gate.swap(true, Ordering::Acquire) {
             silence(outputs, no, frames);
-            self.release_outputs();
+            self.release_outputs(block);
             self.resume_panic.store(true, Ordering::SeqCst);
             self.state_silences.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         crate::tsan::acquire(&self.gate);
         let _guard = GateGuard(&self.gate as *const AtomicBool);
+        // SAFETY: the gate's holder has the ports; the control thread takes them only in Quiescent, which holds it too.
+        let ports = unsafe { &mut *self.ports.get() };
         if self.faulted.load(Ordering::SeqCst) {
             silence(outputs, no, frames);
-            self.release_outputs();
+            self.release_outputs(block);
             self.errors.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if self.resume_panic.swap(false, Ordering::SeqCst) {
-            self.input_panic = true;
-            self.release_outputs();
+            block.input_panic = true;
+            self.release_outputs(block);
         }
         let began = Instant::now();
         let mut total = 0usize;
@@ -180,7 +186,9 @@ impl Host {
         let head = self.head.load(Ordering::Acquire);
         crate::tsan::acquire(&self.head);
         while tail != head && total < MAX_BLOCK_EVENTS {
-            self.ordered[total] = Timed { event: self.commands[tail % MAX_EVENTS], order: total as u32 };
+            // SAFETY: head was read with Acquire, so the slot is written, and it is not written again until tail moves past it.
+            let event = unsafe { *self.commands[tail % MAX_EVENTS].get() };
+            block.ordered[total] = Timed { event, order: total as u32 };
             total += 1;
             tail = tail.wrapping_add(1);
         }
@@ -189,7 +197,7 @@ impl Host {
         let event_slice: &[Event] = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(events, count as usize) } };
         for event in event_slice {
             if self.valid(event, frames) {
-                self.ordered[total] = Timed { event: *event, order: total as u32 };
+                block.ordered[total] = Timed { event: *event, order: total as u32 };
                 total += 1;
             } else {
                 let space = event.header().space_id;
@@ -198,12 +206,12 @@ impl Host {
                 }
             }
         }
-        self.ordered[..total].sort_unstable_by(|a, b| {
+        block.ordered[..total].sort_unstable_by(|a, b| {
             let at = a.event.header().time;
             let bt = b.event.header().time;
             if at != bt { at.cmp(&bt) } else { a.order.cmp(&b.order) }
         });
-        for p in self.ports.iter_mut() {
+        for p in ports.iter_mut() {
             if p.kind == Kind::Audio {
                 let copy = p.input && !inputs.is_null() && p.channel < ni && unsafe { !(*inputs.add(p.channel as usize)).is_null() };
                 if copy {
@@ -214,60 +222,52 @@ impl Host {
                 }
             }
         }
-        let release_inputs = self.input_panic;
-        self.input_panic = false;
+        let release_inputs = block.input_panic;
+        block.input_panic = false;
         let instance = self.instance;
         let mut next = 0usize;
         let mut start = 0u32;
         while start < frames {
             for i in next..total {
-                let e = self.ordered[i].event;
+                let e = block.ordered[i].event;
                 if e.header().time != start {
                     break;
                 }
                 if e.header().type_ == CLAP_EVENT_PARAM_VALUE {
-                    self.apply(&e);
+                    self.apply(ports, &e);
                 }
             }
             let mut end = frames;
             for i in next..total {
-                let e = self.ordered[i].event;
+                let e = block.ordered[i].event;
                 if e.header().type_ == CLAP_EVENT_PARAM_VALUE && e.header().time > start {
                     end = e.header().time;
                     break;
                 }
             }
-            for i in 0..self.ports.len() {
-                let p = &mut self.ports[i];
+            for (i, p) in ports.iter_mut().enumerate() {
                 if p.kind == Kind::Audio {
                     let ptr = unsafe { p.audio.as_mut_ptr().add(start as usize) }.cast();
                     unsafe { instance_connect_port(instance, i as u32, ptr) };
                 }
             }
-            for i in 0..self.ports.len() {
-                let (atom, input, time) = {
-                    let p = &mut self.ports[i];
-                    if p.kind != Kind::Atom {
-                        continue;
-                    }
-                    let seq = p.sequence();
-                    let seq_size = if p.input { 8 } else { p.atom_bytes() - 8 };
-                    let seq_type = if p.input { self.sequence } else { self.chunk };
-                    unsafe {
-                        (*seq).atom.size = seq_size;
-                        (*seq).atom.type_ = seq_type;
-                        (*seq).body = crate::lilv::LV2_Atom_Sequence_Body { unit: 0, pad: 0 };
-                    }
-                    (true, p.input, p.time)
-                };
-                if atom && input && time {
-                    self.transport(i, t, start);
+            for p in ports.iter_mut().filter(|p| p.kind == Kind::Atom) {
+                let seq = p.sequence();
+                let seq_size = if p.input { 8 } else { p.atom_bytes() - 8 };
+                let seq_type = if p.input { self.sequence } else { self.chunk };
+                unsafe {
+                    (*seq).atom.size = seq_size;
+                    (*seq).atom.type_ = seq_type;
+                    (*seq).body = crate::lilv::LV2_Atom_Sequence_Body { unit: 0, pad: 0 };
+                }
+                if p.input && p.time {
+                    self.transport(p, block, t, start);
                 }
             }
             if start == 0 && release_inputs {
                 for c in 0..16i32 {
-                    self.send_midi(-1, 0, (0xb0 | c) as u8, 120, 0);
-                    self.send_midi(-1, 0, (0xb0 | c) as u8, 123, 0);
+                    self.send_midi(ports, block, -1, 0, (0xb0 | c) as u8, 120, 0);
+                    self.send_midi(ports, block, -1, 0, (0xb0 | c) as u8, 123, 0);
                 }
             }
             if start == 0 && self.patch.is_some() && self.patch_input != u32::MAX {
@@ -282,34 +282,32 @@ impl Host {
                     let index = self.patch_input as usize;
                     let midi = self.midi;
                     let data = &packet.bytes[8..8 + atom_size as usize];
-                    let outcome = append(&mut self.ports[index], midi, 0, atom_type, data, atom_size);
-                    self.note_append(outcome);
+                    let outcome = append(&mut ports[index], midi, 0, atom_type, data, atom_size);
+                    self.note_append(block, outcome);
                 }
             }
             while next < total {
-                let e = self.ordered[next].event;
+                let e = block.ordered[next].event;
                 if e.header().time >= end {
                     break;
                 }
                 next += 1;
                 let type_ = e.header().type_;
                 if type_ != CLAP_EVENT_PARAM_VALUE && type_ != CLAP_EVENT_PARAM_GESTURE_BEGIN && type_ != CLAP_EVENT_PARAM_GESTURE_END {
-                    self.musical(&e, start);
+                    self.musical(ports, block, &e, start);
                 }
             }
             unsafe { instance_run(instance, end - start) };
             self.worker.emitResponses();
             self.worker.endRun();
-            for i in 0..self.ports.len() {
-                if self.ports[i].kind == Kind::Atom && !self.ports[i].input {
-                    self.collect(i, start, end - start);
-                }
+            for p in ports.iter().filter(|p| p.kind == Kind::Atom && !p.input) {
+                self.collect(p, block, start, end - start);
             }
             start = end;
         }
         silence(outputs, no, frames);
         let mut nonfinite = false;
-        for p in self.ports.iter() {
+        for p in ports.iter() {
             if p.kind == Kind::Audio && !p.input && p.audio[..frames as usize].iter().any(|sample| !sample.is_finite()) {
                 nonfinite = true;
                 break;
@@ -318,11 +316,11 @@ impl Host {
         if nonfinite {
             self.faulted.store(true, Ordering::SeqCst);
             self.errors.fetch_add(1, Ordering::Relaxed);
-            self.emitted_count = 0;
-            self.release_outputs();
+            block.emitted_count = 0;
+            self.release_outputs(block);
             return false;
         }
-        for p in self.ports.iter() {
+        for p in ports.iter() {
             if p.kind == Kind::Audio && !p.input && p.channel < no && unsafe { !(*outputs.add(p.channel as usize)).is_null() } {
                 let out = unsafe { std::slice::from_raw_parts_mut(*outputs.add(p.channel as usize), frames as usize) };
                 out.copy_from_slice(&p.audio[..frames as usize]);
@@ -331,7 +329,7 @@ impl Host {
         for i in 0..self.parameters.len() {
             let id = self.parameters[i].id as usize;
             if self.parameters[i].flags & CLAP_PARAM_IS_READONLY != 0 {
-                let value = self.ports[id].control;
+                let value = ports[id].control;
                 if value.is_finite() {
                     self.values[id].store((value as f64).to_bits(), Ordering::SeqCst);
                 } else {
@@ -339,24 +337,24 @@ impl Host {
                 }
             }
         }
-        if self.output_panic {
-            let index = if (self.emitted_count as usize) < self.emitted.len() {
-                let at = self.emitted_count as usize;
-                self.emitted_count += 1;
+        if block.output_panic {
+            let index = if (block.emitted_count as usize) < block.emitted.len() {
+                let at = block.emitted_count as usize;
+                block.emitted_count += 1;
                 at
             } else {
-                self.emitted_count as usize - 1
+                block.emitted_count as usize - 1
             };
-            self.emitted[index] = Event::note(false, -1, 0.0, frames - 1, -1, -1, -1);
+            block.emitted[index] = Event::note(false, -1, 0.0, frames - 1, -1, -1, -1);
         }
-        for i in 1..self.emitted_count as usize {
-            let e = self.emitted[i];
+        for i in 1..block.emitted_count as usize {
+            let e = block.emitted[i];
             let mut j = i;
-            while j > 0 && self.emitted[j - 1].header().time > e.header().time {
-                self.emitted[j] = self.emitted[j - 1];
+            while j > 0 && block.emitted[j - 1].header().time > e.header().time {
+                block.emitted[j] = block.emitted[j - 1];
                 j -= 1;
             }
-            self.emitted[j] = e;
+            block.emitted[j] = e;
         }
         let us = began.elapsed().as_secs_f64() * 1e6;
         Self::store_f64(&self.last_us, us);
