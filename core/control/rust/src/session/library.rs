@@ -260,6 +260,15 @@ impl Session {
         asset_items_of(&lib.types, lib.all_items(), type_id, max_version)
     }
 
+    /// Why the item in `folder` does not fit this device's budget; empty when it does, no budget is set, or it cannot be read
+    /// (opening it says why).
+    pub(super) fn unfit(&mut self, folder: &str) -> String {
+        if self.budget().cpu <= 0.0 {
+            return String::new();
+        }
+        self.estimate(folder).ok().filter(|e| !e.fits).map_or_else(String::new, |e| self.too_much(&e))
+    }
+
     /// `Session::libraryQuery`.
     pub fn library_query(&mut self, query: &library::LibraryQuery) -> Result<LibraryQueryResult, String> {
         let lib = self.library()?;
@@ -268,16 +277,20 @@ impl Session {
         let types: Vec<String> =
             result.items.iter().map(|i| item_types::item_type(&lib.types, &i.kind).map_or_else(|| i.kind.clone(), |t| t.id.clone())).collect();
         let bundled = &self.hosts.bundled_plugins;
-        let items = result
+        let mut items = result
             .items
             .into_iter()
             .zip(types)
             .map(|(item, type_id)| {
                 let missing = missing_plugins(&item.path, bundled);
-                // shortcut: Rust Session has no budget_ yet (so budget_.cpu == 0 and unfit stays empty).
                 LibraryQueryItem { item, type_id, unfit: String::new(), missing }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // What does not fit this device is shown before it is opened (RFC 0025 step 5).
+        // shortcut: each item's document is read on every query; keep the result in the library's index if libraries of thousands make it slow.
+        for i in &mut items {
+            i.unfit = self.unfit(&i.item.path);
+        }
         Ok(LibraryQueryResult { items, tags: result.tags, total: result.total, tag_colors: result.tag_colors, hidden_tags: result.hidden_tags })
     }
 

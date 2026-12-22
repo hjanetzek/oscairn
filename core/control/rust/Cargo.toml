@@ -35,6 +35,8 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # The library's index, index.sqlite (src/files/library.rs): SQLite built inside the crate (RFC 0049, "Replacements").
 rusqlite = { version = "0.38", features = ["bundled"] }
+# Sample packs and waveforms (src/session/samples.rs): the crate the C++ links through its C interface (vendor/README.md).
+samplepack = { path = "vendor/samplepack" }
 
 # The engine core's features, as core/CMakeLists.txt builds its staticlib (engine_core_features): with OSCAIRN_CONTROL=rust the
 # engine host links this staticlib first and the engine core's after it, so this one must hold every engine core symbol the
@@ -53,7 +55,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 oscairn-private-file = { path = "../../private-file/rust" }
 uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [lints.rust]
 unsafe_code = "deny"

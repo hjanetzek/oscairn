@@ -393,6 +393,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     # 8 workspace crates (now including oscairn-hardware-timeline) + integration tests with release LTO (codegen-units=1)
     # — ~1453s on macos-15.
     set_tests_properties(control-rust PROPERTIES TIMEOUT 2400)
+    # The crate in rust/vendor is the samplepack the C++ links (rust/vendor/README.md).
+    add_test(NAME control-samplepack-vendor COMMAND ${CMAKE_COMMAND} "-DA=${samplepack_SOURCE_DIR}/crates/samplepack/src"
+        "-DB=${CMAKE_CURRENT_SOURCE_DIR}/rust/vendor/samplepack/src" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/same_folder.cmake")
     # RFC 0045's timed blocks alone on the machine, which control-rust leaves out; not timed under a sanitizer (worker_timing).
     if(control_rust_env)
         set(control_timing_env ${control_rust_env})

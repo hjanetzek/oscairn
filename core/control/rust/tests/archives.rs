@@ -2,15 +2,14 @@
 //! Performances and Sounds leaving a device as .olib files and arriving on others, ported from
 //! core/control/tests/archives.cpp (control-archives) with a real plugin: installed as the user's own and as a locked
 //! library, chosen items, another device's archive, the plugin store, signatures and claims, library updates, asset
-//! libraries, and two libraries sharing an ID. Not here: version 3 archives, which the Rust does not install, built-in
-//! keys stood in for (no setter), budgets that do not fit (`unfit`), and oscairn-sign's own checks; those stay with
-//! the C++ test. Exports of models (RFC 0052) are in library_export.rs.
+//! libraries, two libraries sharing an ID, samples and waveforms as content, and what does not fit a device's budget. Not here: version 3 archives, which the Rust does not install, built-in
+//! keys stood in for (no setter), and oscairn-sign's own checks; those stay with the C++ test. Exports of models (RFC 0052) are in library_export.rs.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use oscairn_control::files::library::{LibraryItem, LibraryQuery};
 use oscairn_control::json::quote;
-use oscairn_control::session::{ChainPlace, ExportSigning, InstallError, Installed, InstalledPlugin, PartInput, TrustedKey};
+use oscairn_control::session::{Budget, ChainPlace, ExportSigning, InstallError, Installed, InstalledPlugin, PartInput, TrustedKey};
 use oscairn_control::Session;
 use oscairn_package::manifest::Kind;
 use oscairn_package::rules::{platform, plugin_folder_name};
@@ -23,6 +22,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 const SYNTH: &str = "org.kick.test.synth";
+const SAMPLE_TYPES: &str = "org.oscairn.sample-types";
+include!("common/sample_files.rs");
 
 /// The data folder is the process's: one test at a time.
 static HOME: Mutex<()> = Mutex::new(());
@@ -933,4 +934,110 @@ fn the_newest_library_wins_a_shared_id() {
     assert_eq!(opened(&mut t.device("host")), "Old");
     b.uninstall_library("shadownew").unwrap();
     assert_eq!(opened(&mut b), "Old", "with the newer library gone, the first copy is used");
+}
+
+/// A folder's files, by name.
+fn names(folder: &Path) -> Vec<String> {
+    let mut out: Vec<_> = fs::read_dir(folder).into_iter().flatten().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n != ".lock").collect();
+    out.sort();
+    out
+}
+
+// Samples and waveforms as content (#809): a Sound that names one of each goes with both, the waveform's own sample and the
+// types that keep them, and plays on a device that had none of it; an archive with a damaged one is refused whole.
+#[test]
+fn samples_and_waveforms_go_with_what_uses_them() {
+    let Some(t) = bench("content") else { return };
+    for kind in ["sample", "waveform"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../types/{SAMPLE_TYPES}/{kind}.json"));
+        put(&t.at(&format!("a/Types/{SAMPLE_TYPES}/{SAMPLE_TYPES}.{kind}.json")), fs::read(file).unwrap());
+    }
+    put(&t.at(&format!("a/assets/waveforms/{WAVE}.owf")), from_hex(WAVE_BYTES));
+    put(&t.at("a/assets/samples/pack-000001.osp"), pack_file(PACK_PARTS));
+    put(&t.at("a/assets/samples/pack-000002.osp"), pack_file(B_PARTS));
+    let mut a = t.device("a");
+    let part = synth_part(&mut a, "Bass", &t.fixture);
+    a.save_part_as_sound(part, "Bass", false).unwrap();
+    use_asset(&mut a, &[("", &format!("waveform:{WAVE}"), WAVE), ("", &format!("sample:{B}"), B)]);
+    let sound = items(&mut a, "sound")[0].id.clone();
+    let export = |s: &mut Session, id: &str, name: &str| s.export_library_item(id, &t.file(name), false, &ExportSigning::default());
+    assert_eq!(export(&mut a, &sound, "Bass.olib").unwrap(), Vec::<String>::new(), "nothing left out");
+    fs::remove_file(t.at("a/assets/samples/pack-000002.osp")).unwrap();
+    assert_eq!(export(&mut a, &sound, "None.olib").unwrap_err(), format!("sample {B} is not installed"));
+
+    // As the user's own and as a locked library; the second device's own export carries them on.
+    let mut archive = t.file("Bass.olib");
+    for (device, locked) in [("b", false), ("c", true)] {
+        let mut s = t.device(device);
+        let installed = install(&mut s, &archive, locked, true);
+        assert!(installed.added == 1 && !installed.notes.iter().any(|n| n.contains("sample")), "{:?}", installed.notes);
+        let assets = t.at(device).join("assets");
+        assert_eq!(names(&assets.join("samples")), ["pack-000001.osp"], "both samples in one pack");
+        assert!(fs::read(assets.join(format!("waveforms/{WAVE}.owf"))).unwrap() == from_hex(WAVE_BYTES));
+        assert_eq!(names(&t.at(device).join("Types").join(SAMPLE_TYPES)).len(), 2, "with their types");
+        let sound = items(&mut s, "sound")[0].id.clone();
+        assert_eq!(export(&mut s, &sound, &format!("{device}.olib")).unwrap(), Vec::<String>::new());
+        let again = install(&mut s, &archive, locked, false);
+        assert_eq!((again.added, again.skipped), (0, 1));
+        assert_eq!(fs::metadata(assets.join("samples/pack-000001.osp")).unwrap().len(), 4096 + 2 * 8192 + 4096, "each sample kept once");
+        archive = t.file(&format!("{device}.olib"));
+    }
+
+    // The export's sample with one bit of its audio changed.
+    let root = t.at("damaged");
+    sound_with(&root, SAMPLE_TYPES);
+    let mut damaged = pack_file(PACK_PARTS);
+    damaged[8197] ^= 1;
+    put(&root.join(format!("Items/{SAMPLE_TYPES}.sample/{A}.osp")), damaged);
+    library_package(&t.at("Damaged.olib"), "org.example.damaged", "1", &root, &[("sound", "damaged", "Damaged")]);
+    let mut d = t.device("d");
+    let why = refusal(&mut d, &t.file("Damaged.olib"), true);
+    assert!(why.contains(&format!("the sample {A}.osp is refused: it does not pass verification")), "{why}");
+    assert!(d.libraries().unwrap().is_empty() && names(&t.at("d/assets/samples")).is_empty(), "nothing is kept");
+}
+
+/// A library's folder of one Sound, "damaged", with the item types `owner` declares.
+fn sound_with(root: &Path, owner: &str) {
+    sound(root, "damaged", "Damaged");
+    let types = Path::new(env!("CARGO_MANIFEST_DIR")).join("../types").join(owner);
+    for file in names(&types) {
+        put(&root.join("Types").join(owner).join(&file), fs::read(types.join(&file)).unwrap());
+    }
+}
+
+// RFC 0025 step 5, archives.cpp's device E: a plugin counted at its package's estimate; what will not fit is installed and
+// said, and the library shows it before it is opened.
+#[test]
+fn what_does_not_fit_the_device_is_said() {
+    let Some(t) = bench("unfit") else { return };
+    t.packed();
+    let version = manifest(&t.at("Set.olib")).plugins[0].version.clone();
+    let build = t.build("build/Synth.clap", "");
+    let folder = build.parent().unwrap();
+    let digest = bundle_digest(&build).unwrap();
+    let estimated = format!(
+        r#""kind":"build","platform":"{}","builds":[{{"format":"clap","id":"{SYNTH}","version":"{version}","path":"Synth.clap","sha256":"{digest}","signatures":[],"estimate":{{"cpu":0.95,"memory":100663296}}}}]"#,
+        platform()
+    );
+    let plugin = format!(r#"{{"format":"clap","id":"{SYNTH}","version":"{version}","name":"Synth"}}"#);
+    package(&t.at("Estimated.olib"), "org.example.estimated", r#","release":"1","license":"MIT""#, &plugin, &[(folder, estimated)], None);
+
+    let budget = |cpu| Budget { cpu, memory: 512 << 20, ..Budget::default() };
+    let unfit = |s: &mut Session| s.library_query(&LibraryQuery::default()).unwrap().items.into_iter().map(|i| i.unfit).collect::<Vec<_>>();
+    for (device, locked) in [("e", true), ("f", false)] {
+        let mut e = t.device(device);
+        e.set_budget(budget(0.9)).unwrap();
+        install(&mut e, &t.file("Estimated.olib"), true, true);
+        let notes = install(&mut e, &t.file("Set.olib"), locked, true).notes;
+        for name in ["Set", "Bass"] {
+            let said = format!("{name} does not fit this device: it needs 95% of the audio time where this device allows 90%");
+            assert_eq!(notes.iter().filter(|n| n.starts_with(&said)).count(), 1, "{name}: {notes:?}");
+        }
+        let shown = unfit(&mut e);
+        assert!(shown.len() == 2 && shown.iter().all(|u| u.starts_with("needs 95% of the audio time")), "{shown:?}");
+        e.set_budget(budget(2.0)).unwrap();
+        assert_eq!(unfit(&mut e), ["", ""], "on a device it fits, nothing is shown");
+        e.set_budget(Budget::default()).unwrap();
+        assert_eq!(unfit(&mut e), ["", ""], "nor without a budget");
+    }
 }

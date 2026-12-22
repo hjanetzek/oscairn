@@ -1,11 +1,11 @@
 # The engine's Rust: the engine core (engine/rust), the CLAP host (clap-host/rust) and the package reader (package/rust),
-# one lock (Cargo.lock): clap-sys vendored in clap-host/rust/vendor; package/rust's crates.io crates from the registry, or on a
-# device offline from the oscairn-ui-crates package (OSCAIRN_UI_VENDOR, core/CMakeLists.txt). The engine core's static
-# library carries the host.
+# one lock (Cargo.lock): clap-sys vendored in clap-host/rust/vendor, samplepack in control/rust/vendor; package/rust's
+# crates.io crates from the registry, or on a device offline from the oscairn-ui-crates package (OSCAIRN_UI_VENDOR,
+# core/CMakeLists.txt). The engine core's static library carries the host.
 [workspace]
 resolver = "2"
 members = ["engine/rust", "clap-host/rust", "package/rust", "control/rust", "layout/rust", "hardware/rust", "private-file/rust", "../hosts/plugin-core/rust", "../hosts/plugin-clap/rust", "../hosts/common/rust", "../hosts/render/rust", "../hosts/engine/rust", "../tools/engine-timing/rust", "lv2-host/rust"]
-exclude = ["engine/rust/bindgen", "clap-host/rust/vendor"]
+exclude = ["engine/rust/bindgen", "clap-host/rust/vendor", "control/rust/vendor"]
 
 [profile.release]
 lto = true
