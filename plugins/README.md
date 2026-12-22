@@ -8,10 +8,10 @@ for build commands and the contracts for a new plugin.
 | --- | --- | --- |
 | Basic Synth | [basic_synth.cpp](basic-synth/basic_synth.cpp) | Polyphonic instrument, sample-timed parameters/expression, native sound contexts, channel parts and per-voice output buses, pitch bend and the mod wheel, `oscairn.ui` hints with roles |
 | Step Sequencer | [step_sequencer.cpp](step-sequencer/step_sequencer.cpp) | Note-only source, transport timing, editable steps and parameter-lock lanes |
-| Delay | [delay.cpp](delay/delay.cpp) | Independent native effect contexts, parameter/state APIs, tails and tempo glide, a `mix` role |
 | LFO | [lfo.cpp](lfo/lfo.cpp) | A modulator with no sound: a MODULATE param-target lane to parameters and controls, free or transport-synced rate, `oscairn.ui` hints |
 | Motion Sequencer | [lib.rs](motion-sequencer/src/lib.rs) | One lane of a motion sequence, in Rust on the [SDK](../sdk/rust/README.md): a SET param-target lane to parameters and controls, at the tempo or free, starting with the notes |
 | Test Sampler | [test_sampler.cpp](../core/engine/tests/test_sampler.cpp), built for the tests, not installed or bundled | A stand-in for the Oscairn Sampler (its own repository): one WAV per sound named by an SFZ-shaped patch, resolved through the asset store, held in memory and played from its start, with the library, folder and file saved in its state |
+| Test Delay | [test_delay.cpp](../core/engine/tests/test_delay.cpp), built for the tests, not installed or bundled | A stand-in for Oscairn Delay (`org.oscairn.delay`, shipped from oscairn/effects): independent native effect contexts, parameter/state APIs, tails and tempo glide, a `mix` role |
 | Modular | [modular.cpp](modular/src/modular.cpp), [README](modular/README.md) | chillbeast's patchable grid synth (imported engine) wrapped as a CLAP instrument; links JUCE, built with `OSCAIRN_MODULAR` or the desktop |
 | Split / Join | [splitters.cpp](splitters/splitters.cpp) | The nodes at either end of a part's left/right, mid/side and band lanes (RFC 0011 step 3): two plugins in one bundle, fixed ports, the mode a parameter; Linkwitz-Riley crossovers whose bands sum flat |
 | Transpose / MIDI Delay | [midi_effect.cpp](midi-effects/midi_effect.cpp), [behavior](midi-effects/README.md) | Held-note mapping, pressure/sustain, bounded sample-timed event queues and portable state |
@@ -79,7 +79,8 @@ individual standalone exports, and the native portability qualification, remain 
 
 ## Independent Delay contexts
 
-Delay supports `oscairn.effect-contexts/draft`: up to 16 logical effects share an engine,
+The Test Delay supports `oscairn.effect-contexts/draft` (the Oscairn Delay released from oscairn/effects does
+not, as of 0.5.2): up to 16 logical effects share an engine,
 with independent CLAP lifecycle, parameters, state and histories. Its IDs are 1 = Delay
 beats (0.0625–4, default 0.75), 2 = Feedback (0–0.95, default 0.45), and 3 = Wet (0–1,
 default 0.3). Dry stays at unity. The history capacity is two seconds; longer beat values

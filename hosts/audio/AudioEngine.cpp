@@ -139,13 +139,11 @@ namespace oscairn::host
         session_->setBundledPlugins( pluginDir );
         const auto seq   = session_->add( "sequencer", pluginDir + "/oscairn-step-sequencer.clap" );
         const auto synth = session_->add( "synth", pluginDir + "/oscairn-basic-synth.clap" );
-        const auto delay = session_->add( "delay", pluginDir + "/oscairn-delay.clap" );
-        // The startup Performance, in parts like any other: a Synth part the keys play (the
+        // The startup Performance, in parts like any other: a Synth part the keys play
         // and a Sequencer part whose step sequencer plays the same
         // synth. The nodes keep the names the panel layouts bind to.
         const auto synthPart = session_->addPart( "Synth" );
         session_->insertIntoPart( synthPart, 0, synth );
-        session_->insertIntoPart( synthPart, 1, delay );
         PartInput generates; generates.kind = PartInput::Kind::None;
         const auto groovebox = session_->addPart( "Sequencer", generates );
         session_->insertIntoPart( groovebox, 0, seq );

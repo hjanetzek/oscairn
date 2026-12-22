@@ -49,7 +49,7 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
             OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
             OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
         target_link_libraries(oscairn_engine_cpp_host PRIVATE oscairn_audio_host oscairn_host_process oscairn_local_transport)
-        add_dependencies(oscairn_engine_cpp_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+        add_dependencies(oscairn_engine_cpp_host oscairn_step_sequencer oscairn_basic_synth oscairn-plugin-worker)
     endif()
 endif()
 if(WIN32)
@@ -59,7 +59,7 @@ if(WIN32)
 else()
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_host_process oscairn_local_transport)
 endif()
-add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth oscairn-plugin-worker)
 # RFC 0049: the engine's shell in Rust (rust/src/main.rs), oscairn-engine-rust, held to the C++ shell's own tests below. The one
 # chosen here is installed, put in the desktop app and given to the UI's tests, as oscairn-engine.
 set(OSCAIRN_ENGINE_SHELL cpp CACHE STRING "The shell oscairn-engine is installed with: cpp or rust (RFC 0049)")
@@ -83,7 +83,7 @@ if(OSCAIRN_CONTROL STREQUAL "rust" AND OSCAIRN_POSIX_HOST AND NOT CMAKE_CXX_FLAG
         OSCAIRN_PLUGIN_WORKER_PATH=$<TARGET_FILE:oscairn-plugin-worker>
         OSCAIRN_VERSIONS_WORKER=$<TARGET_FILE:oscairn-plugin-worker>
         OSCAIRN_PLUGIN_SCAN_PATH=${engine_scan})
-    add_dependencies(oscairn-engine-rust oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    add_dependencies(oscairn-engine-rust oscairn_step_sequencer oscairn_basic_synth oscairn-plugin-worker)
 endif()
 if(OSCAIRN_ENGINE_SHELL STREQUAL "rust")
     if(NOT engine_shell_rust)
@@ -111,7 +111,7 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
     target_compile_definitions(oscairn_midi_engine_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
         OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
     target_link_libraries(oscairn_midi_engine_rust_test PRIVATE oscairn_engine_host_rust oscairn_audio_host oscairn_control_json)
-    add_dependencies(oscairn_midi_engine_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    add_dependencies(oscairn_midi_engine_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn-plugin-worker)
     add_test(NAME engine-midi-rust COMMAND oscairn_midi_engine_rust_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
 
     # hosts/audio's tests of what the engine does around its Session, built on the Rust one (RustSession.h): Mackie surfaces,
@@ -121,7 +121,7 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
         target_include_directories(oscairn_${test}_rust_test PRIVATE ../audio)
         target_compile_definitions(oscairn_${test}_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>")
         target_link_libraries(oscairn_${test}_rust_test PRIVATE oscairn_engine_host_rust oscairn_audio_host oscairn_control_json)
-        add_dependencies(oscairn_${test}_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay)
+        add_dependencies(oscairn_${test}_rust_test oscairn_step_sequencer oscairn_basic_synth)
     endforeach()
     add_test(NAME engine-rust-surfaces COMMAND oscairn_controller_surfaces_rust_test)
     set_tests_properties(engine-rust-surfaces PROPERTIES TIMEOUT 60)
