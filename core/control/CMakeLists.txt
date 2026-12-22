@@ -1044,11 +1044,10 @@ if(NOT OSCAIRN_POSIX_HOST)
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
-    # and the index left open when Python removes the folder (library); the mutation fixture (performance); POSIX-only
-    # repositories/moves vectors (/abs paths, flock, chmod 0, ENOENT) in files.txt (files-vectors, #681).
+    # and the index left open when Python removes the folder (library); the mutation fixture (performance).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-state-from-state
-        control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
+        control-performance control-library control-recording PROPERTIES DISABLED TRUE)
 endif()
 
 if(WIN32) # RFC 0041: the tests' setenv, unsetenv and popen (tests/win32/unistd.h, found for <unistd.h> and included first)

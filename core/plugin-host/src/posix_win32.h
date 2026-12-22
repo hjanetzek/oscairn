@@ -28,6 +28,7 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC (_O_NOINHERIT | _O_BINARY)
 #endif
+#define LOCK_SH 1
 #define LOCK_EX 2
 #define LOCK_NB 4
 #define LOCK_UN 8
@@ -61,15 +62,15 @@ namespace oscairn::posix_win32
 // Positioned reads and writes, as pread and pwrite (the file's own position is not used by these sources).
 inline ssize_t pread(int fd, void* data, size_t size, int64_t at) { return oscairn::posix_win32::positioned(fd, data, size, at, false); }
 inline ssize_t pwrite(int fd, const void* data, size_t size, int64_t at) { return oscairn::posix_win32::positioned(fd, const_cast<void*>(data), size, at, true); }
-// flock(fd, LOCK_EX[|LOCK_NB]) and flock(fd, LOCK_UN): the whole file locked against every other handle, waiting for it
-// unless LOCK_NB (then EWOULDBLOCK); released at LOCK_UN or when the descriptor closes.
+// flock(fd, LOCK_EX[|LOCK_NB]) and flock(fd, LOCK_UN): the whole file locked against every other handle (LOCK_SH: every
+// LOCK_EX one), waiting for it unless LOCK_NB (then EWOULDBLOCK); released at LOCK_UN or when the descriptor closes.
 inline int flock(int fd, int operation)
 {
     const auto file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     OVERLAPPED whole{};
     if(file == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     if(operation & LOCK_UN) { if(UnlockFileEx(file, 0, MAXDWORD, MAXDWORD, &whole)) return 0; errno = EIO; return -1; }
-    if(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | (operation & LOCK_NB ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, MAXDWORD, MAXDWORD, &whole)) return 0;
+    if(LockFileEx(file, (operation & LOCK_EX ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (operation & LOCK_NB ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, MAXDWORD, MAXDWORD, &whole)) return 0;
     errno = GetLastError() == ERROR_LOCK_VIOLATION ? EWOULDBLOCK : EIO;
     return -1;
 }
