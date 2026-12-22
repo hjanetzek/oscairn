@@ -27,6 +27,7 @@ pub use crate::route::Zone;
 use crate::route::Zones;
 use crate::run::Run;
 use clap_sys::events::clap_event_transport;
+use clap_sys::ext::params::CLAP_PARAM_IS_READONLY;
 use crate::plugin::Plugin;
 use crate::worker_host::GroupRoute;
 use oscairn_clap_host::{oscairn_clap_assets, TransportWatch};
@@ -47,7 +48,6 @@ const MIXING_RESERVE: f32 = 0.15; // worker::mixingReserve
 const MAX_MIDI_OUT: usize = 1024; // Graph::maxMidiOut
 const RETIRED: usize = 8; // Graph::Retired's room
 const QUEUED_PARAMETERS: usize = 256; // Graph::queuedParameters
-const PARAM_IS_READONLY: u32 = 1 << 2; // CLAP_PARAM_IS_READONLY
 const PARAM_IS_STEPPED: u32 = 1; // CLAP_PARAM_IS_STEPPED
 const AUDIO_PORT_IS_MAIN: u32 = 1; // CLAP_AUDIO_PORT_IS_MAIN
 const BEAT_SPACE: u16 = 1001; // kick::clap::Host::beatSpace
@@ -1039,7 +1039,7 @@ impl Graph {
             return Err(Refused("a parameter mapping needs two different nodes"));
         }
         let Some(t) = self.hosts.get(&target) else { return Err(Refused("a parameter mapping needs two different nodes")) };
-        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & PARAM_IS_READONLY == 0)) {
+        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & CLAP_PARAM_IS_READONLY == 0)) {
             return Err(Refused("the target has no such parameter, or it is read-only"));
         }
         self.param_targets.insert((source, lane), (target, param));
@@ -1364,7 +1364,7 @@ impl Graph {
                         minimum: p.minimum,
                         maximum: p.maximum,
                         stepped: p.flags & PARAM_IS_STEPPED != 0,
-                        readonly: p.flags & PARAM_IS_READONLY != 0,
+                        readonly: p.flags & CLAP_PARAM_IS_READONLY != 0,
                     })
                     .collect()
             })

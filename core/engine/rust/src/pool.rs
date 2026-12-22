@@ -9,6 +9,7 @@ use crate::plugin::Plugin;
 use crate::event::{Event, CORE_SPACE, GESTURE_BEGIN, GESTURE_END, MIDI, NOTE_CHOKE, NOTE_END, NOTE_ID, NOTE_ON, NOTE_SIZE, PARAM_MOD, PARAM_NOTE, PARAM_VALUE};
 use crate::route::{NoteRoute, Slot};
 use clap_sys::events::clap_event_transport;
+use clap_sys::ext::params::CLAP_PARAM_IS_READONLY;
 use oscairn_clap_host::state::{self, Bundle};
 use oscairn_clap_host::{
     oscairn_clap_assets, oscairn_clap_statistics, Descriptor, Failure, Parameter, Port, Statistics,
@@ -34,7 +35,6 @@ const EVENT_CAPACITY: usize = 2 * 512 + 1 + 32;
 /// Bounded retired-plan queue capacity (BoundedQueue<Plan*, 32>).
 const RETIRED_CAPACITY: usize = 32;
 const CLAP_INVALID_ID: u32 = u32::MAX;
-const PARAM_IS_READONLY: u32 = 1 << 2;
 
 /// kick::clap::Statistics{}: every count 0.
 pub fn no_statistics() -> oscairn_clap_statistics {
@@ -1343,7 +1343,7 @@ impl PreparedInstrument {
                     let Some(p) = parameters.iter().find(|p| p.id == v.id) else {
                         return Err(Failure::invalid("Invalid prepared sound parameter"));
                     };
-                    if (p.flags & PARAM_IS_READONLY) != 0
+                    if (p.flags & CLAP_PARAM_IS_READONLY) != 0
                         || !v.value.is_finite()
                         || v.value < p.minimum
                         || v.value > p.maximum
