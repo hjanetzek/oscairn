@@ -315,7 +315,7 @@ pub fn feeds(p: Plugin, x: &oscairn_plugin_widget_data_t) -> Vec<Feed> {
             continue;
         }
         total += info.max_length;
-        let follows_state = info.follows == oscairn_feed_follows::OSCAIRN_FEED_FOLLOWS_STATE as u32;
+        let follows_state = info.follows == oscairn_feed_follows::OSCAIRN_FEED_FOLLOWS_STATE;
         all.push(Feed { id: info.id, name, length: info.max_length, follows_state, read: None, values: Vec::new(), revision: 0 });
     }
     all
