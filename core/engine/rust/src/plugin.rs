@@ -323,6 +323,9 @@ impl Plugin {
     pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
         each!(self, h => h.get_item(picker))
     }
+    pub fn widget_feed(&self, name: &str, known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        each!(self, h => h.widget_feed(name, known))
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         each!(self, h => h.sound_contexts())
     }

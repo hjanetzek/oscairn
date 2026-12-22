@@ -300,6 +300,7 @@ namespace oscairn
         ParamInfo parameterInfo( NodeId node, uint32_t param ) const override;
         double parameter( NodeId node, uint32_t param ) const override;
         std::string parameterText( NodeId node, uint32_t param, double value ) const override;
+        std::optional<WidgetFeed> widgetFeed( NodeId node, const std::string& name, std::optional<uint32_t> known ) const override { return graph_.host( node ).widgetFeed( name, known ); }
         bool setParameter( NodeId node, uint32_t param, double value ) override; // an edit (undo.cpp)
         bool parameterGesture( NodeId node, uint32_t param, bool begin ) override;
 

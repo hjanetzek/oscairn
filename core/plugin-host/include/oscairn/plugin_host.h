@@ -39,6 +39,7 @@ namespace oscairn
     enum class PropertyType { Unknown, Bool, Int, Long, Float, Double, String, Path };
     struct PropertyInfo { std::string uri, name; PropertyType type=PropertyType::Unknown; bool readable=false, writable=false; };
     struct PresetInfo { std::string uri, name; };
+    struct WidgetFeed { uint32_t revision = 0; std::optional<std::vector<float>> values; }; // see PluginHost::widgetFeed
 
     // Shared graph host contract. Events and metadata retain the existing CLAP-shaped
     // representation; format adapters translate at their boundary. Control methods
@@ -116,6 +117,9 @@ namespace oscairn
         virtual bool hasItemChoice() const noexcept { return false; }
         virtual void setItem(const std::string& /*picker*/, const std::string& /*type*/, const oscairn_item_t* /*item*/) { throw std::invalid_argument("Plugin does not support item choice"); }
         virtual std::optional<std::pair<std::string, std::string>> getItem(const std::string& /*picker*/) const { return {}; }
+        // Main thread. The numbers the plugin computes for a layout's widgets (oscairn.widget-data/draft-1, RFC 0051): the feed
+        // `name`, its values left out when they are still those of `known`. Empty: no such feed, or its worker did not answer in time.
+        virtual std::optional<WidgetFeed> widgetFeed(const std::string& /*name*/, std::optional<uint32_t> /*known*/) const { return {}; }
         virtual void saveState(const std::string&) { throw std::runtime_error("Plugin state saving is unsupported"); }
         virtual void loadState(const std::string&) { throw std::runtime_error("Plugin state restoration is unsupported"); }
         virtual std::vector<PresetInfo> presets() { return {}; }

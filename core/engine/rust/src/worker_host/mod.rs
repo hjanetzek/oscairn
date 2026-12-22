@@ -317,6 +317,7 @@ pub(crate) struct Ctl {
     pub restarting: bool,        // the nodes' worker indexes are the old worker's
     pub restart_refusal: String, // the last restart failed because a plugin refused the state it was given back
     pub saves: u32,
+    pub owed: i64, // ask_briefly's reply not yet come: when the worker is lost for it (sys::steady_ns); 0: none owed
     #[cfg(target_os = "linux")]
     pub cgroup: PathBuf, // with OSCAIRN_CGROUP: this worker's cgroup
 }
@@ -449,6 +450,7 @@ impl Process {
                 restarting: false,
                 restart_refusal: String::new(),
                 saves: 0,
+                owed: 0,
                 #[cfg(target_os = "linux")]
                 cgroup: PathBuf::new(),
             }),
@@ -543,6 +545,7 @@ impl Process {
     pub fn spawn(&self) -> R<()> {
         let (socket, pid) = os::spawn(&self.program, &self.policy_limit.to_string(), &self.slot.load(Relaxed).to_string())?;
         self.ctl().socket = socket;
+        self.ctl().owed = 0; // the worker before's
         self.pid.store(pid, SeqCst);
         self.reaped.store(false, SeqCst);
         self.join_cgroup(); // before it loads anything, so the plugin is charged to its own cgroup
@@ -669,27 +672,90 @@ impl Process {
     /// One request and its reply, answering the worker's asset and memory requests in between; bounded: a ReplyBound on this
     /// thread applies (a load is not, which may take its full 30 s). Under control.
     pub fn exchange(&self, message: &[u8], bounded: bool) -> R<Reader> {
+        self.settle()?;
+        let deadline = self.tell(message)?;
+        self.answer(deadline, bounded)
+    }
+    /// A question the engine can do without (a widget's numbers, RFC 0051): its reply awaited for `wait_ms` alone. None: it
+    /// did not come in time, or an earlier one is still owed. It is then read and dropped before the next request, so a
+    /// slow answer costs the asker its numbers and not the worker its sound; past the receive timeout the worker is lost
+    /// as any silent one. Under control.
+    pub fn ask_briefly(&self, message: &[u8], wait_ms: i32) -> R<Option<Reader>> {
+        if self.owes()? {
+            return Ok(None);
+        }
+        self.settle()?;
+        let deadline = self.tell(message)?;
+        if !self.readable(wait_ms) {
+            self.ctl().owed = deadline;
+            return Ok(None);
+        }
+        self.answer(deadline, false).map(Some)
+    }
+    /// Whether ask_briefly's late reply is still to come, so a request now would wait for it. Under control.
+    pub fn owes(&self) -> R<bool> {
+        let owed = self.ctl().owed;
+        if owed == 0 || self.readable(0) {
+            return Ok(false);
+        }
+        if sys::steady_ns() >= owed {
+            return Err(self.lost(TIMEOUT));
+        }
+        Ok(true)
+    }
+    /// The late reply read and dropped, waiting out what is left of its time. Under control.
+    fn settle(&self) -> R<()> {
+        let owed = std::mem::take(&mut self.ctl().owed);
+        if owed != 0 {
+            if let Err(e) = self.answer(owed, false) {
+                if self.failed.load(SeqCst) || self.broken.load(SeqCst) {
+                    return Err(e);
+                } // else the worker's own refusal, dropped as its answer would be
+            }
+        }
+        Ok(())
+    }
+    /// Something to read within `wait_ms`: a message, or the connection's end, which reading names.
+    fn readable(&self, wait_ms: i32) -> bool {
+        let until = sys::steady_ns() + i64::from(wait_ms) * 1_000_000;
+        loop {
+            match sys::poll_in(self.socket(), ((until - sys::steady_ns() + 999_999) / 1_000_000).max(0) as _) {
+                Err(true) => continue, // EINTR
+                r => return r != Ok(0),
+            }
+        }
+    }
+    /// A connection that broke under a request is the worker failing, counted now (workerFailures): an open reads again
+    /// only when the count rose during its pass (Session::readTaking).
+    fn broke(&self, e: String) -> Error {
+        self.broken.store(true, SeqCst);
+        FAILURES.fetch_add(1, Relaxed);
+        Error::Runtime(e)
+    }
+    /// The request sent, and the deadline of its whole exchange (sys::steady_ns).
+    fn tell(&self, message: &[u8]) -> R<i64> {
         REQUESTS.fetch_add(1, Relaxed);
-        // A connection that broke under a request is the worker failing, counted now (workerFailures): an open reads again
-        // only when the count rose during its pass (Session::readTaking).
-        let broke = |e: String| {
-            self.broken.store(true, SeqCst);
-            FAILURES.fetch_add(1, Relaxed);
-            Error::Runtime(e)
-        };
+        let socket = self.socket();
+        let deadline = sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        record!(message(socket, message, false));
+        match wire::send_by(socket, message, deadline) {
+            Err(e) if e == TIMEOUT => Err(self.lost(&e)),
+            r => r.map(|()| deadline).map_err(|e| self.broke(e)),
+        }
+    }
+    /// The reply to the request just sent, by `deadline`, the worker's own requests answered in between (exchange).
+    fn answer(&self, deadline: i64, bounded: bool) -> R<Reader> {
+        let broke = |e: String| self.broke(e);
         let socket = self.socket();
         // The whole exchange, the worker's requests in between included, gets the receive timeout once, by the clock; and
         // the worker's requests are capped. Past either, or a worker not reading what the engine sends, it is lost as a
         // silent one. The time the engine spends answering asset requests (copying a big file) moves the deadline on, as it
         // is not the worker's, up to the timeout once more: a worker asking again and again still cannot hold the thread.
-        let timeout = self.timeout_seconds.load(SeqCst) * 1_000_000_000;
-        let (deadline, mut credit) = (Cell::new(sys::steady_ns() + timeout), timeout);
+        let (deadline, mut credit) = (Cell::new(deadline), self.timeout_seconds.load(SeqCst) * 1_000_000_000);
         let send = |m: &[u8]| match wire::send_by(socket, m, deadline.get()) {
             Err(e) if e == TIMEOUT => Err(self.lost(&e)),
             r => r.map_err(broke),
         };
-        record!(message(socket, message, false));
-        send(message)?;
         let mut asked = 0u32;
         loop {
             let stall = REPLY_STALL.with(Cell::get);

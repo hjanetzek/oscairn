@@ -442,6 +442,21 @@ pub unsafe extern "C" fn oscairn_worker_host_get_item(
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_widget_feed(
+    n: *const Node,
+    name: *const c_char,
+    size: usize,
+    known: *const u32,
+    revision: *mut u32,
+    values: *mut f32,
+    count: *mut u32,
+) -> c_int {
+    // SAFETY: the face's node and name, and its revision or null.
+    let feed = unsafe { node(n).widget_feed(bytes(name, size), known.as_ref().copied()) }.ok().flatten();
+    // SAFETY: the face's revision, count and OSCAIRN_WIDGET_DATA_MAX_LENGTH floats.
+    unsafe { oscairn_clap_host::feed_out(feed, revision, values, count) }
+}
+#[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_show_window(n: *const Node, show: bool, title: *const c_char, size: usize) -> bool {
     // SAFETY: the face's node and string.
     ok(unsafe { node(n).show_window(show, bytes(title, size)) }, |_| {})

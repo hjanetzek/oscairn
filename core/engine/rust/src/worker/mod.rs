@@ -1409,6 +1409,24 @@ impl<const H: u8> Worker<H> {
                     }
                 }
             }
+            WIDGET_FEED => {
+                let name = r.str().map_err(f)?;
+                let known = if r.u8().map_err(f)? != 0 { Some(r.u32().map_err(f)?) } else { None };
+                match host.widget_feed(&name, known) {
+                    None => {
+                        w.u8(0);
+                    }
+                    Some((revision, None)) => {
+                        w.u8(1).u32(revision);
+                    }
+                    Some((revision, Some(values))) => {
+                        w.u8(2).u32(revision).u32(values.len() as u32);
+                        for v in &values {
+                            w.bytes(&v.to_ne_bytes());
+                        }
+                    }
+                }
+            }
             MEMORY => {
                 let declared = host.declared_memory();
                 w.u8(u8::from(declared.is_some()));

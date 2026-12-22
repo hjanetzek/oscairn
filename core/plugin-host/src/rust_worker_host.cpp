@@ -8,6 +8,7 @@
 #include "worker_host.h"
 #include "clap_host.h"
 #include "oscairn/realtime.h"
+#include <oscairn-clap/widget-data.h>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -307,6 +308,14 @@ namespace oscairn
                 char id[65]{}, sha256[65]{};
                 if (!answered(oscairn_worker_host_get_item(node_, picker.data(), picker.size(), id, sha256))) return {};
                 return std::pair<std::string, std::string>{id, sha256};
+            }
+            std::optional<WidgetFeed> widgetFeed(const std::string& name, std::optional<uint32_t> known) const override {
+                std::vector<float> values(OSCAIRN_WIDGET_DATA_MAX_LENGTH); uint32_t revision = 0, count = 0;
+                const int got = oscairn_worker_host_widget_feed(node_, name.data(), name.size(), known ? &*known : nullptr, &revision, values.data(), &count);
+                if (got <= 0) return {};
+                if (got == 1) return WidgetFeed{revision, {}};
+                values.resize(count);
+                return WidgetFeed{revision, std::move(values)};
             }
             const kick::clap::Descriptor& descriptor() const noexcept override { return descriptor_; }
             const std::vector<kick::clap::Parameter>& parameters() const noexcept override { return parameters_; }

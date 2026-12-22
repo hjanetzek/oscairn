@@ -132,6 +132,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("params.list", PLAY | EDIT),
     ("params.get", PLAY | EDIT),
     ("params.text", PLAY | EDIT),
+    ("widgets.data", PLAY | EDIT),
     ("pads.get", PLAY | EDIT),
     ("assignments.get", PLAY | EDIT),
     ("assignments.link", EDIT),
@@ -853,6 +854,27 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let id = parameter(session, n, p.member("param"))?;
             let text = session.parameter_text(n, id, number(p.member("value"))?).map_err(|e| invalid(&e))?;
             Ok(format!(r#"{{"text":{}}}"#, json::quote(&text)))
+        }
+        // RFC 0051: the numbers a plugin computes for its layout's widgets.
+        "widgets.data" => {
+            fields(p, &["node", "feeds"])?;
+            let n = node(session, p.member("node"))?;
+            let mut asked: Vec<(&str, Option<u32>)> = Vec::new();
+            for f in array(p.member("feeds"), oscairn_clap_sys::OSCAIRN_WIDGET_DATA_MAX_FEEDS as usize, 1)? {
+                fields(f, &["name", "revision"])?;
+                let name = string(f.member("name"))?;
+                if asked.iter().any(|a| a.0 == name) {
+                    return Err(invalid("Duplicate feed"));
+                }
+                asked.push((name, f.member("revision").map(|v| integer(Some(v), u32::MAX)).transpose()?));
+            }
+            let mut out = Vec::new();
+            for (name, known) in asked {
+                let Some((revision, values)) = session.widget_feed(n, name, known) else { continue };
+                let values = values.map(|v| format!(r#","values":{}"#, join(&v.iter().map(f32::to_string).collect::<Vec<_>>())));
+                out.push(format!(r#"{{"name":{},"revision":{revision}{}}}"#, json::quote(name), values.unwrap_or_default()));
+            }
+            Ok(format!(r#"{{"feeds":{}}}"#, join(&out)))
         }
         "performance.save" => {
             fields(p, &["directory"])?;

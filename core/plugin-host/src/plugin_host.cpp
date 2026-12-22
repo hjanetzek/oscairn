@@ -3,6 +3,7 @@
 #include "StateFiles.h"
 #include "clap_host.h"
 #include <kick_clap/Discovery.h>
+#include <oscairn-clap/widget-data.h>
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
@@ -196,6 +197,14 @@ namespace oscairn
                 char id[65]{}, sha256[65]{};
                 if (!checked(rust_clap_get_item(host, picker.c_str(), id, sha256))) return {};
                 return std::pair<std::string, std::string>{id, sha256};
+            }
+            std::optional<WidgetFeed> widgetFeed(const std::string& name, std::optional<uint32_t> known) const override {
+                std::vector<float> values(OSCAIRN_WIDGET_DATA_MAX_LENGTH); uint32_t revision = 0, count = 0;
+                const int got = rust_clap_widget_feed(host, name.c_str(), known ? &*known : nullptr, &revision, values.data(), &count);
+                if (got <= 0) return {};
+                if (got == 1) return WidgetFeed{revision, {}};
+                values.resize(count);
+                return WidgetFeed{revision, std::move(values)};
             }
             void saveSnapshot(const std::string& directory) override {
                 if(soundContextCapacity() && !rust_clap_supports_sound_snapshot(host))throw std::runtime_error("Native engine has no complete sound-context snapshot interface");

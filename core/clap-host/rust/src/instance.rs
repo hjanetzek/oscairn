@@ -418,6 +418,13 @@ impl Instance {
         }
         more::get_item(&self.0, picker)
     }
+    /// A feed of oscairn.widget-data (RFC 0051); `known` the revision the caller has. None: no such feed.
+    pub fn widget_feed(&self, name: &str, known: Option<u32>) -> Option<more::FeedValues> {
+        if self.1.is_some() {
+            return None;
+        }
+        more::widget_feed(&self.0, name, known)
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         more::sound_contexts(&self.0)
     }

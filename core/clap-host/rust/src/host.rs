@@ -410,6 +410,10 @@ pub struct Host {
     gui_gone: AtomicBool,
     gui_hints: AtomicBool,
     gui_size: AtomicU64,
+    // oscairn.widget-data (RFC 0051): the feeds' ids as initialize kept them, and a bit for each the plugin says changed.
+    feed_ids: [AtomicU32; OSCAIRN_WIDGET_DATA_MAX_FEEDS as usize],
+    feed_count: AtomicU32,
+    pub feeds_changed: AtomicU32,
     commands: Queue<Event>, // producers: any thread; the consumer: the gate's holder
     emitted: Queue<Event>,  // the producer: the gate's holder; the consumer: the main thread
 
@@ -425,6 +429,8 @@ pub struct Host {
     asset_dependencies: Ext<oscairn_plugin_asset_dependencies_t>,
     asset_optional: Owned<bool>,
     item_choice: Ext<oscairn_plugin_item_choice_t>,
+    pub widget_data: Ext<oscairn_plugin_widget_data_t>,
+    pub feeds: Owned<Vec<crate::more::Feed>>,
     pub assets: Owned<Option<crate::bindings::oscairn_clap_assets>>,
     items: Owned<Vec<oscairn_item_t>>, // oscairn.assets draft 5's snapshot, this instance's own (RFC 0052)
     window: Owned<*mut crate::window::Window>,
@@ -670,7 +676,7 @@ impl Host {
                 request_process: Some(request_process),
                 request_callback: Some(request_callback),
             },
-            main_thread: Owned::new(None), library: Owned::new(None), assets: Owned::new(None), items: Owned::new(Vec::new()), transport: Owned::new(TransportWatch::default()),
+            main_thread: Owned::new(None), library: Owned::new(None), assets: Owned::new(None), items: Owned::new(Vec::new()), feeds: Owned::new(Vec::new()), transport: Owned::new(TransportWatch::default()),
             info: Owned::new(Descriptor::default()), message: Owned::new(String::new()), last_logged_error: Owned::new(String::new()),
             param_info: Owned::new(Vec::new()), cookies: Owned::new(Vec::new()), param_values: Owned::new(Box::new([])),
             inputs: Owned::new(Vec::new()), outputs: Owned::new(Vec::new()), note_inputs: Owned::new(Vec::new()), note_outputs: Owned::new(Vec::new()),
@@ -765,6 +771,15 @@ unsafe extern "C" fn clear_params(_: *const clap_host, _: clap_id, _: clap_param
 unsafe extern "C" fn mark_dirty(h: *const clap_host) {
     // SAFETY: as is_main.
     unsafe { me(h) }.dirty.store(true, SeqCst)
+}
+/// oscairn.widget-data's feed_changed: any thread, the audio thread's process() included, so a flag alone.
+unsafe extern "C" fn feed_changed(h: *const clap_host, id: clap_id) {
+    // SAFETY: as is_main.
+    let s = unsafe { me(h) };
+    let count = s.feed_count.load(Acquire) as usize;
+    if let Some(k) = s.feed_ids.iter().take(count).position(|f| f.load(Relaxed) == id) {
+        s.feeds_changed.fetch_or(1 << k, Release);
+    }
 }
 unsafe extern "C" fn tail_changed(_: *const clap_host) {}
 unsafe extern "C" fn supported_audio_rescan(_: *const clap_host, flags: u32) -> bool {
@@ -1345,6 +1360,7 @@ static WINDOWS: Table<clap_host_gui> = Table(clap_host_gui {
     request_hide: Some(gui_request_hide),
     closed: Some(gui_closed),
 });
+static WIDGET_DATA: Table<oscairn_host_widget_data_t> = Table(oscairn_host_widget_data_t { feed_changed: Some(feed_changed) });
 static HARMONY: Table<oscairn_host_harmony_t> = Table(oscairn_host_harmony_t { get: Some(read_harmony) });
 static ACCELERATORS: Table<oscairn_host_hardware_t> = Table(oscairn_host_hardware_t {
     count: Some(hardware_count),
@@ -1376,6 +1392,8 @@ unsafe extern "C" fn extension(_: *const clap_host, id: *const c_char) -> *const
         p(&ASSETS) // earlier drafts are draft 5's first members
     } else if id == ids::OSCAIRN_EXT_HARMONY {
         p(&HARMONY)
+    } else if id == ids::OSCAIRN_EXT_WIDGET_DATA {
+        p(&WIDGET_DATA)
     } else if id == CLAP_EXT_PRESET_LOAD || id == CLAP_EXT_PRESET_LOAD_COMPAT {
         p(&PRESET_LOAD)
     } else if id == CLAP_EXT_THREAD_CHECK {
@@ -1470,6 +1488,10 @@ pub fn close(s: H) {
     s.sounds.set(null());
     s.asset_dependencies.set(null());
     s.item_choice.set(null());
+    s.widget_data.set(null());
+    s.feed_count.store(0, Release);
+    s.feeds_changed.store(0, Relaxed);
+    s.feeds.with(Vec::clear);
     s.plugin_latency.set(null());
     s.timer_support.set(null());
     s.fd_support.set(null());
@@ -1656,6 +1678,18 @@ pub fn initialize(s: H, rate: f64, frames: u32) -> R<()> {
         if x.set_item.is_none() || x.get_item.is_none() {
             return Err("Incomplete item-choice interface".into());
         }
+    }
+    s.widget_data.set(ext(&s, ids::OSCAIRN_EXT_WIDGET_DATA));
+    if let Some(x) = s.widget_data.get() {
+        if x.feed_count.is_none() || x.feed.is_none() || x.feed_read.is_none() {
+            return Err("Incomplete widget-data interface".into());
+        }
+        let feeds = crate::more::feeds(p, x);
+        for (to, feed) in s.feed_ids.iter().zip(&feeds) {
+            to.store(feed.id, Relaxed);
+        }
+        s.feed_count.store(feeds.len() as u32, Release);
+        s.feeds.set(feeds);
     }
     s.plugin_latency.set(ext(&s, CLAP_EXT_LATENCY));
     s.timer_support.set(ext(&s, CLAP_EXT_TIMER_SUPPORT));

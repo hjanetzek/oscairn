@@ -85,6 +85,8 @@ bool oscairn_worker_host_set_item(const oscairn_worker_node* node, const char* p
                                   const char* type, size_t type_size, const oscairn_item_t* item);
 int oscairn_worker_host_get_item(const oscairn_worker_node* node, const char* picker, size_t picker_size,
                                  char id[65], char sha256[65]);
+int oscairn_worker_host_widget_feed(const oscairn_worker_node* node, const char* name, size_t name_size, const uint32_t* known,
+                                    uint32_t* revision, float* values, uint32_t* count); /* as rust_clap_widget_feed; 0 too when it did not answer in time */
 bool oscairn_worker_host_show_window(const oscairn_worker_node* node, bool show, const char* title, size_t size);
 bool oscairn_worker_host_reconfigure(const oscairn_worker_node* node, double rate, uint32_t frames);
 double oscairn_worker_host_parameter_value(const oscairn_worker_node* node, uint32_t id);
