@@ -1121,7 +1121,7 @@ impl Graph {
     /// Graph::prepareReplacement: an empty graph like this one, its node IDs going on from here, built beside it and
     /// published whole (publish_replacement). Its own plans go nowhere: it has no audio thread.
     pub fn prepare_replacement(&self) -> Result<Graph, Refused> {
-        let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
+        let (mut next, _) = Graph::with_layout(self.rate, self.max_frames, self.inputs.clone(), self.outputs.clone())?;
         next.next_id = self.next_id;
         next.assets = self.assets;
         next.offline = self.offline;
@@ -1291,6 +1291,10 @@ impl Graph {
             importance_mismatch: a.importance_mismatch.load(Relaxed),
             held_off: a.held_off.load(Relaxed),
         }
+    }
+    /// Graph::eventDrops: events lost where a plugin's block or the MIDI out was full.
+    pub fn event_drops(&self) -> u64 {
+        self.exchange.drops.load(Relaxed)
     }
     /// Graph::outputGuard: the output guard's total and current run for `node` (none if not here).
     pub fn output_guard(&self, node: u32) -> (u64, u32) {
