@@ -93,9 +93,9 @@ pub(super) struct State {
     pub(in crate::session) leaving: std::collections::BTreeSet<u32>,
     /// Nodes edited in their plugin's own editor since they opened (edited_).
     pub(in crate::session) edited: std::collections::BTreeSet<u32>,
-    /// Instances kept warm out of the graph (warm_), and when they were last serviced.
+    /// Instances kept warm out of the graph (warm_), and the threads ending the workers of those let go.
     pub(in crate::session) warm: Vec<load::Free>,
-    tended: Option<Instant>,
+    pub(in crate::session) releasing: Vec<std::thread::JoinHandle<()>>,
     /// Outgoing sounds beside incoming ones, going once idle (retiringSounds_).
     retiring: Vec<load::Retiring>,
     /// A fresh load: every plugin read afresh (fresh_).

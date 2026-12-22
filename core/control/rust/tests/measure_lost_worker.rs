@@ -98,7 +98,6 @@ fn service_goes_on_past_a_worker_that_stopped_answering() -> Result<(), String> 
 // At rest, measuring asks the shared instance's worker only with its memory (every 200 ticks), not every tick for each part:
 // the control thread asks workers no more than their service does (RFC 0045). A second of ticks every 5 ms.
 #[test]
-#[ignore = "the Rust measure() and SoundContext::service ask the worker for its sounds every tick, for every part (#808)"]
 fn measuring_at_rest_asks_the_worker_seldom() -> Result<(), String> {
     let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some((mut s, _audio)) = measured()? else { return Ok(()) };

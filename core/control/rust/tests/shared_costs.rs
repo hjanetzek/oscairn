@@ -55,7 +55,6 @@ fn figures(home: &Path) -> Res<(f64, f64)> {
 }
 
 #[test]
-#[ignore = "the Rust Session records a shared instance's cost for all its parts together (#810)"]
 fn a_shared_instances_cost_is_recorded_per_sound() -> Res {
     let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
     let home = Home::new("shared-costs")?;
