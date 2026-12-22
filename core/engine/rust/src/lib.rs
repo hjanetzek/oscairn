@@ -36,6 +36,8 @@ pub use worker_host::face::{
     set_answer, worker_failures, worker_requests, Answer, PlacementGroup, PlacementScope, ReplyBound, WorkerPlugin, load_in_worker,
 };
 pub use worker_host::{PlacementMode, PlacementPolicy};
+/// The messages between a worker and its host, for what answers a worker's asset requests (set_answer).
+pub use worker::wire;
 
 use audio::{Audio, Bus};
 use bindings::*;
