@@ -1680,6 +1680,7 @@ impl Session {
         if self.shared.stopped.swap(false, Acquire) {
             self.stop_note_effects();
         }
+        self.service_record_button();
         self.graph.service();
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
