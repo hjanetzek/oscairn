@@ -3559,10 +3559,11 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             }catch(const std::exception&){} // none, or unreadable: nothing it listed is known, so nothing goes
             for(const auto& path:listed){
                 if(std::any_of(p.items.begin(),p.items.end(),[&](const auto& i){return i.path==path;}))continue;
-                // Only an item folder of this library's, as readPackage allowed it: <type folder>/<name> (RFC 0023, RFC 0052 dormant items).
+                // Only an item folder of this library's, as readPackage allowed it: <type folder>/<name> or Items/<type id>/<name> (RFC 0023, RFC 0052 dormant items, #775).
                 const auto gone=root/path;const auto name=gone.filename().string();
-                const auto top=gone.parent_path().filename().string();
-                const bool knownOrDormant=gone.parent_path().parent_path()==root && !top.empty() && top.front()!='.' && top!="Types" && top!="Assets";
+                const auto top=gone.parent_path().filename().string();const auto grand=gone.parent_path().parent_path();
+                const bool knownOrDormant=!top.empty() && top.front()!='.' &&
+                    ((grand==root && top!="Types" && top!="Assets" && top!="Items") || grand==root/"Items");
                 if(!knownOrDormant || name.empty() || name.front()=='.' || !fs::is_directory(fs::symlink_status(gone)))continue;
                 const auto old=gone.parent_path()/("."+name+".old");
                 fs::remove_all(old);fs::rename(gone,old);aside.push_back({gone,old});

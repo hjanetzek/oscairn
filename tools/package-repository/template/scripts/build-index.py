@@ -270,16 +270,18 @@ def pieces(archive, manifest, cache):
                 continue
             name, parts = info.filename, info.filename.split("/")
             build = next((p for p in ("/".join(parts[:k]) for k in range(len(parts), 0, -1)) if p in builds), None)
+            # A type not Oscairn's own keeps its items one level deeper, in Items/<type id> (#775).
+            depth = 2 if parts[0] == "Items" else 1
             if name in ("library.json", "library.sig"):
                 key = ("file", name, None)
             elif build:
                 key = ("zip", build, builds[build])
-            elif "/".join(parts[:2]) in items:
-                key = ("zip", "/".join(parts[:2]), None)
-            elif (parts[0] == "Assets" and info.file_size >= MIN_SAMPLE) or (len(parts) == 2 and parts[0] in kept):
+            elif "/".join(parts[:depth + 1]) in items:
+                key = ("zip", "/".join(parts[:depth + 1]), None)
+            elif (parts[0] == "Assets" and info.file_size >= MIN_SAMPLE) or (len(parts) == depth + 1 and "/".join(parts[:depth]) in kept):
                 key = ("file", name, None)
             else:
-                key = ("zip", parts[0], None)
+                key = ("zip", "/".join(parts[:depth]), None)
             groups.setdefault(key, []).append(info)
         temporary = cache / ".piece.partial"
         out = []
@@ -605,7 +607,7 @@ def typed4(packages, cache, problems):
                         continue
                     prefix = item["path"] + "/"
                     document = prefix + declared["document"]
-                    if item["path"].split("/", 1)[0] != declared["folder"] or document not in {f["path"] for f in listing["files"]}:
+                    if item["path"].rsplit("/", 1)[0] != declared["folder"] or document not in {f["path"] for f in listing["files"]}:
                         raise ValueError(f"item {item['path']} is not in the folder and document of {kind}")
                     data = read_part_file(listing, document, cache, MAX_ITEM_DOCUMENT)
                     start, end = info_span(data)

@@ -987,10 +987,11 @@ namespace oscairn
             (void)libName;
             for(const auto& d : dormant)
             {
-                const auto slash = d.path.find('/');
-                if(slash == std::string::npos || slash == 0 || slash + 1 >= d.path.size() || d.path.find('/', slash + 1) != std::string::npos) continue;
-                const auto top = d.path.substr(0, slash), leaf = d.path.substr(slash + 1);
-                if(top.front() == '.' || leaf.front() == '.' || top.find('\\') != std::string::npos || leaf.find('\\') != std::string::npos) continue;
+                // Items/<kind>/<name> (#775): one folder, never one that climbs out.
+                const auto prefix = "Items/" + d.kind + "/";
+                if(d.kind.front() == '.' || d.kind.find_first_of("/\\") != std::string::npos || !d.path.starts_with(prefix)) continue;
+                const auto leaf = d.path.substr(prefix.size());
+                if(leaf.empty() || leaf.front() == '.' || leaf.find_first_of("/\\") != std::string::npos) continue;
                 const auto itemFolder = folder / d.path;
                 const auto manifest = dormantDocument(itemFolder, d.id);
                 if(!manifest) continue;

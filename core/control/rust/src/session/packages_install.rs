@@ -2198,7 +2198,12 @@ impl Session {
                                 let Some(parent) = gone.parent() else { continue };
                                 let Some(name) = gone.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
                                 let top = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                let known_or_dormant = parent.parent() == Some(root.as_path()) && !top.is_empty() && !top.starts_with('.') && top != "Types" && top != "Assets";
+                                // <type folder>/<name>, or Items/<type id>/<name> (#775).
+                                let grand = parent.parent();
+                                let known_or_dormant = !top.is_empty()
+                                    && !top.starts_with('.')
+                                    && ((grand == Some(root.as_path()) && top != "Types" && top != "Assets" && top != "Items")
+                                        || grand == Some(root.join("Items").as_path()));
                                 if !known_or_dormant
                                     || name.is_empty()
                                     || name.starts_with('.')

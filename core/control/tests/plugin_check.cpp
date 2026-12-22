@@ -180,7 +180,7 @@ namespace
         {
             const fs::path f = file;
             if(f.extension() != ".osp" && f.extension() != ".owf") throw std::runtime_error("--asset " + name + ": only samples (.osp) and waveforms (.owf) are supported, not " + f.filename().string());
-            const auto entry = std::string(f.extension() == ".osp" ? "Samples/" : "Waveforms/") + f.filename().string();
+            const auto entry = std::string(f.extension() == ".osp" ? "Items/org.oscairn.sample-types.sample/" : "Items/org.oscairn.sample-types.waveform/") + f.filename().string();
             fs::create_directories((stage / entry).parent_path()); fs::copy_file(f, stage / entry);
         }
         test::writeLibrary4(archive, p, stage);

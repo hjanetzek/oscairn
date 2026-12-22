@@ -94,7 +94,7 @@ namespace
     }
     const std::string modelPlugin = "org.kick.test.stepped", modelType = "org.kick.test.model";
     const std::string modelLayout = R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[{"element":"item-picker","id":"primary","type":"org.kick.test.model","maxVersion":1}]}]})";
-    const std::string modelManifest = R"({"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Models","identity":"id"})";
+    const std::string modelManifest = R"({"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Items/org.kick.test.model","identity":"id"})";
     std::string modelDocument(const char* scale)
     {
         return std::string(R"({"format":"org.kick.test.model","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"scale":)") + scale + "}\n";
@@ -495,13 +495,13 @@ int main(int argc, char** argv)
         installModel(s, fixture, "1", false, layouts, library);
         installModel(s, v2, "2", true, layouts, library);
         state_files::TemporaryDirectory modelStage;
-        writeFile(modelStage.path / "Models/One.omodel/model.json", modelDocument("0.5"));
+        writeFile(modelStage.path / "Items/org.kick.test.model/One.omodel/model.json", modelDocument("0.5"));
         const auto modelArchive = temp / "models.olib";
         Package modelPackage;
         modelPackage.id = "org.kick.test.models";
         modelPackage.name = "Models";
         modelPackage.kind = "library";
-        modelPackage.items = {{"org.kick.test.model", "one", "One", "Models/One.omodel"}};
+        modelPackage.items = {{"org.kick.test.model", "one", "One", "Items/org.kick.test.model/One.omodel"}};
         test::writeLibrary4(modelArchive, modelPackage, modelStage.path);
         s.installArchive(modelArchive.string(), true, {}, true);
         s.libraryRescan();

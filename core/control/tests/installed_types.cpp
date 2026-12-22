@@ -42,7 +42,7 @@ namespace
     }
     bool refused(const std::function<void()>& f) { try { f(); return false; } catch(const std::exception&) { return true; } }
     const std::string patternType = R"({"format":"oscairn.type","version":1,"id":"com.example.grooves.pattern","name":"Pattern","plural":"Patterns",
-        "recognize":{"folder":".ogroove","document":"groove.json","format":"com.example.grooves.pattern","version":1},"storage":"managed","folder":"Grooves","identity":"id"})";
+        "recognize":{"folder":".ogroove","document":"groove.json","format":"com.example.grooves.pattern","version":1},"storage":"managed","folder":"Items/com.example.grooves.pattern","identity":"id"})";
     std::string groove(const std::string& id, const std::string& name)
     {
         return R"({"format":"com.example.grooves.pattern","version":1,"info":{"id":")" + id + R"(","name":")" + name +
@@ -71,13 +71,13 @@ int main()
         const auto grooves = temp.path / "Grooves.olib", exported = temp.path / "Copy.olib";
         pack(grooves, "com.example.grooves",
              {{"Types/com.example.grooves/pattern.json", patternType},
-              {"Grooves/Basic.ogroove/groove.json", groove("1111aaaa2222bbbb", "Basic")}, {"Grooves/Shuffle.ogroove/groove.json", groove("3333cccc4444dddd", "Shuffle")}},
-             {{"com.example.grooves.pattern", "1111aaaa2222bbbb", "Basic", "Grooves/Basic.ogroove"}, {"com.example.grooves.pattern", "3333cccc4444dddd", "Shuffle", "Grooves/Shuffle.ogroove"}});
+              {"Items/com.example.grooves.pattern/Basic.ogroove/groove.json", groove("1111aaaa2222bbbb", "Basic")}, {"Items/com.example.grooves.pattern/Shuffle.ogroove/groove.json", groove("3333cccc4444dddd", "Shuffle")}},
+             {{"com.example.grooves.pattern", "1111aaaa2222bbbb", "Basic", "Items/com.example.grooves.pattern/Basic.ogroove"}, {"com.example.grooves.pattern", "3333cccc4444dddd", "Shuffle", "Items/com.example.grooves.pattern/Shuffle.ogroove"}});
         // Only under its own ID, and never over Oscairn's folders.
         pack(temp.path / "Elsewhere.olib", "com.example.other", {{"Types/com.example.other/pattern.json", patternType}}, {});
         check(refused([&] { readPackage(temp.path / "Elsewhere.olib", {}); }), "a type not under its package's ID is refused");
         std::string sounds = patternType;
-        sounds.replace(sounds.find("\"folder\":\"Grooves\""), 18, "\"folder\":\"Sounds\"");
+        sounds.replace(sounds.find("\"folder\":\"Items/com.example.grooves.pattern\""), 44, "\"folder\":\"Sounds\"");
         pack(temp.path / "Sounds.olib", "com.example.grooves", {{"Types/com.example.grooves/pattern.json", sounds}}, {});
         check(refused([&] { readPackage(temp.path / "Sounds.olib", {}); }), "a type taking Oscairn's own folder is refused");
         check(readPackage(grooves, {}).types.size() == 1, "the package declares its type");
@@ -108,7 +108,7 @@ int main()
             a.libraryEdit(copyId, edit);
             Control::LibraryQuery mine; mine.id = copyId;
             const auto copy = a.libraryQuery(mine).items;
-            check(copy.size() == 1 && copy[0].name == "Basic mine" && fs::path(copy[0].path).parent_path() == temp.path / "a/Grooves", "the user's own copy in the type's folder, editable");
+            check(copy.size() == 1 && copy[0].name == "Basic mine" && fs::path(copy[0].path).parent_path() == temp.path / "a/Items/com.example.grooves.pattern", "the user's own copy in the type's folder, editable");
             check(a.exportLibraryItem(copyId, exported.string()).empty(), "an item of the type exported");
             const auto packed = readPackage(exported, {});
             check(packed.types.size() == 1 && packed.types[0].id == "com.example.grooves.pattern" && packed.types[0].owner == "com.example.grooves" &&
@@ -138,21 +138,21 @@ int main()
         {
             device(temp.path / "assets");
             write(temp.path / "assets/Libraries/com.example.models/library.json", R"({"id":"com.example.models","name":"Models"})");
-            write(temp.path / "assets/Types/com.example.models/model.json", R"({"format":"oscairn.type","version":1,"id":"com.example.models.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"com.example.models.model"},"storage":"managed","folder":"Models","identity":"id"})");
+            write(temp.path / "assets/Types/com.example.models/model.json", R"({"format":"oscairn.type","version":1,"id":"com.example.models.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"com.example.models.model"},"storage":"managed","folder":"Items/com.example.models.model","identity":"id"})");
             Session s(48000, 64);
             check(s.assetItems("com.example.models.model", 0).items.empty(), "assets.items starts empty for a known type");
-            write(temp.path / "assets/Models/One.omodel/model.json", model("same-id", "Alpha", 1, "one"));
+            write(temp.path / "assets/Items/com.example.models.model/One.omodel/model.json", model("same-id", "Alpha", 1, "one"));
             s.libraryRescan();
             const auto one = s.assetItems("com.example.models.model", 0);
             check(one.items.size() == 1, "assets.items lists one item");
             const auto before_aux = one.items[0].hash;
-            write(temp.path / "assets/Models/One.omodel/payload.txt", "auxiliary");
+            write(temp.path / "assets/Items/com.example.models.model/One.omodel/payload.txt", "auxiliary");
             s.libraryRescan();
             const auto refreshed = s.assetItems("com.example.models.model", 0);
             check(refreshed.items.size() == 1 && refreshed.items[0].hash != before_aux &&
                   refreshed.items[0].hash == managedContentHash(refreshed.items[0].path),
                   "assets.items refreshes a managed hash when only an auxiliary file changes");
-            write(temp.path / "assets/Models/Two.omodel/model.json", model("same-id", "Beta", 2, "two"));
+            write(temp.path / "assets/Items/com.example.models.model/Two.omodel/model.json", model("same-id", "Beta", 2, "two"));
             s.libraryRescan();
             const auto two = s.assetItems("com.example.models.model", 0);
             check(two.items.size() == 2 && two.items[0].id == two.items[1].id && two.items[0].hash != two.items[1].hash &&
@@ -162,11 +162,11 @@ int main()
 #ifndef _WIN32
             // RFC 0052 hashes the item-folder path, not a symlink's target.
             const auto linkedDocument = model("link-id", "Link", 1, "same");
-            write(temp.path / "assets/Models/Link.omodel/model.json", linkedDocument);
-            write(temp.path / "assets/Models/Regular.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/Items/com.example.models.model/Link.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/Items/com.example.models.model/Regular.omodel/model.json", linkedDocument);
             write(temp.path / "assets/target.txt", "auxiliary");
-            fs::create_symlink(temp.path / "assets/target.txt", temp.path / "assets/Models/Link.omodel/payload.txt");
-            write(temp.path / "assets/Models/Regular.omodel/payload.txt", "auxiliary");
+            fs::create_symlink(temp.path / "assets/target.txt", temp.path / "assets/Items/com.example.models.model/Link.omodel/payload.txt");
+            write(temp.path / "assets/Items/com.example.models.model/Regular.omodel/payload.txt", "auxiliary");
             s.libraryRescan();
             const auto linked = s.assetItems("com.example.models.model", 0);
             std::string linkHash, regularHash;
@@ -182,7 +182,7 @@ int main()
             for(int i = 0; i < 1025; ++i)
             {
                 const auto name = "Cap" + std::to_string(i);
-                write(temp.path / "assets/Models" / (name + ".omodel/model.json"), model(name, name, 1, name));
+                write(temp.path / "assets/Items/com.example.models.model" / (name + ".omodel/model.json"), model(name, name, 1, name));
             }
             s.libraryRescan();
             const auto capped = s.assetItems("com.example.models.model", 0);
@@ -225,8 +225,8 @@ int main()
         // library.json. Any dotted part keeps its owner's types until the last part goes.
         {
             const std::string owner = "org.example.organ", typeId = "org.example.organ.voicing", otherTypeId = "org.example.organ.registration";
-            const std::string voicing = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"})";
-            const std::string registration = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.registration","name":"Registration","plural":"Registrations","recognize":{"folder":".oregistration","document":"registration.json","format":"org.example.organ.registration"},"storage":"managed","folder":"Registrations","identity":"id"})";
+            const std::string voicing = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Items/org.example.organ.voicing","identity":"id"})";
+            const std::string registration = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.registration","name":"Registration","plural":"Registrations","recognize":{"folder":".oregistration","document":"registration.json","format":"org.example.organ.registration"},"storage":"managed","folder":"Items/org.example.organ.registration","identity":"id"})";
             const auto home = temp.path / "format4-orphans";
             const auto voicingManifest = home / "Types" / owner / (typeId + ".json");
             const auto registrationManifest = home / "Types" / owner / (otherTypeId + ".json");
@@ -284,7 +284,7 @@ int main()
                 check(!fs::exists(voicingManifest) && !itemType(typeId), "the declared part's removal left an orphan");
             }
             write(voicingManifest, voicing);
-            write(home / "Libraries/org.example.organ.hammond/library.json", "{\"id\":\"org.example.organ.hammond\",\"name\":\"Models\",\"files\":{\"Voicings/One.ovoicing/voicing.json\":\"hash\"}}");
+            write(home / "Libraries/org.example.organ.hammond/library.json", "{\"id\":\"org.example.organ.hammond\",\"name\":\"Models\",\"files\":{\"Items/org.example.organ.voicing/One.ovoicing/voicing.json\":\"hash\"}}");
             {
                 Library library(home);
                 check(!fs::exists(voicingManifest) && !itemType(typeId), "a same-prefix dependent package without a Types declaration kept the type");
@@ -316,9 +316,9 @@ int main()
 
             fs::remove_all(home / "Libraries");
             fs::remove_all(home / "Types");
-            fs::remove_all(home / "Voicings");
+            fs::remove_all(home / "Items/org.example.organ.voicing");
             seed("org.example.organ.init", typeId, voicing);
-            write(home / "Voicings/One.ovoicing/voicing.json", R"({"format":"org.example.organ.voicing","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}})");
+            write(home / "Items/org.example.organ.voicing/One.ovoicing/voicing.json", R"({"format":"org.example.organ.voicing","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}})");
             {
                 Library library(home);
                 auto one = [&]() -> const Control::LibraryItem* {
@@ -329,7 +329,7 @@ int main()
                 fs::remove_all(home / "Libraries/org.example.organ.init");
                 library.rescan();
                 check(one() && one()->readOnly && itemType(typeId), "the orphan item is editable or its type was forgotten too early");
-                fs::remove_all(home / "Voicings/One.ovoicing");
+                fs::remove_all(home / "Items/org.example.organ.voicing/One.ovoicing");
                 library.rescan();
                 library.forgetOrphans();
                 check(!itemType(typeId), "the type remains after its last item and part are gone");
@@ -462,7 +462,7 @@ int main()
         {
             device(temp.path / "c");
             pack(temp.path / "Tracks.olib", "com.example.tracks",
-                 {{"Types/com.example.tracks/track.json", R"({"format":"oscairn.type","version":1,"id":"com.example.tracks.track","name":"Track","plural":"Tracks","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Tracks","identity":"path"})"}}, {});
+                 {{"Types/com.example.tracks/track.json", R"({"format":"oscairn.type","version":1,"id":"com.example.tracks.track","name":"Track","plural":"Tracks","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/com.example.tracks.track","identity":"path"})"}}, {});
             Session c(48000, 64);
             c.installArchive((temp.path / "Tracks.olib").string(), true);
             const auto music = temp.path / "music";

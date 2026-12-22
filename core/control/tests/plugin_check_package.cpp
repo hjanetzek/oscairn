@@ -64,7 +64,7 @@ namespace
             write(library / "Types/org.kick.test/model.json",
                   R"({"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models",)"
                   R"("recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},)"
-                  R"("storage":"managed","folder":"Models","identity":"id"})");
+                  R"("storage":"managed","folder":"Items/org.kick.test.model","identity":"id"})");
 
         using test::jsonText;
         const auto plugin = "{\"format\":\"clap\",\"id\":" + jsonText(c.plugin) + ",\"version\":" + jsonText(version);

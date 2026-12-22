@@ -72,7 +72,7 @@ int main(int argc, char** argv)
         {
             state_files::TemporaryDirectory stage;
             write(stage.path / "Types/com.example.scale/track.json", R"({"format":"oscairn.type","version":1,"id":"com.example.scale.track","name":"Track","plural":"Tracks",
-                "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"ScaleTracks","identity":"content"})");
+                "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Items/com.example.scale.track","identity":"content"})");
             Package p; p.id = "com.example.scale"; p.name = "Scale"; p.kind = "library";
             test::writeLibrary4(temp.path / "Scale.olib", p, stage.path);
         }
