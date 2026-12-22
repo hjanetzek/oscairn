@@ -19,7 +19,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   with everything allocated when the stream opens, and a duplex stream's input crosses a lock-free ring.
   MIDI ports, by identifier and name, are listed, opened as a receiving callback or a sending connection, and
   noticed coming and going by a poll of the library's own. Its tests (`audio-device-cargo`) run without a device, with a counting allocator proving a callback
-  allocates nothing. Its own `Cargo.lock`; the device bundle builds it offline from `oscairn-ui-crates`.
+  allocates nothing. The table is a thin layer over the crate's Rust API, which the Rust engine shell's
+  `CpalBackend` (`audio/rust/src/cpal_backend.rs`) calls directly; on Linux that crate's `cpal_live` test plays real
+  cpal streams on ALSA's `file` and `null` plugins and compares each answer with `CpalBackend.cpp`'s.
+  Its own `Cargo.lock`; the device bundle builds it offline from `oscairn-ui-crates`.
   On Linux without the ALSA sequencer it reads ALSA raw MIDI devices itself (`RawMidi.h`,
   parsed by `MidiStream.h`) into the same path.
   The startup Performance has two parts: Synth (the keys play the Basic Synth into the
