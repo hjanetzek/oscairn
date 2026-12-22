@@ -10,6 +10,8 @@
 #   os/build.sh test [--no-display]               boot the QEMU image and check Oscairn starts
 #                                                 (without a display: the engine alone, headless);
 #                                                 results in build-os/test
+#   os/build.sh test-https                        boot the QEMU image and check it fetches packages over
+#                                                 HTTPS and refuses bad certificates; build-os/https
 #   os/build.sh record [SECONDS]                  as test, with a virtio sound card, recording
 #                                                 what Oscairn plays to build-os/record/oscairn.wav
 #   os/build.sh run                               boot the QEMU image to look at and use, on
@@ -62,6 +64,10 @@ if [ "${1:-}" = sources ] || [ "${1:-}" = cve ]; then
 	defconfig=${1:-oscairn_qemu_aarch64_defconfig}
 	[ $# -gt 0 ] && shift
 	run /src/os/scripts/container-build.sh "$defconfig" "$what" "$@"
+	exit
+fi
+if [ "${1:-}" = test-https ]; then
+	run python3 /src/os/scripts/https-test.py /work/output/oscairn_qemu_aarch64_defconfig/images /out/https
 	exit
 fi
 defconfig=${1:-oscairn_qemu_aarch64_defconfig}
