@@ -424,8 +424,8 @@ app is signed (no entitlements: those are the DAW's), and strips them on Linux. 
 `auval` on the signed Audio Unit; the script does not, since `auval` sees installed units only. CI's
 `daw-formats` job runs the same script on each change's bundles, so a break shows before a release.
 
-`README.txt` beside them ([its text](../tools/daw-plugins-README.txt)) says where each format goes. The
-installer (issue 292) is to do that; nothing installs them yet. Windows has no DAW plugin yet (RFC 0041).
+`README.txt` beside them ([its text](../tools/daw-plugins-README.txt)) says where each format goes, and the
+[installers](desktop-installer.md) put them there. Windows has no DAW plugin yet (RFC 0041).
 
 ## Preinstalled packages
 
@@ -478,7 +478,7 @@ certificate in a temporary keychain:
 
 | Secret | What it is |
 | --- | --- |
-| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, exported as .p12, in base64 (`base64 -i certificate.p12`) |
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate and, for the pkg, the Developer ID Installer one, each with its private key, exported together as one .p12, in base64 (`base64 -i certificate.p12`) |
 | `APPLE_CERTIFICATE_PASSWORD` | The .p12's password |
 | `APPLE_NOTARY_KEY` | An App Store Connect API key for the notary service: the text of its .p8 file |
 | `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER` | That key's ID and its issuer ID |
