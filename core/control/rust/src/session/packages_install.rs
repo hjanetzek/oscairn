@@ -893,41 +893,51 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
             }
         }
     }
-    // RFC 0052: items of a type not installed yet (dormant) are accepted in their declared item
-    // folders under strict path, depth, file-count and per-file size limits.
-    let mut dormant_kind_folder: BTreeMap<String, String> = BTreeMap::new();
-    let mut dormant_folder_kind: BTreeMap<String, String> = BTreeMap::new();
+    // RFC 0052: items of a type not installed yet (dormant) live under `Items/<kind>/<leaf>` and
+    // are accepted under strict path, depth, file-count and per-file size limits.
     let mut dormant_paths: BTreeSet<String> = BTreeSet::new();
     for item in &part.items {
         if item_types::item_type(&all_types, &item.kind).is_some() {
             continue;
         }
-        let Some((top, leaf)) = item.path.split_once('/') else {
+        let Some(rest) = item.path.strip_prefix("Items/") else {
             return Err(pkg_bad(format!("an item's path is wrong: {}", item.path)));
         };
-        if top.is_empty() || leaf.is_empty() || leaf.contains('/') {
+        let Some((kind_dir, leaf)) = rest.split_once('/') else {
+            return Err(pkg_bad(format!("an item's path is wrong: {}", item.path)));
+        };
+        if kind_dir != item.kind || leaf.is_empty() || leaf.contains('/') || reserved_name(leaf) {
             return Err(pkg_bad(format!("an item's path is wrong: {}", item.path)));
         }
-        if folders.contains(top) || reserved_name(top) || reserved_name(leaf) {
+        let folder_key = format!("Items/{kind_dir}");
+        if folders.contains(&folder_key) {
             return Err(pkg_bad(format!("an item's folder is reserved or belongs to another type: {}", item.path)));
         }
-        let top_lower = top.to_ascii_lowercase();
-        if dormant_kind_folder.get(&item.kind).is_some_and(|f| f != &top_lower) {
-            return Err(pkg_bad(format!("items of one unknown type in two folders: {}", item.path)));
-        }
-        if dormant_folder_kind.get(&top_lower).is_some_and(|k| k != &item.kind) {
-            return Err(pkg_bad(format!("two unknown item types in one folder: {}", item.path)));
-        }
-        dormant_kind_folder.insert(item.kind.clone(), top_lower.clone());
-        dormant_folder_kind.insert(top_lower, item.kind.clone());
         dormant_paths.insert(item.path.clone());
     }
+    let folder_of = |path: &str| -> Option<String> {
+        let (top, rest) = path.split_once('/')?;
+        if folders.contains(top) {
+            return Some(top.to_owned());
+        }
+        if top == "Items" {
+            let (type_id, _) = rest.split_once('/')?;
+            let key = format!("Items/{type_id}");
+            if folders.contains(&key) {
+                return Some(key);
+            }
+        }
+        None
+    };
     let mut dormant_file_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut files = BTreeMap::new();
     for (path, sha) in listing_files {
-        let top = path.split('/').next().unwrap_or(path);
-        if !folders.contains(top) {
-            let item_prefix = path.split_once('/').and_then(|(a, rest)| rest.split_once('/').map(|(b, _)| format!("{a}/{b}")));
+        let matched_folder = folder_of(path);
+        if matched_folder.is_none() {
+            let item_prefix = path
+                .strip_prefix("Items/")
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(k, r)| r.split_once('/').map(|(b, _)| format!("Items/{k}/{b}")));
             let Some(prefix) = item_prefix.filter(|p| dormant_paths.contains(p)) else {
                 let needs: Vec<String> = p4.manifest.dependencies.iter().map(|d| format!("{} {} or later", d.id, d.version)).collect();
                 let tail = if needs.is_empty() {
@@ -957,13 +967,13 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
                 return Err(pkg_bad(format!("a dormant item file exceeds the size limit: {path}")));
             }
         }
-        if let Some(ext) = kept.get(top) {
-            let file = path.strip_prefix(&format!("{top}/")).unwrap_or("");
+        if let Some((folder, ext)) = matched_folder.as_deref().and_then(|f| kept.get(f).map(|e| (f, e))) {
+            let file = path.strip_prefix(&format!("{folder}/")).unwrap_or("");
             let valid = file.len() == 64 + ext.len()
                 && file.ends_with(ext.as_str())
                 && file.get(..64).is_some_and(|h| h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
             if !valid {
-                return Err(pkg_bad(format!("a file in {top}/ that is not <id>{ext}: {path}")));
+                return Err(pkg_bad(format!("a file in {folder}/ that is not <id>{ext}: {path}")));
             }
         }
         files.insert(path.clone(), sha.clone());
@@ -991,11 +1001,11 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
         if t.kind() != item.kind || !t.indexed() {
             return Err(pkg_bad(format!("an item's kind or ID is wrong: {}", item.path)));
         }
-        let Some((top, tail)) = item.path.split_once('/') else {
+        let Some(leaf) = item.path.strip_prefix(&format!("{}/", t.folder)) else {
             return Err(pkg_bad(format!("an item is not in its part: {}", item.path)));
         };
         let doc_rel = format!("{}/{}", item.path, t.document);
-        if top != t.folder || tail.contains('/') || !files.contains_key(&doc_rel) {
+        if leaf.is_empty() || leaf.contains('/') || !files.contains_key(&doc_rel) {
             return Err(pkg_bad(format!("an item is not in its part: {}", item.path)));
         }
         if !item.signatures.is_empty() {
