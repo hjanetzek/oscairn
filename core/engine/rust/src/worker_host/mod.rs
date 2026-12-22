@@ -261,7 +261,6 @@ pub(crate) fn service_interval_ms() -> i64 {
 #[derive(Clone, Copy)]
 pub struct Calls {
     pub record: Option<unsafe extern "C" fn(timing: *mut c_void, which: u32, ns: i64, at: i64, cpu: i64)>,
-    pub starts: Option<unsafe extern "C" fn(timing: *mut c_void) -> u32>,
     pub warm_up: Option<unsafe extern "C" fn(timing: *mut c_void)>,
     pub count: Option<unsafe extern "C" fn(timing: *mut c_void, which: u32, n: u64)>,
     pub answer: Option<
@@ -369,8 +368,8 @@ pub(crate) struct Process {
     failure: Mutex<Failure>,
     pub broken: AtomicBool, // the connection closed under a request: the worker died serving it
     pub hang_limit_ns: i64,
-    // The allowance per block, and the blocks in a row that end a worker, follow the block length the engine runs (block,
-    // from follow), not the most a block can be (frames): a device's buffer is not its period.
+    // The allowance per block follows the block length the engine runs (block, from follow), not the most a block can be
+    // (frames): a device's buffer is not its period.
     budget_ns: AtomicI64,
     pub block: AtomicU32,
     last_block: AtomicU32,
@@ -379,7 +378,6 @@ pub(crate) struct Process {
     pub spin_ns: AtomicI64,      // the window it gives the engine's wait for a block; real time only
     reply_seconds: i64,          // how long a control request may take (a big preset load)
     timeout_seconds: AtomicI64,  // the socket's receive timeout as last set: the whole reply's deadline too
-    pub miss_limit: AtomicU32,   // the supervisor reads it too
     pub memory_limit: AtomicU64, // the policy's, or its plugins' declarations plus a margin (RFC 0025, fit_limit)
     pub memory: AtomicU64,       // the supervisor's latest reading of the worker
     start_file: AtomicU64,       // Linux: its file pages before any plugin loaded (usage), read at its start
@@ -398,7 +396,6 @@ pub(crate) struct Process {
     pub generation: AtomicU32,
     pub restarted: AtomicU64,
     pub gave_up: AtomicBool,
-    pub restart_grace: AtomicBool, // the restart under way is the first within a minute: its start has the grace
     log_name: Arc<LogName>,        // its ring's: its first plugin's, once it loads one
     records: PathBuf,              // recovery records of this worker's nodes; an unprivileged worker's home
     pub user: u32,                 // the user the worker runs as; 0: the engine's (os::worker_user)
@@ -469,7 +466,6 @@ impl Process {
             spin_ns: AtomicI64::new(0),
             reply_seconds,
             timeout_seconds: AtomicI64::new(reply_seconds),
-            miss_limit: AtomicU32::new(u32::MAX),
             memory_limit: AtomicU64::new(memory_limit),
             memory: AtomicU64::new(0),
             start_file: AtomicU64::new(0),
@@ -497,7 +493,6 @@ impl Process {
             generation: AtomicU32::new(0),
             restarted: AtomicU64::new(0),
             gave_up: AtomicBool::new(false),
-            restart_grace: AtomicBool::new(true),
             log_name: Arc::new(LogName(Mutex::new("worker".into()))),
             records,
             user,
@@ -537,15 +532,15 @@ impl Process {
     /// (the constructor, or a rate change with the graph paused).
     pub fn set_rate(&self, rate: f64) {
         self.rate.store(rate.to_bits(), SeqCst);
-        // Each block may take the worker's allowance (realtime.h) before it is silenced; a worker that misses a quarter
-        // second of blocks in a row, or leaves one unanswered that long, has failed. Offline rendering waits instead.
+        // Each block may take the worker's allowance (realtime.h) before it is silenced; a worker that finishes none
+        // for hang_limit_ns has failed. Offline rendering waits instead.
         let budget = std::env::var("OSCAIRN_WORKER_BUDGET_US").ok();
         self.allowance_override_ns.store(worker_allowance(0, rate, budget.as_deref()), Relaxed); // 0 frames: only a valid override is not 0
         self.spin_us.store(spin_us(std::env::var("OSCAIRN_WORKER_SPIN_US").ok().as_deref()), Relaxed);
         let b = self.block.load(SeqCst);
         self.retime(if b != 0 { b } else { self.frames });
     }
-    /// The budget and the miss limit for blocks of n frames.
+    /// The budget for blocks of n frames.
     pub fn retime(&self, n: u32) {
         self.block.store(n, SeqCst);
         if self.offline {
@@ -557,7 +552,6 @@ impl Process {
         self.budget_ns.store(budget, SeqCst);
         let us = self.spin_us.load(Relaxed);
         self.spin_ns.store(if us > 0 { (us * 1000).min(budget / 2) } else { 0 }, SeqCst);
-        self.miss_limit.store(8u32.max((0.25 / (f64::from(n) / self.rate())).ceil() as u32), SeqCst);
     }
     /// The audio thread, with each block's length: one that comes twice in a row is the running length (the odd tail of a
     /// callback longer than the engine's block does not move it); none longer than `frames` counts.
@@ -643,20 +637,9 @@ impl Process {
         wire::receive_by(socket, sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000)
     }
     /// The worker's index of the node a failure is put down to (u32::MAX: none known), from its doorbell: the thread that
-    /// crashed (faulted), the audio thread that hung (rendering), the request not answered (serving); for blocks too slow,
-    /// the costliest node's.
+    /// crashed (faulted), the audio thread that hung (rendering), the request not answered (serving).
     pub fn blame(&self, index: &AtomicU32) {
         lock(&self.failure).blamed = index.load(Relaxed);
-    }
-    fn blame_costliest(&self) {
-        let nodes = lock(&self.nodes);
-        let mut costliest: Option<&Node> = None;
-        for n in nodes.iter().map(NodePtr::get) {
-            if costliest.is_none_or(|c| n.last_block_microseconds() > c.last_block_microseconds()) {
-                costliest = Some(n);
-            }
-        }
-        lock(&self.failure).blamed = costliest.map_or(u32::MAX, Node::worker_node);
     }
 
     /// A reply that did not come in time: the worker is alive, and its late reply would be read as the next request's, so
@@ -1119,8 +1102,8 @@ impl Process {
 
     // ---- Supervision and restart ----
 
-    /// Watches the worker: a crash, a block left unanswered past the hang limit, too many missed blocks in a row, or memory
-    /// over its limit stop it and silence its nodes until it is restarted.
+    /// Watches the worker: a crash, a block left unanswered past the hang limit with no other finished meanwhile, or memory
+    /// over its limit stop it and silence its nodes until it is restarted. One that is only slow plays on.
     fn supervise(&self) {
         let mut s = lock(&self.supervision);
         let mut tick = 0u32;
@@ -1141,7 +1124,7 @@ impl Process {
                 continue;
             }
             // Its memory and CPU time every 100 ms, not each 10 ms tick: reading them (/proc on Linux) was most of the
-            // supervisor's cost. A crash, a hang and blocks too slow are still seen at the tick.
+            // supervisor's cost. A crash and a hang are still seen at the tick.
             let (memory, cpu) = if !tick.is_multiple_of(10) { (0, 0.0) } else { os::usage(pid, self.start_file.load(SeqCst)) };
             tick = tick.wrapping_add(1);
             if memory != 0 {
@@ -1158,18 +1141,19 @@ impl Process {
             }
             let now = sys::steady_ns();
             let mut why = String::new();
-            for n in lock(&self.nodes).iter() {
-                why = n.get().trouble(now, self);
+            let nodes = lock(&self.nodes);
+            let progress = nodes.iter().map(|n| n.get().handed_at()).max().unwrap_or(0);
+            for n in nodes.iter() {
+                why = n.get().trouble(now, progress, self);
                 if !why.is_empty() {
                     break;
                 }
             }
+            drop(nodes);
             if why.starts_with("Plugin worker crashed") {
                 self.blame(&self.doorbell().faulted);
             } else if why.starts_with("Plugin hung") {
                 self.blame(&self.doorbell().rendering);
-            } else if why.starts_with("Plugin too slow") {
-                self.blame_costliest(); // in a plugin host every plugin's blocks are late behind the costliest
             }
             if !why.is_empty() {
                 self.fail(&why);
@@ -1256,7 +1240,6 @@ impl Process {
         if split {
             s.restarts.clear();
         }
-        self.restart_grace.store(s.restarts.is_empty(), SeqCst);
         s.restarts.push(now);
         let _control = self.lock_control(); // the nodes stay as they are while restarting
         let mut list = self.listed();

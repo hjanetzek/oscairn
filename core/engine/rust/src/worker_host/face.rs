@@ -36,10 +36,6 @@ unsafe extern "C" fn record(t: *mut c_void, which: u32, ns: i64, at: i64, cpu: i
         t.measurement(which).record(ns, at, cpu);
     }
 }
-unsafe extern "C" fn starts(t: *mut c_void) -> u32 {
-    // SAFETY: as record.
-    unsafe { t.cast::<WorkerTiming>().as_ref() }.map_or(0, |t| t.starts.load(Relaxed))
-}
 unsafe extern "C" fn warm_up(t: *mut c_void) {
     // SAFETY: as record.
     if let Some(t) = unsafe { t.cast::<WorkerTiming>().as_ref() } {
@@ -83,7 +79,7 @@ unsafe extern "C" fn answer(
 // One process has one face: the C++ one (rust_worker_host.cpp) or this one, whichever loads first; the Rust Session's
 // engine loads only through this one.
 fn init() {
-    super::set_calls(Calls { record: Some(record), starts: Some(starts), warm_up: Some(warm_up), count: None, answer: Some(answer) });
+    super::set_calls(Calls { record: Some(record), warm_up: Some(warm_up), count: None, answer: Some(answer) });
 }
 
 // ---- The placement policy (plugin_host.cpp's placementPolicy) and this thread's group (PlacementScope) ----

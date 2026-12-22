@@ -18,7 +18,6 @@ typedef void (*oscairn_worker_keep)(void* to, const char* bytes, size_t size);
 typedef struct oscairn_worker_host_calls
 {
     void (*record)(void* timing, uint32_t which, int64_t ns, int64_t at, int64_t cpu);
-    uint32_t (*starts)(void* timing);
     void (*warm_up)(void* timing);
     void (*count)(void* timing, uint32_t which, uint64_t n);
     void (*answer)(void* assets, uint32_t user, const char* request, size_t size, oscairn_worker_keep keep, void* to);

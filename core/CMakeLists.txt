@@ -1125,9 +1125,10 @@ add_test(NAME worker-timing-events COMMAND oscairn-worker-timing-events-test $<T
 set_tests_properties(worker-timing-events PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_BUDGET_US=${worker_budget}") # it counts events, not time: a slow block is not a failure
 
 add_executable(oscairn-plugin-hosts-test engine/tests/plugin_hosts.cpp)
+add_dependencies(oscairn-plugin-hosts-test oscairn-voice-fixture)
 target_link_libraries(oscairn-plugin-hosts-test PRIVATE oscairn_engine)
 add_test(NAME plugin-hosts COMMAND oscairn-plugin-hosts-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>
-    $<TARGET_FILE:kick-clap-fixture-note_crash> $<TARGET_FILE:kick-clap-fixture-slow> $<TARGET_FILE:kick-clap-fixture-leak> ${worker_timing})
+    $<TARGET_FILE:kick-clap-fixture-note_crash> $<TARGET_FILE:kick-clap-fixture-slow> $<TARGET_FILE:kick-clap-fixture-leak> $<TARGET_FILE:oscairn-voice-fixture> ${worker_timing})
 set_tests_properties(plugin-hosts PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 add_executable(oscairn-worker-recovery-test engine/tests/worker_recovery.cpp)
 target_link_libraries(oscairn-worker-recovery-test PRIVATE oscairn_engine)

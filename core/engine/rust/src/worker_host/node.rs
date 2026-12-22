@@ -123,7 +123,6 @@ pub(crate) struct Node {
     unreported: AtomicBool,               // the worker's host cannot tell (an LV2 plugin's)
     pub(super) requested: AtomicU32,
     pub(super) requested_at: AtomicI64,
-    pub(super) too_slow: AtomicBool,
     pub(super) busy: AtomicBool,
     // Blocks past the allowance: played late, or silenced (also those silenced at once while the worker was still busy,
     // which busy_blocks counts apart); panics sent right after a block not rendered (missed).
@@ -347,7 +346,6 @@ impl Node {
             unreported: AtomicBool::new(false),
             requested: AtomicU32::new(0),
             requested_at: AtomicI64::new(0),
-            too_slow: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             late: AtomicU64::new(0),
             silent: AtomicU64::new(0),
@@ -446,9 +444,6 @@ impl Node {
     }
     pub(super) fn busy(&self) -> bool {
         self.busy.load(SeqCst)
-    }
-    pub(super) fn last_block_microseconds(&self) -> f64 {
-        f64::from_bits(self.shared().lastMicroseconds.load(Relaxed)) // the worker's word, for blame only
     }
 
     /// The control lock of the worker this node is in. A node may move to a worker of its own while its worker restarts
@@ -679,25 +674,26 @@ impl Node {
         self.proc_.store(Arc::as_ptr(to).cast_mut(), Release);
         to.adopt(self);
     }
-    /// The supervisor's per-node checks: a worker marked as crashing, a block left unanswered past the hang limit, or too
-    /// many late ones in a row.
-    pub(super) fn trouble(&self, now: i64, p: &Process) -> String {
+    /// When it was last handed a block (steady ns; 0 none yet), each one handed only once the one before it was done.
+    pub(super) fn handed_at(&self) -> i64 {
+        self.requested_at.load(Acquire)
+    }
+    /// The supervisor's per-node checks: a worker marked as crashing, or a block left unanswered past the hang limit with
+    /// the worker making no progress: `progress`, when a node of it was last handed a block. Blocks finished late are
+    /// load, for the guard to shed, never a restart (RFC 0045 step 5).
+    pub(super) fn trouble(&self, now: i64, progress: i64, p: &Process) -> String {
         let signal = self.shared().crashed.load(SeqCst);
         if signal != 0 {
             return format!("Plugin worker crashed (signal {signal})");
         }
-        let since = self.requested_at.load(Acquire);
+        let since = self.handed_at();
         let waiting = self.shared().done.load(Acquire) != self.requested.load(Acquire);
-        if waiting && since != 0 && now - since > p.hang_limit_ns {
+        if waiting && since != 0 && now - progress.max(since) > p.hang_limit_ns {
             return format!("Plugin hung: a block was not finished within {} ms", p.hang_limit_ns / 1_000_000);
-        }
-        if self.too_slow.load(Acquire) {
-            return format!("Plugin too slow: {} blocks in a row missed their deadline", p.miss_limit.load(SeqCst));
         }
         String::new()
     }
     pub(super) fn recovered(&self) {
-        self.too_slow.store(false, SeqCst);
         self.requested_at.store(0, SeqCst);
     }
 
