@@ -543,8 +543,7 @@ reopened; a part's Sound loaded beside the three: an instance of its own), `cont
 the Performance saved apart opens, said, its five sampler parts on one instance; under the shared
 estimate still refused) and `control-worker-timing` (a second Basic Synth added: two workers unset
 and `cpu`, one with `memory`). The tests about sharing itself ask for it (`OSCAIRN_SHARING=memory`).
-`SoundContext::sharesOnItsOwn` (`core/engine`) is no longer what decides; its comment still says
-unset shares.
+`Session::sharesParts` decides; `SoundContext::sharesOnItsOwn` (`core/engine`), which did before, is removed.
 
 ### The same layout on every load (2026-11-13)
 

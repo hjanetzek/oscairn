@@ -1315,16 +1315,19 @@ pub use panel_reader::{connect_panel_holder, hold_panel, processes_holding, Pane
 
 // The gpio keys' reader (InputKeys.h's `InputKeys`), ported from devices/roland-fantom0/src/
 // InputKeys.cpp. The C++ stays in the engine (DeviceReaders.cpp calls it); tests/input_keys.rs feeds
-// the same byte stream to both (tests/input_keys_oracle.cpp). Nothing here touches a device: a
-// reader is fed byte slices.
+// the same byte stream to both (tests/input_keys_oracle.cpp).
 mod input_keys;
-pub use input_keys::{Reader as KeyReader, EVENT_SIZE as KEY_EVENT_SIZE};
+pub use input_keys::{InputKeys, Reader as KeyReader, EVENT_SIZE as KEY_EVENT_SIZE};
+
+mod device_readers;
+#[cfg(target_os = "linux")]
+pub use device_readers::open_input_keys;
+pub use device_readers::{open_keyboard, open_panel, panel_lamps, LampsSet};
 
 // The engine's device readers (devices/roland-fantom0/src/DeviceReaders.cpp), the logic the C++ still
 // runs (DeviceReaders.cpp calls the link, the panel and the map ported above): the keyboard's inputs and
-// the panel lamps' resolution. The thread, socket and env-var glue (openPanel, openKeyboard,
-// openInputKeys) stays C++; tests/device_readers.rs feeds the same inputs to both (tests/
-// device_readers_oracle.cpp). Nothing here touches a device.
+// the panel lamps' resolution. device_readers.rs opens the readers around them; tests/device_readers.rs
+// feeds the same inputs to both (tests/device_readers_oracle.cpp). Nothing here touches a device.
 
 /// The keyboard's MIDI inputs, in order (DeviceReaders.cpp's `keyboardInputs`): each one's name
 /// (`input_name`) and the key its source number is kept by, "bmc:%x" as the C++'s `snprintf`.

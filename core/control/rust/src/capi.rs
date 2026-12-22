@@ -2,7 +2,7 @@
 //! The C seam the C++ engine host (hosts/engine, built with OSCAIRN_CONTROL=rust) drives the Rust `Session` and
 //! `LocalServer` through: include/oscairn/control_rust.h. Only what the host calls; Rust components call each other
 //! directly (RFC 0049). Deleted when the host itself is Rust.
-//! Threads: every call but `oscairn_session_audio_process` is the control thread's; that one is the audio thread's.
+//! Threads: every call but `oscairn_session_audio_process_with` is the control thread's; that one is the audio thread's.
 //! Safety, for every function: handles are this seam's, live, each freed once; strings are NUL-ended; buffers hold `size`.
 #![allow(unsafe_code)] // C pointers and strings across the seam
 #![allow(clippy::missing_safety_doc)] // the module's, above
@@ -164,22 +164,6 @@ pub unsafe extern "C" fn oscairn_session_audio_free(audio: *mut SessionAudio) {
             // SAFETY: made by oscairn_session_take_audio, freed once.
             drop(unsafe { Box::from_raw(audio) });
         }
-    })
-}
-
-/// One block into `channels` outputs of `frames` frames (the graph's first two). False: invalid arguments, outputs
-/// silenced. Allocates nothing, takes no lock.
-#[no_mangle]
-pub unsafe extern "C" fn oscairn_session_audio_process(audio: *mut SessionAudio, outputs: *const *mut f32, channels: u32, frames: u32) -> bool {
-    guard(false, None, || {
-        // SAFETY: a live audio side, on the audio thread alone.
-        let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
-        if outputs.is_null() {
-            return false;
-        }
-        // SAFETY: `channels` pointers at `outputs`, each to `frames` floats.
-        let outputs = unsafe { std::slice::from_raw_parts(outputs, channels as usize) };
-        audio.process(outputs, frames)
     })
 }
 

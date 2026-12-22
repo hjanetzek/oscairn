@@ -490,9 +490,11 @@ add_test(NAME assets COMMAND oscairn-assets-test)
 add_executable(oscairn-samplepack-test engine/tests/samplepack.cpp)
 target_link_libraries(oscairn-samplepack-test PRIVATE samplepack::samplepack)
 add_test(NAME samplepack COMMAND oscairn-samplepack-test "${samplepack_SOURCE_DIR}/tests/data/colored-mono-b1024-l4-r44100")
-# samplepack's command-line tool, for the tests to make sample packs from synthetic audio.
+# samplepack's command-line tool, for the tests to make sample packs from synthetic audio. It keeps its LTO in CI, as the
+# library does (CMakeLists.txt): without it, it packs about nine times slower and control-install-memory runs out of time.
 set(SAMPLEPACK_CLI "${CMAKE_BINARY_DIR}/samplepack-cargo/cli/release/samplepack")
-add_custom_target(samplepack_cli ALL ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/samplepack-cargo/cli"
+add_custom_target(samplepack_cli ALL ${CMAKE_COMMAND} -E env --unset=CARGO_PROFILE_RELEASE_LTO --unset=CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+    "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/samplepack-cargo/cli"
     ${SAMPLEPACK_CARGO} build --release --locked --offline -p samplepack-cli
     BYPRODUCTS "${SAMPLEPACK_CLI}" WORKING_DIRECTORY "${samplepack_SOURCE_DIR}" VERBATIM)
 add_executable(oscairn-note-routing-test engine/tests/note_routing.cpp)
@@ -591,14 +593,7 @@ add_custom_target(clap-host-vectors COMMAND ${CMAKE_COMMAND} -E env OSCAIRN_FIXT
     DEPENDS oscairn-clap-host-rust-test VERBATIM)
 
 # The CLAP tools that go into every image (RFC 0035), over the Rust host: the scanner and its isolated helper, and the
-# benchmark (tools/clap-host).
-add_executable(kick-clap-scan ../tools/clap-host/scan.cpp)
-target_link_libraries(kick-clap-scan PRIVATE kick_clap_host)
-install(TARGETS kick-clap-scan RUNTIME DESTINATION bin)
-add_library(kick_clap_benchmark STATIC ../tools/clap-host/Benchmark.cpp)
-target_include_directories(kick_clap_benchmark PUBLIC ../tools/clap-host)
-target_link_libraries(kick_clap_benchmark PUBLIC oscairn_plugin_host)
-target_compile_options(kick_clap_benchmark PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
+# benchmark (tools/clap-host/rust, a crate with no crates.io dependency, so cargo runs offline).
 set(KICK_BENCH_REVISION "unknown")
 find_package(Git QUIET)
 if(GIT_FOUND)
@@ -614,23 +609,54 @@ if(GIT_FOUND)
         endif()
     endif()
 endif()
-target_compile_definitions(kick_clap_benchmark PRIVATE KICK_BENCH_REVISION="${KICK_BENCH_REVISION}" KICK_BENCH_BUILD_TYPE="$<CONFIG>")
-add_executable(kick-clap-bench ../tools/clap-host/bench.cpp)
-target_link_libraries(kick-clap-bench PRIVATE kick_clap_benchmark)
-install(TARGETS kick-clap-bench RUNTIME DESTINATION bin)
-install(PROGRAMS ../tools/clap-host/benchmark_matrix.py DESTINATION bin RENAME kick-clap-benchmark-matrix)
-if(NOT WIN32)
-    add_test(NAME kick-clap-scanner-cli COMMAND ${CMAKE_COMMAND} -E env
-        "PATH=$<TARGET_FILE_DIR:kick-clap-scan>:$ENV{PATH}"
-        kick-clap-scan $<TARGET_FILE:kick-clap-fixture-normal>)
-    set_tests_properties(kick-clap-scanner-cli PROPERTIES TIMEOUT 10)
+# The engine core's flags, and the C compiler as the linker: the target's when cross-compiling, and with its sanitizer,
+# whose runtime a program loading sanitized plugins must hold.
+set(clap_tools_dir "${CMAKE_BINARY_DIR}/clap-tools-cargo")
+set(clap_tools_flags "${engine_core_flags}${engine_core_us}-Clinker=${CMAKE_C_COMPILER}")
+set(clap_tools_features)
+set(clap_tools_test_options)
+string(REGEX MATCH "-fsanitize=[a-z,]+" clap_tools_sanitizer "${CMAKE_CXX_FLAGS}")
+if(clap_tools_sanitizer)
+    string(APPEND clap_tools_flags "${engine_core_us}-Cdefault-linker-libraries=yes${engine_core_us}-Clink-arg=${clap_tools_sanitizer}") # rustc's -nodefaultlibs drops the runtime
+    set(clap_tools_features --features sanitized)
+    set(clap_tools_test_options -- --test-threads=1) # std is not instrumented: with tsan.supp, no false races from the test harness
 endif()
-add_executable(kick-clap-benchmark-tests ../tools/clap-host/tests/BenchmarkTests.cpp)
-target_include_directories(kick-clap-benchmark-tests PRIVATE clap-host/tests) # AllocationGuard.h
-target_link_libraries(kick-clap-benchmark-tests PRIVATE kick_clap_benchmark)
-add_test(NAME kick-clap-benchmark COMMAND kick-clap-benchmark-tests
-    $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-slow> $<TARGET_FILE:kick-clap-fixture-held_state>)
-set_tests_properties(kick-clap-benchmark PROPERTIES TIMEOUT 20)
+set(clap_tools_cargo ${CMAKE_COMMAND} -E env ${engine_core_env} CARGO_ENCODED_RUSTFLAGS=${clap_tools_flags}
+    KICK_BENCH_REVISION=${KICK_BENCH_REVISION} "KICK_BENCH_COMPILER=rustc ${OSCAIRN_RUST_VERSION}" ${SAMPLEPACK_CARGO})
+set(clap_tools_options --release --locked --offline ${clap_tools_features} --target-dir "${clap_tools_dir}")
+set(clap_tools_cmds)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND clap_tools_cmds COMMAND ${clap_tools_cargo} build ${clap_tools_options} --target ${triple})
+endforeach()
+list(GET _sp_triples 0 clap_tools_triple)
+set(clap_tools_bin "${clap_tools_dir}/${clap_tools_triple}/release")
+list(LENGTH _sp_triples clap_tools_architectures)
+if(clap_tools_architectures GREATER 1) # several macOS architectures: universal programs
+    set(clap_tools_bin "${clap_tools_dir}/universal")
+    list(APPEND clap_tools_cmds COMMAND ${CMAKE_COMMAND} -E make_directory "${clap_tools_bin}")
+    foreach(tool kick-clap-scan kick-clap-bench)
+        list(TRANSFORM _sp_triples REPLACE "(.+)" "${clap_tools_dir}/\\1/release/${tool}" OUTPUT_VARIABLE clap_tool_slices)
+        list(APPEND clap_tools_cmds COMMAND lipo -create ${clap_tool_slices} -output "${clap_tools_bin}/${tool}")
+    endforeach()
+endif()
+if(NOT CMAKE_CROSSCOMPILING) # its tests compiled with the build, so that ctest only runs them
+    list(APPEND clap_tools_cmds COMMAND ${clap_tools_cargo} test --no-run ${clap_tools_options} --target ${clap_tools_triple})
+endif()
+add_custom_target(oscairn_clap_tools ALL ${clap_tools_cmds} BYPRODUCTS "${clap_tools_bin}/kick-clap-scan" "${clap_tools_bin}/kick-clap-bench"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tools/clap-host/rust" COMMENT "cargo build the CLAP tools (${_sp_triples})" VERBATIM)
+foreach(tool kick-clap-scan kick-clap-bench)
+    add_executable(${tool} IMPORTED GLOBAL)
+    set_target_properties(${tool} PROPERTIES IMPORTED_LOCATION "${clap_tools_bin}/${tool}")
+    add_dependencies(${tool} oscairn_clap_tools)
+    install(PROGRAMS "${clap_tools_bin}/${tool}" DESTINATION bin)
+endforeach()
+install(PROGRAMS ../tools/clap-host/benchmark_matrix.py DESTINATION bin RENAME kick-clap-benchmark-matrix)
+add_test(NAME kick-clap-scanner-cli COMMAND ${CMAKE_COMMAND} -E env "PATH=${clap_tools_bin}:$ENV{PATH}"
+    kick-clap-scan $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(kick-clap-scanner-cli PROPERTIES TIMEOUT 10)
+add_test(NAME kick-clap-benchmark COMMAND ${CMAKE_COMMAND} -E env "KICK_CLAP_FIXTURES=$<TARGET_FILE_DIR:kick-clap-fixture-normal>"
+    ${clap_tools_cargo} test ${clap_tools_options} --target ${clap_tools_triple} ${clap_tools_test_options} WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tools/clap-host/rust")
+set_tests_properties(kick-clap-benchmark PROPERTIES ENVIRONMENT "TSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/clap-host/rust/tsan.supp" TIMEOUT 300) # as the other cargo tests: a tree whose build is elsewhere compiles it here
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME kick-clap-benchmark-cli COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/clap-host/tests/BenchmarkCliTests.py"

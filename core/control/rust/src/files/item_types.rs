@@ -72,11 +72,11 @@ fn reverse_dns(id: &str) -> bool {
     id.len() <= 128 && id.contains('.') && id.split('.').all(lower_word)
 }
 
-/// Built-in types keep their top-level folders (`Performances`, `Sounds`, `Setlists`, `Assets`);
-/// every other item type lives under `Items/<type-id>`.
+/// Built-in types keep their top-level folders (`Performances`, `Sounds`, `Setlists`);
+/// every other item type lives under `Items/<type-id>`. `Assets` is the archives' own (loose samples): no type's.
 fn type_folder_ok(folder: &str, id: &str) -> bool {
     if id.starts_with("oscairn.") {
-        matches!(folder, "Performances" | "Sounds" | "Setlists" | "Assets")
+        matches!(folder, "Performances" | "Sounds" | "Setlists")
     } else {
         folder.strip_prefix("Items/") == Some(id)
     }
@@ -112,7 +112,7 @@ fn number_text(v: &Value) -> Option<&str> {
 }
 
 /// Oscairn's own types (RFC 0023 step 1), as manifests like any other.
-const BUILT_IN: [&str; 4] = [
+const BUILT_IN: [&str; 3] = [
     r#"{"format":"oscairn.type","version":1,"id":"oscairn.performance","name":"Performance","plural":"Performances",
                 "recognize":{"folder":".oscairn","document":"performance.json","format":"oscairn.performance","version":14},
                 "storage":"managed","folder":"Performances","identity":"id","fields":[]}"#,
@@ -122,8 +122,6 @@ const BUILT_IN: [&str; 4] = [
     r#"{"format":"oscairn.type","version":1,"id":"oscairn.setlist","name":"Setlist","plural":"Setlists",
                 "recognize":{"folder":".osetlist","document":"setlist.json","format":"oscairn.setlist","version":2},
                 "storage":"managed","folder":"Setlists","identity":"id","fields":[]}"#,
-    r#"{"format":"oscairn.type","version":1,"id":"oscairn.sample","name":"Sample","plural":"Samples",
-                "recognize":{"extensions":[]},"storage":"content","folder":"Assets","identity":"content","fields":[]}"#,
 ];
 
 /// The types every device knows before any package adds one: the start of the list the other functions take.
@@ -310,7 +308,7 @@ mod tests {
     #[test]
     fn the_built_in_types_read() {
         let types = built_in();
-        assert_eq!(types.iter().map(ItemType::kind).collect::<Vec<_>>(), ["performance", "sound", "setlist", "sample"]);
+        assert_eq!(types.iter().map(ItemType::kind).collect::<Vec<_>>(), ["performance", "sound", "setlist"]);
         assert_eq!(item_type(&types, "oscairn.sound").map(|t| t.version), Some(9));
     }
 
@@ -322,5 +320,8 @@ mod tests {
         assert!(read_item_type(wrong.as_bytes()).is_err());
         let reserved = ok.replace("Items/org.oscairn.va.model", "Items");
         assert!(read_item_type(reserved.as_bytes()).is_err());
+        let own = |folder: &str| ok.replace("Items/org.oscairn.va.model", folder).replace("org.oscairn.va.model", "oscairn.model");
+        assert!(read_item_type(own("Sounds").as_bytes()).is_ok());
+        assert!(read_item_type(own("Assets").as_bytes()).is_err(), "Assets is no type's folder");
     }
 }

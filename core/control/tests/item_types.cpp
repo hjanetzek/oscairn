@@ -39,7 +39,7 @@ int main()
     try
     {
         // Step 1: the built-in types, as manifests.
-        const auto performance = itemType("oscairn.performance"), sound = itemType("sound"), sample = itemType("oscairn.sample");
+        const auto performance = itemType("oscairn.performance"), sound = itemType("sound");
         check(performance && performance->kind() == "performance" && performance->folder == "Performances" && performance->suffix == ".oscairn" &&
               performance->document == "performance.json" && performance->format == "oscairn.performance" && performance->version == 14 && performance->indexed(),
               "the Performance type, by ID");
@@ -48,7 +48,6 @@ int main()
         const auto setlist = itemType("oscairn.setlist");
         check(setlist && setlist->kind() == "setlist" && setlist->folder == "Setlists" && setlist->suffix == ".osetlist" && setlist->document == "setlist.json" && setlist->version == 2 && setlist->indexed(),
               "the setlist type");
-        check(sample && sample->storage == "content" && sample->identity == "content" && sample->folder == "Assets" && !sample->indexed(), "the sample type, stored by content");
         check(!itemType("pattern") && !itemType("org.example.pattern"), "no other type until one is added");
 
         // A manifest as RFC 0023 gives it, and the ways one is refused.
@@ -69,6 +68,10 @@ int main()
         check(refused(manifest(R"("folder":"Items/org.example.pattern")", R"("folder":"signer")")), "the name a library's owner is kept under is refused");
         check(refused(manifest(R"("folder":".opattern")", R"("folder":"opattern")")), "a folder suffix without its dot is refused");
         check(refused(manifest(R"("document":"pattern.json")", R"("document":"../pattern.json")")), "a document path is refused");
+        auto own = [](const std::string& folder) {
+            return R"({"format":"oscairn.type","version":1,"id":"oscairn.wave","name":"Wave","plural":"Waves","recognize":{"extensions":[".wav"]},"storage":"content","folder":")" + folder + R"(","identity":"content"})";
+        };
+        check(!refused(own("Sounds")) && refused(own("Assets")), "Assets, the archives' own folder, is no type's");
         check(refused(manifest(R"("storage":"managed")", R"("storage":"cloud")")), "an unknown storage is refused");
         check(refused(manifest(R"("identity":"id")", R"("identity":"path")")), "a managed type identified by anything but its ID is refused");
         check(refused(manifest(R"("identity":"id")", R"("identity":"name")")), "an unknown identity is refused");
@@ -79,7 +82,7 @@ int main()
 
         // Adding a type: never over another's ID or folder.
         addItemType(pattern);
-        check(itemType("org.example.pattern") && itemTypes().size() == 5, "a type added is known");
+        check(itemType("org.example.pattern") && itemTypes().size() == 4, "a type added is known");
         bool twice = false; try { addItemType(pattern); } catch(const std::invalid_argument&) { twice = true; }
         check(twice, "a type added twice is refused");
         auto other = manifest(R"("id":"org.example.pattern")", R"("id":"org.example.other")");

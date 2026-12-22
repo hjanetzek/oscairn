@@ -36,10 +36,11 @@ namespace oscairn
             }
         }
         // Built-in types keep their top-level folders; every other item type lives under Items/<type-id>.
+        // Assets is the archives' own (loose samples): no type's.
         bool typeFolderOk(std::string_view folder, std::string_view id)
         {
             if(id.starts_with("oscairn."))
-                return folder == "Performances" || folder == "Sounds" || folder == "Setlists" || folder == "Assets";
+                return folder == "Performances" || folder == "Sounds" || folder == "Setlists";
             return folder.starts_with("Items/") && folder.substr(6) == id;
         }
         // Oscairn's own types (RFC 0023 step 1), as manifests like any other.
@@ -53,8 +54,6 @@ namespace oscairn
             R"({"format":"oscairn.type","version":1,"id":"oscairn.setlist","name":"Setlist","plural":"Setlists",
                 "recognize":{"folder":".osetlist","document":"setlist.json","format":"oscairn.setlist","version":2},
                 "storage":"managed","folder":"Setlists","identity":"id","fields":[]})",
-            R"({"format":"oscairn.type","version":1,"id":"oscairn.sample","name":"Sample","plural":"Samples",
-                "recognize":{"extensions":[]},"storage":"content","folder":"Assets","identity":"content","fields":[]})",
         };
         std::mutex typesMutex; // the types are read from the control thread and from package jobs
         std::vector<ItemType>& types()

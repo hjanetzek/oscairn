@@ -61,7 +61,7 @@ runs:
           # a changed lock starts from nothing instead of from an older folder that keeps growing.
           locks="${{ hashFiles('ui/Cargo.lock', 'ui/Cargo.toml', 'ui/vendor/**', 'core/Cargo.lock', 'core/**/Cargo.toml', 'core/clap-host/rust/vendor/**') }}"
           echo "OSCAIRN_CARGO_PREFIX=cargo-${{ inputs.name }}-$os-" >> "$GITHUB_ENV"
-          echo "OSCAIRN_CARGO_KEY=cargo-${{ inputs.name }}-$os-${version}-${rustc}${{ inputs.variant }}-$locks" >> "$GITHUB_ENV"
+          echo "OSCAIRN_CARGO_KEY=cargo-${{ inputs.name }}-$os-${version}-${rustc}${{ inputs.variant }}${CARGO_PROFILE_RELEASE_LTO:+-lto-$CARGO_PROFILE_RELEASE_LTO}-$locks" >> "$GITHUB_ENV"
         fi
         mkdir -p "$HOME/.ccache"
         ccache --version | sed -n 1p

@@ -8,7 +8,7 @@
 
 # Built-in item types, empty libraries, empty folders.
 > {"jsonrpc":"2.0","id":1,"method":"library.types","params":{}}
-< {"jsonrpc":"2.0","id":1,"result":{"types":[{"id":"oscairn.performance","kind":"performance","name":"Performance","plural":"Performances","storage":"managed","owner":"","readOnly":false},{"id":"oscairn.sound","kind":"sound","name":"Sound","plural":"Sounds","storage":"managed","owner":"","readOnly":false},{"id":"oscairn.setlist","kind":"setlist","name":"Setlist","plural":"Setlists","storage":"managed","owner":"","readOnly":false},{"id":"oscairn.sample","kind":"sample","name":"Sample","plural":"Samples","storage":"content","owner":"","readOnly":false}]}}
+< {"jsonrpc":"2.0","id":1,"result":{"types":[{"id":"oscairn.performance","kind":"performance","name":"Performance","plural":"Performances","storage":"managed","owner":"","readOnly":false},{"id":"oscairn.sound","kind":"sound","name":"Sound","plural":"Sounds","storage":"managed","owner":"","readOnly":false},{"id":"oscairn.setlist","kind":"setlist","name":"Setlist","plural":"Setlists","storage":"managed","owner":"","readOnly":false}]}}
 > {"jsonrpc":"2.0","id":2,"method":"library.types","params":{"extra":1}}
 < {"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Unknown or duplicate parameter field","data":null}}
 > {"jsonrpc":"2.0","id":3,"method":"library.libraries","params":{}}

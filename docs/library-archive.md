@@ -291,7 +291,7 @@ lets a fresh device accept sample content, so it is to be preinstalled once publ
 
 The waveform type is the same with `waveform`, `Waveforms`, `Items/org.oscairn.sample-types.waveform`, `.owf` and handler `waveform`.
 A type not Oscairn's own keeps its items in `Items/<type id>`; only the built-in types keep
-`Performances`, `Sounds`, `Setlists` and `Assets`.
+`Performances`, `Sounds` and `Setlists`. `Assets` holds an archive's loose files and is no type's.
 
 - **Identity.** A sample's id is the SHA-256 the format defines over its decoded audio, a
   waveform's the one its format defines over its body: 64 lowercase hex digits, computed and
