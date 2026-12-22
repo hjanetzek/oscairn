@@ -2346,6 +2346,8 @@ impl Session {
             restore_edges(&mut self.graph);
             self.parts = old_parts;
             self.wires = old_wires;
+            let _ = self.graph.set_midi_taps(&self.midi_taps()); // staged above for the refused ones
+            let _ = self.graph.set_harmonies(&self.harmonies(&self.parts, self.key));
             return Err(ReplaceError::Failed(e));
         }
         if self.disabled.contains(&node) {

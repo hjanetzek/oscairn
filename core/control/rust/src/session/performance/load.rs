@@ -10,7 +10,7 @@
 //! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
 //! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
 //! unlinked and momentary controls, and the input settings. A document using what the Rust Session cannot hold yet
-//! (shared engines, a part's MIDI out) is refused, never opened with it lost. Each comes with its section. Sound assets
+//! (shared engines) is refused, never opened with it lost. Each comes with its section. Sound assets
 //! are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a
 //! part keeps the Sound it came from.
 

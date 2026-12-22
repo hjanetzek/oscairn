@@ -23,8 +23,8 @@ Checked when built and tested; the sections below say how.
     `disconnect`, `mix`, `zones` and `meters`; `instruments.share`. All but `parts.useVersion`, `wires.connect`
     and `instruments.share` are sent by the UI.
   - Answered in part: `notes.controller` with `input`, `transport.set` with `clockOutputs` (-32601); `engine.timing`
-    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of parts with splits,
-    buses, sends, MIDI out, a Sound, LV2 plugins, shared engines or audio inputs (refused); exports of waveform
+    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of shared
+    engines or sound assets (refused); exports of waveform
     content; `properties.*` (none: CLAP has no properties).
   - Answered without a transcript: `apps.*` and `engine.attach`/`release` (need a socket with descriptors),
     `memory.reserve` for a running app, and the successful `budget.estimate` and `record.storage` (machine numbers).
