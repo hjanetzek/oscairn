@@ -507,24 +507,52 @@ pub fn make_realtime(period_us: f64, _slot: i32) -> bool {
 }
 #[cfg(target_os = "linux")]
 pub fn make_realtime(_period_us: f64, slot: i32) -> bool {
+    if let Some(mask) = audio_cores(slot) {
+        let e = keep_to_cores(mask);
+        if e != 0 {
+            let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+            let cores = env(own_cores(slot)).or_else(|| env("OSCAIRN_AUDIO_THREAD_CORES")).unwrap_or_default();
+            eprintln!("oscairn: audio cores {cores} not applied to an audio thread: {}", error_text(e));
+        }
+    }
+    set_fifo(70) == 0
+}
+/// The slot of the engine's own audio threads; a worker's is -1 (none given) and up.
+#[cfg(target_os = "linux")]
+pub const ENGINE: i32 = -2;
+#[cfg(target_os = "linux")]
+fn own_cores(slot: i32) -> &'static str {
+    if slot > ENGINE {
+        "OSCAIRN_WORKER_AUDIO_CORES"
+    } else {
+        "OSCAIRN_ENGINE_AUDIO_CORES"
+    }
+}
+/// The cores an audio thread keeps to, a bit each (0: a malformed list); none: any.
+#[cfg(target_os = "linux")]
+pub fn audio_cores(slot: i32) -> Option<u64> {
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let (shared, own) = (env("OSCAIRN_AUDIO_THREAD_CORES"), env(own_cores(slot)));
+    (shared.is_some() || own.is_some()).then(|| super::audio_thread_mask(shared.as_deref(), own.as_deref(), slot))
+}
+/// This thread on those cores alone; the error's number, 0 if none.
+#[cfg(target_os = "linux")]
+pub fn keep_to_cores(mask: u64) -> c_int {
     extern "C" {
         fn pthread_setaffinity_np(thread: usize, size: usize, set: *const u64) -> c_int;
     }
-    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-    let shared = env("OSCAIRN_AUDIO_THREAD_CORES");
-    let own = env(if slot >= -1 { "OSCAIRN_WORKER_AUDIO_CORES" } else { "OSCAIRN_ENGINE_AUDIO_CORES" });
-    if shared.is_some() || own.is_some() {
-        let mask = super::audio_thread_mask(shared.as_deref(), own.as_deref(), slot);
-        let set = [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // a cpu_set_t's 1024 bits
-                                                                       // SAFETY: this thread, our set.
-        let e = if mask != 0 { unsafe { pthread_setaffinity_np(pthread_self(), 128, set.as_ptr()) } } else { 22 }; // EINVAL
-        if e != 0 {
-            eprintln!("oscairn: audio cores {} not applied to an audio thread: {}", own.as_deref().or(shared.as_deref()).unwrap_or_default(), error_text(e));
-        }
+    if mask == 0 {
+        return 22; // EINVAL
     }
-    let priority: c_int = 70;
+    let set = [mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // a cpu_set_t's 1024 bits
+                                                                   // SAFETY: this thread, our set.
+    unsafe { pthread_setaffinity_np(pthread_self(), 128, set.as_ptr()) }
+}
+/// This thread at SCHED_FIFO's `priority`; the error's number, 0 if none.
+#[cfg(target_os = "linux")]
+pub fn set_fifo(priority: c_int) -> c_int {
     // SAFETY: SCHED_FIFO (1) for this thread, a sched_param of one int.
-    unsafe { pthread_setschedparam(pthread_self(), 1, &priority) == 0 }
+    unsafe { pthread_setschedparam(pthread_self(), 1, &priority) }
 }
 
 pub(crate) fn clock(id: c_int) -> i64 {

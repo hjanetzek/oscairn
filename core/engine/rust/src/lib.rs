@@ -10,6 +10,7 @@ mod bindings;
 pub mod context;
 mod budget;
 pub mod bench;
+pub mod device_thread;
 mod edit;
 mod edit_nodes;
 mod edit_notes;
