@@ -1265,11 +1265,18 @@ impl Graph {
         Ok(())
     }
 
-    /// Graph::noteCost(node, true)'s load guard half, as the audio thread keeps it (none if not here). Each node is an
-    /// instance of its own: the Rust graph shares none yet.
+    /// Graph::noteCost(node): `node`'s own, as the audio thread keeps it (none if not here).
     pub fn note_cost(&self, node: u32) -> Option<NoteCost> {
-        let a = &*self.hosts.get(&node)?.activity;
-        Some(NoteCost {
+        Some(Self::cost_of(&self.hosts.get(&node)?.activity))
+    }
+    /// Graph::noteCost(node, true): its instance's, which a shared instance's sounds have in common and the load guard's
+    /// lane is.
+    pub fn instance_note_cost(&self, node: u32) -> Option<NoteCost> {
+        let n = self.hosts.get(&node)?;
+        Some(Self::cost_of(n.host.context_ref().map_or(&*n.activity, |c| &*c.engine.activity)))
+    }
+    fn cost_of(a: &Activity) -> NoteCost {
+        NoteCost {
             rest: f64::from(a.rest.get()),
             per_note: f64::from(a.per_note.get()),
             lane_limit: a.lane_limit.get(),
@@ -1283,7 +1290,7 @@ impl Graph {
             unfit_blocks: a.unfit.load(Relaxed),
             importance_mismatch: a.importance_mismatch.load(Relaxed),
             held_off: a.held_off.load(Relaxed),
-        })
+        }
     }
     /// Graph::outputGuard: the output guard's total and current run for `node` (none if not here).
     pub fn output_guard(&self, node: u32) -> (u64, u32) {

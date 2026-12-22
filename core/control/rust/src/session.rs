@@ -629,6 +629,9 @@ pub struct Session {
     output_drops: BTreeMap<u32, u64>,
     parameter_revisions: BTreeMap<u32, u64>,
     value_revisions: BTreeMap<u32, u64>,
+    values_compared: u64, // Session::parametersCompared
+    // Nodes whose worker gave up refusing the state it was given back, already noticed (oscairn#331).
+    state_refusal_noticed: BTreeSet<u32>,
     // graph.get's parameterRevision: a node's, kept while its plugin's description stays (Session::graphState).
     info_revisions: BTreeMap<u32, (std::sync::Weak<oscairn_engine_core::pool::Host>, u64, u64)>,
     info_revision: u64,
@@ -949,6 +952,8 @@ impl Session {
             output_drops: BTreeMap::new(),
             parameter_revisions: BTreeMap::new(),
             value_revisions: BTreeMap::new(),
+            values_compared: 0,
+            state_refusal_noticed: BTreeSet::new(),
             info_revisions: BTreeMap::new(),
             info_revision: 0,
             info_reserved: 0,
@@ -1659,6 +1664,15 @@ impl Session {
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            // A plugin whose worker restarted and refused the state it was given back is left a silent failed part (it gives up
+            // after a few restarts): said once, as the engine says it at an open (oscairn#331).
+            let fail = host.failure();
+            if fail.contains("refused the saved state it was given back on restart") && self.state_refusal_noticed.insert(node) {
+                let (name, id) = (self.nodes.get(&node).cloned().unwrap_or_default(), host.descriptor(|d| d.id.to_string_lossy().into_owned()));
+                let notice = format!("{name} ({id}) refused the saved state it was given back after its worker restarted, so it is silent and its state is kept as saved: {fail}");
+                eprintln!("oscairn: {notice}");
+                self.performance.notices.push(notice);
+            }
             let drops = host.output_event_drops();
             let lost = self.output_drops.get(&node).copied().unwrap_or(0) != drops; // values whose events were dropped
             if lost {
@@ -1701,6 +1715,7 @@ impl Session {
                 continue;
             }
             let current: Vec<(u32, f64)> = host.parameters(|ps| ps.iter().map(|p| (p.id, host.parameter_value(p.id))).collect());
+            self.values_compared += current.len() as u64;
             for (param, value) in current {
                 if self.observed.insert((node, param), value) != Some(value) {
                     self.publish(ChangeKind::Value, node, param, value, true);
@@ -1775,6 +1790,11 @@ impl Session {
         }
         self.sequence += 1;
         self.history.push_back(Change { sequence: self.sequence, kind, node, param, value, plugin });
+    }
+
+    /// The parameter values service() compared so far (Session::parametersCompared).
+    pub fn parameters_compared(&self) -> u64 {
+        self.values_compared
     }
     /// The latest change's sequence number.
     pub fn change_sequence(&self) -> u64 {

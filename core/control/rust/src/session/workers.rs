@@ -388,13 +388,17 @@ impl Session {
                 control_silences: since(st.controlSilences, base.controlSilences),
             };
             for p in &self.parts {
-                if p.chain.iter().any(|n| served.contains(n)) {
+                if self.nodes_of(p.id).is_ok_and(|ns| served.iter().any(|n| ns.contains(n))) {
                     report.parts.push(p.name.clone());
                 }
             }
-            // Each node its own instance (no shared instances yet, whose guard the C++ counts once for all their parts).
+            // A shared instance's guard is the instance's, for all its parts: counted once, not per sound.
             let g = &mut report.guard;
-            for c in served.iter().filter_map(|&n| self.graph.note_cost(n)) {
+            let mut engines = BTreeSet::new();
+            for c in served.iter().filter_map(|&n| {
+                let shared = self.graph.node(n).and_then(|x| x.host.context_ref().map(|c| Arc::as_ptr(&c.engine) as usize));
+                shared.is_none_or(|e| engines.insert(e)).then(|| self.graph.instance_note_cost(n)).flatten()
+            }) {
                 g.limit = g.limit.max(c.lane_limit);
                 g.took = g.took.max(c.lane_took);
                 g.faded += c.stolen;
@@ -445,7 +449,7 @@ impl Session {
         let id = |h: &Host| h.descriptor(|d| d.id.to_string_lossy().into_owned());
         let playing: BTreeSet<u32> = self.performance.leaving.iter().chain(self.nodes.keys()).copied().collect();
         for node in playing {
-            let Some(h) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            let Some(h) = self.graph.node(node).map(|n| n.host.context_ref().map_or_else(|| n.host.clone(), |c| c.engine.host.clone())) else { continue };
             let ws = h.workers();
             let at: Vec<usize> = if ws.is_empty() {
                 vec![instance(&mut t, key(&h), id(&h), h.resident_bytes(), h.in_worker().then(|| h.lane()), true, 0.0)]
@@ -459,7 +463,7 @@ impl Session {
                 let Some(entry) = t.instances.get_mut(i) else { continue };
                 entry.nodes.push(if name.is_empty() { h.descriptor(|d| d.name.to_string_lossy().into_owned()) } else { name.clone() });
                 for p in &self.parts {
-                    if p.chain.contains(&node) && !entry.parts.contains(&p.name) {
+                    if self.nodes_of(p.id).is_ok_and(|ns| ns.contains(&node)) && !entry.parts.contains(&p.name) {
                         entry.parts.push(p.name.clone());
                     }
                 }
