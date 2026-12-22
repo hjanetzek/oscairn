@@ -1162,8 +1162,8 @@ namespace oscairn
         };
         virtual std::vector<ControlState> controlStates( uint32_t part = 0 ) { ( void )part; throw std::invalid_argument( "not supported here" ); }
         // A plugin's panel mapping taken up: what the controls play for this part's plugins' parameters by default (the plugin's roles and the Sound's own mapping; screen knobs and functions like the
-        // wheels are left) added as the Performance's assignments, so they go on working with the editor closed and stack with another part's. Returns how many it added.
-        virtual uint32_t takeUp( uint32_t part ) { ( void )part; throw std::invalid_argument( "not supported here" ); }
+        // wheels are left) added as the Performance's assignments, so they go on working with the editor closed and stack with another part's. With `node`, that plugin's parameters only. Returns how many it added.
+        virtual uint32_t takeUp( uint32_t part, NodeId node = 0 ) { ( void )part; ( void )node; throw std::invalid_argument( "not supported here" ); }
 
         // Physical controls played by the engine (RFC 0011's instant controls): the joined control
         // groups and which MIDI input (by name, as the session status lists it) is which

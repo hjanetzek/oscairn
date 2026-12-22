@@ -910,6 +910,12 @@ generated editor alike, a parameter a physical slider, knob or wheel plays but h
 shows a hollow handle at the control's position beside its value, until the control is moved to the
 value and takes it over: nothing for a plugin to do.
 
+The top bar's "Take up" gives the Performance what the assignable controls play of the plugin by default (its
+roles and the Sound's own mapping, at the panel's current page, row or slider mode), so it goes on working with
+the page closed and stacks with other instances (`assignments.takeUp` with the `node`). What a plugin does for
+it is what it does for the panel: declare the roles of its parameters. A plugin none of whose parameters the
+panel plays at that moment has nothing to take up, and the page says so.
+
 ### Tabs
 
 The pages of a layout are tabs. By default the host places them: along the bottom in Part Edit's pane, and according to the
