@@ -649,10 +649,10 @@ them in the engine unless `OSCAIRN_PLUGIN_WORKER` names the worker. LV2 plugins 
 the engine.
 On the devices, where the engine is root, a worker and the scan helper run as users of their
 own with no privileges. A plugin there can read its bundle and the files the host gives it, and
-write only to its temporary folder: `HOME` and `TMPDIR` both name it, the `XDG_*_HOME` variables
+has a temporary folder of its own to write to: `HOME` and `TMPDIR` both name it, the `XDG_*_HOME` variables
 are unset, it starts empty and it goes with the worker, so keep nothing there that must last;
-save it in the plugin's state. A file handed to `oscairn.assets` must be one the plugin wrote. An
-asset folder registered from outside the data folder must be one every user may read.
+save it in the plugin's state. A file handed to `oscairn.assets` must be one the plugin wrote. A
+plugin's bundle or an asset folder that is outside the data folder must be one every user may read.
 Workers are not a sandbox: a plugin keeps its user's file and network access, which on a
 desktop is the person's own. In the engine,
 a native plugin memory fault can kill it. Do not describe the scanner
