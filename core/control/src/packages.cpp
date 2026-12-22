@@ -319,17 +319,21 @@ Package restore(repository::Source& from,const repository::Package& package,cons
     return readPackage(into,into); // in place: every path, hash and signature, this device's builds there
 }
 // The download cache (RFC 0050, "Download behavior"): each blob whole and checked as <sha256>, one being fetched as
-// <sha256>.partial, resumed by the next attempt; cleared when an install succeeds.
-// shortcut: not yet cleared on cancel, after 7 days unused or before another package's install; blobs are fetched one at a
-// time, not 4 in parallel, and not reused from the asset store or kept listings (RFC 0050 step 4).
+// <sha256>.partial, resumed by the next attempt; cleared when an install succeeds or is canceled, before another
+// package's, and after 7 days unused (removeStaleStaging).
+// shortcut: blobs are fetched one at a time, not 4 in parallel, and not reused from the asset store or kept listings
+// (RFC 0050 step 4): the Rust Session does both (packages_fetch.rs), and replaces this one (RFC 0049 step 4).
 fs::path downloads(){return dataHome()/".download";}
+void clearDownloads(){std::error_code e;fs::remove_all(downloads(),e);}
+// A job's bytes downloaded, and to download in all as far as known yet.
+struct Progress{std::atomic<uint64_t> here=0,total=0;};
 // A release with parts (RFC 0050) fetched and staged into `into`: its manifest and signature, the index's, by the
 // publisher's key the index names, before anything large; then the listings of the parts this device needs, then room
 // for what is left to fetch and what it installs, then the blobs, each checked as it lands, one at a time; then the
 // Rust reader checks it all and stages the parts. A folder repository's blobs are read in place. `skip`: parts this device has;
 // assetVersions: the asset libraries here, by ID.
 Package4 restore4(repository::Source& from,const repository::Package& package,const repository::Version& pick,const fs::path& into,const std::vector<std::string>& optional,std::vector<HeldPart> skip,
-                  const std::map<std::string,std::string>& assetVersions,const Lists& lists){
+                  const std::map<std::string,std::string>& assetVersions,const Lists& lists,Progress& progress){
     const auto what=package.id+" "+pick.version;
     const auto manifestBytes=blobBytes(from,pick.manifestSha256,pick.manifestSize,what),signatureBytes=blobBytes(from,pick.signatureSha256,pick.signatureSize,what);
     {
@@ -356,8 +360,10 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
     auto isSkipped=[&](const Package4::Part& q){
         return std::any_of(skip.begin(),skip.end(),[&](const HeldPart& h){return h.kind==q.kind && h.id==q.id && h.version==q.version && h.platform==q.platform && h.listing==q.listing && holdsBuilds(q,h.builds);});
     };
+    // What the reader refuses is not kept: a damaged blob in the cache would refuse every attempt after.
+    auto checked=[](auto read){try{return read();}catch(const std::exception& e){if(std::string_view(e.what()).starts_with("not a usable"))clearDownloads();throw;}};
     for(int round=0;;++round){
-        const auto missing=missingBlobs(source,platform(),optional,skip);
+        const auto missing=checked([&]{return missingBlobs(source,platform(),optional,skip);});
         if(missing.empty())break;
         if(round==2)throw std::runtime_error("refused: the repository does not hold every file of "+what);
         if(round==1){
@@ -369,13 +375,15 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
             if(fs::space(cache).available<bytes)
                 throw std::runtime_error("not a usable Oscairn package: there is not room for it on this device: it needs "+std::to_string(bytes>>20)+" MiB");
         }
+        for(const auto& m:missing)progress.total+=m.second;
         for(const auto& [sha256,size]:missing){
             const auto partial=cache/(sha256+".partial");
-            from.fetch(sha256,size,partial); // checked by its hash, resumed where an earlier attempt stopped
+            const uint64_t before=progress.here;
+            from.fetch(sha256,size,partial,[&](uint64_t here){progress.here=before+here;}); // checked by its hash, resumed where an earlier attempt stopped
             fs::rename(partial,cache/sha256);
         }
     }
-    return readPackage4(source,into,platform(),optional,dataHome()/"Parts",skip);
+    return checked([&]{return readPackage4(source,into,platform(),optional,dataHome()/"Parts",skip);});
 }
 }
 
@@ -396,7 +404,18 @@ struct Session::PackageWork {
     bool replace=false;      // the user chose the repository's build over a different one installed
     std::string source;      // the repository's address, recorded with what it installs
     bool modelsForInRepo=false; // RFC 0052: the repository being installed from has the top package's modelsFor target
-    std::atomic<bool> cancel=false; // set when the session goes: a download stops
+    std::atomic<bool> cancel=false; // set when the session goes, or the user cancels: a download stops
+    bool install=false;      // not a listing; set before the thread starts
+    bool canceled=false;     // guarded by mutex: the user canceled it (cancelPackageJob), so its downloads go too
+    Progress progress;
+    // Ends a canceled install, its thread done, mutex held: what it staged and downloaded is removed (RFC 0050).
+    void endCanceled(){
+        std::error_code e;
+        for(const auto& p:packages)fs::remove_all(p.second,e);
+        for(const auto& x:parts)fs::remove_all(x.into,e);
+        packages.clear();parts.clear();unpacked=false;clearDownloads();
+        job.state="failed";job.error="the install was canceled; nothing was installed";job.reason="canceled";
+    }
     std::thread thread;
     ~PackageWork(){cancel=true;if(thread.joinable())thread.join();for(const auto& [p,into]:packages){std::error_code e;fs::remove_all(into,e);}for(const auto& x:parts){std::error_code e;fs::remove_all(x.into,e);}}
 };
@@ -610,7 +629,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
     if(id.empty())throw std::invalid_argument("which package?");
     std::vector<std::string> trusted,revoked;keys(trustedKeys(),trusted,revoked);
     auto work=std::make_shared<PackageWork>();
-    work->id=work->job.id=++packageJobs_;work->job.state="running";work->acceptUnsignedCode=acceptUnsignedCode;work->consent=appConsent_;work->replace=replace;work->source=addressOf(source);
+    work->id=work->job.id=++packageJobs_;work->job.state="running";work->install=true;work->acceptUnsignedCode=acceptUnsignedCode;work->consent=appConsent_;work->replace=replace;work->source=addressOf(source);
     auto* w=work.get();
     packageWork_.reset();
     const auto assetRoot=assets_.root(); // read on the control thread; the job stages asset libraries with its own Store
@@ -684,12 +703,14 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                     }
                     staged4.push_back({{},{},scratch(""),picked});
                     auto& back=staged4.back();
-                    back.package=restore4(*from,p,v,back.into,picked,skip,assetVersions,lists);
+                    back.package=restore4(*from,p,v,back.into,picked,skip,assetVersions,lists,w->progress);
                     const auto& got=back.package;
                     if(got.manifestSha256!=v.manifestSha256 || got.id!=p.id || got.release!=v.version)
                         throw std::runtime_error("refused: the package file for "+p.id+" "+v.version+" is not the release the index names");
                     manifests[p.id]=v.manifestSha256;versions[p.id]=v.version;
                 };
+                // The cache holds one package's downloads: another's, left by an attempt that failed, go first.
+                if(!fs::exists(downloads()/("manifest-"+pick->manifestSha256)))clearDownloads();
                 fetch(*package,*pick,optional);
                 constexpr size_t deepest=16;
                 std::vector<std::string> chain{id};
@@ -790,6 +811,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
             }
         }catch(const std::exception& x){error=x.what();for(const auto& [p,into]:unpacked){std::error_code e;fs::remove_all(into,e);}unpacked.clear();for(const auto& s:staged4){std::error_code e;fs::remove_all(s.into,e);}staged4.clear();}
         std::lock_guard lock(w->mutex);
+        struct Canceled{PackageWork& w;~Canceled(){if(w.canceled)w.endCanceled();}} canceled{*w}; // however it ended, the mutex still held
         // A folder holding a copy of a repository this device ships (a USB drive, or the packages
         // that come with the app) is recorded as that repository, where updates come from.
         if(!web(source))for(const auto& s:ships)if(!rootKey.empty() && s.key==rootKey)w->source=s.address;
@@ -956,8 +978,7 @@ Control::PackageJob Session::packageJob(uint64_t id){
                 catch(const std::exception& e){done.state="failed";done.error=e.what();}
                 std::error_code e;fs::remove_all(x.into,e);
             }
-            std::error_code e;
-            if(done.state=="done")fs::remove_all(downloads(),e); // the cache is cleared once the install succeeds; kept to resume otherwise
+            if(done.state=="done")clearDownloads(); // the cache is cleared once the install succeeds; kept to resume otherwise
             std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.reason=done.reason;w.job.installed=done.installed;
             return w.job;
         }
@@ -989,6 +1010,17 @@ Control::PackageJob Session::packageJob(uint64_t id){
         std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.reason=done.reason;w.job.installed=done.installed;
     }
     std::lock_guard lock(w.mutex);
-    return w.job;
+    auto job=w.job;
+    if(w.install && job.state=="running")job.progress={w.progress.here,w.progress.total};
+    return job;
+}
+
+void Session::cancelPackageJob(uint64_t id){
+    if(!packageWork_ || packageWork_->id!=id)throw std::invalid_argument("no package job "+std::to_string(id));
+    auto& w=*packageWork_;
+    std::lock_guard lock(w.mutex);
+    if(!w.install || w.job.state!="running")return;
+    w.canceled=true;w.cancel=true;
+    if(w.unpacked)w.endCanceled(); // its thread is done; else the thread ends it
 }
 }

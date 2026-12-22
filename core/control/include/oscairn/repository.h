@@ -25,7 +25,8 @@ namespace oscairn::repository
         virtual std::string read(const std::string& path, uint64_t maxBytes) = 0;
         // A blob of `size` bytes and this SHA-256 into the file `to`, resuming what an interrupted
         // fetch left there; one that does not verify is refused and removed.
-        virtual void fetch(const std::string& sha256, uint64_t size, const std::filesystem::path& to) = 0;
+        // `here`, when set, is told how many of its bytes are in `to` as they arrive.
+        virtual void fetch(const std::string& sha256, uint64_t size, const std::filesystem::path& to, const std::function<void(uint64_t)>& here = {}) = 0;
         // The file itself, where it can be read in place (a folder): no copy is made first.
         virtual std::filesystem::path local(const std::string&) { return {}; }
         // Where else the root says its files are, once it verifies: mirrors (copies of the whole

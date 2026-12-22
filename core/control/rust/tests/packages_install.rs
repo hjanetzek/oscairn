@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1225,5 +1225,252 @@ fn a_failed_install_puts_the_asset_library_back() -> Result<(), String> {
     assert!(update?.member("error").is_some(), "the update fails");
     assert_eq!(registry(), before, "the library is registered as it was");
     assert!(home.path.join("AssetLibraries/org.example.voicings/1.0.0/Voicings/a.json").is_file());
+    Ok(())
+}
+
+/// A web host over the repository folder, as the transport the host gives: every blob asked for is logged, and while
+/// `held` its answer stops halfway until released or canceled.
+#[derive(Default)]
+struct Host {
+    state: Mutex<HostState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HostState {
+    blobs: Vec<String>,
+    held: bool,
+    waiting: usize,
+    most_at_once: usize,
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+impl Host {
+    fn serve(root: &Path) -> Arc<Host> {
+        let host = Arc::new(Host::default());
+        let (served, root) = (Arc::clone(&host), root.to_path_buf());
+        oscairn_control::repository::set_transport(Some(Arc::new(move |url: &str, from: u64, sink: &mut dyn FnMut(i32, &[u8]) -> bool| {
+            let path = url.strip_prefix("https://repo.test/").ok_or("not this host")?;
+            let Ok(bytes) = fs::read(root.join(path)) else { return Ok(404) };
+            let blob = path.strip_prefix("blobs/").and_then(|p| p.split('/').nth(1));
+            let status = if from > 0 { 206 } else { 200 };
+            let rest = bytes.get(from as usize..).unwrap_or_default();
+            let (first, second) = rest.split_at(if blob.is_some() { rest.len() / 2 } else { rest.len() });
+            if !sink(status, first) {
+                return Ok(status);
+            }
+            if let Some(sha256) = blob {
+                let mut state = served.state.lock().map_err(|e| e.to_string())?;
+                state.blobs.push(sha256.to_owned());
+                state.waiting += 1;
+                state.most_at_once = state.most_at_once.max(state.waiting);
+                served.changed.notify_all();
+                let (mut state, _) = served.changed.wait_timeout_while(state, WAIT, |s| s.held).map_err(|e| e.to_string())?;
+                state.waiting -= 1;
+            }
+            let _ = sink(status, second);
+            Ok(status)
+        })));
+        host
+    }
+    fn hold(&self, held: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.held = held;
+        }
+        self.changed.notify_all();
+    }
+    /// Holds every blob asked for after the first `n`.
+    fn hold_after(&self, n: usize) -> Result<(), String> {
+        let state = self.state.lock().map_err(|e| e.to_string())?;
+        let (mut state, _) = self.changed.wait_timeout_while(state, WAIT, |s| s.blobs.len() < n).map_err(|e| e.to_string())?;
+        state.held = true;
+        Ok(())
+    }
+    /// Once `n` blobs are halfway here at once.
+    fn until_waiting(&self, n: usize) -> Result<(), String> {
+        let state = self.state.lock().map_err(|e| e.to_string())?;
+        let (state, _) = self.changed.wait_timeout_while(state, WAIT, |s| s.waiting < n).map_err(|e| e.to_string())?;
+        if state.waiting < n { Err(format!("{} blobs at once, not {n}", state.waiting)) } else { Ok(()) }
+    }
+    /// The blobs asked for since the last call.
+    fn asked(&self) -> Vec<String> {
+        self.state.lock().map(|mut s| std::mem::take(&mut s.blobs)).unwrap_or_default()
+    }
+}
+
+/// Bytes no two of which files or chunks here share.
+fn noise(seed: u8, len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (u64::from(seed) << 32);
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A package of one asset library, `files` its files, published into `repo`.
+fn publish_samples(home: &Path, repo: &Path, id: &str, version: &str, files: &[(&str, &[u8])], key: &Key) -> Result<PublishedPkg, String> {
+    let src = home.join(format!("src-{id}-{version}"));
+    for (path, bytes) in files {
+        write_file(&src.join(path), bytes)?;
+    }
+    let manifest = Manifest::parse(
+        format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"{id}","name":"Samples","release":"{version}","license":"MIT","dependencies":{{"packages":[]}},"plugins":[],"#,
+                r#""parts":[{{"kind":"assets","role":"required","id":"{id}.wav","version":"{version}","name":"Samples","license":"MIT","listing":{{"sha256":"{z}","size":1}},"installed":1}}]}}"#,
+            ),
+            id = id,
+            version = version,
+            z = "a".repeat(64),
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let olib = home.join(format!("{id}-{version}.olib"));
+    oscairn_package::write::write(&olib, &manifest, &[src], Some(key)).map_err(|e| e.to_string())?;
+    publish_olib_to_repo(repo, &olib, key)
+}
+
+fn start_install(rpc: &mut JsonRpc, session: &mut Session, id: &str) -> Result<u64, String> {
+    let reply = call(rpc, session, "packages.install", &format!(r#"{{"source":"https://repo.test/","id":"{id}"}}"#))?;
+    as_u64(reply.member("result").and_then(|r| r.member("job"))).map_err(|e| format!("{e}: {reply:?}"))
+}
+
+fn finish(rpc: &mut JsonRpc, session: &mut Session, job: u64) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(60); // debug builds hash slowly
+    loop {
+        let reply = call(rpc, session, "packages.job", &format!(r#"{{"job":{job}}}"#))?;
+        let r = reply.member("result").ok_or("no result")?;
+        if as_str(r.member("state"))? != "running" {
+            return Ok(r.clone());
+        }
+        if Instant::now() > deadline {
+            return Err("the job did not end".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// RFC 0050's "Download behavior" over the web: up to 4 blobs at once, their bytes counted, chunks and files the device has
+// not fetched, and the cache cleared when canceled, damaged, or left by another package, but kept when the session ends.
+#[test]
+fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(), String> {
+    const CHUNK: usize = 16 << 20;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("downloads")?;
+    std::env::set_var("OSCAIRN_TIME", "known");
+    let (root_key, index_key, key) = (Key::from_seed(&[20u8; 32]), Key::from_seed(&[21u8; 32]), Key::from_seed(&[22u8; 32]));
+    let repo = home.path.join("repo");
+    let mib = 1 << 20;
+    let small: Vec<Vec<u8>> = (0..4).map(|n| noise(n, mib + usize::from(n))).collect();
+    let mut long = noise(9, CHUNK + 1000);
+    let sha = oscairn_package::sha256;
+    let first_chunk = sha(&long[..CHUNK]);
+    let mut published = Vec::new();
+    let files: Vec<(&str, &[u8])> = vec![("a.wav", &small[0]), ("b.wav", &small[1]), ("c.wav", &small[2]), ("long.wav", &long)];
+    published.push(publish_samples(&home.path, &repo, "org.example.piano", "1.0.0", &files, &key)?);
+    write_repo_index(&repo, &root_key, &index_key, 1, &published)?;
+    let host = Host::serve(&repo);
+    let downloads = home.path.join(".download");
+
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Repo","scope":["repositories"],"revoked":false}}"#, root_key.public_key()))?;
+
+    // Held halfway, 4 of the 5 blobs are here at once; the job counts half of each.
+    let job = start_install(&mut rpc, &mut session, "org.example.piano")?;
+    host.hold_after(3)?; // the manifest, its signature and the listing
+    host.until_waiting(4)?;
+    let running = call(&mut rpc, &mut session, "packages.job", &format!(r#"{{"job":{job}}}"#))?;
+    let progress = running.member("result").and_then(|r| r.member("progress")).ok_or("no progress")?.clone();
+    let (here, total) = (as_u64(progress.member("downloaded"))?, as_u64(progress.member("total"))?);
+    let blobs = (3 * mib + 3 + long.len()) as u64;
+    assert!(total > blobs && total < blobs + 4096, "every blob and the listing: {total} of {blobs}");
+    assert!(here > blobs / 3 && here < total * 2 / 3, "half of each of 4: {here} of {total}");
+
+    // Canceled: nothing installed, nothing kept.
+    call(&mut rpc, &mut session, "packages.cancel", &format!(r#"{{"job":{job}}}"#))?;
+    host.hold(false);
+    let ended = finish(&mut rpc, &mut session, job)?;
+    assert_eq!((as_str(ended.member("state"))?, as_str(ended.member("reason"))?), ("failed", "canceled"), "{ended:?}");
+    assert!(ended.member("progress").is_none(), "only a running install has progress");
+    assert!(!downloads.exists(), "a canceled install's downloads are removed");
+    assert_eq!(host.state.lock().map_err(|e| e.to_string())?.most_at_once, 4, "never more than 4");
+    assert_eq!(call(&mut rpc, &mut session, "packages.cancel", r#"{"job":99}"#).and_then(|r| err_code(&r).map(String::from))?, "-32602");
+
+    // The session going keeps what is here: the next attempt asks only for the rest of each.
+    host.asked();
+    let _ = start_install(&mut rpc, &mut session, "org.example.piano")?;
+    host.hold_after(3)?; // the manifest, its signature and the listing
+    host.until_waiting(4)?;
+    let unheld = Arc::clone(&host);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300)); // the session has begun to go, and so has canceled the download
+        unheld.hold(false);
+    });
+    drop(session);
+    release.join().map_err(|_| "the release failed")?;
+    let partials = fs::read_dir(&downloads).map_err(|e| e.to_string())?.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".partial")).count();
+    assert_eq!(partials, 4, "kept to resume");
+
+    // A damaged blob in the cache refuses the install once, and only once.
+    let mut session = Session::new(48000.0, 256)?;
+    fs::write(downloads.join(sha(&small[0])), b"damaged").map_err(|e| e.to_string())?;
+    let job = start_install(&mut rpc, &mut session, "org.example.piano")?;
+    let ended = finish(&mut rpc, &mut session, job)?;
+    assert_eq!(as_str(ended.member("state"))?, "failed", "{ended:?}");
+    assert!(!downloads.exists(), "what the reader refused is not kept");
+    let job = start_install(&mut rpc, &mut session, "org.example.piano")?;
+    let ended = finish(&mut rpc, &mut session, job)?;
+    assert_eq!(as_str(ended.member("state"))?, "done", "{ended:?}");
+    assert!(!downloads.exists());
+    let tree = home.path.join("AssetLibraries/org.example.piano.wav");
+    assert!(fs::read(tree.join("1.0.0/long.wav")).is_ok_and(|b| b == long));
+
+    // An update: only the chunk that changed; the first is read from the installed file, `d.wav` from the asset store, and
+    // `b.wav`, altered on this device since, is fetched after all.
+    let last = long.len() - 1;
+    long[last] ^= 1;
+    let files: Vec<(&str, &[u8])> = vec![("a.wav", &small[0]), ("b.wav", &small[1]), ("d.wav", &small[3]), ("long.wav", &long)];
+    published = vec![publish_samples(&home.path, &repo, "org.example.piano", "1.1.0", &files, &key)?];
+    let other: Vec<(&str, &[u8])> = vec![("c.wav", &small[2])];
+    published.push(publish_samples(&home.path, &repo, "org.example.drums", "1.0.0", &other, &key)?);
+    write_repo_index(&repo, &root_key, &index_key, 2, &published)?;
+    write_file(&home.path.join("assets/store").join(sha(&small[3])), &small[3])?;
+    let altered = tree.join("1.0.0/b.wav");
+    fs::write(&altered, noise(77, mib + 1)).map_err(|e| e.to_string())?;
+    // Left by another package's attempt that failed: gone before this one's.
+    write_file(&downloads.join("manifest-other/library.json"), b"{}")?;
+    write_file(&downloads.join("f".repeat(64)), b"another's")?;
+    host.asked();
+    let job = start_install(&mut rpc, &mut session, "org.example.piano")?;
+    host.hold_after(3)?;
+    assert!(!downloads.join("f".repeat(64)).exists(), "the cache holds one package's downloads");
+    host.hold(false);
+    let ended = finish(&mut rpc, &mut session, job)?;
+    assert_eq!(as_str(ended.member("state"))?, "done", "{ended:?}");
+    let asked = host.asked();
+    assert_eq!(asked.len(), 5, "the manifest, its signature, the listing and two blobs: {asked:?}");
+    assert!(asked.contains(&sha(&long[CHUNK..])) && asked.contains(&sha(&small[1])), "the changed chunk and the altered file");
+    assert!(!asked.contains(&first_chunk) && !asked.contains(&sha(&small[3])) && !asked.contains(&sha(&small[0])));
+    assert!(fs::read(tree.join("1.1.0/long.wav")).is_ok_and(|b| b == long), "made of both");
+    assert!(fs::read(tree.join("1.1.0/d.wav")).is_ok_and(|b| b == small[3]));
+
+    // Unused for 7 days, a cache goes; a day old, it stays.
+    for (days, stays) in [(1u64, true), (8, false)] {
+        write_file(&downloads.join("kept"), b"x")?;
+        let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+        fs::File::open(&downloads).and_then(|f| f.set_modified(then)).map_err(|e| e.to_string())?;
+        oscairn_control::files::library::remove_stale_staging(&home.path);
+        assert_eq!(downloads.exists(), stays, "{days} days");
+    }
+    oscairn_control::repository::set_transport(None);
+    std::env::remove_var("OSCAIRN_TIME");
     Ok(())
 }

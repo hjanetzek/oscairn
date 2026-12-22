@@ -592,7 +592,7 @@ fn repository_run(input: &[u8], on_web: bool, scratch: &Path) -> String {
                 Some(Value::Number(n)) => n.parse().unwrap(),
                 _ => 0,
             };
-            let got = attempt(|| source.fetch(if want == "$BLOB_SHA" { &b.blob_sha } else { &want }, size, &to).map(|()| "ok".to_owned()));
+            let got = attempt(|| source.fetch(if want == "$BLOB_SHA" { &b.blob_sha } else { &want }, size, &to, &mut |_| {}).map(|()| "ok".to_owned()));
             o += &format!("\nfetch: {got} {}", std::fs::read(&to).map_or_else(|_| "none".to_owned(), |bytes| sha(&bytes)));
         }
         Ok(o)
