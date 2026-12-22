@@ -183,11 +183,18 @@ fn part_page_by_the_dial_and_buttons() {
                     nav(&mut f, &mut saw, "confirm", 1);
                     assert_eq!(tile(&ui, &name).1.on, was, "{name}: and back");
                 }
+                // A learn button lights with its end chosen; the next press sets the key it has.
+                10 if name.starts_with("Learn ") => {
+                    nav(&mut f, &mut saw, "confirm", 1);
+                    assert!(tile(&ui, &name).1.on && ui.global::<GridState>().get_tiles().iter().any(|t| t.kind == 13 && t.chosen >= 0), "{name}: a press arms it");
+                    nav(&mut f, &mut saw, "confirm", 1);
+                    assert!(!tile(&ui, &name).1.on, "{name}: the next press ends it");
+                }
                 // An action's button (Rename, Load sound, Remove part...) leaves the page or asks again: the touch
                 // test and `every_request_the_part_page_sends` press them.
                 10 => {}
-                // A read-only value (the sound's name): a press does nothing.
-                6 => {
+                // A read-only value (the sound's name), or the keyboard with no end being learned: a press does nothing.
+                6 | 13 => {
                     nav(&mut f, &mut saw, "confirm", 1);
                     assert!(saw[from..].iter().all(|(m, _)| !m.starts_with("parts.")), "{name}: nothing sent");
                 }

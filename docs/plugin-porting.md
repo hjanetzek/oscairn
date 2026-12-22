@@ -886,7 +886,7 @@ its own files in `Layouts/<plugin id>/`; a plugin without a folder of its own re
 `min` fits the screen (full before compact) in place of the generated editor, and the generated
 editor where no file fits or a file does not read against the plugin's parameters. Drawn today:
 pages, `label` as a heading, `knob`, `slider`, `drawbar` (a vertical organ drawbar, pulled down for
-more), `switch` and `list`, a `table` as a heading per row
+more), `switch` and `list`, a `range` of keys with `learn` buttons and the `keyboard` they are learned on, a `table` as a heading per row
 with its columns, a `visible` rule on a parameter's value, an element's own `label` (the tile's
 name) and `place` (a control at its cells of `screen.grid`, 12 by 8 where the file gives none; a
 cell is at least a tile, so a page that does not fit scrolls; controls without a `place` flow under
