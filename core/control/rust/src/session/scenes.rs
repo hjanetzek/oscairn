@@ -812,22 +812,22 @@ mod tests {
         let scene = s.add_scene("Verse").unwrap();
         let other = s.add_scene("Chorus").unwrap();
         s.set_scene_transition(scene, 0, SceneCurve::Linear, Launch::Bar).unwrap();
-        // Bars of 7/8, three and a half beats, from beat 1.
+        // Bars of 7/8, three and a half beats, from beat 0.5: at 4, 7.5 and 11, none of them a bar of four's but the first.
         let mut at = |s: &mut Session, beats: f64| {
             let (mut left, mut right) = ([0f32; 1], [0f32; 1]);
-            audio.follow_host(Some(HostTransport { playing: true, tempo: Some(120.0), beats: Some(beats), time_signature: Some((7, 8)), bar_start: 1.0, ..HostTransport::default() }));
+            audio.follow_host(Some(HostTransport { playing: true, tempo: Some(120.0), beats: Some(beats), time_signature: Some((7, 8)), bar_start: 0.5, ..HostTransport::default() }));
             assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 1));
             s.service().unwrap();
             s.selected_scene()
         };
         assert_eq!(at(&mut s, 5.0), other);
         s.select_scene(scene).unwrap();
-        assert_eq!(at(&mut s, 7.9), other, "the bar is not over");
-        assert_eq!(at(&mut s, 8.0), scene, "the next bar");
+        assert_eq!(at(&mut s, 7.4), other, "the bar is not over");
+        assert_eq!(at(&mut s, 7.5), scene, "the next bar");
 
         s.select_scene(other).unwrap();
         s.select_scene(scene).unwrap();
-        assert_eq!(at(&mut s, 11.0), other);
-        assert_eq!(at(&mut s, 8.0), scene, "a loop round before the bar's end: its end does not come");
+        assert_eq!(at(&mut s, 10.5), other);
+        assert_eq!(at(&mut s, 7.5), scene, "a loop round before the bar's end: its end does not come");
     }
 }
