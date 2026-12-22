@@ -1597,7 +1597,7 @@ unsafe fn main<const H: u8>(argc: c_int, argv: *const *const c_char, sanitized: 
     let slot = if argc == 4 { number(&arg(3)) as i32 } else { -1 }; // RFC 0045: its slot over the workers' audio cores
     sys::prepare();
     #[cfg(target_os = "linux")]
-    if argc == 3 && !sanitized {
+    if argc >= 3 && !sanitized {
         // The engine's supervisor enforces the memory limit on resident memory; Linux also enforces address space, which runs
         // well above it, so four times the limit: a backstop for allocations faster than the supervisor.
         let limit = arg(2).trim().parse::<u64>().unwrap_or(0);
