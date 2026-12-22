@@ -548,7 +548,10 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             }
         })
     });
-    ui.global::<crate::EditState>().on_tapped(move |i| with_app(id, |a| a.edit_tap(i as usize)));
+    let column = ui.global::<crate::EditState>();
+    column.on_tapped(move |i| with_app(id, |a| a.edit_tap(i as usize)));
+    column.on_scrolled(move |offset| with_app(id, |a| a.edit_scroll_to(offset)));
+    column.on_resized(move || with_app(id, |a| a.edit_shown()));
     let part = ui.global::<PartState>();
     part.on_tapped(move |i| with_app(id, |a| a.list_tap(i)));
     part.on_scrolled(move |first| with_app(id, |a| a.list_scroll_to(first)));

@@ -88,7 +88,7 @@ How (a) works:
 - **Nothing is drawn at rest, and only what changed when something does.** Slint's software
   renderer repaints the bounding box of what changed; the models set a property only when its
   shown value changes (a percent, a bar's pixel width), and a list sets only the rows that
-  changed. Lists move by pages, never smooth scrolling.
+  changed. Lists scroll continuously, by the pixel (issue #269).
 - **A navigation layer of abstract actions**, the JUCE lists' (`ListCursor`, `ListAction`):
   move a pane's cursor (pane N from the left, or the pane last touched) by some steps, confirm,
   cancel; and from keys also a page and the first or last item. Three sources produce them: touch
@@ -645,7 +645,10 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
 A part opens (from Play, the Parts list, Routing) as Part Edit: a chain column at the left (`src/edit.rs`,
 `slint/partedit.slint`) and the chosen tile's editor in the pane beside it (`src/shell/edit_glue.rs`). The column
 lists PART, the chain's plugins in signal order (a split's lanes one after another, each tile named with its
-"Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A tile's
+"Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A column
+longer than the screen scrolls as the shared lists do (issue #269): the shared scroll bar in its lane beside the tiles, a finger drag
+by the pixel (it chooses nothing, and a graph read again or a meter's tick leaves the view there), and the dial keeping the
+chosen tile whole by the least scroll. A tile's
 stripe has the Parts list's chip colors; its dot is filled while it plays. A plugin that does not play is drawn from
 `graph.get`'s `offMode` (issue #477): bypassed (`bypassTrails` or `bypassNoTrails`) is a hollow ring with the signal
 line through it, the tile dimmed and "Bypassed · passes through" at the top of its pane; silent off (`silent`) is a
