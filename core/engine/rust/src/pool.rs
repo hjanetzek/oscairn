@@ -329,6 +329,14 @@ impl Host {
         }
     }
 
+    /// Plugin::main_bus; a context's audio is its one port.
+    pub fn main_bus(&self, input: bool) -> Vec<u32> {
+        match self {
+            Host::Direct(h) => h.main_bus(input),
+            Host::Pool(p) => p.base().main_bus(input),
+            Host::Context(_) => self.ports(input, |p| p.iter().map(|p| p.id).collect()),
+        }
+    }
     pub fn ports<R>(&self, input: bool, f: impl FnOnce(&[Port]) -> R) -> R {
         match self {
             Host::Direct(h) => h.ports(input, f),

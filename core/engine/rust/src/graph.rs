@@ -4,7 +4,8 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load).
+//! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load); LV2 bundles
+//! too in a graph rendering offline (lv2.rs).
 //!
 //! shortcut: notes, audio routes, parameter lanes (mappings and controls) and a listener; no shared engines or effect
 //! contexts, MIDI taps or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for
@@ -178,7 +179,10 @@ fn count_channels(host: &Host, input: bool) -> Result<u32, Refused> {
 
 /// PluginHost::mainAudioPorts: the port flagged main, else the only one; none when that is ambiguous.
 pub fn main_ports(host: &Host, input: bool) -> Option<u32> {
-    host.ports(input, |p| p.iter().find(|p| p.flags & AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| p.id))
+    host.ports(input, main_port_of)
+}
+pub(crate) fn main_port_of(p: &[oscairn_clap_host::Port]) -> Option<u32> {
+    p.iter().find(|p| p.flags & AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| p.id)
 }
 
 /// A compiled graph (Graph::Plan): the steps in order, everything the block needs made beforehand.
@@ -736,6 +740,10 @@ impl Graph {
 
     /// Graph::connectAudio(from, to): the two nodes' main ports, as the C++ graph matches their channels.
     pub fn connect_nodes(&mut self, from: u32, to: u32) -> Result<(), Refused> {
+        let ambiguous = |id: u32, input| self.hosts.get(&id).is_some_and(|n| n.host.ports(input, |p| p.len() > 1) && n.host.main_bus(input).is_empty());
+        if ambiguous(from, false) || ambiguous(to, true) {
+            return Err(Refused("No unambiguous main audio bus; specify port/channel routes"));
+        }
         let facts = self.facts();
         // SAFETY: this graph's table and facts, used during the call.
         refused(unsafe { edit::connect_nodes(self.routes, &facts, from, to) })
@@ -1718,12 +1726,12 @@ unsafe extern "C" fn fact_ports(c: *mut c_void, id: u32, outputs: bool, out: *mu
     })
 }
 unsafe extern "C" fn fact_main_ports(c: *mut c_void, id: u32, input: bool, out: *mut u32, capacity: u32) -> u32 {
-    let Some(main) = graph_of(c).hosts.get(&id).and_then(|n| main_ports(&n.host, input)) else { return 0 };
-    if capacity > 0 {
+    let main = graph_of(c).hosts.get(&id).map_or_else(Vec::new, |n| n.host.main_bus(input));
+    for (i, port) in main.iter().take(capacity as usize).enumerate() {
         // SAFETY: room for `capacity` IDs.
-        unsafe { *out = main };
+        unsafe { *out.add(i) = *port };
     }
-    1
+    main.len() as u32
 }
 unsafe extern "C" fn fact_rings_out(c: *mut c_void, id: u32) -> bool {
     graph_of(c).hosts.get(&id).is_some_and(|n| n.host.rings_out())
@@ -2265,6 +2273,32 @@ mod tests {
         activity.observe(100.0, 1);
         assert!(activity.per_note.get() >= 0.0, "a live per-note measurement replaces the seed");
         assert_eq!(activity.note_now(), activity.per_note.get());
+        Ok(())
+    }
+
+    // PluginHost::mainAudioPorts refuses a bus it cannot tell; connecting nothing would play silence.
+    #[test]
+    fn nodes_connect_by_their_main_ports_or_not_at_all() -> Result<(), String> {
+        let (mut graph, _audio) = Graph::new(48000.0, 512).map_err(|e| e.0)?;
+        let mut node = |flags: &[u32]| {
+            let outputs = flags.iter().zip(1..).map(|(&flags, id)| oscairn_clap_host::Port { id, name: Default::default(), channels: 2, flags }).collect();
+            let plugin = StandInPlugin {
+                descriptor: Descriptor::default(),
+                inputs: Vec::new(),
+                outputs,
+                note_inputs: 0,
+                note_outputs: 0,
+                parameters: Vec::new(),
+                reason: String::new(),
+            };
+            graph.add_host(Arc::new(Host::direct(Instance::stand_in(plugin))))
+        };
+        let (main, unclear) = (node(&[0, AUDIO_PORT_IS_MAIN])?, node(&[0, 0])?);
+        graph.connect_nodes(main, GRAPH_OUTPUT).map_err(|e| e.0)?;
+        assert!(graph.audio_routes().iter().all(|c| c.from.1 == 2) && graph.audio_routes().len() == 2);
+        assert_eq!(graph.connect_nodes(unclear, GRAPH_OUTPUT), Err(Refused("No unambiguous main audio bus; specify port/channel routes")));
+        graph.disconnect_nodes(main, GRAPH_OUTPUT);
+        assert!(graph.audio_routes().is_empty());
         Ok(())
     }
 }
