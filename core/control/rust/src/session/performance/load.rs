@@ -2377,7 +2377,7 @@ impl Session {
 
     /// Session::open: a read Performance published in place of the open one, seamless (RFC 0021).
     fn open(&mut self, p: &mut Prepared) -> Result<(), String> {
-        // A part's input wires hear what its input chooses (RFC 0012). shortcut: no MIDI inputs yet, so no devices resolve.
+        // A part's input wires hear the devices its selector chooses here (RFC 0012); files keep selectors, not sources.
         for w in &mut p.wires {
             if w.owner != WireOwner::Part || w.kind != WireKind::Notes || w.from != GRAPH_INPUT {
                 continue;
@@ -2390,7 +2390,7 @@ impl Session {
             if w.zones.is_empty() {
                 w.zones.push(Default::default());
             }
-            let mask = super::super::parts::resolve_devices(&i.devices, &[]);
+            let mask = super::super::parts::resolve_devices(&i.devices, &self.midi_inputs);
             for z in &mut w.zones {
                 (z.sources, z.max_notes, z.part, z.reserve, z.priority, z.pedals, z.functions) =
                     (mask, i.max_notes, part.id, i.reserve, i.priority, i.pedals, i.functions);
