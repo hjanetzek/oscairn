@@ -1399,6 +1399,11 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     dumps.sort();
                     s(dumps.iter().map(|d| format!("\n{d}")).collect())
                 }
+                "keepMirrors" => {
+                    packages::keep_mirrors(repositories_of(at(arg, 0)).first().unwrap(), &strings_of(at(arg, 1)))?;
+                    s("kept".into())
+                }
+                "keptMirrors" => s(packages::kept_mirrors(repositories_of(arg).first().unwrap())?.join(",")),
                 "withdrawal" => {
                     let member = |k: &str| arg.and_then(|a| a.member(k));
                     let lists_of = |k: &str| elements(member(k)).iter().map(|r| repository::revocations(text_of(Some(r)).as_bytes())).collect::<Result<Vec<_>, _>>();

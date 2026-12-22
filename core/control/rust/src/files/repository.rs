@@ -24,7 +24,7 @@ fn bad(why: &str) -> String {
     format!("not a usable repository: {why}")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -409,6 +409,22 @@ pub fn revocations(json: &[u8]) -> Result<Revocations, String> {
     })
 }
 
+/// The revocation lists kept in a folder (<repository>.revocations.json, beside the kept index); one that no longer
+/// reads is left out until the next listing keeps it again.
+pub fn kept_revocations(folder: &Path) -> Vec<Revocations> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().map_while(Result::ok) {
+        let file = entry.path();
+        if !entry.file_name().to_string_lossy().ends_with(".revocations.json") || !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 4 << 20) {
+            continue;
+        }
+        if let Ok(r) = revocations(&std::fs::read(&file).unwrap_or_default()) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 /// A piece of a release (RFC 0031, "Pieces: the format").
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Piece {
@@ -736,7 +752,7 @@ pub struct Seen {
 /// the root keys this device trusts for repositories and `revoked` the keys it has revoked. With a `cache` folder, the
 /// index last read from this repository is kept there: used again while the root's serial is the same, and brought up
 /// to date by the delta the root names from its serial, else fetched whole. `expected`, when not empty, holds the only
-/// root keys this source may have.
+/// root keys this source may have. An index key revoked by a list kept in `cache` from this root key is refused too.
 pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], seen: &mut Seen, cache: Option<&Path>, expected: &[String]) -> Result<Index, String> {
     let root_bytes = source.read("repository.json", MAX_ROOT)?;
     let root = parse(&root_bytes, "repository.json")?;
@@ -773,6 +789,13 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
     for key in [&index.root_key, &index.index_key] {
         if revoked.contains(key) {
             return Err(bad(&format!("it is signed by a revoked key ({})", key_id(key))));
+        }
+    }
+    // An index key a list this device kept revokes stays revoked: whoever stole it could sign a newer root whose own list
+    // leaves it out. Every list from this root key counts, as such a root could claim another repository ID.
+    for list in cache.map(|c| kept_revocations(&c.join(&index.root_key))).unwrap_or_default() {
+        if let Some(k) = list.keys.iter().find(|k| k.key == index.index_key) {
+            return Err(bad(&format!("its index key {} was revoked by this repository ({}); nothing from it was used", key_id(&k.key), k.reason)));
         }
     }
     if !verify(&delegation, &index_message(format!("{}\n", index.index_key).as_bytes())) {

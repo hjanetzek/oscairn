@@ -254,6 +254,20 @@ namespace oscairn::repository
         return out;
     }
 
+    std::vector<Revocations> keptRevocations(const fs::path& folder)
+    {
+        std::vector<Revocations> out;
+        std::error_code e;
+        for(fs::directory_iterator i(folder, e), end; !e && i != end; i.increment(e))
+        {
+            const auto file = i->path();
+            if(!file.filename().string().ends_with(".revocations.json") || fs::file_size(file, e) > (4u << 20) || e) continue;
+            std::ifstream in(file, std::ios::binary);
+            try { out.push_back(revocations({std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()})); } catch(const std::runtime_error&) {}
+        }
+        return out;
+    }
+
     std::vector<Piece> pieces(const std::string& json)
     {
         if(json.size() > maxPieces) bad("a pieces list is too large");
@@ -353,6 +367,12 @@ namespace oscairn::repository
         }
         for(const auto* key : {&index.rootKey, &index.indexKey})
             if(std::find(revoked.begin(), revoked.end(), *key) != revoked.end()) bad("it is signed by a revoked key (" + signing::keyId(*key) + ")");
+        // An index key a list this device kept revokes stays revoked: whoever stole it could sign a newer root whose own list
+        // leaves it out. Every list from this root key counts, as such a root could claim another repository ID.
+        if(!cache.empty())
+            for(const auto& list : keptRevocations(cache / index.rootKey))
+                for(const auto& k : list.keys)
+                    if(k.key == index.indexKey) bad("its index key " + signing::keyId(k.key) + " was revoked by this repository (" + k.reason + "); nothing from it was used");
         if(!signing::verify(delegation, signing::indexMessage(index.indexKey + "\n"))) bad("its index key is not signed by its root key");
         const auto signatureBytes = source.read("repository.sig", maxSignatures);
         const auto signatureDoc = Doc{json_parse(signatureBytes.data(), signatureBytes.size()), &std::free};

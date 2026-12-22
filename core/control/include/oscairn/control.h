@@ -750,7 +750,7 @@ namespace oscairn
         // the install kept a different build of its plugins already here, so what is installed is
         // not that archive's; sha256 and signers are then empty. withdrawn: the revocation list of the
         // repository it came from, or the official one's, withdraws this version or revokes a key that
-        // signed it, as each was last read (empty reason when not): said, never acted on, so the user
+        // signed it or a plugin build of it that is here, as each was last read (empty reason when not): said, never acted on, so the user
         // can remove or replace it; nothing removes or disables it. dependency: an asset library
         // installed only because a package needed it (RFC 0009), not by hand.
         // A format 4 package (RFC 0050) is kind "package", its version its release; parts: what it

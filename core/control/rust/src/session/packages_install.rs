@@ -19,9 +19,9 @@ use super::performance::{assets_root, missing_items_of, saved_item_dependencies,
 use super::{samples, Session};
 use crate::files::info::{self, Origin};
 use crate::files::item_types::{self, ItemType};
-use crate::files::library::{remove_stale_staging, reserved_name, staging_folder};
-use crate::files::packages::{self, Lists, Withdrawal};
-use crate::files::repository::{self, Seen};
+use crate::files::library::{remove_stale_staging, reserved_name, staging_folder, time_known};
+use crate::files::packages::{self, Lists, Repository, Withdrawal};
+use crate::files::repository::{self, Index, Seen};
 use crate::files::setlist;
 use crate::files::signing::{self, read_signatures, write_signatures};
 use crate::files::{data_home, write_atomically, write_atomically_bytes};
@@ -1435,7 +1435,8 @@ fn blob_bytes(from: &mut dyn repository::Source, sha256: &str, size: u64, what: 
 }
 
 /// `restore4` (`packages.cpp:284`): fetch (or read in place from a folder) and stage a format 4
-/// release, skipping already-held parts and older asset libraries.
+/// release, skipping already-held parts and older asset libraries; refused if the lists withdraw it.
+#[allow(clippy::too_many_arguments)]
 fn restore4(
     from: &mut dyn repository::Source,
     package: &repository::Package,
@@ -1444,6 +1445,7 @@ fn restore4(
     optional: &[String],
     mut skip: Vec<SkipPart>,
     asset_versions: &BTreeMap<String, String>,
+    lists: &Lists,
 ) -> Result<Package4, String> {
     let what = format!("{} {}", package.id, pick.version);
     if pick.manifest_size > MAX_MANIFEST_BYTES || pick.signature_size > 4096 {
@@ -1467,6 +1469,22 @@ fn restore4(
     let Some(OpenedPackage4 { manifest, .. }) = open_package4(&box_dir)? else {
         return Err(format!("refused: {what} is not a package with parts, though its index says so"));
     };
+    let this_platform = platform();
+    // Refused before anything is fetched: a repository no longer has a revoked build's files.
+    let mut signers = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
+    let mut builds = Vec::new();
+    for q in &manifest.parts {
+        for b in &q.builds {
+            if q.platform == this_platform {
+                builds.push(b.sha256.clone());
+            }
+            signers.extend(b.signatures.iter().map(|s| key_id(&s.key)));
+        }
+    }
+    let w = packages::withdrawal(lists, &package.id, &pick.version, &signers, &builds);
+    if !w.reason.is_empty() {
+        return Err(refuse(packages::withdrawn_saying(&package.id, &pick.version, &w)));
+    }
     let mut container = Container::open(&box_dir).map_err(format_package4_error)?.with_store(cache.clone());
     let local_manifest = from.local(&repository::blob_path(&pick.manifest_sha256))?;
     if !local_manifest.as_os_str().is_empty() {
@@ -1492,7 +1510,6 @@ fn restore4(
             }
         }
     }
-    let this_platform = platform();
     let selection = Selection {
         platform: Some(this_platform.clone()),
         optional: optional.to_vec(),
@@ -1611,25 +1628,9 @@ impl ResolveCtx<'_> {
         };
         let into = staging_folder("install")?;
         self.staging_dirs.push(into.clone());
-        let got = restore4(self.from, p, v, &into, &picked, self.held.to_vec(), self.asset_versions)?;
+        let got = restore4(self.from, p, v, &into, &picked, self.held.to_vec(), self.asset_versions, self.lists)?;
         if got.manifest_sha256 != v.manifest_sha256 || got.manifest.id != p.id || got.manifest.release != v.version {
             return Err(format!("refused: the package file for {} {} is not the release the index names", p.id, v.version));
-        }
-        let mut signers = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
-        let mut builds = Vec::new();
-        for q in &got.manifest.parts {
-            for b in &q.builds {
-                if q.platform == self.this_platform {
-                    builds.push(b.sha256.clone());
-                }
-                for s in &b.signatures {
-                    signers.push(key_id(&s.key));
-                }
-            }
-        }
-        let w = packages::withdrawal(self.lists, &p.id, &v.version, &signers, &builds);
-        if !w.reason.is_empty() {
-            return Err(refuse(packages::withdrawn_saying(&p.id, &v.version, &w)));
         }
         let idx = self.fetched.len();
         self.fetched.push(Some(Fetched4 { package: got, into, optional: picked }));
@@ -1749,6 +1750,53 @@ fn open_source(source: &str, cancel: Arc<AtomicBool>) -> Result<Box<dyn reposito
     } else {
         repository::folder(Path::new(source))
     }
+}
+
+/// The keys a repository is read with: those trusted for repositories, those revoked, and the only ones its source may have.
+struct RootKeys {
+    trusted: Vec<String>,
+    revoked: Vec<String>,
+    expected: Vec<String>,
+}
+
+/// `readRepository` (`packages.cpp`): a repository's root and index read and checked from `source`, its serial taken, and
+/// its revocation list and mirrors kept. When a known repository's web address fails, each mirror its last root named is
+/// read in its place: held to the root key recorded for that address and to the serials seen, so a mirror can serve this
+/// repository, not older than seen, or nothing. Returns the place that answered, and its index.
+fn read_repository(source: &str, cancel: &Arc<AtomicBool>, keys: &RootKeys, known: &[Repository], seen: &mut Seen) -> Result<(Box<dyn repository::Source>, Index), String> {
+    let kept_dir = data_home()?.join("Repositories");
+    let read = |place: &str, seen: &mut Seen| {
+        let mut from = open_source(place, Arc::clone(cancel))?;
+        let index = repository::open(from.as_mut(), &keys.trusted, &keys.revoked, seen, Some(&kept_dir), &keys.expected)?;
+        packages::see(&index.root_key, &index.repository, index.serial, &keys.trusted)?;
+        packages::keep_revocations(&index)?;
+        if let Some(r) = packages::known_as(known, source, &index.root_key) {
+            packages::keep_mirrors(r, &index.mirrors)?;
+        }
+        Ok::<_, String>((from, index))
+    };
+    let mut why = match read(source, seen) {
+        Ok(got) => return Ok(got),
+        Err(e) => e,
+    };
+    let at = packages::address_of(source);
+    if let Some(r) = known.iter().find(|r| r.address == at).filter(|_| packages::web(source) && time_known()) {
+        for m in packages::kept_mirrors(r)? {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // `seen` keeps what the repository's own address said, for the refusal, unless this mirror answers.
+            let mut there = Seen::default();
+            match read(&m, &mut there) {
+                Ok(got) => {
+                    *seen = there;
+                    return Ok(got);
+                }
+                Err(e) => why += &format!("; its mirror {m}: {e}"),
+            }
+        }
+    }
+    Err(why)
 }
 
 impl Session {
@@ -3047,15 +3095,11 @@ impl Session {
         let (trusted, revoked) = extract_trust_keys(&all_keys);
         let known = self.repositories().map_err(|e| FindItemError::Failed(e.to_string()))?;
         let ships = self.shipped_repositories();
-        let kept_dir = data_home().map_err(FindItemError::Failed)?.join("Repositories");
+        let mut keys = RootKeys { trusted, revoked, expected: Vec::new() };
         let mut out = Vec::new();
         for r in known.iter().filter(|r| r.enabled) {
-            let mut from = open_source(&r.address, Arc::new(AtomicBool::new(false)))?;
-            let expected = packages::recorded_keys(&known, &ships, &r.address, &self.packages_install.preinstall_folder);
-            let mut seen = Seen::default();
-            let index = repository::open(from.as_mut(), &trusted, &revoked, &mut seen, Some(&kept_dir), &expected)?;
-            packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
-            packages::keep_revocations(&index)?;
+            keys.expected = packages::recorded_keys(&known, &ships, &r.address, &self.packages_install.preinstall_folder);
+            let (_, index) = read_repository(&r.address, &Arc::new(AtomicBool::new(false)), &keys, &known, &mut Seen::default())?;
             for p in &index.packages {
                 for v in &p.versions {
                     if !v.yanked.is_empty() || (!v.channel.is_empty() && v.channel != "stable") {
@@ -3127,7 +3171,7 @@ impl Session {
         let ships = self.shipped_repositories();
         let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
         let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
-        let kept_dir = data_home().map_err(PackageJobError::Failed)?.join("Repositories");
+        let keys = RootKeys { trusted, revoked, expected };
 
         self.packages_install.package_jobs += 1;
         let id = self.packages_install.package_jobs;
@@ -3148,14 +3192,11 @@ impl Session {
         let handle = thread::spawn(move || {
             let mut out = PackageJob { id, ..PackageJob::default() };
             let run = (|| -> Result<(), String> {
-                let mut from = open_source(&source_owned, cancel_bg)?;
                 let mut seen = Seen::default();
-                let open_res = repository::open(&mut *from, &trusted, &revoked, &mut seen, Some(&kept_dir), &expected);
+                let read = read_repository(&source_owned, &cancel_bg, &keys, &known, &mut seen);
                 out.root_key = seen.root_key;
                 out.claimed_name = seen.name;
-                let index = open_res?;
-                packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
-                packages::keep_revocations(&index)?;
+                let (_, index) = read?;
                 if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {
                     out.name = r.name.clone();
                 }
@@ -3344,7 +3385,7 @@ impl Session {
                 asset_versions.insert(a, v);
             }
         }
-        let kept_dir = home.join("Repositories");
+        let keys = RootKeys { trusted, revoked, expected };
         let consent = self.packages_install.app_consent.clone();
 
         self.packages_install.package_jobs += 1;
@@ -3376,14 +3417,11 @@ impl Session {
             let this_platform = platform();
 
             let outcome: Result<Vec<Staged4>, String> = (|| {
-                let mut from = open_source(&source_owned, cancel_bg)?;
                 let mut seen = Seen::default();
-                let open_res = repository::open(&mut *from, &trusted, &revoked, &mut seen, Some(&kept_dir), &expected);
+                let read = read_repository(&source_owned, &cancel_bg, &keys, &known, &mut seen);
                 root_key = seen.root_key;
                 claimed = seen.name;
-                let index = open_res?;
-                packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
-                packages::keep_revocations(&index)?;
+                let (mut from, index) = read?;
                 repository_id = index.repository.clone();
                 serial = index.serial;
                 if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {

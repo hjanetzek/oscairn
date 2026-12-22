@@ -1830,7 +1830,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `mirrors` in turn, then its `blobBase`, then the address itself, each checked by its SHA-256,
   the next tried when one does not verify, and a download cut short is resumed by the next
   install with a range request. A server error (5xx) is asked again once, a second later; when
-  every place fails, the error names each one and its reason. On macOS this is the system's HTTPS, in a session that keeps
+  every place fails, the error names each one and its reason. When a known repository's own address fails, its root and
+  index are read from each mirror its last root named in turn (at most eight), under the same root key
+  and serial rules, and the job goes on as if from the address; when all fail, the error is the address's, then
+  "; its mirror <address>: <error>" for each. On macOS this is the system's HTTPS, in a session that keeps
   no cache, cookies or HSTS store on disk; on Linux, libcurl, which
   verify certificates against the system's CA bundle (`https://` and `http://`). A `source` that is a known repository's address (`packages.repositories`,
   enabled or not) is read only with the root key recorded for it: a root with any other key, even
@@ -1847,7 +1850,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   serials of its own and does not touch these. The revocation list the root names
   ([RFC 0031](rfcs/0031-package-repository-and-distribution.md#the-revocation-list)) is checked by
   its SHA-256 and size and read with it; one missing or malformed fails the job for that repository,
-  and one revoking the root's own root or index key refuses the root. It is kept beside the index
+  and one revoking the root's own root or index key refuses the root, as does an index key that a list
+  kept from the same root key revoked ("its index key <key ID> was revoked by this repository (<reason>)"). It is kept beside the index
   once the serial is taken. An install takes `version`, or the newest `stable` version that is neither yanked nor withdrawn and
   that this device can install; one needing a newer Oscairn than this one (`requires.oscairn`)
   or bringing plugin code with no build for this device is refused, and so is a withdrawn one, even
@@ -1916,8 +1920,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   is true when the install kept a different build of its plugins already here, so what is
   installed is not that archive's; its `sha256` and `signers` are then empty. `withdrawn` is `null`,
   or `{repository,reason,date}` when the revocation list last read from the repository it came
-  from withdraws its version or revokes a key in `signers`, or the official repository's revokes
-  such a key: a client tells the user ("<name> <version> was withdrawn by <repository>: <reason>")
+  from withdraws its version or revokes a key in `signers` or a plugin build of it that is here, or the official
+  repository's revokes such a key or build: a client tells the user ("<name> <version> was withdrawn by <repository>: <reason>")
   and offers to remove or replace it. Nothing removes or disables it. `dependency` is true for an
   asset library installed only because a package needed it, not by hand ([RFC
   0009](rfcs/0009-sound-assets-and-dependencies.md)). Each install records its package in `packages.json` in the data folder: from a

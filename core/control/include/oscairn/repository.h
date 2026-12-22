@@ -87,6 +87,9 @@ namespace oscairn::repository
     struct Revocations { std::vector<Revoked> keys, versions, builds; };
     // A revocation list's JSON read and checked; one that is not whole and well formed is refused.
     Revocations revocations(const std::string& json);
+    // The revocation lists kept in a folder (<repository>.revocations.json, beside the kept index); one
+    // that no longer reads (damaged on disk) is left out until the next listing keeps it again.
+    std::vector<Revocations> keptRevocations(const std::filesystem::path& folder);
     // format: the index's version, 2 for packages with parts (RFC 0050).
     struct Index { std::string repository, name, rootKey, indexKey, blobBase; uint64_t serial = 0, format = 1; std::vector<std::string> mirrors; std::vector<Package> packages;
                    Revocations revoked; std::string revocationsJson; }; // its revocation list, read and as published
@@ -99,7 +102,8 @@ namespace oscairn::repository
     // its signatures verify, so a refusal for an untrusted one can offer it to the user by both
     // (an untrusted root whose signatures do not verify is refused for that). The revocation list the
     // root names is read and checked by its hash: one missing or malformed refuses the repository, as
-    // does one revoking the root's own root or index key. With a `cache` folder, the index last read from this repository
+    // does one revoking the root's own root or index key. With a `cache` folder, an index key revoked by a list kept there
+    // from this root key is refused too, whatever the new root's list says; and the index last read from this repository
     // is kept there: used again while the root's serial is the same, and brought up to date by
     // the delta the root names from its serial, else fetched whole (RFC 0031). `expected`, when not
     // empty, holds the only root keys this source may have (the key recorded for a known
