@@ -259,7 +259,7 @@ jobs:
         if: inputs.publish
         run: |
           set -e
-          files=$(ls build-release/*.dmg build-release/*.tar.gz)
+          files=$(find build-release -maxdepth 1 '(' -name '*.dmg' -o -name '*.tar.gz' ')')
           for f in $files; do
             case $f in (*"${TAG#v}"*) ;; (*) echo "::error::$f does not carry the version of $TAG"; exit 1;; esac
           done
