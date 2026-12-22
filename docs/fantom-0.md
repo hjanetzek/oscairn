@@ -1281,7 +1281,7 @@ an identity above, or a fixed control's function from the profile (`enter`, `pla
 value is divided by `max` (or the layout's `analogMax`) for 0 to 1; an encoder's delta is
 multiplied by `step` (or `encoderStep`). A control may also have a `navigate`: what it does in
 the app's lists, whatever the device ([The panel in lists](#the-panel-in-lists)): an `action`
-(`move`, `confirm` or `cancel`), optionally a `pane` (the list pane from the left, 0 first) and,
+(`move`, `confirm`, `cancel`, `step`, or `apps`, which opens the app switcher), optionally a `pane` (the list pane from the left, 0 first) and,
 on a switch that moves, `steps` a press moves by. An encoder's `navigate` is a move in its direction by
 1, or by 4 while its turns follow within 50 ms (`kTurnFastGap`, `TurnAcceleration` in the reader; the
 panel's own steps are not used) (a negative `step` turns it round); an analog control cannot navigate (an absolute

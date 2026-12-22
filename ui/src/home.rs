@@ -71,6 +71,11 @@ impl Home {
         self.open.get(tile.checked_sub(self.tiles.len())?).map(|(id, _)| *id)
     }
 
+    /// The cursor is on the first app: moving up leaves for the top bar.
+    pub fn at_top(&self) -> bool {
+        self.cursor.at == Some(0)
+    }
+
     /// Moves or drops the cursor; the app to open on a confirm.
     pub fn act(&mut self, action: Action) -> Option<&'static App> {
         let c = self.cursor;

@@ -69,8 +69,9 @@ fn more_is_an_icon_left_of_the_meters() {
     assert!(mx >= ui.get_tempo_x() + ui.get_tempo_w() - 0.5, "right of the tempo: {mx}");
     assert!((ui.get_resources_x() - (mx + mw)).abs() < 12., "directly left of the meters: {} {}", mx + mw, ui.get_resources_x());
     assert!(chip <= ui.get_pill_width() / 2. + 0.5);
-    // Half of the title area, which is wider by what More gave up (a word and its padding, 62, for an icon, 36): 193 before.
-    assert!(chip > 198., "the chip: {chip}");
+    // Half of the title area, which is wider by what More gave up (a word and its padding, 62, for an icon, 36) and
+    // narrower by the open apps' icon (#274).
+    assert!(chip > 189., "the chip: {chip}");
 }
 
 /// The same scene with the last character of the long name changed: whether the row is drawn differently, that is,

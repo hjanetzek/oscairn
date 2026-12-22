@@ -1530,7 +1530,7 @@ impl Session {
         if !played || lists {
             let delta = match navigation.action {
                 NavigationAction::Move | NavigationAction::Step => i64::from(navigation.steps),
-                NavigationAction::Confirm | NavigationAction::Cancel => 1,
+                NavigationAction::Confirm | NavigationAction::Cancel | NavigationAction::Apps => 1,
             };
             *self.controller.navigation.entry(navigation_key(navigation.action, navigation.pane)).or_insert(0) += delta;
         }
@@ -1902,6 +1902,8 @@ pub enum NavigationAction {
     Confirm,
     Cancel,
     Step,
+    /// Opens the app switcher.
+    Apps,
 }
 
 /// Physical panel navigation in list views (physical_controls.h's Navigation).
@@ -1925,6 +1927,7 @@ pub fn navigation_key(action: NavigationAction, pane: i32) -> String {
         NavigationAction::Confirm => "confirm",
         NavigationAction::Cancel => "cancel",
         NavigationAction::Step => "step",
+        NavigationAction::Apps => "apps",
     };
     if pane < 0 {
         name.to_owned()
@@ -2174,6 +2177,9 @@ mod tests {
         assert_eq!(nav.get("confirm"), Some(&1));
         assert_eq!(nav.get("cancel:1"), Some(&1));
         assert_eq!(nav.get("step:0"), Some(&-2));
+        // The app switcher's button counts its presses.
+        assert!(!session.controller_control_with_navigation("menu", turn, Navigation { action: NavigationAction::Apps, pane: -1, steps: 5 }));
+        assert_eq!(session.controller_state().navigation.get("apps"), Some(&1));
         // In list mode, navigation is always recorded and the control does not play.
         session.set_control_view(ControlView { lists: Some(true), ..ControlView::default() })?;
         assert!(!session.controller_control_with_navigation("dial", turn, mv));
