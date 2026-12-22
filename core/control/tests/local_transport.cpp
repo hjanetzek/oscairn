@@ -2,12 +2,14 @@
 // The control socket's transport (local_transport.h) on its own, on every platform, Windows included: the endpoint's
 // rules, connect, request and reply in the line framing, a second client, and either end going away.
 #include "local_transport.h"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -157,6 +159,33 @@ int main()
         serverB.queue("{\"to\":\"b\"}");serverA.queue("{\"to\":\"a\"}");
         check(carry(serverA,a)=="{\"to\":\"a\"}" && carry(serverB,b)=="{\"to\":\"b\"}","each reply to its own client");
         std::cout<<"ok: a second client\n";
+
+        // LocalServer::watch's thread waits in poll while the control thread uses the same sockets: neither may hold up the other.
+        // Each socket is polled alone, so the wait is on that one's handle; the client's line ends it, or else its 5 s.
+        for(const auto polled:{listener,serverA.fd})
+        {
+            int ready=-1;
+            std::thread watcher([&]{pollfd p{polled,POLLIN,0};ready=local::poll(&p,1,5000);});
+            auto slowest=local::Clock::duration::zero();
+            bool idle=true;
+            for(int i=0;i<40;++i)
+            {
+                const auto start=local::Clock::now();
+                idle=idle && ::accept(listener,nullptr,nullptr)==local::none && local::again() && !serverA.read(limit);
+                serverA.queue("tick");serverA.flush();
+                slowest=std::max(slowest,local::Clock::now()-start);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5)); // the engine's tick: the watcher is in its poll by the second
+            }
+            local::Socket late=local::none;
+            if(polled==listener)late=local::connect(path,1000);else{a.queue("done");a.flush();}
+            watcher.join();
+            if(late!=local::none){local::closeSocket(acceptOne(listener));local::closeSocket(late);}
+            else check(carry(a,serverA)=="done","the line that ended the wait");
+            check(idle,"nothing was there to accept or read");
+            check(slowest<std::chrono::seconds(2),"accept, read and write do not wait for another thread's poll");
+            check(ready==1,"the poll sees what arrives");
+        }
+        std::cout<<"ok: polled by one thread, used by another\n";
 
         a.close();
         check(sawEnd(serverA),"the server sees a client that went away");

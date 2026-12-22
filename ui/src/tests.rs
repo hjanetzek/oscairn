@@ -1461,7 +1461,6 @@ fn session_setup(engine: &RealEngine) -> serde_json::Value {
 // against it. The budget, memory classes, capture and repositories are the FANTOM-07's, measured on
 // a unit. Needs OSCAIRN_ENGINE.
 #[test]
-#[cfg_attr(windows, ignore = "the engine does not always answer memory.state on Windows CI (#584): run again when #584 is fixed")]
 fn session_setup_is_the_fantom_07s() {
     let Some(rust) = RealEngine::start("setup-rust", &["--device-profile", "fantom-07"]) else {
         eprintln!("session_setup_is_the_fantom_07s: skipped, OSCAIRN_ENGINE is not set");
