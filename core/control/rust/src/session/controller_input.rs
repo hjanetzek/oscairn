@@ -1483,6 +1483,14 @@ impl Session {
             self.recording.pressed |= press;
             return press;
         }
+        if matches!(control, "play" | "stop") {
+            // On the press, as the app's Play and Stop; a release plays nothing.
+            let press = input.kind == InputKind::Switch && input.value >= 0.5;
+            if press {
+                self.set_playing(control == "play");
+            }
+            return press;
+        }
         let c = &mut self.controller;
         let own = c.links.get(control).cloned();
         let declared = own.is_some(); // it follows a control or has a rest position: a lever or wheel
@@ -1522,7 +1530,7 @@ impl Session {
     /// does not play and always records its navigation; outside list mode it plays first and records navigation only if
     /// nothing played it.
     pub fn controller_control_with_navigation(&mut self, control: &str, input: ControlInput, navigation: Navigation) -> bool {
-        if control == "record" {
+        if matches!(control, "record" | "play" | "stop") {
             return self.controller_control(control, input);
         }
         let lists = self.controller.lists;
@@ -2183,6 +2191,12 @@ mod tests {
         // In list mode, navigation is always recorded and the control does not play.
         session.set_control_view(ControlView { lists: Some(true), ..ControlView::default() })?;
         assert!(!session.controller_control_with_navigation("dial", turn, mv));
+        assert_eq!(session.controller_state().navigation.get("move:0"), Some(&6));
+        // The panel's PLAY and STOP drive the transport in list mode too, on the press, and move no list.
+        let press = |value| ControlInput { kind: InputKind::Switch, value };
+        assert!(session.controller_control_with_navigation("play", press(1.0), mv) && session.shared.playing.load(SeqCst));
+        assert!(!session.controller_control_with_navigation("stop", press(0.0), mv) && session.shared.playing.load(SeqCst), "a release plays nothing");
+        assert!(session.controller_control_with_navigation("stop", press(1.0), mv) && !session.shared.playing.load(SeqCst));
         assert_eq!(session.controller_state().navigation.get("move:0"), Some(&6));
         Ok(())
     }
