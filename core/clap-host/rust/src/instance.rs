@@ -221,6 +221,10 @@ impl Instance {
     pub fn prepares_snapshots(&self) -> bool {
         !self.0.sound_snapshots.is_null()
     }
+    /// Loaded for offline rendering (clap.render's mode).
+    pub fn offline(&self) -> bool {
+        self.0.offline.get()
+    }
     pub fn rings_out(&self) -> bool {
         self.0.ring_out_channels.get() != 0
     }

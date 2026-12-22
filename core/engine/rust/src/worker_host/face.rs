@@ -436,6 +436,9 @@ impl WorkerPlugin {
     pub fn prepares_snapshots(&self) -> bool {
         self.snapshots
     }
+    pub fn offline(&self) -> bool {
+        self.node.process().offline
+    }
     pub fn rings_out(&self) -> bool {
         self.ring_out
     }

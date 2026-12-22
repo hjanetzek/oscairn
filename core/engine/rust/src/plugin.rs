@@ -107,6 +107,10 @@ impl Plugin {
     pub fn prepares_snapshots(&self) -> bool {
         each!(self, h => h.prepares_snapshots())
     }
+    /// The mode it was loaded in (ProcessingMode::Offline).
+    pub fn offline(&self) -> bool {
+        each!(self, h => h.offline())
+    }
     pub fn rings_out(&self) -> bool {
         each!(self, h => h.rings_out())
     }

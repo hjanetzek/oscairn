@@ -8,14 +8,14 @@
 #![allow(clippy::missing_safety_doc)] // the module's, above
 
 use crate::session::{
-    AudioDevices, AudioHost, AudioSetting, ChainPlace, ControlInput, ControlInputKind, ControllerHost, ControllerMidi, EndpointKind, InputKind, Lamp, Lamps,
-    MidiClockEvent, MidiEndpoint, MidiPort, Navigation, NavigationAction, PartInput, SessionAudio,
+    AudioDevices, AudioHost, AudioSetting, ControlInput, ControlInputKind, ControllerHost, ControllerMidi, EndpointKind, Lamp, Lamps,
+    MidiClockEvent, MidiEndpoint, MidiPort, Navigation, NavigationAction, SessionAudio,
 };
 use crate::{LocalServer, Session};
 use oscairn_engine_core::graph::{MidiMessage, Port};
 use oscairn_engine_core::Event;
 use std::ffi::{c_char, c_void, CStr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Runs one seam call, a panic in it caught there and turned into `fallback` (and, with `error`, a reason), so it never
 /// unwinds into the C++ caller (which would end the engine). The caller's state may be part-way through the call.
@@ -100,29 +100,15 @@ pub unsafe extern "C" fn oscairn_session_new(
                 outputs.push(Port { id: 0, channels: 2 });
                 output_names.push("Main".to_owned());
             }
-            let mut session = Session::with_layout_named(rate, frames, ports(inputs, input_count), outputs, output_names)?;
-            let mut policy = session.placement_policy();
+            let mut policy = oscairn_engine_core::placement_policy();
             if let Some(w) = text(worker).filter(|w| !w.is_empty()) {
                 policy.worker = w.to_owned();
             }
             if let Some(s) = text(scan).filter(|s| !s.is_empty()) {
                 policy.scan = s.to_owned();
             }
-            session.set_placement_policy(policy);
-            session.set_bundled_plugins(vec![PathBuf::from(plugins)]);
-            let file = |name: &str| Path::new(plugins).join(name).to_string_lossy().into_owned();
-            let seq = session.add("sequencer", &file("oscairn-step-sequencer.clap"), "")?;
-            let synth = session.add("synth", &file("oscairn-basic-synth.clap"), "")?;
-            let delay = session.add("delay", &file("oscairn-delay.clap"), "")?;
-            let synth_part = session.add_part("Synth", PartInput::default(), None)?;
-            session.insert_into_part(synth_part, 0, synth, ChainPlace::default())?;
-            session.insert_into_part(synth_part, 1, delay, ChainPlace::default())?;
-            let groovebox = session.add_part("Sequencer", PartInput { kind: InputKind::None, ..PartInput::default() }, None)?;
-            session.insert_into_part(groovebox, 0, seq, ChainPlace::default())?;
-            session.connect_notes(seq, synth)?;
-            session.commit()?;
-            session.clear_history();
-            Ok(session)
+            oscairn_engine_core::set_placement_policy(policy);
+            Session::startup(rate, frames, ports(inputs, input_count), outputs, output_names, Path::new(plugins))
         };
         match start() {
             Ok(session) => Box::into_raw(Box::new(session)),

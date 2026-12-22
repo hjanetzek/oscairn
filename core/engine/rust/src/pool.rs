@@ -1349,7 +1349,7 @@ impl PreparedInstrument {
             let (path, plugin_id) = base.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
             (slot, c.next_context, c.rate, c.room, c.assets, c.active_outputs, path, plugin_id)
         };
-        let h = Plugin::load(&path, &plugin_id, rate, self.frames, false, room, assets)?;
+        let h = Plugin::load(&path, &plugin_id, rate, self.frames, self.base().offline(), room, assets)?;
         h.set_assets(assets);
         if let Some(mask) = active_outputs {
             h.set_active_outputs(mask);
@@ -1478,7 +1478,7 @@ impl PreparedInstrument {
                 reused += 1;
                 h
             } else {
-                let loaded = Plugin::load(&base_path, &base_id, rate, self.frames, false, room, assets)?;
+                let loaded = Plugin::load(&base_path, &base_id, rate, self.frames, self.base().offline(), room, assets)?;
                 if let Some(mask) = active_outputs {
                     loaded.set_active_outputs(mask);
                 }
