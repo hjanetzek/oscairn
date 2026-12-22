@@ -387,7 +387,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         list(APPEND control_rust_env OSCAIRN_TEST_CRASH=$<TARGET_FILE:kick-clap-fixture-process_crash> OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>
             OSCAIRN_TEST_SCAN=$<$<TARGET_EXISTS:oscairn-plugin-scan>:$<TARGET_FILE:oscairn-plugin-scan>> OSCAIRN_TEST_SEQUENCER=$<TARGET_FILE:oscairn_step_sequencer> OSCAIRN_TEST_LFO=$<TARGET_FILE:oscairn_lfo>)
     endif()
-    add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
+    # Every test program, past one that fails: one CI run shows them all.
+    add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline --no-fail-fast WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
     # 8 workspace crates (now including oscairn-hardware-timeline) + integration tests with release LTO (codegen-units=1)
     # — ~1453s on macos-15.

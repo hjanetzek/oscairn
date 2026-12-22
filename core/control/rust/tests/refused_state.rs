@@ -213,7 +213,7 @@ fn restarted(saved: &Saved) -> Res {
 fn a_refused_state_is_never_a_default_sound() -> Res {
     let Some([fixture]) = fixtures(["OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = Home::new("refused-state")?;
-    std::env::set_var("KICK_FIXTURE_REFUSE_STATE", home.path("refuse"));
+    fixture_env("KICK_FIXTURE_REFUSE_STATE", Some(&home.path("refuse")));
     for (mode, worker, hosts) in placements().into_iter().filter(|p| p.2 == 0) {
         eprintln!("{mode}");
         place(&worker, hosts);
@@ -246,7 +246,7 @@ fn a_refused_state_is_never_a_default_sound() -> Res {
 fn a_refused_state_is_noticed() -> Res {
     let Some([fixture]) = fixtures(["OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
     let home = Home::new("refused-notice")?;
-    std::env::set_var("KICK_FIXTURE_REFUSE_STATE", home.path("refuse"));
+    fixture_env("KICK_FIXTURE_REFUSE_STATE", Some(&home.path("refuse")));
     place("", 0);
     let saved = save(&home, &fixture)?;
     let mut s = session(FRAMES)?;
