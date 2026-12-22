@@ -573,7 +573,8 @@ a panel under it for what is chosen.
   lines; a wire a user drew is thicker; a bus is a line per channel, eight at most; with Meters on a wire that carries
   sound (above -60 dB) takes the level's color: positive, `warning` from -12 dB, `danger` from -3.
 - **Panel:** for a plugin: Connect audio to..., Connect notes to..., Keyboard (the keys and MIDI, where the profile
-  offers the on-screen keyboard), Connect lane to..., Turn off or on, Open part or Remove, a disabled "Plugin view" when
+  offers the on-screen keyboard), Connect lane to..., Turn off or on, Remove (or, for a part's
+  plugin, Edit first, which opens it in Part Edit, and Part settings), a disabled "Plugin view" when
   it has a window of its own; a row per lane that reaches a control or a parameter with Disconnect; each input with
   sources and a row per source: On, level, M, S, Disconnect (wires drawn by hand), and the channel of notes from the
   keys. For a part: Open part, Expand or Collapse. Cells wrap onto more rows by the width and the rows are paged.
@@ -644,8 +645,9 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
 
 A part opens (from Play, the Parts list, Routing) as Part Edit: a chain column at the left (`src/edit.rs`,
 `slint/partedit.slint`) and the chosen tile's editor in the pane beside it (`src/shell/edit_glue.rs`). The column
-lists PART, the chain's plugins in signal order (a split's lanes one after another, each tile named with its
-"Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A column
+lists PART, the chain's plugins in signal order, the sends and "+ Add". With more than one zone, a header ("1 Rhodes":
+the zone's number and instrument) stands over each zone's plugins; the dial passes it and a tap does nothing. The two
+lanes of any other split are side by side, and three or more are listed in order, each tile named "Lane N". A column
 longer than the screen scrolls as the shared lists do (issue #269): the shared scroll bar in its lane beside the tiles, a finger drag
 by the pixel (it chooses nothing, and a graph read again or a meter's tick leaves the view there), and the dial keeping the
 chosen tile whole by the least scroll. A tile's
@@ -662,7 +664,24 @@ and lane inside one) then `graph.commit`, the moved tile kept chosen; the first 
 Move down are greyed, as both are on PART, the sends and "+ Add". A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
 to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
 (no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
-keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
+keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs` and
+`src/tests/part_zones.rs`.
+
+- **Zones** (`src/part/page.rs`): with more than one zone, PART's Main page has a lane for each over the keyboard and a
+  velocity range for each, up to eight zones (more are edited on the chain screen). A change sends that lane whole
+  (`parts.lane`). Keys read and are set as they are played: the engine applies the part's transpose before the zones
+  see a key. The part's own Range and Velocity then show only when they limit something, and stay while the part is open.
+- **Learn** (`src/params.rs`): the target button at each end of a key range (the layout file's `learn`). A press lights
+  it, marks that end and lights its key on the keyboard. The next key played sets the end (`session.status`'s
+  `heldNotes`, asked every 30 ms only while learning; a key already held is not taken), as does a tap on the keyboard,
+  or the dial and a press. A second tap on the button, or Cancel (Back to the column, as from any value being changed),
+  leaves the end as it was.
+- **Power** (`src/part.rs`): PART's power switches every plugin of the part (`graph.enable` for each, one
+  `graph.commit`). Turned on again, only those that played before come back; when that is not known (the app was
+  restarted) all do. While all are off PART's tile is hollow, dimmed and named "PART · Off", and its pane says "Off · plugins asleep".
+- **"+ Add", Zone** (`src/chain.rs`): "Split at C4" or "Layer", then an instrument. On a part with one zone its chain
+  moves into zone 1 of a new split and the instrument goes into zone 2; on a part with zones another is added, split an
+  octave above the highest zone's start. One commit holds it all, and a zone the engine refuses is taken back.
 
 ### Insert chain, parameter pages and the sound chooser
 
