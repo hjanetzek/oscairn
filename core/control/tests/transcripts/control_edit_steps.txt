@@ -55,8 +55,8 @@
 > {"jsonrpc":"2.0","id":58,"method":"edit.history"}
 < {"jsonrpc":"2.0","id":58,"result":{"undo":"synth Brightness and 1 more","redo":""}}
 ! sound-id <data>/Sounds/CheckLead.osound/sound.json 0123456789abcdef
-# The fresh saveSound -> fromSound ID handoff is not captured by this replay format;
-# ! sound-id deliberately supplies a deterministic ID instead of claiming that round trip.
+# This replay format cannot carry a response ID into the next request; ! sound-id supplies a deterministic ID.
+# rpc::tests::save_sound_returned_id_feeds_from_sound covers the actual returned-ID handoff.
 > {"jsonrpc":"2.0","id":23,"method":"library.rescan"}
 < {"jsonrpc":"2.0","id":23,"result":{"items":1}}
 > {"jsonrpc":"2.0","id":24,"method":"parts.fromSound","params":{"id":"0123456789abcdef"}}
@@ -75,7 +75,8 @@
 < {"jsonrpc":"2.0","id":30,"result":{"key":{"root":0,"scale":[0,2,4,5,7,9,11],"name":"Major"},"parts":[{"part":1,"key":null},{"part":2,"key":null}],"scales":["Major","Minor","Dorian","Phrygian","Lydian","Mixolydian","Locrian","Harmonic minor","Melodic minor","Major pentatonic","Minor pentatonic","Blues"]}}
 > {"jsonrpc":"2.0","id":31,"method":"parts.loadSound","params":{"part":1,"id":"0123456789abcdef"}}
 < {"jsonrpc":"2.0","id":31,"result":{"accepted":true,"flagged":[]}}
-# Each scene add is a step; history after One and Two mirrors sceneAfterUndo. Undoing Three leaves a valid selection.
+# A populated-scene undo variant; the fresh sceneAfterUndo case is isolated in
+# control_edit_steps_scene_after_undo.txt, which asserts exactly One and Two remain.
 > {"jsonrpc":"2.0","id":32,"method":"scenes.add","params":{"name":"One"}}
 < {"jsonrpc":"2.0","id":32,"result":{"scene":2}}
 > {"jsonrpc":"2.0","id":33,"method":"edit.history"}
