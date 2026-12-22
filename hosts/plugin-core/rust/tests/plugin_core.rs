@@ -399,15 +399,20 @@ fn transport(i: &Instance, lib: &Library) {
     (0..100).for_each(|_| _ = block(i, 480, &[]));
     assert!((0..400).all(|_| block(i, 480, &[]) < 1e-4), "nothing without a transport");
 
-    // A key held through a note effect is let go by the DAW's stop, as by the panel's.
+    // A key held through a note effect is let go by the DAW's stop, as by the panel's. The Transpose cuts its notes itself
+    // when it sees the playing flag fall, so the DAW plays and stops between two blocks: the Session's word alone ends the key.
     i.pick(&lib.latch);
     ready(i, "the Transpose's Performance loads");
-    let mut daw = Daw { i, now: HostTransport { playing: true, ..stopped }, heard: Vec::new() };
+    let mut daw = Daw { i, now: stopped, heard: Vec::new() };
     daw.run(1.0);
     block(i, 128, &[note(true, 60, 0)]);
     daw.run(4.0);
-    assert!(daw.heard[daw.heard.len() - 4800..].iter().any(|x| x.abs() > 0.01), "the held key sounds while the DAW plays");
-    daw.now.playing = false;
+    assert!(daw.heard[daw.heard.len() - 4800..].iter().any(|x| x.abs() > 0.01), "the held key sounds");
+    // SAFETY: this thread alone plays.
+    unsafe {
+        i.set_transport(Some(HostTransport { playing: true, ..stopped }));
+        i.set_transport(Some(stopped));
+    }
     daw.run(1.0);
     ticks(i);
     daw.run(4.0);
