@@ -307,3 +307,22 @@ fn a_hidden_window_stops_following_the_status() {
     d.tap("Library");
     assert_eq!(status(&mut d), ["subscribe"], "shown again");
 }
+
+// Each window opens at the size it was left at, from the places' file; one with no place kept opens as before, and what a
+// window is kept at is its own.
+#[test]
+fn a_window_opens_where_it_was_left() {
+    let mut d = Desk::new("win-places");
+    windows::places_from(r#"{"oscairn.library": {"x": 40, "y": 60, "width": 1111, "height": 777}, "oscairn.settings": {"width": 1, "height": 1}}"#);
+    for name in ["Library", "Settings", "Setlist"] {
+        d.tap(name);
+    }
+    let size = |id| {
+        let ui = windows::window(id).unwrap();
+        let s = ui.window().size().to_logical(ui.window().scale_factor());
+        (s.width, s.height)
+    };
+    assert_eq!(size(2), (1111., 777.));
+    assert_eq!(size(4), windows::LEAST, "no smaller than the least size");
+    assert!(size(3) != size(2) && size(3) != size(4), "the Setlist has no place of its own");
+}

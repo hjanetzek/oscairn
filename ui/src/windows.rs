@@ -7,11 +7,13 @@
 //! stay over the window that asked: each is its own shell's. A device, and single-window mode, set nothing up: every app is a
 //! screen in the one shell and `open` says no.
 
+use crate::places::{self, Place};
 use crate::profile::Profile;
 use crate::shell::{self, Screen};
 use crate::{theme, Shell};
 use slint::ComponentHandle;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The apps with a window of their own, in their windows' order (window `i + 1`), with the screen each opens on.
@@ -68,6 +70,8 @@ thread_local! {
     static SETUP: RefCell<Option<Setup>> = const { RefCell::new(None) };
     /// Each app's window once made, kept hidden after it is closed; with the timer that follows the theme chosen.
     static WINDOWS: RefCell<[Option<(Shell, slint::Timer)>; COUNT]> = const { RefCell::new([const { None }; COUNT]) };
+    /// Each window's place by its `name`, as the file had it and as it moved since; none on a device, which keeps none.
+    static PLACES: RefCell<Option<BTreeMap<String, Place>>> = const { RefCell::new(None) };
     /// Tests: where the app windows' engine events go instead of the event loop the headless tests do not run.
     #[cfg(test)]
     static POST: RefCell<Option<Posted>> = const { RefCell::new(None) };
@@ -77,6 +81,51 @@ thread_local! {
 pub fn set_up(socket: PathBuf, profile: &Profile, home: &Shell) {
     if !profile.on_device {
         SETUP.with(|s| *s.borrow_mut() = Some(Setup { socket, profile: profile.clone(), home: home.as_weak() }));
+    }
+}
+
+/// A window's name in the places' file: its app's id, `home` for Home's or the one window.
+fn name(id: usize) -> &'static str {
+    id.checked_sub(1).map_or("home", |i| APPS[i].0)
+}
+
+/// Reads where the windows were and puts Home's (or the one window) there; not called on a device.
+pub fn keep_places(home: &Shell) {
+    let text = crate::settings::config_dir().and_then(|dir| places::read(&dir.join("windows.json")).ok());
+    places_from(&text.unwrap_or_default());
+    put(home, 0);
+    follow_window(home, 0);
+}
+
+pub fn places_from(text: &str) {
+    let names: Vec<&str> = (0..COUNT).map(name).collect();
+    PLACES.with(|p| *p.borrow_mut() = Some(places::parse(text, &names, LEAST)));
+}
+
+/// Keeps where the windows are for the next start, as the program ends.
+pub fn write_places() {
+    let Some(text) = PLACES.with(|p| p.borrow().as_ref().filter(|p| !p.is_empty()).map(places::text)) else { return };
+    let Some(dir) = crate::settings::config_dir() else { return };
+    if let Err(e) = crate::settings_look::write_atomic(&dir.join("windows.json"), &text) {
+        eprintln!("oscairn-ui: the windows' places are not kept: {e}");
+    }
+}
+
+/// Puts window `id` where it was, before it is shown.
+fn put(ui: &Shell, id: usize) {
+    let Some(place) = PLACES.with(|p| p.borrow().as_ref().and_then(|p| p.get(name(id)).copied())) else { return };
+    set_place(ui, &place);
+}
+
+fn set_place(ui: &Shell, place: &Place) {
+    ui.window().set_size(slint::LogicalSize::new(place.size.0 as f32, place.size.1 as f32));
+    if let Some((x, y)) = place.at {
+        // The desktop's units are points on macOS and pixels elsewhere (places.rs).
+        ui.window().set_position(if cfg!(target_os = "macos") {
+            slint::WindowPosition::Logical(slint::LogicalPosition::new(x as f32, y as f32))
+        } else {
+            slint::WindowPosition::Physical(slint::PhysicalPosition::new(x as i32, y as i32))
+        });
     }
 }
 
@@ -121,6 +170,9 @@ pub fn open(id: usize, screen: Option<Screen>) -> bool {
     // Brought forward: its app is the one used last again (a new window's `go` said so already).
     if made {
         shell::fronted(id);
+    }
+    if !ui.window().is_visible() {
+        put(&ui, id);
     }
     if ui.show().is_ok() {
         focus(&ui);
@@ -188,36 +240,97 @@ fn make(id: usize, socket: PathBuf, profile: &Profile) -> Result<(Shell, slint::
         }
     };
     shell::start(id, &ui, socket, profile, post).map_err(|e| e.to_string())?;
-    on_focus(&ui, id);
+    follow_window(&ui, id);
     Ok((ui, watch))
 }
 
 /// The window in front, which a window that was already open may not be.
-#[cfg(target_os = "macos")]
+#[cfg(feature = "desktop")]
 fn focus(ui: &Shell) {
     use slint::winit_030::WinitWindowAccessor;
     ui.window().with_winit_window(|w| w.focus_window());
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(feature = "desktop"))]
 fn focus(_: &Shell) {}
 
-/// A click on the window makes its app the one used last again (`shell::fronted`), after the event, outside any app's turn.
-#[cfg(target_os = "macos")]
-fn on_focus(ui: &Shell, id: usize) {
+/// Follows the system's events of window `id`: its place as it is moved and sized, and its focus. A click on an app's window
+/// makes its app the one used last again (`shell::fronted`), after the event, outside any app's turn; a window that comes to
+/// the front where no display shows it any more (its display was unplugged) is brought back.
+#[cfg(feature = "desktop")]
+fn follow_window(ui: &Shell, id: usize) {
     use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
-    ui.window().on_winit_window_event(move |_, event| {
-        if matches!(event, WindowEvent::Focused(true)) {
-            let _ = slint::invoke_from_event_loop(move || shell::fronted(id));
+    let weak = ui.as_weak();
+    ui.window().on_winit_window_event(move |window, event| {
+        match event {
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                if let Some(place) = window.with_winit_window(|w| place_of(w, window.scale_factor().into())).flatten() {
+                    keep(id, place);
+                }
+            }
+            WindowEvent::Focused(true) => {
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if id != 0 {
+                        shell::fronted(id);
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        bring_back(&ui);
+                    }
+                });
+            }
+            _ => {}
         }
         EventResult::Propagate
     });
 }
 
-// shortcut: winit is reached only on macOS (Cargo.toml), so a click elsewhere does not resend apps.front; Home's tiles and
-// the menu still do. Upgrade when winit is a dependency on Linux and Windows too.
-#[cfg(not(target_os = "macos"))]
-fn on_focus(_: &Shell, _: usize) {}
+#[cfg(not(feature = "desktop"))]
+fn follow_window(_: &Shell, _: usize) {}
+
+#[cfg(any(feature = "desktop", test))]
+fn keep(id: usize, place: Place) {
+    PLACES.with(|p| {
+        if let Some(places) = p.borrow_mut().as_mut() {
+            places.insert(name(id).into(), place);
+        }
+    });
+}
+
+/// Where a window is, `scale` pixels to the logical one; none while it fills its display or is minimized, so that it opens at
+/// the size it had before.
+#[cfg(feature = "desktop")]
+fn place_of(w: &slint::winit_030::winit::window::Window, scale: f64) -> Option<Place> {
+    if w.fullscreen().is_some() || w.is_maximized() || w.is_minimized() == Some(true) {
+        return None;
+    }
+    // The corner winit makes a window at: on macOS that of its content, in points, elsewhere that of its frame.
+    let (corner, unit) = if cfg!(target_os = "macos") { (w.inner_position(), w.scale_factor()) } else { (w.outer_position(), 1.) };
+    let size = w.inner_size();
+    // (A window going away says it has no size.)
+    (size.width > 0 && size.height > 0).then(|| Place { at: corner.ok().map(|c| (c.x as f64 / unit, c.y as f64 / unit)), size: (size.width as f64 / scale, size.height as f64 / scale) })
+}
+
+#[cfg(feature = "desktop")]
+fn bring_back(ui: &Shell) {
+    use slint::winit_030::WinitWindowAccessor;
+    let back = ui.window().with_winit_window(|w| {
+        let first = w.primary_monitor();
+        let displays: Vec<places::Display> = first
+            .into_iter()
+            .chain(w.available_monitors())
+            .map(|m| {
+                let (at, size, scale) = (m.position(), m.size(), m.scale_factor());
+                let (pixels, unit) = if cfg!(target_os = "macos") { (scale, 1.) } else { (1., scale) };
+                places::Display { at: (at.x as f64 / pixels, at.y as f64 / pixels), size: (size.width as f64 / pixels, size.height as f64 / pixels), unit }
+            })
+            .collect();
+        places::brought_back(&place_of(w, ui.window().scale_factor().into())?, &displays)
+    });
+    if let Some(place) = back.flatten() {
+        set_place(ui, &place);
+    }
+}
 
 #[cfg(test)]
 mod tests {
