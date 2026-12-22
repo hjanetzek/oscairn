@@ -58,8 +58,8 @@ pub struct Selection {
     pub optional: Vec<String>,
     /// Parts not needed, by full part identity: those the device has already (RFC 0050, "Download behavior").
     pub skip: Vec<SkipPart>,
-    /// The bytes free where they are staged; None when not known. Refused before anything is staged when the
-    /// parts take more than this, their files' blocks and the margin included (the installers' free space check).
+    /// The bytes free where they are staged; None: read from the file system (not checked where that cannot be read).
+    /// Refused before anything is staged when the parts take more than this, their files' blocks and the margin included.
     pub room: Option<u64>,
 }
 
@@ -111,6 +111,10 @@ pub fn read(c: &Container, into: &Path, selection: &Selection) -> Result<Package
         let _ = fs::remove_dir_all(into);
     }
     result
+}
+
+pub(crate) fn room(into: &Path, s: &Selection) -> Option<u64> {
+    s.room.or_else(|| crate::space::available(into))
 }
 
 fn skipped(part: &Part, s: &Selection) -> bool {
@@ -172,7 +176,7 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
     // its bytes alone is not enough: each file rounds up to a block, and the system keeps some room to work in.
     let need = installed.saturating_add(largest);
     let need_room = need.saturating_add((files as u64).saturating_mul(ROOM_PER_FILE)).saturating_add(ROOM_MARGIN);
-    if let Some(room) = selection.room.filter(|r| need_room > *r) {
+    if let Some(room) = room(into, selection).filter(|r| need_room > *r) {
         return Err(refused(format!("there is not room for it on this device: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
     }
     for (part, listing) in manifest.parts.iter().zip(listings) {
