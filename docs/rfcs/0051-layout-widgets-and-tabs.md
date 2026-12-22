@@ -343,8 +343,8 @@ host's own build, for the session, at most 8 of them (the owner, 2026-12-15), le
 lives while its page is shown. The compiler runs on the UI thread, because a compiled definition cannot leave it,
 and never when a page opens: the page draws each widget's fallback and queues the widget, and a timer of the shell's
 event loop compiles one queued widget a tick (every 100 ms), tries it (below) and lays the page out again with the
-widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
-of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session.
+widget in the fallback's place. The timer waits for input to stop
+([the compile rule](#the-contract-widget-api-version-1), below). A widget that fails is its fallback for the rest of the session.
 
 **At install (#625).** The shell checks the widgets in the plugin store that have no verdict yet, off the UI thread:
 each layout with a widget by its own `--check-widgets` (the check of [the layout check](#the-layout-check)) in a child
@@ -359,7 +359,8 @@ fallback from then on.
 its exact file and this host's build; without one (a host update not yet checked, a plugin outside the store such as a
 built-in one, a check still running) it is its fallback and is never compiled. What passed is compiled ahead of its
 page while the shell is idle, up to the cache's 8, so its page draws it at once. The idle compile runs only once the
-person has paused for a second (a key, the dial, a knob or a press counts; a touch on a page does not yet). What remains:
+person has paused for a second (a key, the dial, a knob, a press or a touch on
+a parameter page counts). What remains:
 a page whose widget was not compiled ahead (a ninth widget) shows the fallback until the next pause, when it is
 compiled; it is never compiled while input goes on.
 
@@ -370,7 +371,10 @@ compiled; it is never compiled while input goes on.
   can be set: the host sets each instance's `Theme` from its theme when the instance is made and again when the theme
   changes. The library's `Theme` names: `background`, `surface`, `raised`, `border`, `ink`, `muted`, `accent`,
   `on-accent`, `focus`, `positive`, `danger`, `operators` (eight colors), `stroke`, `hair`, `radius`, `small`, `body`,
-  `title`, `gap`, `pad`, `font-scale`, `spacing`, `dark`. The layout's `palette` is not passed yet.
+  `title`, `gap`, `pad`, `font-scale`, `spacing`, `dark`. The layout's `palette` sets `accent` (and `on-accent`, black or white
+  by the accent's brightness), `positive` and `danger` for its widgets, where the color is `#RRGGBB` and at least 3:1 on the
+  theme's background and surface; otherwise, and for every other name, the theme's own is drawn, so the theme's text
+  contrast and the cursor's color hold.
 - slint-interpreter 1.18.1 makes public only what the exported component declares itself, so a widget declares the
   contract's names it uses (`in property <[float]> values;`, `callback set(int, float);`...) and the host sets and
   handles only those. `adjust(stop, delta)` and `activate(stop)` are callbacks the widget declares and implements;
@@ -382,7 +386,16 @@ compiled; it is never compiled while input goes on.
   and the arrows move through them in the widget's order and the right screen knob changes a `value` stop's
   parameter in a gesture (an `adjust` stop's goes to `adjust`). A press is `activate`, then the dial changes the stop
   as a knob's tile. The widget's `set`, `begin`, `end` and `select` are applied after the event that caused them.
-- The stops are read once, when the widget is tried; stops that move with the values are not supported yet.
+- The stops may move with the values: they are read again when the widget's instance is made, after its inputs change and
+  after it asks something, and the page's tiles, cursor and accessible nodes follow. The cursor stays on the stop of the
+  parameter it was on, wherever that is listed now; when it is gone, on the stop in its place, and an open gesture or edit
+  ends rather than go on to another parameter. The trial checks the stops at each input it gives; while drawn, stops a
+  widget may not have (off it, without a label, too many) leave the last good ones.
+- A widget can build no text of more than 64 KiB: every text it could join, replace into or write a number as is bounded
+  on what it compiled to (`ui/src/widgets/texts.rs`), before it runs, because a text joined to itself doubles without a loop
+  and may do so only at a value the trial never gives. A text fed by its own longer self, or digits not written in the
+  file, is refused. A plugin's value text reaches a widget cut at 256 bytes. A path's commands written as a text have the
+  same limit; those written as elements are bounded by the file.
 - `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` is an empty list until step 6.
 - What a widget compiled to is read before it is tried (the interpreter's object tree, an internal API of the pinned
   Slint, so part of an upgrade's work), until step 5's check does it at install. A widget may not register a font

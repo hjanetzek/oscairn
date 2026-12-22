@@ -1160,3 +1160,167 @@ fn a_widget_choose_past_count_or_huge_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fault while the page itself is feeding or calling the widget (`update`, `adjust`, `activate`), not only in its
+/// trial: the page is in use then, so the fallback is laid out after it.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_fault_while_the_page_feeds_or_calls_a_widget_shows_its_fallback() {
+    for at in ["update", "stops", "adjust", "activate"] {
+        let mut s = Screen::sized(1280, 720);
+        let p = open(&mut s, &layouts(), "1.0", layout("knobbed.slint", "Knobbed", 1), false);
+        idle(&mut s);
+        assert_eq!(stops(&s.ui), ["Both", "Second"]);
+        p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        widgets::FAULT.with(|f| f.set(Some(at)));
+        match at {
+            "update" | "stops" => p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 0.9}]})),
+            "adjust" => drop(p.borrow_mut().act(Action::Move { pane: Some(1), by: 1 })),
+            _ => drop(p.borrow_mut().act(Action::Confirm(None))),
+        }
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+        widgets::FAULT.with(|f| f.set(None));
+        s.frame();
+        assert!(stops(&s.ui).is_empty(), "{at}");
+        let message = s.ui.global::<crate::GridState>().get_message().to_string();
+        assert!(message.contains(&format!("failed in {at}")), "{at}: {message}");
+    }
+}
+
+/// Stops that move with the values: the cursor's box and the accessible node follow them (from the values the widget is
+/// made with), the knob still changes the stop it is on, stops may come and go with the cursor staying on its own.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_moves_with_the_values() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open(&mut s, &layouts(), "1.0", layout("moving.slint", "Moving", 1), false);
+    idle(&mut s);
+    s.frame();
+    let change = |s: &mut Screen, param: u32, value: f64| {
+        p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": param, "value": value}]}));
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+    };
+    // The first stop's left edge, as a share of the widget's width.
+    let share = |s: &Screen| {
+        let all = sliders(&s.ui);
+        let (_, _, (x, _, w, _)) = all.iter().find(|x| x.0 == "Left" || x.0 == "Right").unwrap().clone();
+        let (_, _, (second, ..)) = all.iter().find(|x| x.0 == "Second").unwrap().clone();
+        (x - (second - 0.4 * 0.8 * w * 5.)) / (w * 5.)
+    };
+    assert_eq!(stops(&s.ui), ["Left", "Second"]);
+    assert!((share(&s) - 0.16).abs() < 0.01, "at the page's own values from the start: {}", share(&s));
+    change(&mut s, 1, 0.75);
+    assert_eq!(stops(&s.ui), ["Right", "Second"], "its label follows");
+    assert!((share(&s) - 0.6).abs() < 0.01, "and its place: {}", share(&s));
+    // The right knob on the moving stop: its own parameter, the cursor still on it.
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Move { pane: Some(1), by: 5 });
+    s.frame();
+    assert_eq!(sets(&p).last(), Some(&(1, 0.8)));
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Right"));
+    assert!((share(&s) - 0.64).abs() < 0.01, "{}", share(&s));
+    // A third stop comes before it: the cursor stays on the stop it was on, and the dial reaches every one, then the
+    // page's own knob after them.
+    change(&mut s, 4, 0.9);
+    assert_eq!(stops(&s.ui), ["Third", "Right", "Second"]);
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Right"));
+    p.borrow_mut().act(Action::Move { pane: None, by: -1 });
+    let mut seen = vec![cursor(&s.ui).unwrap()];
+    for _ in 0..3 {
+        p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        seen.push(cursor(&s.ui).unwrap());
+    }
+    assert_eq!(seen, ["Third", "Right", "Second", "Level"]);
+    // It goes again: the cursor on the page's knob after the widget stays there.
+    change(&mut s, 4, 0.1);
+    assert_eq!((stops(&s.ui).len(), cursor(&s.ui).as_deref()), (2, Some("Level")));
+}
+
+/// The stop the cursor and an open gesture are on goes: the gesture ends, so the next turn is not the old parameter's, and
+/// the cursor is on the stop now in its place. Stops a widget may not have leave the last good ones.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_that_goes_ends_its_gesture() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open(&mut s, &layouts(), "1.0", layout("moving.slint", "Moving", 1), false);
+    idle(&mut s);
+    let change = |s: &mut Screen, value: f64| {
+        p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 4, "value": value}]}));
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+    };
+    change(&mut s, 0.9);
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Third"));
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Confirm(None));
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    change(&mut s, 0.1);
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Left"));
+    let gestures: Vec<(u64, bool)> = p.borrow().out.iter().filter(|o| o.1 == "params.gesture").map(|o| (o.2["param"].as_u64().unwrap(), o.2["begin"].as_bool().unwrap())).collect();
+    assert_eq!(gestures, [(3, true), (3, false)]);
+    // The dial moves the cursor again: the edit was the stop's that went.
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!((cursor(&s.ui).as_deref(), sets(&p)), (Some("Second"), vec![]));
+    // A stop off the widget (at a value the trial never gave): the last good stops stay.
+    p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 1.0}]}));
+    p.borrow_mut().shown();
+    s.frame();
+    s.frame();
+    assert_eq!(instance(&p).get_property("values").ok().and_then(|v| if let slint_interpreter::Value::Model(m) = v { m.row_data(0) } else { None }), Some(slint_interpreter::Value::Number(1.0)));
+    assert_eq!((stops(&s.ui), cursor(&s.ui).as_deref()), (vec!["Left".to_string(), "Second".to_string()], Some("Second")));
+}
+
+/// The layout's `palette` reaches the widget's `Theme` where the theme allows it: a color too close to the theme's grounds,
+/// one that is not a color and a name that is not the widget's to change are the theme's own, in every theme.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_layouts_palette_reaches_its_widget() {
+    let mut s = Screen::sized(1280, 720);
+    let mut text: serde_json::Value = serde_json::from_str(&layout("adsr.slint", "Adsr", 1)).unwrap();
+    text["palette"] = json!({"accent": "#d2e026", "positive": "green", "danger": "#1D2127", "ink": "#d2e026", "nothing": "#d2e026"});
+    let p = open(&mut s, &layouts(), "1.0", text.to_string(), false);
+    idle(&mut s);
+    let brush = |c: slint::Color| Some(slint_interpreter::Value::Brush(slint::Brush::SolidColor(c)));
+    let get = |name: &str| instance(&p).get_global_property("Theme", name).ok();
+    let (yellow, black) = (slint::Color::from_rgb_u8(0xd2, 0xe0, 0x26), slint::Color::from_rgb_u8(0, 0, 0));
+    let dark = all_themes().into_iter().find(|t| t.data.ink("background").red() < 40).expect("a dark theme");
+    let light = all_themes().into_iter().find(|t| t.data.ink("background").red() > 200).expect("a light theme");
+    theme::apply(&s.ui, &dark);
+    s.frame();
+    assert_eq!((get("accent"), get("on-accent")), (brush(yellow), brush(black)));
+    for (name, own) in [("positive", "positive"), ("danger", "danger"), ("ink", "text")] {
+        assert_eq!(get(name), brush(dark.data.ink(own)), "{name} is the theme's");
+    }
+    theme::apply(&s.ui, &light);
+    s.frame();
+    assert_eq!(get("accent"), brush(light.data.ink("accent")), "yellow on white is not allowed");
+    assert_eq!(get("on-accent"), brush(s.ui.global::<crate::Theme>().get_on_accent()));
+}
+
+/// A touch on a page holds the idle compile back, as a key and a knob do.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_touch_on_a_page_holds_the_idle_compile() {
+    let graph = super::part::part_graph();
+    let f = super::bar::play_on_the_shell("widget-touch", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph);
+    let g = f.screen.ui.global::<crate::GridState>();
+    let touches: [(&str, &dyn Fn()); 4] = [("tap", &|| g.invoke_tap(0, -1)), ("drag", &|| g.invoke_drag(0, 0, 0.5)), ("release", &|| g.invoke_release(0)), ("scroll", &|| g.invoke_scrolled(1.))];
+    for (name, touch) in touches {
+        widgets::forget_input();
+        assert!(widgets::quiet());
+        touch();
+        assert!(!widgets::quiet(), "{name}");
+    }
+    // The page laid out again is no touch.
+    widgets::forget_input();
+    g.invoke_resized();
+    assert!(widgets::quiet());
+}

@@ -50,6 +50,7 @@ fn the_check_refuses_each_denied_item_and_limit() {
         ("nested.slint".into(), "Nested", fixture("nested.slint"), "more than 1000"),
         ("broken.slint".into(), "Broken", fixture("broken.slint"), "nothing"),
         ("bounds.slint".into(), "Bounds", fixture("bounds.slint"), "not inside the widget"),
+        ("strays.slint".into(), "W", "import { OscairnWidget, Stop } from \"@oscairn/widget-1.slint\";\nexport component W inherits OscairnWidget { in property <int> focused: -1; out property <[Stop]> stops: [{ x: focused == 0 ? 2 : 0, y: 0, w: 1, h: 1, label: \"A\", kind: \"value\", index: 0 }]; }\n".into(), "not inside the widget"),
         ("popup.slint".into(), "W", body("p := PopupWindow { } TouchArea { clicked => { p.show(); } }"), "popup"),
         ("input.slint".into(), "W", body("TextInput { }"), "TextInput"),
         ("inherits.slint".into(), "W", format!("{HEAD}component Box inherits FocusScope {{ }}\nexport component W inherits OscairnWidget {{ Box {{ }} }}\n"), "may not have a FocusScope"),
@@ -262,6 +263,8 @@ fn the_widgets_guide_matches_the_widget_contract() {
         ("Bytes in one image", widgets::MOST_IMAGE),
         ("Pixels in one image (PNG or JPEG, read from its header)", widgets::MOST_PIXELS),
         ("Elements a widget can make, repeated ones counted through every level", widgets::MOST_ELEMENTS as u64),
+        ("Bytes in a text the widget builds (a path's `commands` too)", widgets::MOST_TEXT as u64),
+        ("Bytes in a value text it is given (a longer one is cut)", widgets::MOST_VALUE_TEXT as u64),
         ("Bound parameters", oscairn_layout::WIDGET_PARAMS as u64),
         ("Focus stops", widgets::MOST_STOPS as u64),
         ("Milliseconds for a frame at the widget's size", widgets::MOST_FRAME.as_millis() as u64),
@@ -498,4 +501,65 @@ fn a_store_plugins_widget_draws_in_part_edit_with_the_real_engine() {
     });
     screen.frame();
     assert_eq!(places(), 1, "the store plugin's widget is drawn in Part Edit");
+}
+
+/// A text joined to itself grows without a loop (RFC 0051, Security): each way of doing it is refused before the widget
+/// is drawn, also at a value its trial never gives; the texts a widget writes for its labels and paths are not.
+#[test]
+fn a_widget_builds_no_text_past_the_limit() {
+    let dir = scratch("texts");
+    let refused = |file: &str| widgets::compile_widget(&dir.join("widgets"), file, "W").err();
+    let compiled = |k: String, text: &str| {
+        std::fs::write(dir.join("widgets").join(&k), format!("{HEAD}{text}")).unwrap();
+        refused(&k)
+    };
+    let body = |inner: &str| format!("export component W inherits OscairnWidget {{ in property <[float]> values; in property <[string]> texts; {inner} }}");
+    let doubled = |first: &str| (1..30).fold(format!("property <string> t0: {first};"), |s, k| s + &format!(" property <string> t{k}: t{0} + t{0};", k - 1));
+    let grows = [
+        body(&format!("{} Text {{ text: t29; }}", doubled("\"x\""))),
+        body(&format!("{} Text {{ text: values[0] == 0.123 ? t29 : \"\"; }}", doubled("texts[0]"))),
+        // Built only to be measured.
+        body(&format!("{} Rectangle {{ width: t29.character-count * 1px; }}", doubled("\"x\""))),
+        body("property <string> s: \"x\"; TouchArea { clicked => { s = s + s; } }"),
+        body("property <string> s: \"x\"; TouchArea { clicked => { s += s; } }"),
+        body("property <string> s: \"x\"; property <string> longer: s + \"x\"; changed values => { s = longer; }"),
+        body("property <string> s: \"x\"; property <string> twin <=> s; TouchArea { clicked => { s = twin + \"x\"; } }"),
+        body("property <string> s: \"x\"; TouchArea { clicked => { let twice = s + s; s = twice; } }"),
+        body("property <string> s: \"x\"; pure function twice(t: string) -> string { return t + t; } TouchArea { clicked => { s = twice(s); } }"),
+        body("property <{t: string}> s: {t: \"x\"}; TouchArea { clicked => { s.t = s.t + s.t; } }"),
+        body("property <[string]> s: [\"x\"]; for t in s: TouchArea { clicked => { t = t + t; } }"),
+        body("property <string> s: \"x\"; TouchArea { clicked => { s = s.replace-all(\"x\", \"xx\"); } }"),
+        body("Text { text: values[0].to-fixed(values[0] * 100000000); }"),
+        body("Text { text: values[0].to-precision(100000000); }"),
+        // Through a component of its own, from one instance to the next.
+        format!(
+            "component Twice {{ in property <string> t; out property <string> both: t + t; }}\n{}",
+            body(&(1..30).fold("a0 := Twice { t: \"x\"; }".to_string(), |s, k| s + &format!(" a{k} := Twice {{ t: a{}.both; }}", k - 1)))
+        ),
+    ];
+    for (k, text) in grows.iter().enumerate() {
+        let why = compiled(format!("grows{k}.slint"), text).unwrap_or_else(|| panic!("it was not refused:\n{text}"));
+        assert!(why.contains("a text of more than 65536 bytes"), "{why}\n{text}");
+    }
+    let fine = [
+        body("Text { text: texts[0] + \" / \" + texts[1] + \" (\" + (values[0] * 100).to-fixed(1) + \"%)\"; }"),
+        // The same property name on a component and on the text in it is not one text feeding itself.
+        format!("component Tag {{ in property <string> text; Text {{ text: root.text + \" Hz\"; }} }}\n{}", body("Tag { text: texts[0] + \":\"; } Tag { text: \"b\"; }")),
+        body("for name[i] in [\"A\", \"B\"]: Text { text: name + \" \" + i + \": \" + texts[i]; }"),
+        body("property <string> mode: \"low\"; Text { text: \"Mode: \" + mode; } TouchArea { clicked => { mode = mode == \"low\" ? \"high\" : \"low\"; } }"),
+        body("pure function label(t: string) -> string { return t + \":\"; } Text { text: label(texts[0]) + label(\"b\"); }"),
+        body("Path { commands: \"M 0 \" + values[0] * 100 + \" L 50 \" + values[1] * 100 + \" L 100 \" + values[2] * 100; stroke: Theme.accent; }"),
+        body("Text { text: texts[0].to-uppercase().replace-all(\"DB\", \"dB\"); }"),
+    ];
+    for (k, text) in fine.iter().enumerate() {
+        assert_eq!(compiled(format!("fine{k}.slint"), text), None, "{text}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A plugin's value text longer than the limit reaches a widget cut, at a character's edge.
+#[test]
+fn a_long_value_text_reaches_a_widget_cut() {
+    assert_eq!(widgets::cut(&("a".to_string() + &"\u{e9}".repeat(400))), "a".to_string() + &"\u{e9}".repeat(127));
+    assert_eq!(widgets::cut("1 dB"), "1 dB");
 }

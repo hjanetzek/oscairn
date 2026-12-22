@@ -570,10 +570,11 @@ impl Screen {
                 };
                 match look {
                     Look::Ready(ready) => {
-                        self.stops[w] = Some(ready.stops.clone());
-                        if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key) {
-                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len()));
+                        let palette = self.picked.map_or(&[][..], |k| &self.layouts[k].palette);
+                        if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key || !l.has_palette(palette)) {
+                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len(), palette.to_vec()));
                         }
+                        self.stops[w] = self.lives[w].as_ref().map(Live::stops);
                     }
                     Look::Waiting(key, folder) => {
                         self.lives[w] = None;
@@ -753,16 +754,34 @@ impl Screen {
         if !(1..=count).contains(&row) || self.selected_row(id) == row {
             return;
         }
-        let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
         self.selected.insert((self.current_page(), id.to_owned()), row);
+        self.relayout_in_place();
+    }
+
+    /// The page laid out again, the cursor and an edit staying on the tile they were on. A widget's stop is found by the
+    /// parameter it names, wherever it is listed now, else by its place in the widget's list; a gesture and an edit never
+    /// go on to another parameter.
+    fn relayout_in_place(&mut self) {
+        self.apply_drag(); // a drag waiting to be sent names its tile by its place on the page as it was
+        let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
         let old = self.cursor;
         self.relayout();
-        self.cursor = at.and_then(|at| self.laid.tiles.iter().position(|t| (t.param, t.stop) == at));
+        let widget = |stop: Option<(usize, usize)>| stop.map(|s| s.0);
+        let find = |same: &dyn Fn(&grid::Tile) -> bool| self.laid.tiles.iter().position(same);
+        self.cursor = at.and_then(|(param, stop)| {
+            find(&|t| (t.param, t.stop) == (param, stop))
+                .or_else(|| find(&|t| t.param == param && widget(t.stop) == widget(stop)))
+                .or_else(|| find(&|t| stop.is_some() && t.stop == stop))
+        });
+        let held = self.cursor.filter(|&c| at.is_some_and(|at| self.laid.tiles[c].param == at.0));
         self.edit = match self.edit {
-            Edit::Value(e, part) if Some(e) == old => self.cursor.map_or(Edit::None, |c| Edit::Value(c, part)),
-            Edit::List(e) if Some(e) == old => self.cursor.map_or(Edit::None, Edit::List),
+            Edit::Value(e, part) if Some(e) == old => held.map_or(Edit::None, |c| Edit::Value(c, part)),
+            Edit::List(e) if Some(e) == old => held.map_or(Edit::None, Edit::List),
             edit => edit,
         };
+        if at.is_some() && held.is_none() {
+            self.end_gestures();
+        }
     }
 
     /// How many entries a selection on the page drawn has, or rows a table on it, by its id.
@@ -1655,6 +1674,15 @@ impl Screen {
             self.gap = gap;
             self.relayout();
         }
+        // The widgets' inputs first: their stops may move with them, and the page's tiles are where the stops are.
+        #[cfg(feature = "widgets")]
+        {
+            self.feed_widgets();
+            if self.lives.iter().flatten().fold(false, |moved, l| l.restop() | moved) {
+                self.relayout_in_place();
+                self.feed_widgets(); // a stop that went took the cursor with it
+            }
+        }
         self.follow_row();
         self.follow(g.get_view_height());
         g.set_name(self.name.as_str().into());
@@ -1713,8 +1741,6 @@ impl Screen {
         if let Some(m) = sync_panels(g.get_panels(), panels) {
             g.set_panels(m);
         }
-        #[cfg(feature = "widgets")]
-        self.feed_widgets();
         g.set_list_rows(self.lists());
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);

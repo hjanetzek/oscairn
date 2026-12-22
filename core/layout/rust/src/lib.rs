@@ -49,6 +49,8 @@ pub struct Layout {
     /// The `item-picker` elements, in the file's order (RFC 0052). Picker `k`'s focus stop is the item whose `param` is
     /// the plugin's parameter count plus the selections' plus `k`: the host draws it and opens its picker on a press.
     pub pickers: Vec<Picker>,
+    /// The `palette`: each name and its color as the file writes it (`#RRGGBB`), for the host to hold to its theme.
+    pub palette: Vec<(String, String)>,
 }
 
 /// An `item-picker` element as the host draws it: its id, item type, label (its `label`, else its id), built-in name
@@ -1115,7 +1117,11 @@ pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
         item.param += own;
     }
     let cells = |n: i64| u32::try_from(n).unwrap_or(0);
-    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places, selections: drawn.selections, pickers: drawn.pickers })
+    let palette = match doc.member("palette") {
+        Some(Value::Object(colors)) => colors.iter().filter_map(|(name, c)| Some((name.to_string(), as_str(c)?.to_owned()))).collect(),
+        _ => vec![],
+    };
+    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places, selections: drawn.selections, pickers: drawn.pickers, palette })
 }
 
 fn as_str(v: &Value) -> Option<&str> {

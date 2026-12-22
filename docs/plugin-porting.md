@@ -901,7 +901,7 @@ adds the parameters of its family (`fm`, `envelope`, `keymap`) to the page, whic
 editor's rich view then draws (a plugin without any is refused as unreadable; `waveform` is not
 drawn). The top bar's "Generated editor" toggle switches a plugin with a layout to the generated
 editor and back, for the time the screen is open (not yet remembered per device). Not yet drawn
-(#430): `image`, `logo`, `palette`, a detail's elements that are not controls, and layout-assigned
+(#430): `image`, `logo`, `palette` (a widget gets it), a detail's elements that are not controls, and layout-assigned
 screen knobs beyond that order. A plain parameter is referenced as its module with `field` `""` and
 `index` 0; where two plain parameters share a module that is ambiguous and the install check refuses
 it, so name one by its CLAP parameter id instead (`{ "id": 42 }`). On a layout page and on the
