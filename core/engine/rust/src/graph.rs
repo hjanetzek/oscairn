@@ -274,6 +274,7 @@ struct Exchange {
     pause_held: AtomicBool,   // Graph::pause_ (AudioPause): control thread wants audio blocks paused
     pause_inside: AtomicBool, // audio thread is currently inside GraphAudio::process
     voice_budget: AtomicU32,  // Graph::setVoiceBudget's microseconds (f32 bits): RFC 0018's budget, -1 RFC 0045's load guard
+    drops: AtomicU64,         // Graph::eventDrops_: events lost past a plugin's block or the MIDI out, counted by the audio thread
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -368,7 +369,6 @@ pub struct GraphAudio {
     free_beats: f64,
     watch: TransportWatch,
     next_note_id: u32,
-    drops: u64,
     midi: Box<[oscairn_midi]>, // MAX_MIDI_OUT, made with the graph: off the stack of whoever builds or moves it
     midi_count: u32,
     params: Box<[oscairn_param]>, // QUEUED_PARAMETERS: this block's queued values and modulation (Graph::blockParameters_)
@@ -437,6 +437,7 @@ impl Graph {
             pause_held: AtomicBool::new(false),
             pause_inside: AtomicBool::new(false),
             voice_budget: AtomicU32::new(0f32.to_bits()),
+            drops: AtomicU64::new(0),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -453,7 +454,6 @@ impl Graph {
             free_beats: 0.0,
             watch: TransportWatch::default(),
             next_note_id: 0,
-            drops: 0,
             midi: vec![oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
             midi_count: 0,
             params: (0..QUEUED_PARAMETERS).map(|_| oscairn_param { node: 0, event: Event([0; 64]) }).collect(),
@@ -1293,6 +1293,11 @@ impl Graph {
         })
     }
 
+    /// Graph::eventDrops: events lost since the graph was made, past what a plugin's block or the MIDI out holds.
+    pub fn event_drops(&self) -> u64 {
+        self.exchange.drops.load(Relaxed)
+    }
+
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
     pub fn sounding(&self, node: u32) -> u32 {
         self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
@@ -2050,7 +2055,7 @@ impl GraphAudio {
                     ((self.rate * 0.005) as u32).max(1),
                     self.midi.as_mut_ptr(),
                     &mut self.midi_count,
-                    &mut self.drops,
+                    x.drops.as_ptr(),
                 );
             }
             if let Some(slot) = x.retired.get(head % RETIRED) {
@@ -2285,7 +2290,7 @@ impl GraphAudio {
             live_from: self.live_from.as_ptr(),
             live_to: self.live_to.as_ptr(),
             next_id: &mut self.next_note_id,
-            drops: &mut self.drops,
+            drops: self.exchange.drops.as_ptr(),
             midi: self.midi.as_mut_ptr(),
             midi_count: &mut self.midi_count,
         };
