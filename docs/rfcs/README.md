@@ -61,3 +61,5 @@ tests it, with a note on what remains of a step that is partly done. The
 | [0050](0050-packages-with-multiple-part-types.md) | Repository packages with multiple part types | accepted 2026-12-06; built as RFC 0049 step 2 |
 | [0051](0051-layout-widgets-and-tabs.md) | Custom widgets in layout files, and tabs the host places | proposed |
 | [0052](0052-models-as-library-items.md) | Models as library items: plugins list models by type | proposed; not built |
+| [0053](0053-piano-and-electric-piano.md) | Oscairn Piano, and electric pianos as a plugin of their own | proposed; not built |
+| [0054](0054-pipe-organ.md) | Oscairn Pipe Organ, and where the tonewheel organ ends | proposed; not built |
