@@ -805,7 +805,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Library {
     /// The library of `home` (empty: data_home()), knowing `types` (item_types::built_in() to
     /// start) and those installed there; `scan` the oscairn-plugin-scan helper that runs
-    /// extractors (empty: in-place files are listed by name and path only).
+    /// extractors (empty: the placement policy's at each rescan; without one, in-place files are listed by name and path only).
     pub fn new(home: &Path, types: Vec<ItemType>, scan: &str) -> Result<Self, String> {
         let home = if home.as_os_str().is_empty() { super::data_home()? } else { home.to_path_buf() };
         let mut l = Library {
@@ -1138,7 +1138,8 @@ impl Library {
         // identity, never moved or changed. A payload identity is the extractor's (step 4); with
         // none, or none that answers, the path's.
         let mut walked = 0usize;
-        let (helper, extraction) = (&self.scan, &mut self.extraction);
+        let policy = oscairn_engine_core::placement_policy().scan;
+        let (helper, extraction) = (if self.scan.is_empty() { &policy } else { &self.scan }, &mut self.extraction);
         for t in self.types.iter().filter(|t| t.in_place()) {
             for root in &self.folders {
                 walk(Path::new(root), &mut walked, &mut |file| {
