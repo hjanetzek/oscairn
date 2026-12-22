@@ -1,0 +1,28 @@
+[package]
+name = "oscairn-engine-timing"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The engine's audio timing over an interval, from its control socket"
+publish = false
+# In the core's workspace: its lock, its profiles and the crates the device build vendors for it.
+workspace = "../../../core"
+
+[dependencies]
+oscairn-engine-core = { path = "../../../core/engine/rust" }
+oscairn-layout = { path = "../../../core/layout/rust" }
+
+# oscairn_core_program (hosts/CMakeLists.txt) asks it of every program; this one plays nothing.
+[features]
+lv2 = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"

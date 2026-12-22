@@ -1963,6 +1963,10 @@ impl GraphAudio {
     pub fn set_callback_deadline(&mut self, at: i64) {
         self.callback_deadline = at;
     }
+    /// Graph::setParallel (RFC 0034): from the next block, a wave's workers started together (the default) or one after another.
+    pub fn set_parallel(&mut self, parallel: bool) {
+        self.parallel = parallel;
+    }
     /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True: it is a
     /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {

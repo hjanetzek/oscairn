@@ -496,6 +496,9 @@ pub fn wake(word: &AtomicU32, _: Event) {
     unsafe { os_sync_wake_by_address_all(word.as_ptr().cast(), 4, 1) };
 }
 
+/// make_realtime's slot for the engine's own audio threads: their cores and priority in place of a worker's, whose slots are -1
+/// (none given) and up.
+pub const ENGINE_AUDIO: i32 = -2;
 /// The audio thread's real-time scheduling, its period in microseconds (Worker.cpp's makeRealtime at workerAudio, 70).
 #[cfg(target_os = "macos")]
 pub fn make_realtime(period_us: f64, _slot: i32) -> bool {
@@ -515,14 +518,11 @@ pub fn make_realtime(_period_us: f64, slot: i32) -> bool {
             eprintln!("oscairn: audio cores {cores} not applied to an audio thread: {}", error_text(e));
         }
     }
-    set_fifo(70) == 0
+    set_fifo(if slot > ENGINE_AUDIO { 70 } else { 80 }) == 0 // realtime.h's workerAudio and engineAudio
 }
-/// The slot of the engine's own audio threads; a worker's is -1 (none given) and up.
-#[cfg(target_os = "linux")]
-pub const ENGINE: i32 = -2;
 #[cfg(target_os = "linux")]
 fn own_cores(slot: i32) -> &'static str {
-    if slot > ENGINE {
+    if slot > ENGINE_AUDIO {
         "OSCAIRN_WORKER_AUDIO_CORES"
     } else {
         "OSCAIRN_ENGINE_AUDIO_CORES"

@@ -97,7 +97,7 @@ group by area:
 | --- | --- | --- |
 | `kick-clap-*` | The CLAP host: loading, state, the scanner, benchmarks | default |
 | `graph`, `graph-lifecycle`, `note-routing`, `audio-routing`, `param-target`, `sequencer-*`, `midi-*`, `transport-tempo`, `sound-contexts`, `effect-contexts`, `prepared-instances`, `choke-fade`, `wheels`, `pressure`, `sampler`, ... | The engine and the reference plugins | default |
-| `worker-host`, `worker-failures`, `worker-recovery`, `handoff-bench*` | Plugin worker processes | default (`handoff-bench` on Unix) |
+| `worker-host`, `worker-failures`, `worker-recovery`, `handoff-bench*`, `session-bench` | Plugin worker processes | default (the benches on Unix) |
 | `*-workers` | The same engine and control tests with every plugin in a worker (`OSCAIRN_PLUGIN_WORKER` set) | default |
 | `control-*` | The session, control API, library, Performances, archives, signing (`control-signing`, `control-archives`), budgets (`control-plugin-failures`), physical controls and control surfaces | default |
 | `render-*`, `oscairn-render-cargo` | `oscairn-render`: its output repeatable and independent of block size, its plugins told they render offline; its command line and WAV header | default |
@@ -228,7 +228,7 @@ A budget is raised only on purpose: the commit that raises one says which, from 
 worth it per block; the budget is the constant beside the test's assertions (`REST`, `HELD_BUDGET` in `cost_budget`;
 `restBudget`, `heldBudget` in `cost_budget.cpp`) and the table above, changed together. A count that went down is
 lowered in the same change, so the next rise shows.
-For the time a change costs, `oscairn-rest-bench` (`tools/engine-bench`; `oscairn-rest-bench WORKER VOICE_FIXTURE
+For the time a change costs, `oscairn-rest-bench` (`core/engine/rust/src/bench/rest.rs`; `oscairn-rest-bench WORKER VOICE_FIXTURE
 [PARTS] [SECONDS] [warm]`) prints the engine thread's CPU and user time, syscalls and context switches per block at
 rest; compare two builds by alternating runs, by their minimum, or count the instructions of `rust_core_run_block`
 under callgrind (`valgrind --tool=callgrind --collect-atstart=no --toggle-collect=rust_core_run_block`, Linux), which
@@ -247,7 +247,9 @@ Programs in `tools/`, and the ones built beside the tests, for plugin work:
 | `oscairn-sign` (`core/package/rust`) | `build-dev/package-cargo/release/oscairn-sign` | Make a signing key, sign a plugin build or an archive, verify an archive, sign and verify a package repository's files ([below](#signing-keys-and-plugin-builds)) |
 | `oscairn-midi-monitor` (`tools/midi-monitor`) | with `OSCAIRN_STANDALONE` or `OSCAIRN_ENGINE` | Print what a MIDI controller sends, for writing its profile |
 | `oscairn-engine-timing` (`tools/engine-timing`) | with `OSCAIRN_STANDALONE` or `OSCAIRN_ENGINE`; installed beside the engine | `oscairn-engine-timing SOCKET [--seconds N] [--no-reset]`: reset a running engine's timing window (`engine.timing`), wait N seconds (10), and print the device callback's duration and lateness and each worker's block round trips, with their parts (when the engine came for the block, the worker's wake-up, its run and the CPU time its audio thread used in it): p50, p99, p99.9 and the maximum, steady and startup apart, a table of the steady histograms, and the deadline misses and underruns over the interval, with each worker's blocks played late and silenced, the silenced ones not handed over because it was busy, the panics after a miss, its audio thread's page faults and involuntary context switches, and its worst block: the run beside the CPU time of that same block and when it was in the window. The app's engine listens on `engine-*.sock` in `OSCAIRN_RUNTIME_DIR` (by default `$XDG_RUNTIME_DIR/oscairn` on Linux, else `/tmp/oscairn-UID`); a device image's headless engine on `/run/oscairn/engine.sock` |
-| `oscairn-handoff-bench` (`tools/worker-bench`) | `build-dev/core/oscairn-handoff-bench`, on Unix | Measure handing audio blocks to worker processes and back |
+| `oscairn-handoff-bench` (`core/engine/rust/src/bench/handoff.rs`) | `build-dev/engine-core-cargo/release/oscairn-handoff-bench`, on Unix | Measure handing audio blocks to worker processes and back |
+| `oscairn-group-bench`, `oscairn-session-bench`, `oscairn-rest-bench` (`core/engine/rust/src/bench/`) | beside `oscairn-handoff-bench` | Measure a block's time by worker placement, and the engine thread's cost for a heavy session and at rest |
+| `oscairn-graph-bench` (`core/control/rust/src/bin/oscairn-graph-bench.rs`) | `build-dev/control-cargo/release/oscairn-graph-bench`, on Unix | Measure a graph block's time, serial and parallel, for synths and delays or a saved Performance |
 
 `tools/sampler-research` holds a research script, not a build tool. A device family's own tools
 live with its code in `devices/`: `oscairn-panel-holder` and `oscairn-panel-dump`

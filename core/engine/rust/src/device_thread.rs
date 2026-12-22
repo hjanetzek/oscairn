@@ -20,7 +20,7 @@ impl EngineAudio {
     pub fn new() -> Self {
         EngineAudio {
             #[cfg(target_os = "linux")]
-            cores: sys::audio_cores(sys::ENGINE),
+            cores: sys::audio_cores(sys::ENGINE_AUDIO),
         }
     }
 

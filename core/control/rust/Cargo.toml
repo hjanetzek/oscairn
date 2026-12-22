@@ -9,6 +9,11 @@ publish = false
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+# Plays plugins at the real block rate: run by hand, nothing for cargo test.
+[[bin]]
+name = "oscairn-graph-bench"
+test = false
+
 [dependencies]
 # The Session plays the graph of the engine core (RFC 0049: Rust components call each other directly, not through C seams).
 # With the package reader's C call (engine/rust/src/package.rs): the engine host links this staticlib in place of the engine core's (hosts/engine).

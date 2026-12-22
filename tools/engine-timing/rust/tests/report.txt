@@ -1,0 +1,79 @@
+engine timing over 0.2 s (the window: 4.1 s); times in microseconds, a percentile as its bucket's upper bound
+deadline misses +5, audio underruns +2 over the interval (now 9 and 2)
+last open, Grand & Größe: 1234 ms (read 700: loads 400, state loads 101, resets 2, state saves 0; publish 12), 3 instances reused (1 holding their state), 2 loaded
+audio threads on cores 4-7 (no worker has a core of its own)
+instance org.oscairn.step-sequencer on w1: 3.3 MiB, in use: sequencer (Sequencer)
+instance org.oscairn.basic-synth on w2: 4.0 MiB, idle 17 s
+instance org.oscairn.delay on w3: 3.9 MiB, in use: delay, delay 2 (Part 1, Part 2)
+sequencer (1) for Part 1, Part 2: allowance 1333, past it 3 played late and 2 silenced (1 not handed: busy), 4 panics after a miss, page faults 500 minor 1 major, 77 involuntary context switches
+  load guard: lane limit 1067 us, took 1 us in the last block; notes faded 1 for the lane, 2 for the lanes' total, 3 for lost blocks, 4 for the callback's time, 5 choked (a block about to be missed); 6 blocks lost
+synth (2): allowance 1333, past it 1 played late and 0 silenced (0 not handed: busy), 0 panics after a miss, page faults 0 minor 0 major, 0 involuntary context switches
+delay (3) for Synth: allowance 1333, past it 0 played late and 2 silenced (0 not handed: busy), 0 panics after a miss, page faults 0 minor 0 major, 0 involuntary context switches
+sequencer (1): worst block ran 80002 us, its audio thread used 13277 us of CPU, at 21.67 s
+synth (2): worst block ran 60000 us, its audio thread used 44904 us of CPU, at 6.48 s
+delay (3): worst block ran 90001 us, its audio thread used 18636 us of CPU, at 20.05 s
+startup: the first 512 blocks after a start (engine, device, Performance load, worker restart)
+
+measurement                         blocks     p50     p99   p99.9       max max at s
+callback duration        steady     652008    1024   70123   70123   70123.5    52.11
+                         startup     88594     100     100     100     100.5    14.96
+callback lateness        steady      90131      32     250     250     250.2    10.92
+sequencer (1) round trip steady     108611     128     128     128   20000.5    37.05
+sequencer (1) collect    steady      77438      64     128     128   40001.0    52.34
+sequencer (1) wake       steady     115686      16     128     128   60001.5    10.90
+sequencer (1) run        steady      92221      16     256     256   80002.0    21.67
+sequencer (1) cpu        steady     195378     128     512     512  100002.5     0.20
+synth (2) round trip     steady     144522      32     256     256   10000.2    11.09
+                         startup     23085      16      16      16   60000.5     3.42
+synth (2) collect        steady     102868     256     256     256   20000.5     1.08
+                         startup     47997      32      32      32   60000.5    22.58
+synth (2) wake           steady      89192      16     256     256   30000.8    37.42
+                         startup     15601      64      64      64   60000.5    45.34
+synth (2) run            steady     127757     256     256     256   40001.0    21.29
+                         startup     60667     128     128     128   60000.5     6.48
+synth (2) cpu            steady      91725      16     512     512   50001.2    25.98
+                         startup     27327     256     256     256   60000.5    20.44
+delay (3) round trip     steady     100119      32     512     512    6666.8    55.45
+                         startup     40954      16      16      16   90000.8    41.16
+delay (3) collect        steady     111920      64     512     512   13333.7    43.27
+                         startup     63412      32      32      32   90000.8     9.69
+delay (3) wake           steady     201861     128     512     512   20000.5     1.91
+                         startup     45067      64      64      64   90000.8    49.58
+delay (3) run            steady      81671      16     512     512   26667.3    58.74
+                         startup     64693     128     128     128   90000.8    20.05
+delay (3) cpu            steady          0
+                         startup     22128     256     256     256   90000.8    26.07
+
+steady histograms, blocks per bucket:
+bucket (us)           [1]        [2]        [3]        [4]        [5]        [6]        [7]        [8]        [9]       [10]       [11]       [12]       [13]       [14]       [15]       [16]       [17]
+< 16                81645          0       9429      27454      88845      50230      39500      40117       2998      59353      60583      48143      19425      10250      78729      55281          0
+16-32               33482      53498      18189          0          0          0          0      63013          0          0          0          0      44560          0          0          0          0
+32-64               46994          0          0      28244          0          0          0          0      46878          0          0          0          0      82157          0          0          0
+64-128              85464          0      80993      21740      26841       2828      76827          0          0       6125          0          0          0          0      69931          0          0
+128-256             69474      36633          0          0          0      39163          0      41392      52992      23714      67174       4802          0          0          0      19088          0
+256-512              3802          0          0          0          0          0      79051          0          0          0          0      38780      36134      19513      53201       7302          0
+512-1024            61031          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+1024-2048           32644          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+2048-4096           85063          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+4096-8192            6797          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+8192-16384          20559          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+16384-32768         14839          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+32768-65536         48732          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+>= 65536            61482          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0
+[1] callback duration
+[2] callback lateness
+[3] sequencer (1) round trip
+[4] sequencer (1) collect
+[5] sequencer (1) wake
+[6] sequencer (1) run
+[7] sequencer (1) cpu
+[8] synth (2) round trip
+[9] synth (2) collect
+[10] synth (2) wake
+[11] synth (2) run
+[12] synth (2) cpu
+[13] delay (3) round trip
+[14] delay (3) collect
+[15] delay (3) wake
+[16] delay (3) run
+[17] delay (3) cpu

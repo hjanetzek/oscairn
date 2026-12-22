@@ -138,7 +138,7 @@ LV2 host and `PreparedInstrument` (#23 stage 9).
   lease the engine's socket.
 - **The DAW plugin**: `hosts/plugin-core` (474 lines) owns a `Session` in process (RFC 0047). It is
   C++ only because `Session` is (learning "DAW plugin core: C++ over Session").
-- **Tools**: `tools/graph-bench` (`tools/oscairn-sign`, signing, was one: now Rust, `core/package/rust`).
+- **Tools**: none left. `tools/oscairn-sign` (signing) is `core/package/rust`, `oscairn-graph-bench` is on the Rust `Session` (#23).
 - **Tests elsewhere**: six `core/engine/tests`, `core/lv2-host/tests`, the FANTOM-0 panel tests,
   `hosts/plugin-core/tests`, `hosts/plugin-clap/tests`, `hosts/engine/tests`.
 - **`RemoteControl`** (1,858 lines with its header), a `Control` over the socket, was the JUCE

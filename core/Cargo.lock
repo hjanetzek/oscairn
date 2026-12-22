@@ -395,6 +395,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscairn-engine-timing"
+version = "0.1.0"
+dependencies = [
+ "oscairn-engine-core",
+ "oscairn-layout",
+]
+
+[[package]]
 name = "oscairn-hardware-timeline"
 version = "0.1.0"
 
