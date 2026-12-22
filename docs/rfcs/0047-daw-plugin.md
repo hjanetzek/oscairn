@@ -25,7 +25,7 @@ Checked when built and tested; the sections below say how.
 - [ ] 11. Out-of-process workers and shared samples (#303)
 - [ ] 12. Embedded UI (#304)
 - [ ] 13. Host tempo and transport (#305): built and tested in the Rust core and CLAP shell; the C++ ones, which ship until RFC 0049's flip, do not follow the host; a run in a real host is left
-- [ ] 14. CI and release builds of the formats (#306)
+- [ ] 14. CI and release builds of the formats (#306): the macOS dmg and the Linux tarballs carry them, each checked ([releasing](../releasing.md#the-daw-plugin)); signing and notarization are written and wait for the owner's secrets, so not tried; Windows waits for the core's port (RFC 0041), the installer is #292
 
 ## Problem
 

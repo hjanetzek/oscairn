@@ -3,8 +3,8 @@
 A release is, for now, one macOS disk image for Apple silicon,
 `Oscairn-<version>-macos-arm64.dmg`, holding `Oscairn.app` (with its engine, plugin worker,
 scan helper, the Rust UI `oscairn-ui`, bundled plugins, the Setlist and Settings apps, the themes and the
-[preinstalled packages](#preinstalled-packages)), an `Applications` link to drag it to, and
-`Licenses/`; and one tarball for each Linux CPU, `oscairn-<version>-linux-x86_64.tar.gz` and
+[preinstalled packages](#preinstalled-packages)), an `Applications` link to drag it to,
+`DAW Plugins/` ([the DAW plugin](#the-daw-plugin)) and `Licenses/`; and one tarball for each Linux CPU, `oscairn-<version>-linux-x86_64.tar.gz` and
 `oscairn-<version>-linux-arm64.tar.gz` ([below](#the-linux-tarball)), each with the
 [preinstalled packages](#preinstalled-packages), and the FANTOM-0's bundle
 ([below](#the-fantom-0-bundle)); the [release workflow](#run-the-release-workflow) builds them, with a
@@ -63,9 +63,9 @@ gh workflow run release.yml -f targets=all -f publish=true -f tag=v0.1.0-alpha.1
 ```
 
 Each job ends with `SHA256SUMS-<target>.txt` beside its files, in the artifact `oscairn-<target>`
-(`oscairn-macos-arm64-unsigned` for the dmg, which says so because it is signed ad hoc, not with a
-Developer ID, and not notarized: the step that imports the signing secrets is not written yet,
-[below](#signing-and-notarization)). A missing secret never fails a job.
+(`oscairn-macos-arm64-unsigned` for the dmg while the repository has no signing secrets: it is then signed ad
+hoc, not with a Developer ID, and not notarized, [below](#signing-and-notarization)). A missing secret never
+fails a job.
 
 | Target | Runner | Makes | Time |
 | --- | --- | --- | --- |
@@ -74,8 +74,8 @@ Developer ID, and not notarized: the step that imports the signing secrets is no
 | `linux-x86_64` | `ubuntu-24.04` | `oscairn-<version>-linux-x86_64.tar.gz` | 16.7 min without caches; 14.0 cold, 5.5 warm |
 | `fantom-0` | `ubuntu-24.04-arm`, or the larger runner the repository variable `OSCAIRN_FANTOM_RUNNER` names | `oscairn-<version>-fantom-0-bundle.tar.gz`, the USB-install bundle ([below](#the-fantom-0-bundle)) | cold: unknown, hours |
 
-Not built yet: Windows, the OTA upgrade package of the FANTOM-0 (issue 219: its step in the job says
-so and makes no file), signing and notarization.
+Not built yet: Windows, and the OTA upgrade package of the FANTOM-0 (issue 219: its step in the job says
+so and makes no file). The times above are from before the desktop jobs built the DAW plugin.
 
 ## The build caches
 
@@ -369,6 +369,7 @@ is put:
 bin/oscairn-ui, oscairn-engine, oscairn-plugin-worker, oscairn-plugin-scan
 bin/plugins/       the bundled plugins (.clap)
 bin/themes/        the built-in themes
+daw-plugins/       the DAW plugin: Oscairn.clap, Oscairn.vst3, README.txt
 share/applications/oscairn.desktop, share/icons/hicolor/1024x1024/apps/oscairn.png
 Licenses/          as in the dmg
 LICENSE, README.txt  (README.txt names the packages it needs to run)
@@ -398,6 +399,28 @@ job writes the sums ([above](#run-the-release-workflow)); the script does not.
 Try one as the macOS first run above: unpacked in a scratch folder, with `HOME`,
 `OSCAIRN_DATA_HOME` and `OSCAIRN_RUNTIME_DIR` set to folders under it, and
 `bin/oscairn-ui --audio null` (a desktop).
+
+## The DAW plugin
+
+Both desktop scripts build the DAW plugin ([RFC 0047](rfcs/0047-daw-plugin.md)) with the app
+(`-DOSCAIRN_DAW_FORMATS=ON`, which downloads clap-wrapper and the format SDKs), run Steinberg's
+validator on its VST3, and put it in the release with
+[`tools/release-daw-plugins.sh`](../tools/release-daw-plugins.sh):
+
+| Release | Folder | Formats |
+| --- | --- | --- |
+| `macos-arm64` | `DAW Plugins/` in the dmg | CLAP, VST3, Audio Unit |
+| `linux-arm64`, `linux-x86_64` | `daw-plugins/` in the tarball | CLAP, VST3 |
+
+The script fails the release when a format is missing, needs a library the system does not have, has a
+library search path, or lost an entry point its host looks for; on macOS also when a bundle has another version
+than the project or the Audio Unit's `Info.plist` does not name it. It signs each bundle on macOS as the
+app is signed (no entitlements: those are the DAW's), and strips them on Linux. The macOS job then runs
+`auval` on the signed Audio Unit; the script does not, since `auval` sees installed units only. CI's
+`daw-formats` job runs the same script on each change's bundles, so a break shows before a release.
+
+`README.txt` beside them ([its text](../tools/daw-plugins-README.txt)) says where each format goes. The
+installer (issue 292) is to do that; nothing installs them yet. Windows has no DAW plugin yet (RFC 0041).
 
 ## Preinstalled packages
 
@@ -435,7 +458,8 @@ Without settings the app is signed ad hoc (`codesign -s -`), which Apple silicon
 it at all. Gatekeeper refuses an ad hoc signed app downloaded from the web. On macOS 15 and
 later, Control-click and Open no longer gets past it: the release notes must say to open the
 app once, then choose Open Anyway in System Settings, Privacy & Security, or to run
-`xattr -dr com.apple.quarantine /Applications/Oscairn.app`.
+`xattr -dr com.apple.quarantine /Applications/Oscairn.app`. A DAW refuses an ad hoc signed plugin the same way:
+the same command on each copied bundle.
 
 Once there is an Apple Developer account:
 
@@ -444,10 +468,19 @@ Once there is an Apple Developer account:
 | `OSCAIRN_SIGN_IDENTITY` | A Developer ID Application identity in the keychain (`security find-identity -v -p codesigning`). Signs every program, plugin and app with it, with the hardened runtime and `tools/release-macos.entitlements` (audio input, and loading plugins signed by others) |
 | `OSCAIRN_NOTARY_PROFILE` | A profile saved with `xcrun notarytool store-credentials`. With an identity, the dmg is signed, notarized and stapled |
 
-In the workflow these need the certificate imported into a temporary keychain and the
-notary credentials stored from repository secrets first; that step is not written yet (the
-owner holds the secrets), so the workflow's dmg is always the ad hoc signed one, named `-unsigned`.
-Neither path has been tried.
+The workflow sets both from repository secrets (Settings, Secrets and variables, Actions), with the
+certificate in a temporary keychain:
+
+| Secret | What it is |
+| --- | --- |
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, exported as .p12, in base64 (`base64 -i certificate.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | The .p12's password |
+| `APPLE_NOTARY_KEY` | An App Store Connect API key for the notary service: the text of its .p8 file |
+| `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER` | That key's ID and its issuer ID |
+
+Without the certificate the dmg is signed ad hoc and the artifact is named `-unsigned`; with it and without the
+notary key, `-not-notarized`; with both, neither. The DAW plugin's bundles are signed and notarized with the
+dmg they are in. None of the secrets is set yet, and neither path has been tried.
 
 ## Licenses
 
@@ -456,7 +489,8 @@ AGPL-3.0, `CREDITS.md`, `SOURCE.txt` (where the source of this exact commit is),
 notices of what is built in: CLAP (MIT), Oscairn's CLAP extensions (MIT), miniz (MIT),
 Monocypher (BSD-2-Clause or CC0), Lucide (ISC), Inter (OFL 1.1, also in each theme's
 `fonts/`), and, for the Modular instrument, JUCE's license and its `JUCE.spdx.json` and in
-`Licenses/JUCE/` zlib, which `juce_core` carries. sheredom's json.h is public domain and needs none.
+`Licenses/JUCE/` zlib, which `juce_core` carries; and, for the DAW plugin, clap-wrapper (MIT), the VST 3 SDK (MIT) and, on
+macOS, AudioUnitSDK (Apache-2.0). sheredom's json.h is public domain and needs none.
 The preinstalled packages' own licenses go in `Licenses/Packages/<package ID>/`: each package's
 license texts and notices as it carries them, and `PACKAGE.txt` with its license expression and
 its source's address and revision, which `SOURCE.txt` points to; under the GPL that is the

@@ -1,0 +1,85 @@
+#!/bin/sh
+# Puts the DAW plugin (RFC 0047 step 14) into OUT as it ships: every format BUILD holds for this system, a build with
+# OSCAIRN_DAW_FORMATS=ON, each checked, and signed on macOS as release-macos.sh signs the app; with a README that says
+# where they go. The release scripts call it, and CI (ci.yml, daw-formats).
+#
+#   tools/release-daw-plugins.sh BUILD OUT
+#
+# OSCAIRN_SIGN_IDENTITY as for release-macos.sh: unset, the bundles are signed ad hoc.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+
+fail() { echo "release-daw-plugins: $*" >&2; exit 1; }
+
+[ $# = 2 ] || fail "usage: tools/release-daw-plugins.sh BUILD OUT"
+build=$1 out=$2
+version=$(sed -n 's/^project(oscairn VERSION \([0-9.]*\).*/\1/p' "$here/../CMakeLists.txt")
+[ -n "$version" ] || fail "no project version in CMakeLists.txt"
+
+# A host finds a plugin by these alone, and a link can lose one without an error.
+entries() { # FORMAT, on this system
+	case $1-$system in
+		clap-*) echo clap_entry ;;
+		vst3-Darwin) echo clap_entry GetPluginFactory bundleEntry bundleExit ;;
+		vst3-Linux) echo clap_entry GetPluginFactory ModuleEntry ModuleExit ;;
+		component-Darwin) echo clap_entry wrapAsAUV2_inst0Factory ;;
+	esac
+}
+
+check_macos() { # BUNDLE FORMAT
+	binary=$1/Contents/MacOS/Oscairn
+	plist=$1/Contents/Info.plist
+	[ -f "$binary" ] || fail "$1 has no Contents/MacOS/Oscairn"
+	found=$(plutil -extract CFBundleShortVersionString raw -o - "$plist") || fail "$plist has no version"
+	[ "$found" = "$version" ] || fail "$1 says it is $found, not $version"
+	if [ "$2" = component ]; then # what the system registers the Audio Unit by; CMake's own plist has none
+		unit=$(for key in type subtype manufacturer; do plutil -extract "AudioComponents.0.$key" raw -o - "$plist" || true; done | tr '\n' ' ')
+		[ "$unit" = "aumu Oscr Oscn " ] || fail "$plist does not name the Audio Unit (aumu Oscr Oscn): $unit"
+	fi
+	foreign=$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -vE '^/(usr/lib|System/Library)/' || true)
+	rpaths=$(otool -l "$binary" | awk '$1 == "cmd" && $2 == "LC_RPATH" {getline; getline; print $2}')
+	[ -z "$foreign$rpaths" ] || fail "$binary links outside the system: $foreign $rpaths"
+	exported=$(nm -gU "$binary" | awk '{sub(/^_/, "", $NF); print $NF}')
+}
+
+check_linux() { # BINARY
+	missing=$(ldd "$1" | grep 'not found' || true)
+	[ -z "$missing" ] || fail "$1 needs a library that is not there: $missing"
+	paths=$(readelf -d "$1" | grep -E 'RPATH|RUNPATH' || true)
+	[ -z "$paths" ] || fail "$1 has a library path: $paths"
+	exported=$(nm -D --defined-only "$1" | awk '{print $NF}')
+}
+
+system=$(uname -s)
+[ ! -e "$out" ] || fail "$out is already there"
+mkdir -p "$out"
+case $system in
+	Darwin) formats="clap vst3 component" ;;
+	Linux) formats="clap vst3" ;;
+	*) fail "no DAW plugin for $system yet (RFC 0041)" ;;
+esac
+for format in $formats; do
+	built=$build/hosts/plugin-clap/Oscairn.$format
+	[ "$system-$format" = Linux-vst3 ] && built=$build/Release/Oscairn.vst3 # where clap-wrapper puts it
+	[ -e "$built" ] || fail "the build left no $built"
+	plugin=$out/Oscairn.$format
+	cp -R "$built" "$plugin"
+	if [ "$system" = Darwin ]; then
+		check_macos "$plugin" "$format"
+		if [ "${OSCAIRN_SIGN_IDENTITY:--}" = - ]; then codesign --force --sign - "$plugin"
+		else codesign --force --sign "$OSCAIRN_SIGN_IDENTITY" --options runtime --timestamp "$plugin"
+		fi
+		codesign --verify --strict "$plugin"
+	else
+		binary=$plugin
+		[ "$format" = vst3 ] && binary=$plugin/Contents/$(uname -m)-linux/Oscairn.so
+		[ -f "$binary" ] || fail "$plugin has no $binary"
+		strip "$binary"
+		check_linux "$binary"
+	fi
+	for entry in $(entries "$format"); do
+		echo "$exported" | grep -qx "$entry" || fail "$plugin does not export $entry"
+	done
+	echo "$plugin ($(du -sh "$plugin" | cut -f1))"
+done
+cp "$here/daw-plugins-README.txt" "$out/README.txt"

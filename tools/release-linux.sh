@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Oscairn in Release from a clean checkout, for the machine's own CPU (x86_64 or arm64), and
+# Builds Oscairn and its DAW plugin in Release from a clean checkout, for the machine's own CPU (x86_64 or arm64), and
 # packs it, with its licenses, into build-release/oscairn-<version>-linux-<arch>.tar.gz
 # (docs/releasing.md). The version is the CMake project version and OSCAIRN_PRERELEASE in
 # CMakeLists.txt.
@@ -37,8 +37,10 @@ else
 	rm -rf "$build"
 fi
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_MODULAR=ON \
-	-DOSCAIRN_UI=ON -DOSCAIRN_SOURCE_COMMIT="$commit"
-cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign ${OSCAIRN_BUILD_JOBS:+-j "$OSCAIRN_BUILD_JOBS"}
+	-DOSCAIRN_UI=ON -DOSCAIRN_DAW_FORMATS=ON -DOSCAIRN_SOURCE_COMMIT="$commit"
+cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign \
+	oscairn_clap oscairn_vst3 oscairn_vst3_validator ${OSCAIRN_BUILD_JOBS:+-j "$OSCAIRN_BUILD_JOBS"}
+ctest --test-dir "$build" -R '^plugin-vst3$' --no-tests=error --output-on-failure # Steinberg's validator, on the VST3 that ships
 
 # The build leaves oscairn-ui, the app, with everything it starts or looks for beside it (the engine, the worker
 # and scan helpers, plugins/, themes/): that folder is bin/, and the app finds the rest from there.
@@ -58,6 +60,8 @@ find "$root/bin" -type f | while read -r file; do
 	readelf -d "$file" | grep -E 'RPATH|RUNPATH' | grep -q "$repo" && fail "$file has a path into the build tree"
 	true
 done
+
+"$here/release-daw-plugins.sh" "$build" "$root/daw-plugins"
 
 licenses=$root/Licenses
 mkdir -p "$licenses"

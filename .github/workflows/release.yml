@@ -87,11 +87,46 @@ jobs:
         if: matrix.kind == 'macos'
         run: brew install ccache ninja
 
-      # Signing and notarization need the owner's Apple Developer secrets, and the step that imports them
-      # is not written yet (docs/releasing.md), so the dmg is signed ad hoc and the artifact says so.
-      - name: Say that the dmg is unsigned
+      # Signing and notarization, from the repository secrets docs/releasing.md lists. Without them the dmg is signed
+      # ad hoc (or signed and not notarized), and the artifact's name says so.
+      - name: Import the signing certificate and the notary key
+        id: signing
         if: matrix.kind == 'macos'
-        run: echo "::notice::the dmg is signed ad hoc, not with a Developer ID, and not notarized (no signing step yet)"
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::notice::the dmg is signed ad hoc, not with a Developer ID, and not notarized (no APPLE_CERTIFICATE_P12 secret)"
+            echo "suffix=-unsigned" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application/ && !id {id = $2} END {print id}')
+          [ -n "$identity" ] || { echo "::error::APPLE_CERTIFICATE_P12 holds no valid Developer ID Application identity"; exit 1; }
+          echo "OSCAIRN_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [ -z "$NOTARY_KEY" ]; then
+            echo "::notice::the dmg is signed and not notarized (no APPLE_NOTARY_KEY secret)"
+            echo "suffix=-not-notarized" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf %s "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials oscairn-release --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+          rm "$RUNNER_TEMP/notary.p8"
+          echo "OSCAIRN_NOTARY_PROFILE=oscairn-release" >> "$GITHUB_ENV"
 
       # Linux ---------------------------------------------------------------------------------
       - name: Install the build's packages
@@ -121,6 +156,16 @@ jobs:
         env:
           OSCAIRN_KEEP_CARGO: '1'
         run: tools/release-${{ matrix.kind }}.sh
+
+      # The Audio Unit as it ships, signature and all; auval finds only installed units (as ci.yml's daw-formats job).
+      - name: auval
+        if: matrix.kind == 'macos'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build-release/dmg/DAW Plugins/Oscairn.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
+          auval -strict -v aumu Oscr Oscn
 
       - name: Save the build caches
         if: matrix.kind != 'fantom' && !cancelled()
@@ -235,7 +280,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: oscairn-${{ matrix.target }}${{ matrix.kind == 'macos' && '-unsigned' || '' }}
+          name: oscairn-${{ matrix.target }}${{ steps.signing.outputs.suffix }}
           path: dist/*
           if-no-files-found: error
 
