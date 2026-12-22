@@ -72,7 +72,7 @@ set_tests_properties(control-plugin-check-layouts-case PROPERTIES PASS_REGULAR_E
     "FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case.*FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case|FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case.*FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case")
 if(TEST control-plugin-check-layouts-widget)
     set_tests_properties(control-plugin-check-layouts-widget PROPERTIES PASS_REGULAR_EXPRESSION
-        "FAIL: widget gain.json/pages/0/elements/0 widgets/ticks.slint \\(Ticks\\): a widget may not run a timer")
+        "FAIL: widget gain.json/pages/0/elements/0 widgets/ticks.slint \\(Ticks\\): ticks.slint:5: a widget may not run a timer")
 endif()
 if(TEST control-plugin-check-layouts-memory)
     set_tests_properties(control-plugin-check-layouts-memory PROPERTIES PASS_REGULAR_EXPRESSION

@@ -30,8 +30,9 @@ Checked when built and tested; the sections below say how.
       the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
       (`files.txt`, `layout_docs.py`); the check is the runtime's own compile, audit and trial, run as
       `oscairn-ui --check-widgets` in a child process ([As built](#the-contract-widget-api-version-1)); the deny list
-      now also catches elements the compiler resolved to native classes (a `FocusScope`, a `TextInput`, drag and drop,
-      which it had passed). Left: the allow list, the warnings on color literals and whole-rectangle repaints
+      became an allow list of elements and functions, read through the widget's globals too; a refusal names its file and
+      line; it warns of colors the widget's files write and of a change that repaints the whole widget. Left:
+      the plugin check does not run it on Windows
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
@@ -407,9 +408,9 @@ compiled; it is never compiled while input goes on.
   2048 by 2048 pixels. The elements it can make are counted before any is made: each repeater by the count written
   in the file, an array's length, the contract's (64 parameters, 4,096 numbers a feed) or, for any other array, the
   longest the file writes, multiplied through every level of nesting and of its own components; more than 1,000
-  and it is refused. A count not written in the file is unbounded and refused. This list is a deny list over
-  Slint's built-in names: a Slint upgrade that adds a built-in that reaches out passes it until it is added here, so
-  the list is part of an upgrade's work, and step 5's allow list replaces it.
+  and it is refused. A count not written in the file is unbounded and refused. This was a deny list over
+  Slint's built-in names; step 5's allow list ([the widgets guide](../layout-widgets.md#what-a-widget-may-be-made-of))
+  replaced it, so a built-in a Slint upgrade adds is refused until it is allowed.
 - A widget's `source` is resolved by `oscairn_layout::widget_file` (#702): a path under its own layout folder's
   `widgets/` (`Layouts/widgets/` for the plain layouts, `Layouts/<id>/widgets/` for a plugin's own), and that
   `widgets/` folder is the widget's folder: the loader and the source read serve only regular files whose canonical

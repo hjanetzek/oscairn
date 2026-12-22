@@ -300,7 +300,8 @@ the file: the check bounds every text before the widget runs.
 
 - **The check.** Build the UI with widgets (the default: `cmake -S . -B build -DOSCAIRN_UI=ON`, then
   `ninja -C build oscairn_ui`) and run `build/ui-cargo/release/oscairn-ui --check-widgets Layouts/sine.json`: one line for
-  each widget, `ok:`, `FAIL:` with the reason, or `warning:`. It compiles the widget with the host's own loader, checks
+  each widget, `ok:`, `FAIL:` with the reason and the file and line it is at, and any `warning:`
+  ([what it warns of](layout-file.md#what-the-check-refuses)). It compiles the widget with the host's own loader, checks
   what it compiled to, and draws it with every input the host gives it (each value changing, long value texts, the
   cursor on each stop), at its place's share of a 1280 by 720 screen.
 - **The plugin check.** `oscairn-plugin-check <plugin> <id> synth|effect` runs the same check on every layout with a
@@ -317,6 +318,8 @@ the file: the check bounds every text before the widget runs.
 
 - Every bound parameter is reachable from a stop, and every stop has a label.
 - Colors and sizes come from `Theme` (a fixed picture, such as a wood panel, may use its own).
+- A shape covers only what it draws: a path across the whole widget repaints all of it at every change, which a device
+  draws slowly. Split it, as the example does with a path for each half.
 - Meaning is not carried by color alone: a selected handle is larger or outlined, not only brighter.
 - A drag calls `begin`, then `set`, then `end`, also when it is cancelled.
 - The fallback lets the person play the sound without the widget.
@@ -360,15 +363,28 @@ export component Envelope inherits OscairnWidget {
     property <length> stop: root.half + root.inset + root.values[1] * root.span;
 
     Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    // A path for each half, so that a change repaints its half and not the whole widget. Each is a stroke wider than its
+    // half, because a path is drawn half a stroke inside its rectangle: the two meet at the middle.
     Path {
+        x: 0;
+        width: root.half + Theme.stroke;
         stroke: Theme.accent;
         stroke-width: Theme.stroke;
-        viewbox-width: root.width / 1px;
+        viewbox-width: self.width / 1px;
         viewbox-height: root.height / 1px;
         MoveTo { x: root.inset / 1px; y: root.bottom / 1px; }
         LineTo { x: root.peak / 1px; y: root.top / 1px; }
         LineTo { x: root.half / 1px; y: root.top / 1px; }
-        LineTo { x: root.stop / 1px; y: root.bottom / 1px; }
+    }
+    Path {
+        x: root.half - Theme.stroke;
+        width: root.half + Theme.stroke;
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: self.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: 0; y: root.top / 1px; }
+        LineTo { x: (root.stop - root.half + Theme.stroke) / 1px; y: root.bottom / 1px; }
     }
     // The handles: a touch takes the cursor to its stop, and a drag sets the value in one gesture.
     for h[i] in [{ x: root.peak, y: root.top }, { x: root.stop, y: root.bottom }]: Rectangle {

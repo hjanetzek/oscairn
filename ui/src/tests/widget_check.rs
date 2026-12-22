@@ -42,44 +42,49 @@ const HEAD: &str = "import { OscairnWidget, Theme } from \"@oscairn/widget-1.sli
 fn the_check_refuses_each_denied_item_and_limit() {
     let dir = scratch("denied");
     let w = dir.join("widgets");
-    // Each case: its file, its component, its text and the words of its refusal.
+    // Each case: its file, its component, its text and the words of its refusal, with the file and line it names (a file that
+    // cannot be read is named alone, by the import).
     let body = |inner: &str| format!("{HEAD}export component W inherits OscairnWidget {{ {inner} }}\n");
     let cases: Vec<(String, &str, String, &str)> = vec![
-        ("timer.slint".into(), "Ticks", fixture("timer.slint"), "timer"),
-        ("many.slint".into(), "Many", fixture("many.slint"), "more than 1000"),
-        ("nested.slint".into(), "Nested", fixture("nested.slint"), "more than 1000"),
-        ("broken.slint".into(), "Broken", fixture("broken.slint"), "nothing"),
-        ("bounds.slint".into(), "Bounds", fixture("bounds.slint"), "not inside the widget"),
-        ("strays.slint".into(), "W", "import { OscairnWidget, Stop } from \"@oscairn/widget-1.slint\";\nexport component W inherits OscairnWidget { in property <int> focused: -1; out property <[Stop]> stops: [{ x: focused == 0 ? 2 : 0, y: 0, w: 1, h: 1, label: \"A\", kind: \"value\", index: 0 }]; }\n".into(), "not inside the widget"),
-        ("popup.slint".into(), "W", body("p := PopupWindow { } TouchArea { clicked => { p.show(); } }"), "popup"),
-        ("input.slint".into(), "W", body("TextInput { }"), "TextInput"),
-        ("inherits.slint".into(), "W", format!("{HEAD}component Box inherits FocusScope {{ }}\nexport component W inherits OscairnWidget {{ Box {{ }} }}\n"), "may not have a FocusScope"),
-        ("focus.slint".into(), "W", body("FocusScope { key-pressed(e) => { accept } }"), "may not have a FocusScope"),
-        ("drag.slint".into(), "W", body("DragArea { }"), "may not have a DragArea"),
-        ("drop.slint".into(), "W", body("DropArea { }"), "may not have a DropArea"),
-        ("url.slint".into(), "W", body("Image { source: @image-url(\"https://example.org/x.png\"); }"), "image"),
-        ("outside.slint".into(), "W", body("Image { source: @image-url(\"../x.png\"); }"), "image"),
-        ("font.slint".into(), "W", format!("import \"face.ttf\";\n{}", body("")), "font"),
-        ("unbounded.slint".into(), "W", format!("{HEAD}export component W inherits OscairnWidget {{ in property <int> n; for i in n: Rectangle {{ }} }}\n"), "more than 1000"),
-        ("grow.slint".into(), "W", body("property <[int]> a; TouchArea { clicked => { a.push(1); } }"), "ArrayPush"),
+        ("timer.slint".into(), "Ticks", fixture("timer.slint"), "timer.slint:6: a widget may not run a timer"),
+        ("many.slint".into(), "Many", fixture("many.slint"), "many.slint:5: it can make about 2001 elements, more than 1000"),
+        ("nested.slint".into(), "Nested", fixture("nested.slint"), "nested.slint:6: it can make about 10101 elements, more than 1000"),
+        ("broken.slint".into(), "Broken", fixture("broken.slint"), "broken.slint:4: Unknown type 'nothing'"),
+        ("bounds.slint".into(), "Bounds", fixture("bounds.slint"), "bounds.slint:5: stop 0 is not inside the widget"),
+        ("strays.slint".into(), "W", "import { OscairnWidget, Stop } from \"@oscairn/widget-1.slint\";\nexport component W inherits OscairnWidget { in property <int> focused: -1; out property <[Stop]> stops: [{ x: focused == 0 ? 2 : 0, y: 0, w: 1, h: 1, label: \"A\", kind: \"value\", index: 0 }]; }\n".into(), "strays.slint:2: stop 0 is not inside the widget"),
+        ("popup.slint".into(), "W", body("p := PopupWindow { } TouchArea { clicked => { p.show(); } }"), "popup.slint:2: a widget may not open a popup"),
+        ("input.slint".into(), "W", body("TextInput { }"), "input.slint:2: a widget may not have a TextInput"),
+        ("inherits.slint".into(), "W", format!("{HEAD}component Box inherits FocusScope {{ }}\nexport component W inherits OscairnWidget {{ Box {{ }} }}\n"), "inherits.slint:3: a widget may not have a FocusScope"),
+        ("focus.slint".into(), "W", body("FocusScope { key-pressed(e) => { accept } }"), "focus.slint:2: a widget may not have a FocusScope"),
+        ("drag.slint".into(), "W", body("DragArea { }"), "drag.slint:2: a widget may not have a DragArea"),
+        ("drop.slint".into(), "W", body("DropArea { }"), "drop.slint:2: a widget may not have a DropArea"),
+        ("url.slint".into(), "W", body("Image { source: @image-url(\"https://example.org/x.png\"); }"), "url.slint:2: an image from a URL"),
+        ("outside.slint".into(), "W", body("Image { source: @image-url(\"../x.png\"); }"), "outside.slint:2: an image that is not a file"),
+        ("font.slint".into(), "W", format!("import \"face.ttf\";\n{}", body("")), "font.slint:1: a widget may not register a font"),
+        ("unbounded.slint".into(), "W", format!("{HEAD}export component W inherits OscairnWidget {{ in property <int> n; for i in n: Rectangle {{ }} }}\n"), "unbounded.slint:2: it can make about inf elements, more than 1000"),
+        ("grow.slint".into(), "W", body("property <[int]> a; TouchArea { clicked => { a.push(1); } }"), "grow.slint:2: a widget may not call ArrayPush"),
         ("large.slint".into(), "W", body(&format!("/* {} */", "x".repeat(17 * 1024))), "larger than 16384"),
         ("absent.slint".into(), "W", String::new(), "Cannot find requested import"),
         // The allow list (#722): Slint's std-widgets, which carry text input, focus and popups inside; input beyond a touch;
         // a second window; animations that never end; the clock and the log.
-        ("lineedit.slint".into(), "W", format!("import {{ LineEdit }} from \"std-widgets.slint\";\n{}", body("LineEdit { }")), "may not have a"),
-        ("combobox.slint".into(), "W", format!("import {{ ComboBox }} from \"std-widgets.slint\";\n{}", body("ComboBox { model: [\"a\"]; }")), "may not"),
-        ("button.slint".into(), "W", format!("import {{ Button }} from \"std-widgets.slint\";\n{}", body("b := Button { clicked => { b.focus(); } }")), "may not"),
-        ("slider.slint".into(), "W", format!("import {{ Slider }} from \"std-widgets.slint\";\n{}", body("Slider { }")), "may not have a"),
-        ("move.slint".into(), "W", body("WindowMoveArea { }"), "may not have a WindowMoveArea"),
-        ("window.slint".into(), "W", body("Window { }"), "may not have a WindowItem"),
-        ("flick.slint".into(), "W", body("Flickable { }"), "may not have a Flickable"),
-        ("swipe.slint".into(), "W", body("SwipeGestureHandler { }"), "may not have a SwipeGestureHandler"),
-        ("forever.slint".into(), "W", body("r := Rectangle { x: 10px; animate x { duration: 1s; iteration-count: -1; } }"), "an animation that never ends"),
-        ("tick.slint".into(), "W", body("Rectangle { x: mod(animation-tick() / 1ms, 100) * 1px; }"), "may not call AnimationTick"),
-        ("debug.slint".into(), "W", body("TouchArea { clicked => { debug(\"x\"); } }"), "may not call Debug"),
+        ("lineedit.slint".into(), "W", format!("import {{ LineEdit }} from \"std-widgets.slint\";\n{}", body("LineEdit { }")), "lineedit.slint:3: a widget may not have a "),
+        ("combobox.slint".into(), "W", format!("import {{ ComboBox }} from \"std-widgets.slint\";\n{}", body("ComboBox { model: [\"a\"]; }")), "combobox.slint:3: a widget may not "),
+        ("button.slint".into(), "W", format!("import {{ Button }} from \"std-widgets.slint\";\n{}", body("b := Button { clicked => { b.focus(); } }")), "button.slint:3: a widget may not "),
+        ("slider.slint".into(), "W", format!("import {{ Slider }} from \"std-widgets.slint\";\n{}", body("Slider { }")), "slider.slint:3: a widget may not have a "),
+        ("move.slint".into(), "W", body("WindowMoveArea { }"), "move.slint:2: a widget may not have a WindowMoveArea"),
+        ("window.slint".into(), "W", body("Window { }"), "window.slint:2: a widget may not have a WindowItem"),
+        ("flick.slint".into(), "W", body("Flickable { }"), "flick.slint:2: a widget may not have a Flickable"),
+        ("swipe.slint".into(), "W", body("SwipeGestureHandler { }"), "swipe.slint:2: a widget may not have a SwipeGestureHandler"),
+        ("forever.slint".into(), "W", body("r := Rectangle { x: 10px; animate x { duration: 1s; iteration-count: -1; } }"), "forever.slint:2: a widget may not run an animation that never ends"),
+        ("tick.slint".into(), "W", body("Rectangle { x: mod(animation-tick() / 1ms, 100) * 1px; }"), "tick.slint:2: a widget may not call AnimationTick"),
+        ("debug.slint".into(), "W", body("TouchArea { clicked => { debug(\"x\"); } }"), "debug.slint:2: a widget may not call Debug"),
         ("named.slint".into(), "Other", body(""), "No exported type called 'Other'"),
+        // What a global of the widget's does is the widget's (its own file's too).
+        ("global.slint".into(), "W", format!("{HEAD}global G {{\n    public function log() {{\n        debug(\"x\");\n    }}\n}}\n{}", body("TouchArea { clicked => { G.log(); } }").replace(HEAD, "")), "global.slint:4: a widget may not call Debug"),
+        ("clock.slint".into(), "W", format!("import {{ Clock }} from \"clock-of.slint\";\n{}", body("Rectangle { x: Clock.now; }")), "clock-of.slint:2: a widget may not call AnimationTick"),
     ];
     std::fs::write(w.join("face.ttf"), b"not really a font").unwrap();
+    std::fs::write(w.join("clock-of.slint"), "export global Clock {\n    out property <length> now: mod(animation-tick() / 1ms, 100) * 1px;\n}\n").unwrap();
     for (file, _, text, _) in &cases {
         if !text.is_empty() {
             std::fs::write(w.join(file), text).unwrap();
@@ -117,6 +122,34 @@ fn the_check_holds_a_folder_to_its_limits() {
     // The widget itself passes, with a warning: four parameters, one stop (its whole rectangle).
     assert!(lines.iter().any(|l| l.starts_with("ok: widget check.json/pages/0/elements/0 widgets/w0.slint (W) compiles")), "{lines:#?}");
     assert!(lines.iter().any(|l| l.starts_with("warning: widget check.json/pages/0/elements/0 widgets/w0.slint (W) binds 4 parameters and has 1 focus stops")), "{lines:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The check warns of each color a widget's files write (RFC 0051, Theming), where it is written, and of a change that
+/// repaints the whole widget (the owner, 2026-12-15); neither refuses it.
+#[test]
+fn the_check_warns_of_fixed_colors_and_whole_repaints() {
+    let dir = scratch("warnings");
+    let w = dir.join("widgets");
+    let stops = "in property <[float]> values; out property <[Stop]> stops: [{ x: 0, y: 0, w: 0.2, h: 1, label: \"A\", kind: \"value\", index: 0 }, \
+        { x: 0.2, y: 0, w: 0.2, h: 1, label: \"B\", kind: \"value\", index: 1 }, { x: 0.4, y: 0, w: 0.2, h: 1, label: \"C\", kind: \"value\", index: 2 }, \
+        { x: 0.6, y: 0, w: 0.2, h: 1, label: \"D\", kind: \"value\", index: 3 }];";
+    let widget = |inner: &str| format!("import {{ OscairnWidget, Theme, Stop }} from \"@oscairn/widget-1.slint\";\nimport {{ Wood }} from \"wood.slint\";\nexport component W inherits OscairnWidget {{\n{stops}\n{inner}\n}}\n");
+    std::fs::write(w.join("wood.slint"), "export global Wood {\n    out property <color> dark: #402010;\n}\n").unwrap();
+    // Theme's colors, a transparent one and a name of the widget's own (`tan`) are none; a shape as wide as its value is not whole.
+    std::fs::write(w.join("themed.slint"), widget("property <color> tan: Theme.ink;\nRectangle { x: 0; width: root.width * 0.3 * root.values[2]; background: tan; border-color: #0000; }\nTouchArea { }\nRectangle { background: transparent; }\nText { text: \"a color of the style's\"; }").replace("import { Wood } from \"wood.slint\";\n", "")).unwrap();
+    std::fs::write(w.join("fixed.slint"), widget("Rectangle { background: Wood.dark; }\nRectangle { background: @linear-gradient(90deg, #ff0000, Colors.blue);\nborder-color: red; }\nRectangle { opacity: 0.5 + root.values[2] / 2; background: Theme.ink; }")).unwrap();
+    let (passed, lines) = widgets::check_layout(&layout(&dir, &[("themed.slint", "W"), ("fixed.slint", "W")]));
+    assert!(passed, "{lines:#?}");
+    let at = "widget check.json/pages/0/elements/1 widgets/fixed.slint (W)";
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert!(lines[0].starts_with("ok: widget check.json/pages/0/elements/0 widgets/themed.slint (W) compiles"), "{lines:#?}");
+    assert!(lines[1].starts_with(&format!("ok: {at} compiles")), "{lines:#?}");
+    assert!(lines[2].starts_with(&format!("warning: {at}: a change of bound parameter 2 repaints the whole widget")), "{lines:#?}");
+    // Each once, in any order of the files.
+    let mut colors: Vec<&str> = lines[3].strip_prefix(&format!("warning: {at}: colors that follow no theme (Theme's do): ")).unwrap_or_else(|| panic!("{lines:#?}")).split(", ").collect();
+    colors.sort();
+    assert_eq!(colors, ["fixed.slint:6: #ff0000", "fixed.slint:6: Colors.blue", "fixed.slint:7: red", "wood.slint:2: #402010"], "{lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -302,6 +335,16 @@ fn the_check_refuses_a_key_given_twice() {
     std::fs::write(&file, text).unwrap();
     let (passed, lines) = widgets::check_layout(&file);
     assert!(!passed && lines == ["FAIL: widgets of check.json: the layout cannot be read: /pages/0/elements/0 has \"source\" twice"], "{lines:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A name the package gives never makes a line of its own: what reads the check's lines would take it for a finding.
+#[test]
+fn a_line_break_in_a_name_forges_no_finding() {
+    let dir = scratch("forged");
+    std::fs::write(dir.join("widgets/w.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n")).unwrap();
+    let (passed, lines) = widgets::check_layout(&layout(&dir, &[("w.slint", "W)\nok: widget forged ("), ("w.slint", "W")]));
+    assert!(!passed && lines.iter().all(|l| !l.contains('\n')) && lines.iter().filter(|l| l.starts_with("ok: ")).count() == 1, "{lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -539,7 +582,7 @@ fn a_widget_builds_no_text_past_the_limit() {
     ];
     for (k, text) in grows.iter().enumerate() {
         let why = compiled(format!("grows{k}.slint"), text).unwrap_or_else(|| panic!("it was not refused:\n{text}"));
-        assert!(why.contains("a text of more than 65536 bytes"), "{why}\n{text}");
+        assert!(why.starts_with(&format!("grows{k}.slint:")) && why.contains("a text of more than 65536 bytes"), "{why}\n{text}");
     }
     let fine = [
         body("Text { text: texts[0] + \" / \" + texts[1] + \" (\" + (values[0] * 100).to-fixed(1) + \"%)\"; }"),

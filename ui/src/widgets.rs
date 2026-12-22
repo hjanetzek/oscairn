@@ -132,9 +132,60 @@ fn confined(folder: &Path, path: &Path) -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
+/// A file of the widget's folder the loader served: the path the compiler knows it by, its name in the folder, its text.
+struct Served {
+    path: PathBuf,
+    name: String,
+    text: String,
+}
+
+/// Where `at` is written, `<file>:<line>: ` as the compiler's own diagnostics say it, when that is in a file of the
+/// widget's (not the host's library or Slint's).
+fn place(at: &dyn i_slint_compiler::diagnostics::Spanned, served: &[Served]) -> Option<String> {
+    let file = at.source_file()?;
+    let name = &served.iter().find(|s| s.path == file.path())?.name;
+    let span = at.span();
+    span.is_valid().then(|| format!("{name}:{}: ", file.line_column(span.offset, i_slint_compiler::diagnostics::ByteFormat::Utf8).0))
+}
+
+/// Where an element is written, or the component of the widget's it came with.
+fn element_place(e: &i_slint_compiler::object_tree::ElementRc, served: &[Served]) -> Option<String> {
+    e.borrow().debug.iter().find_map(|d| d.node.QualifiedName().and_then(|n| place(&*n, served)).or_else(|| place(&*d.node, served)))
+}
+
+/// What `find` picks of the syntax of the widget's files, each with its place.
+fn written(served: &[Served], find: impl Fn(&i_slint_compiler::parser::SyntaxNode, &i_slint_compiler::parser::SyntaxNode) -> Option<String>) -> Vec<(String, String)> {
+    let mut all = vec![];
+    for file in served {
+        let root = i_slint_compiler::parser::parse(file.text.clone(), Some(&file.path), &mut Default::default());
+        all.extend(root.descendants().filter_map(|n| Some((place(&n, served)?, find(&root, &n)?))));
+    }
+    all
+}
+
+/// The colors written in the widget's files, which follow no theme (RFC 0051, Theming), each with its place: `#rrggbb`,
+/// `red`, `Colors.red`. Not a fully transparent one, nor a name the file declares as its own.
+fn fixed_colors(served: &[Served]) -> Vec<(String, String)> {
+    use i_slint_compiler::parser::SyntaxKind;
+    written(served, |root, n| {
+        if n.kind() != SyntaxKind::Expression {
+            return None;
+        }
+        if let Some(t) = n.child_token(SyntaxKind::ColorLiteral) {
+            let t = t.text().to_string();
+            let clear = (t.len() == 5 && t.ends_with('0')) || (t.len() == 9 && t.ends_with("00"));
+            return (!clear).then_some(t);
+        }
+        let name = n.child_node(SyntaxKind::QualifiedName)?.text().to_string().trim().to_string();
+        let color = name.strip_prefix("Colors.").unwrap_or(&name);
+        let own = || root.descendants().any(|d| d.kind() == SyntaxKind::DeclaredIdentifier && d.text().to_string().trim() == name);
+        (color != "transparent" && i_slint_compiler::lookup::named_colors().contains_key(color) && !own()).then_some(name)
+    })
+}
+
 /// A compiler whose imports reach only the host's library and, when given, the widget's own folder (canonical): the
-/// default loader reads any path (RFC 0051, Security).
-fn compiler(folder: Option<PathBuf>) -> Compiler {
+/// default loader reads any path (RFC 0051, Security). `served` gets each file it reads of the folder.
+fn compiler(folder: Option<PathBuf>, served: Rc<RefCell<Vec<Served>>>) -> Compiler {
     let mut compiler = Compiler::default();
     compiler.set_library_paths(HashMap::from([("oscairn".to_string(), PathBuf::from(LIBRARY_DIR))]));
     compiler.set_file_loader(move |path| {
@@ -142,7 +193,12 @@ fn compiler(folder: Option<PathBuf>) -> Compiler {
             Ok(LIBRARY.to_string())
         } else {
             match &folder {
-                Some(folder) => confined(folder, path).and_then(|p| read_limited(&p)),
+                Some(folder) => confined(folder, path).and_then(|p| {
+                    let text = read_limited(&p)?;
+                    let name = p.strip_prefix(folder).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    served.borrow_mut().push(Served { path: path.to_path_buf(), name, text: text.clone() });
+                    Ok(text)
+                }),
                 None => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder")),
             }
         };
@@ -165,7 +221,7 @@ fn definition(result: slint_interpreter::CompilationResult, name: Option<&str>) 
 /// Compiles a widget's source (the step 1 probe's way: its first component, no Theme of the host's).
 #[cfg(any(test, feature = "widget-probe"))]
 pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinition, String> {
-    definition(block_on(compiler(folder).build_from_source(source.to_string(), PathBuf::from("widget.slint"))), None)
+    definition(block_on(compiler(folder, Default::default()).build_from_source(source.to_string(), PathBuf::from("widget.slint"))), None)
 }
 
 /// Compiles `component` of the widget file `file` in `folder`: through a host file of its own that exports the
@@ -174,11 +230,12 @@ pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinit
 /// `WIDGET_PARAMS` bound parameters when checked standalone.
 #[cfg(test)]
 pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<ComponentDefinition, String> {
-    compile_widget_for(folder, file, component, oscairn_layout::WIDGET_PARAMS)
+    compile_widget_for(folder, file, component, oscairn_layout::WIDGET_PARAMS).map(|(d, _)| d)
 }
 
-/// Compiles and audits `component` of `file` in `folder` for a widget binding `params` parameters.
-fn compile_widget_for(folder: &Path, file: &str, component: &str, params: usize) -> Result<ComponentDefinition, String> {
+/// Compiles and audits `component` of `file` in `folder` for a widget binding `params` parameters. Its definition, and
+/// the files of the folder it is made of.
+fn compile_widget_for(folder: &Path, file: &str, component: &str, params: usize) -> Result<(ComponentDefinition, Vec<Served>), String> {
     let folder = folder.canonicalize().map_err(|e| format!("the widget's folder: {e}"))?;
     let quoted = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
     if !quoted(file) || !component.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
@@ -191,10 +248,12 @@ fn compile_widget_for(folder: &Path, file: &str, component: &str, params: usize)
     // The diagnostics name files from the widget's folder, not the place it is installed in.
     let local = |e: String| e.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), "");
     guard("compile", || {
-        let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
+        let served = Rc::new(RefCell::new(vec![]));
+        let result = block_on(compiler(Some(folder.clone()), served.clone()).build_from_source(host, folder.join("oscairn-widget-host.slint")));
         let d = definition(result, Some(component))?;
-        audit(&d, &folder, params)?;
-        Ok(d)
+        let served = served.take();
+        audit(&d, &folder, &served, params)?;
+        Ok((d, served))
     })
     .map_err(local)
 }
@@ -274,84 +333,110 @@ fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
 /// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
 /// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
 /// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn), no text past `MOST_TEXT`.
-fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Result<(), String> {
+/// A refusal starts with the file and line of what is refused; of what Slint's own files make (a std-widget), where the
+/// widget uses it.
+fn audit(definition: &ComponentDefinition, folder: &Path, served: &[Served], params: usize) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
-    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component, ElementRc, PropertyAnimation};
+    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_all_named_references_in_element, visit_element_expressions, Component, ElementRc, PropertyAnimation};
     let root = definition.root_component();
     // Every component it is made of: its own, those its elements are (a std-widget is one the compiler leaves whole), its
-    // popups', and every element of each.
-    let (mut components, mut elements): (Vec<Rc<Component>>, Vec<ElementRc>) = (vec![root.clone()], vec![]);
+    // popups', the globals of its own files its expressions name (not Slint's style ones, which any Text without a color
+    // names), and every element of each, each with its place.
+    let mut components: Vec<(Rc<Component>, String)> = vec![(root.clone(), String::new())];
+    let mut elements: Vec<(ElementRc, String)> = vec![];
     let mut k = 0;
-    while let Some(c) = components.get(k).cloned() {
+    while let Some((c, from)) = components.get(k).cloned() {
         k += 1;
-        let mut found = vec![];
-        recurse_elem_including_sub_components(&c, &(), &mut |e: &ElementRc, _| found.push(e.clone()));
-        let mut more: Vec<Rc<Component>> = c.popup_windows.borrow().iter().map(|p| p.component.clone()).collect();
-        for e in &found {
-            more.extend(e.borrow().enclosing_component.upgrade());
+        let mut found: Vec<(ElementRc, String)> = vec![];
+        recurse_elem_including_sub_components(&c, &from, &mut |e: &ElementRc, parent: &String| {
+            let at = element_place(e, served).unwrap_or_else(|| parent.clone());
+            found.push((e.clone(), at.clone()));
+            at
+        });
+        let mut more: Vec<(Rc<Component>, String)> = c.popup_windows.borrow().iter().map(|p| (p.component.clone(), element_place(&p.parent_element, served).unwrap_or_else(|| from.clone()))).collect();
+        for (e, at) in &found {
+            more.extend(e.borrow().enclosing_component.upgrade().map(|c| (c, at.clone())));
             let mut base = e.borrow().base_type.clone();
             while let ElementType::Component(b) = base {
                 base = b.root_element.borrow().base_type.clone();
-                more.push(b);
+                more.push((b, at.clone()));
             }
+            visit_all_named_references_in_element(e, |r| {
+                let named = r.element().borrow().enclosing_component.upgrade();
+                more.extend(named.filter(|c| c.is_global() && element_place(&c.root_element, served).is_some()).map(|c| (c, at.clone())));
+            });
         }
         for m in more {
-            if !components.iter().any(|x| Rc::ptr_eq(x, &m)) {
+            if !components.iter().any(|(x, _)| Rc::ptr_eq(x, &m.0)) {
                 components.push(m);
             }
         }
         for e in found {
-            if !elements.iter().any(|x| Rc::ptr_eq(x, &e)) {
+            if !elements.iter().any(|(x, _)| Rc::ptr_eq(x, &e.0)) {
                 elements.push(e);
             }
         }
     }
     let mut refused: Option<String> = None;
+    // The place of the element or component whose expressions `check` reads, for an expression that has none of its own.
+    let here = RefCell::new(String::new());
     let mut check = |x: &Expression| {
         if refused.is_some() {
             return;
         }
         match x {
-            Expression::FunctionCall { function: Callable::Builtin(b), .. } => {
+            Expression::FunctionCall { function: Callable::Builtin(b), source_location, .. } => {
                 let name = format!("{b:?}");
                 let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
                 if !ALLOWED_CALLS.contains(&name) {
-                    refused = Some(format!("a widget may not call {name}"));
+                    refused = Some(format!("{}a widget may not call {name}", place(source_location, served).unwrap_or_else(|| here.borrow().clone())));
                 }
             }
-            Expression::ImageReference { resource_ref, .. } => match resource_ref {
-                ImageReference::Path(p) => {
-                    let file = confined(folder, Path::new(p.as_str())).ok().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MOST_IMAGE));
-                    match file.map(|f| pixels(&f)) {
-                        None => refused = Some(format!("an image that is not a file of at most {MOST_IMAGE} bytes in the widget's folder")),
-                        Some(Err(why)) => refused = Some(why),
-                        Some(Ok(_)) => {}
+            Expression::ImageReference { resource_ref, source_location, .. } => {
+                let why = match resource_ref {
+                    ImageReference::Path(p) => {
+                        let file = confined(folder, Path::new(p.as_str())).ok().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MOST_IMAGE));
+                        match file.map(|f| pixels(&f)) {
+                            None => Some(format!("an image that is not a file of at most {MOST_IMAGE} bytes in the widget's folder")),
+                            Some(Err(why)) => Some(why),
+                            Some(Ok(_)) => None,
+                        }
                     }
-                }
-                ImageReference::Url(_) => refused = Some("an image from a URL".into()),
-                _ => {}
-            },
+                    ImageReference::Url(_) => Some("an image from a URL".into()),
+                    _ => None,
+                };
+                refused = why.map(|why| format!("{}{why}", place(source_location, served).unwrap_or_else(|| here.borrow().clone())));
+            }
             _ => {}
         }
     };
-    for c in &components {
-        if !c.timers.borrow().is_empty() {
-            return Err("a widget may not run a timer".into());
+    for (c, from) in &components {
+        let at = element_place(&c.root_element, served).unwrap_or_else(|| from.clone());
+        if let Some(t) = c.timers.borrow().first() {
+            let at = t.element.upgrade().and_then(|e| element_place(&e, served)).unwrap_or(at);
+            return Err(format!("{at}a widget may not run a timer"));
         }
-        if !c.popup_windows.borrow().is_empty() {
-            return Err("a widget may not open a popup".into());
+        if let Some(p) = c.popup_windows.borrow().first() {
+            let at = element_place(&p.component.root_element, served).unwrap_or(at);
+            return Err(format!("{at}a widget may not open a popup"));
         }
         if !c.init_code.borrow().font_registration_code.is_empty() {
-            return Err("a widget may not register a font".into());
+            use i_slint_compiler::parser::SyntaxKind;
+            let fonts = written(served, |_, n| {
+                let file = n.child_token(SyntaxKind::StringLiteral).filter(|_| n.kind() == SyntaxKind::ImportSpecifier)?.text().to_lowercase();
+                [".ttf\"", ".ttc\"", ".otf\""].iter().any(|x| file.ends_with(x)).then_some(file)
+            });
+            return Err(format!("{}a widget may not register a font", fonts.first().map_or(&at, |(at, _)| at)));
         }
+        here.replace(at);
         for x in c.init_code.borrow().iter() {
             x.visit_recursive(&mut check);
         }
     }
     // The elements it can make, repeated ones counted through every level of nesting (a repeater in a repeater makes
     // the product of their counts), before one is made.
-    let longest = elements.iter().fold(0usize, |most, e| {
+    let longest = elements.iter().fold(0usize, |most, (e, _)| {
         let mut most = most;
         visit_element_expressions(e, |x, _, _| {
             x.visit_recursive(&mut |y| {
@@ -364,7 +449,8 @@ fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Resu
     });
     let made = weight(&root.root_element, 1., longest, params);
     if made > MOST_ELEMENTS as f64 {
-        return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
+        let at = element_place(&heaviest(&root.root_element, 1., longest, params), served).unwrap_or_default();
+        return Err(format!("{at}it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
     // An animation ends: its iteration count is a number of zero or more written in the file (-1 runs for ever, and
     // would redraw the shell as long as the page is shown).
@@ -378,7 +464,7 @@ fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Resu
         }
     };
     let allowed: Vec<&str> = ALLOWED_ELEMENTS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
-    for e in &elements {
+    for (e, at) in &elements {
         // What it is made of: the native class the compiler resolved it to (through the components it inherits) and that
         // class's parents; an element of a component is checked as that component's elements are.
         let mut base = e.borrow().base_type.clone();
@@ -388,8 +474,8 @@ fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Resu
         let window_root = e.borrow().enclosing_component.upgrade().is_some_and(|c| Rc::ptr_eq(&c.root_element, e) && (Rc::ptr_eq(&c, &root) || c.id == "OscairnWidget"));
         match base {
             ElementType::Native(n) if n.class_name == "WindowItem" && window_root => {}
-            ElementType::Native(n) if !allowed.contains(&n.class_name.as_str()) => return Err(format!("a widget may not have a {}", n.class_name)),
-            ElementType::Builtin(b) => return Err(format!("a widget may not have a {}", b.name)),
+            ElementType::Native(n) if !allowed.contains(&n.class_name.as_str()) => return Err(format!("{at}a widget may not have a {}", n.class_name)),
+            ElementType::Builtin(b) => return Err(format!("{at}a widget may not have a {}", b.name)),
             _ => {}
         }
         let el = e.borrow();
@@ -402,10 +488,11 @@ fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Resu
             })
             .chain(el.transitions.iter().flat_map(|t| t.property_animations.iter().map(|(_, _, a)| a.clone())))
             .collect();
-        if !animations.iter().all(ends) {
-            return Err("a widget may not run an animation that never ends".into());
+        if let Some(a) = animations.iter().find(|a| !ends(a)) {
+            return Err(format!("{}a widget may not run an animation that never ends", element_place(a, served).as_ref().unwrap_or(at)));
         }
         drop(el);
+        here.replace(at.clone());
         visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
     }
     if let Some(why) = refused {
@@ -446,9 +533,14 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
     }
 }
 
+/// How many times `e` itself is made, at most: once unless it is repeated.
+fn own_repeats(e: &i_slint_compiler::object_tree::ElementRc, longest: usize, params: usize) -> f64 {
+    e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest, params) })
+}
+
 /// The elements `e` and what it holds can make, `times` over (its repeaters' counts multiplied through the levels).
 fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize, params: usize) -> f64 {
-    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest, params) });
+    let times = times * own_repeats(e, longest, params);
     let mut made = times;
     for c in held(e) {
         made += weight(&c, times, longest, params);
@@ -457,6 +549,15 @@ fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usi
         }
     }
     made
+}
+
+/// The element whose repeats make more than `MOST_ELEMENTS`: the innermost that alone does, down from `e`.
+fn heaviest(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize, params: usize) -> i_slint_compiler::object_tree::ElementRc {
+    let within = times * own_repeats(e, longest, params);
+    match held(e).into_iter().find(|c| weight(c, within, longest, params) > MOST_ELEMENTS as f64) {
+        Some(c) => heaviest(&c, within, longest, params),
+        None => e.clone(),
+    }
 }
 
 /// What an element holds: its own children, and those of the component it is (a repeated element's body, a component
@@ -798,7 +899,7 @@ pub fn idle() -> bool {
         done
     }) || !passed(&job.key);
     if !done {
-        let outcome = compile_widget_for(&job.folder, &job.key.file, &job.key.component, job.params).and_then(|definition| {
+        let outcome = compile_widget_for(&job.folder, &job.key.file, &job.key.component, job.params).and_then(|(definition, _)| {
             let stops = guard("trial", || trial(&definition, &job))?;
             Ok(Rc::new(Ready { key: job.key.clone(), definition, stops }))
         });
@@ -864,6 +965,8 @@ struct Alone {
     contract: Contract,
     size: (u32, u32),
     buffer: Vec<slint::platform::software_renderer::Rgb565Pixel>,
+    /// The pixels the last frame repainted.
+    painted: u64,
 }
 
 impl Alone {
@@ -878,16 +981,15 @@ impl Alone {
         let contract = Contract::new(definition, params);
         contract.bind(&instance, None);
         instance.show().map_err(|e| format!("not shown: {e}"))?;
-        Ok(Alone { window, instance, contract, size, buffer: vec![Rgb565Pixel::default(); size.0 as usize * size.1 as usize] })
+        Ok(Alone { window, instance, contract, size, buffer: vec![Rgb565Pixel::default(); size.0 as usize * size.1 as usize], painted: 0 })
     }
 
     /// A frame of what changed, and how long it took.
     fn frame(&mut self) -> Duration {
         let t = Instant::now();
-        let (buffer, w) = (&mut self.buffer, self.size.0 as usize);
-        self.window.draw_if_needed(|r| {
-            r.render(buffer, w);
-        });
+        let (buffer, w, painted) = (&mut self.buffer, self.size.0 as usize, &mut self.painted);
+        *painted = 0;
+        self.window.draw_if_needed(|r| *painted = r.render(buffer, w).iter().map(|(_, s)| u64::from(s.width) * u64::from(s.height)).sum());
         t.elapsed()
     }
 
@@ -941,6 +1043,32 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     }
     let _ = alone.instance.hide();
     Ok(stops)
+}
+
+/// The first bound parameter whose change alone repaints the widget's whole rectangle (nine tenths of it: a margin is not
+/// bounding a shape), which is what a frame costs on a device (RFC 0051, Device cost).
+/// shortcut: a layout's widgets share `left` for this, and what is past it is not tried, so the check keeps within its
+/// time; more of it when a layout of many slow widgets matters.
+fn repaints_whole(definition: &ComponentDefinition, job: &Job, left: &mut Duration) -> Result<Option<usize>, String> {
+    let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    let texts = vec![TRIAL_TEXT.to_string(); job.params];
+    let (steps, waiting) = (vec![0; job.params], vec![-1.; job.params]);
+    let mut values = vec![0.3; job.params];
+    alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, -1, -1);
+    alone.frame();
+    for i in 0..job.params {
+        if left.is_zero() {
+            break;
+        }
+        values[i] = 0.7;
+        alone.contract.update(Some(&alone.instance), &values, &texts, &steps, &waiting, -1, -1);
+        *left = left.saturating_sub(alone.frame());
+        if alone.painted * 10 >= u64::from(job.size.0) * u64::from(job.size.1) * 9 {
+            return Ok(Some(i));
+        }
+    }
+    let _ = alone.instance.hide();
+    Ok(None)
 }
 
 /// The elements under `root`, `root` counted: past `MOST_ELEMENTS` the count stops. Its repeaters are made as it goes.
@@ -2093,8 +2221,7 @@ impl slint::platform::Platform for Checking {
 /// child process with a timeout and a memory limit, its stderr kept. Every `widget` element of the layout file is
 /// compiled, audited and tried as the runtime does before drawing it (`compile_widget`, `trial`: the same loader and
 /// limits), and the layout folder's `widgets/` is held to its limits. One line for each finding, `ok: `, `FAIL: ` or
-/// `warning: `, and whether nothing failed. shortcut: the deny list of `audit`, not the RFC's allow list; no warning on
-/// color literals or on shapes that repaint the whole widget; the frame time is this computer's, not the device's.
+/// `warning: `, and whether nothing failed. shortcut: the frame time is this computer's, not the device's.
 pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
     let _ = slint::platform::set_platform(Box::new(Checking)); // the tests have set theirs
     let mut lines = vec![];
@@ -2118,11 +2245,12 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
     // The first text a process draws loads its fonts (tens of milliseconds): drawn once before any widget is timed, as
     // the shell has long done before it tries one.
     let warm = "export component Warm inherits Window { Text { text: \"Warm 0123\"; } }";
-    if let Ok(d) = definition(block_on(compiler(None).build_from_source(warm.into(), PathBuf::from("warm.slint"))), None) {
+    if let Ok(d) = definition(block_on(compiler(None, Default::default()).build_from_source(warm.into(), PathBuf::from("warm.slint"))), None) {
         if let Ok(mut alone) = Alone::new(&d, 0, (64, 32), 1.) {
             alone.frame();
         }
     }
+    let mut left = Duration::from_secs(1);
     for (path, w) in found {
         let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
         let (source, component) = (text("source"), text("component"));
@@ -2144,16 +2272,35 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
         let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, choices: choices_of(&doc, w) };
-        let outcome = compile_widget_for(&folder, file, component, params).and_then(|d| guard("trial", || trial(&d, &job)));
+        let outcome = compile_widget_for(&folder, file, component, params).and_then(|(d, served)| {
+            // What a trial refuses is said at the component's line, its stops' at theirs.
+            let root = d.root_component().root_element.clone();
+            let listed = root.borrow().binding("stops").and_then(|b| place(&*b, &served));
+            let own = element_place(&root, &served).unwrap_or_default();
+            let stops = guard("trial", || trial(&d, &job)).map_err(|why| format!("{}{why}", listed.filter(|_| why.starts_with("stop ")).unwrap_or(own)))?;
+            let whole = guard("trial", || repaints_whole(&d, &job, &mut left))?;
+            Ok((stops, whole, fixed_colors(&served)))
+        });
         match outcome {
             Err(why) => lines.push(format!("FAIL: {at}: {why}")),
-            Ok(stops) => {
+            Ok((stops, whole, colors)) => {
                 lines.push(format!("ok: {at} compiles and draws within the limits at {}x{}, {} focus stops", size.0, size.1, stops.len()));
                 if params > stops.len() {
                     lines.push(format!("warning: {at} binds {params} parameters and has {} focus stops: the rest are reached only on the generated editor", stops.len()));
                 }
+                if let Some(i) = whole {
+                    lines.push(format!("warning: {at}: a change of bound parameter {i} repaints the whole widget, which is slow on a device: bound each shape to the part it draws"));
+                }
+                if !colors.is_empty() {
+                    let all: Vec<String> = colors.iter().map(|(place, color)| format!("{place}{color}")).collect();
+                    lines.push(format!("warning: {at}: colors that follow no theme (Theme's do): {}", all.join(", ")));
+                }
             }
         }
+    }
+    // A finding is one line: a line break in a name the package gives (a file, a component) never starts another.
+    for l in &mut lines {
+        *l = l.replace(char::is_control, " ");
     }
     (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
 }
