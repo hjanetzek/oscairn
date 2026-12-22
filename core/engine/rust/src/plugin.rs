@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A plugin instance as the graph and PreparedInstrument hold it (plugin_host.h's PluginHost): in the engine's process (the
 //! CLAP host's Instance, ClapHost) or in a worker process (the worker host's face, RustWorkerHost), where the placement
-//! policy puts it (loadPlugin). Each call is the Instance's, answered by the worker's node for a plugin in a worker.
+//! policy puts it (loadPlugin); or, rendering offline, an LV2 bundle (lv2.rs). Each call is the Instance's, answered by the worker's node for a plugin in a worker.
 use crate::worker_host::GroupRoute;
 use crate::worker_host::face::{load_in_worker, placement_policy, WorkerPlugin};
 use crate::PlacementMode;
@@ -17,6 +17,8 @@ use std::ffi::c_void;
 pub enum Plugin {
     Clap(Instance),
     Worker(Box<WorkerPlugin>),
+    #[cfg(feature = "lv2")]
+    Lv2(Box<crate::lv2::Lv2Plugin>),
 }
 impl From<Instance> for Plugin {
     fn from(i: Instance) -> Plugin {
@@ -29,6 +31,8 @@ macro_rules! each {
         match $self {
             Plugin::Clap($h) => $e,
             Plugin::Worker($h) => $e,
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2($h) => $e,
         }
     };
 }
@@ -46,7 +50,13 @@ impl Plugin {
             source.pop();
         }
         if source.extension().is_some_and(|e| e == "lv2") {
-            return Instance::load_with_assets(path, id, rate, frames, offline, memory_room, assets).map(Plugin::Clap);
+            #[cfg(feature = "lv2")]
+            return crate::lv2::Lv2Plugin::load(path, id, rate, frames, offline).map(|h| Plugin::Lv2(Box::new(h)));
+            #[cfg(not(feature = "lv2"))]
+            {
+                oscairn_clap_host::note_plugin_load();
+                return Err(Failure::runtime("LV2 support is disabled; build with -DOSCAIRN_LV2=ON"));
+            }
         }
         let policy = placement_policy();
         if !policy.worker.is_empty() && policy.placement(id) == PlacementMode::Worker {
@@ -58,8 +68,17 @@ impl Plugin {
     pub fn worker(&self) -> Option<&WorkerPlugin> {
         match self {
             Plugin::Worker(w) => Some(w),
-            Plugin::Clap(_) => None,
+            _ => None,
         }
+    }
+    /// The IDs of the ports that make its main audio bus (PluginHost::mainAudioPorts), none where that is ambiguous: the
+    /// port flagged main, else the only one; LV2's ports are mono, so its bus is all of them, two at most.
+    pub fn main_bus(&self, input: bool) -> Vec<u32> {
+        #[cfg(feature = "lv2")]
+        if let Plugin::Lv2(h) = self {
+            return h.ports(input, |p| if p.len() > 2 { Vec::new() } else { p.iter().map(|p| p.id).collect() });
+        }
+        self.ports(input, |p| crate::graph::main_port_of(p).into_iter().collect())
     }
     pub fn in_worker(&self) -> bool {
         self.worker().is_some()
@@ -69,6 +88,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.failure().to_owned(),
             Plugin::Worker(w) => w.failure(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => String::new(),
         }
     }
     pub fn descriptor<R>(&self, f: impl FnOnce(&Descriptor) -> R) -> R {
@@ -152,6 +173,8 @@ impl Plugin {
             Plugin::Clap(h) => h.set_assets(assets),
             // The worker's requests are answered from the resolver the table is over (face.rs's answer), its list from the table's items.
             Plugin::Worker(w) => w.set_assets(assets),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => {} // lv2.rs's shortcut
         }
     }
     pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {
@@ -167,6 +190,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.effect_context().map(Plugin::Clap),
             Plugin::Worker(w) => w.effect_context().map(|c| Plugin::Worker(Box::new(c))),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
         }
     }
     pub fn presets(&self) -> Vec<(String, String)> {
@@ -241,6 +266,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.discard_sound(id),
             Plugin::Worker(w) => w.discard_sound(id, cut_tail),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => h.discard_sound(id),
         }
     }
     pub fn choke_retiring(&self) -> bool {
@@ -338,6 +365,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.statistics().last_microseconds,
             Plugin::Worker(w) => w.block_microseconds(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => h.statistics().last_microseconds,
         }
     }
     /// A block started on a worker, its result taken by finish_process; false where it renders in process() instead.

@@ -16,6 +16,8 @@ mod edit_notes;
 mod event;
 pub mod math;
 pub mod graph;
+#[cfg(feature = "lv2")]
+mod lv2;
 mod notes;
 #[cfg(feature = "package")]
 mod package;

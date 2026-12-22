@@ -20,8 +20,11 @@ fn main() {
             } else if let Some(lib) = token.strip_prefix("-l") {
                 println!("cargo::rustc-link-lib={lib}");
                 linked = true;
-            } else if token.ends_with(".a") || token.ends_with(".so") || token.ends_with(".dylib") {
-                println!("cargo::rustc-link-arg={token}");
+            } else if let Some((dir, lib, kind)) = library(token) {
+                // By name and folder, not as a link argument: that one reaches this crate's own tests only, not the
+                // programs that use it (hosts/render).
+                println!("cargo::rustc-link-search=native={dir}");
+                println!("cargo::rustc-link-lib={kind}={lib}");
                 linked = true;
             } else if !token.starts_with('-') {
                 // pkg-config may hand over a bare library name (LILV_LINK_LIBRARIES holds names or
@@ -39,4 +42,12 @@ fn main() {
         }
         println!("cargo::rustc-link-lib=lilv");
     }
+}
+
+/// A library file's folder, name and link kind.
+fn library(file: &str) -> Option<(&str, &str, &str)> {
+    let (dir, name) = file.rsplit_once('/')?;
+    let name = name.strip_prefix("lib")?;
+    let shared = name.strip_suffix(".so").or_else(|| name.strip_suffix(".dylib")).map(|lib| (dir, lib, "dylib"));
+    shared.or_else(|| name.strip_suffix(".a").map(|lib| (dir, lib, "static:-bundle")))
 }
