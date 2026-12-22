@@ -23,6 +23,7 @@ pub struct Lv2Plugin {
     parameters: Vec<Parameter>,
     inputs: Vec<Port>,
     outputs: Vec<Port>,
+    offline: bool,
 }
 
 // SAFETY: the host's threads are plugin_host.h's: one control thread and one audio thread, which it keeps apart itself
@@ -119,7 +120,7 @@ impl Lv2Plugin {
             .collect();
         let ports = |list: &[lv2::Port]| list.iter().map(|p| Port { id: p.id, name: c(&p.name), channels: p.channels, flags: p.flags }).collect();
         let (inputs, outputs) = (ports(host.input_ports()), ports(host.output_ports()));
-        Ok(Lv2Plugin { host: UnsafeCell::new(host), assets: UnsafeCell::new(None), descriptor, parameters, inputs, outputs })
+        Ok(Lv2Plugin { host: UnsafeCell::new(host), assets: UnsafeCell::new(None), descriptor, parameters, inputs, outputs, offline })
     }
     fn host(&self) -> &Host {
         // SAFETY: as host_mut.
@@ -132,6 +133,10 @@ impl Lv2Plugin {
         unsafe { &mut *self.host.get() }
     }
 
+    /// The mode it was loaded in, for a pool's later instances.
+    pub fn offline(&self) -> bool {
+        self.offline
+    }
     pub fn descriptor<R>(&self, f: impl FnOnce(&Descriptor) -> R) -> R {
         f(&self.descriptor)
     }

@@ -6,8 +6,6 @@
 //! 24, `clap_event_param_gesture_t` 20, `clap_event_transport_t` 104).
 #![allow(non_camel_case_types, non_snake_case)]
 
-use crate::patch::{PropertyInfo, PropertyType, PropertyValue};
-
 pub type clap_id = u32;
 pub const CLAP_INVALID_ID: clap_id = u32::MAX;
 
