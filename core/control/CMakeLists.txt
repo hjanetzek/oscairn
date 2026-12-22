@@ -394,8 +394,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(control-rust PROPERTIES TIMEOUT 2400)
     # RFC 0045's timed blocks alone on the machine, which control-rust leaves out; not timed under a sanitizer (worker_timing).
     if(control_rust_env)
-        add_test(NAME control-rust-timing COMMAND ${control_rust_env} $<$<BOOL:${worker_timing}>:CI=1> ${control_cargo} --offline --test worker_timing --test worker_deadline -- --include-ignored
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMAND_EXPAND_LISTS)
+        set(control_timing_env ${control_rust_env})
+        if(worker_timing)
+            list(APPEND control_timing_env CI=1)
+        endif()
+        add_test(NAME control-rust-timing COMMAND ${control_timing_env} ${control_cargo} --offline --test worker_timing --test worker_deadline -- --include-ignored
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
         set_tests_properties(control-rust-timing PROPERTIES TIMEOUT 2400 RUN_SERIAL TRUE)
     endif()
     if(OSCAIRN_CONTROL STREQUAL "rust")
