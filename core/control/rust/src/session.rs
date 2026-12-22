@@ -188,7 +188,7 @@ impl Session {
             midi_port_list: h.port_list,
             refused_loads: self.performance.refused_loads,
             refusal: self.performance.refusal.clone(),
-            graph_event_drops: 0,
+            graph_event_drops: self.graph.event_drops(),
             midi_event_drops: h.midi_drops + self.midi_event_drops(),
             notices,
             held_notes: self.held_notes(),
