@@ -107,6 +107,7 @@ because Buildroot needs a case-sensitive Linux file system.
 ```sh
 os/build.sh                       # build oscairn_qemu_aarch64_defconfig
 os/build.sh test                  # boot it in QEMU and check that Oscairn starts
+os/build.sh test-https            # boot it in QEMU and check fetching packages over HTTPS
 ```
 
 A clean build took 12 minutes on a 16-core Mac (Docker with 8 GB of memory) with the
@@ -121,6 +122,12 @@ engine reports the audio device it opened, a screenshot shows a picture (Home), 
 started in the guest shows its window below the top bar, with the UI back after it. Whether sound actually plays is what `os/build.sh record`
 checks.
 Results: `build-os/test` (console log and screenshots).
+
+`os/build.sh test-https` boots the image with a network card and has its engine fetch from an HTTPS
+server beside QEMU. It passes when a certificate from a test authority is refused until the image's CA
+bundle has that authority and accepted after, one for another host name, expired or not yet valid is
+refused, a server that never answers ends the fetch, and nothing is fetched while the clock is not set.
+The console log is in `build-os/https`.
 
 To hear what the image plays, `os/build.sh record [SECONDS]` boots it with a virtio sound
 card and QEMU writes everything Oscairn plays to `build-os/record/oscairn.wav` (44.1 kHz,

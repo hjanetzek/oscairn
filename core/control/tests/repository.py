@@ -15,7 +15,7 @@ With WEB-RPC-SERVER, the same from a local web server instead. Over HTTPS (RFC 0
 certificate from an authority the system does not trust is refused. The rest runs over HTTPS
 only where the system trusts a test authority, which the test cannot arrange itself:
 OSCAIRN_TEST_CA names a folder holding that authority's ca.pem and ca.key (set up in a throwaway
-VM or container); a wrong host name is then refused too.
+VM or container); a wrong host name and an expired certificate are then refused too.
 """
 import gzip
 import hashlib
@@ -260,14 +260,14 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                 '-keyout', folder / 'ca.key', '-out', folder / 'ca.pem')
             return folder
 
-        def serve(ca=None):
-            """A server for the tree on 127.0.0.1, and its address: over HTTPS for localhost, signed by ca, if given."""
+        def serve(ca=None, days=2):
+            """A server for the tree on 127.0.0.1, and its address: over HTTPS for localhost, signed by ca for that many days (-1: expired), if given."""
             server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
             if ca:
-                name = temp / f'localhost-{ca.name}'
+                name = temp / f'localhost-{ca.name}{days}'
                 run(openssl, 'req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', name.with_suffix('.key'), '-out', name.with_suffix('.csr'))
                 name.with_suffix('.ext').write_text('subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\nauthorityKeyIdentifier=keyid\n')
-                run(openssl, 'x509', '-req', '-days', '2', '-set_serial', str(int.from_bytes(os.urandom(8), 'big')), '-in', name.with_suffix('.csr'),
+                run(openssl, 'x509', '-req', '-days', str(days), '-set_serial', str(int.from_bytes(os.urandom(8), 'big')), '-in', name.with_suffix('.csr'),
                     '-CA', ca / 'ca.pem', '-CAkey', ca / 'ca.key', '-extfile', name.with_suffix('.ext'), '-out', name.with_suffix('.pem'))
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 context.load_cert_chain(name.with_suffix('.pem'), name.with_suffix('.key'))
@@ -419,8 +419,12 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                 if trusted:
                     refused = job('packages.list', {'source': base.replace('localhost', '127.0.0.1')})
                     check(refused['state'] == 'failed' and fetched() == [], 'a certificate for another host name is refused: ' + refused['error'])
+                    other, address = serve(trusted, days=-1)
+                    refused = job('packages.list', {'source': address})
+                    check(refused['state'] == 'failed' and fetched() == [], 'an expired certificate is refused: ' + refused['error'])
+                    other.shutdown()
                 else:
-                    print('OSCAIRN_TEST_CA not set; HTTPS with a trusted certificate and a wrong host name not checked')
+                    print('OSCAIRN_TEST_CA not set; HTTPS with a trusted certificate, a wrong host name and an expired certificate not checked')
         finally:
             p.stdin.close()
             p.wait(timeout=30)
