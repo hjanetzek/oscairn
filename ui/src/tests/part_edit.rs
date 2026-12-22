@@ -696,8 +696,8 @@ fn part_edit_column_scrolls_by_the_dial_a_finger_and_the_bar() {
     super::owner::finger_on(&ui, (x, top + 5.), (x, top + 5.), 0);
     settle(&mut f, &graph);
     assert_eq!((e.get_chosen(), at(&ui).2.as_str(), e.get_offset()), (2, "Effect 1", 2000));
-    // A tap in the gap between two tiles is on neither.
-    let gap = top + touch + t.get_pad_tight() / 2.;
+    // A tap in the gap between two tiles (the two after the chosen one) is on neither.
+    let gap = top + pitch + touch + t.get_pad_tight() / 2.;
     super::owner::finger_on(&ui, (x, gap), (x, gap), 0);
     assert_eq!(e.get_chosen(), 2);
 
