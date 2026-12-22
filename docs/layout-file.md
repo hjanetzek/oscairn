@@ -225,7 +225,7 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
   "selection": "operator",                 // optional: the id of a selection or table on the page
   "knobs": [                               // optional (#736): per entry of `selection`, indices into `parameters`
     [0, 1], [2, 3] ],                      //   the screen knobs play for the chosen entry
-  "data": [],                              // optional: the names of plugin-computed feeds (not drawn yet, #626)
+  "data": [],                              // optional: the names of plugin-computed feeds, at most 16 fed (oscairn.widget-data)
   "fallback": { "element": "view", "name": "envelope" },  // required: drawn wherever the widget cannot be
   "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }           // required
 ```

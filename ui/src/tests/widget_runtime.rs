@@ -576,6 +576,94 @@ fn a_value_that_is_not_a_number_never_reaches_the_engine() {
     assert!(sent.is_empty(), "{sent:?}");
 }
 
+/// The answers to the requests of the control layer's own transcript (widget-data.txt, which the C++ and the Rust server
+/// both replay) that ask for these feeds: what the test plugin computed.
+#[cfg(feature = "widgets")]
+fn recorded(id: u64) -> serde_json::Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/control/tests/transcripts/widget-data.txt");
+    let text = std::fs::read_to_string(path).unwrap();
+    let answer = |l: &str| serde_json::from_str::<serde_json::Value>(l.strip_prefix("< ")?).ok().filter(|v| v["id"] == id);
+    text.lines().find_map(answer).unwrap()["result"].clone()
+}
+
+/// The `widgets.data` requests sent since the last time.
+#[cfg(feature = "widgets")]
+fn asked(p: &Page) -> Vec<serde_json::Value> {
+    std::mem::take(&mut p.borrow_mut().out).into_iter().filter(|o| o.1 == "widgets.data").map(|o| o.2).collect()
+}
+
+/// A plugin's feeds reach the widget that names them, asked for only while its page is shown and one request at a time;
+/// a feed left out of an answer (it did not answer in time) and a request that fails keep its last numbers (#626).
+#[test]
+#[cfg(feature = "widgets")]
+fn a_plugins_feeds_reach_the_widget() {
+    let mut s = Screen::sized(1280, 720);
+    let mut doc: serde_json::Value = serde_json::from_str(&layout("feeds.slint", "Feeds", 1)).unwrap();
+    doc["pages"][0]["elements"][0]["data"] = json!(["curve", "frames", "curve"]);
+    let p = open(&mut s, &layouts(), "1.0", doc.to_string(), false);
+    assert!(asked(&p).is_empty(), "the fallback draws no feed");
+    idle(&mut s);
+    assert_eq!(asked(&p), [json!({"node": 3, "feeds": [{"name": "curve"}, {"name": "frames"}]})]);
+    let shows = |name: &str| match instance(&p).get_property(name).unwrap() {
+        slint_interpreter::Value::Number(n) => n,
+        v => panic!("{name}: {v:?}"),
+    };
+    let all = || ["feeds", "length", "first", "second"].map(shows);
+    assert_eq!(all(), [3., 0., 0., 0.], "empty until the plugin answers");
+    p.borrow_mut().shown();
+    assert!(asked(&p).is_empty(), "one request at a time");
+
+    s.frame();
+    let empty = s.pixels.clone();
+    assert!(!p.borrow_mut().reply(Request::Data(3), Ok(recorded(5))));
+    assert_eq!(all(), [3., 3., 2., 1.]);
+    s.frame();
+    assert_ne!(empty, s.pixels, "the numbers are drawn");
+
+    // The revisions it has are sent; what an answer leaves out stays, and so does everything when there is no answer.
+    p.borrow_mut().ask_data();
+    let (curve, frames) = (&recorded(5)["feeds"][0]["revision"], &recorded(5)["feeds"][1]["revision"]);
+    assert_eq!(asked(&p), [json!({"node": 3, "feeds": [{"name": "curve", "revision": curve}, {"name": "frames", "revision": frames}]})]);
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "frames", "revision": 9, "values": [7]}]})));
+    assert_eq!(all(), [3., 3., 2., 7.], "a stalled feed keeps its last numbers");
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": curve}]})));
+    p.borrow_mut().reply(Request::Data(3), Err(crate::client::Error { code: -32000, message: "busy".into(), data: Default::default() }));
+    p.borrow_mut().reply(Request::Data(4), Ok(json!({"feeds": [{"name": "curve", "revision": 1, "values": [1, 1]}]})));
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": 2, "values": 5}, {"name": 5}, null]})));
+    assert_eq!(all(), [3., 3., 2., 7.], "no answer, another node's or a malformed one changes nothing");
+    s.frame();
+    assert!(!stops(&s.ui).is_empty(), "still drawn");
+
+    // Answers with nothing new are asked for less often, at most every 250 ms; a value that moves makes it soon again.
+    assert_eq!(p.borrow().data_wait().as_millis(), 250);
+    p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 0.9}]}));
+    assert_eq!(p.borrow().data_wait().as_millis(), 34);
+
+    // Another screen over it: nothing asked.
+    p.borrow_mut().out.clear();
+    s.ui.set_screen(0);
+    p.borrow_mut().ask_data();
+    assert!(asked(&p).is_empty(), "asked with its page not shown");
+    s.ui.set_screen(7);
+    p.borrow_mut().shown();
+    assert_eq!(asked(&p).len(), 1, "asked again when the page returns");
+}
+
+/// Stops that follow a feed: the page's stops move when its numbers arrive, with nothing else drawing the page (#624, #626).
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_moves_with_a_feed() {
+    let mut s = Screen::sized(1280, 720);
+    let mut doc: serde_json::Value = serde_json::from_str(&layout("led.slint", "Led", 1)).unwrap();
+    doc["pages"][0]["elements"][0]["data"] = json!(["curve"]);
+    let p = open(&mut s, &layouts(), "1.0", doc.to_string(), false);
+    idle(&mut s);
+    assert_eq!(stops(&s.ui), ["Low"]);
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": 1, "values": [0.9]}]})));
+    s.frame();
+    assert_eq!(stops(&s.ui), ["High"]);
+}
+
 /// A widget's resources stay in its folder: no font (a font is the whole process's), no image by an absolute path,
 /// through `..` or a symbolic link out of the folder; an image in the folder is drawn. A source that is a link out of
 /// the folder is not read.
