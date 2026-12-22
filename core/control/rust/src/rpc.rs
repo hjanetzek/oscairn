@@ -2991,11 +2991,15 @@ mod tests {
             })
             .unwrap();
         assert!(!id.is_empty(), "saveSound returned no Sound ID: {saved}");
+        // Another Sound in the library, saved later: only the ID asked for tells the two apart.
+        let other = rpc.dispatch(&mut session, request.replace("Check", "Other").as_bytes()).unwrap();
+        assert!(other.contains(r#""result":{"id":"#) && !other.contains(&id), "a second Sound of its own: {other}");
 
         let request = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"parts.fromSound","params":{{"id":"{id}"}}}}"#);
         let loaded = rpc.dispatch(&mut session, request.as_bytes()).unwrap();
-        assert!(loaded.contains(r#""result":{"part":"#), "fromSound refused the returned ID {id}: {loaded}");
-        assert_eq!(session.parts().len(), 2, "the returned ID made a second part");
-        assert_eq!(session.parts().last().unwrap().from.sound, id, "the new part keeps the returned Sound ID");
+        assert_eq!(session.parts().len(), 2, "the returned ID made a second part: {loaded}");
+        let made = session.parts().last().unwrap();
+        assert_eq!(loaded, format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"part":{}}}}}"#, made.id));
+        assert_eq!((made.from.sound.as_str(), made.from.name.as_str()), (id.as_str(), "Check"), "the Sound asked for");
     }
 }
