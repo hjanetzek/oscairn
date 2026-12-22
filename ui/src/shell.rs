@@ -52,6 +52,7 @@ mod edit_glue;
 mod library_glue;
 mod recorder_glue;
 mod settings_glue;
+mod switcher_glue;
 mod wait_glue;
 
 pub use settings_glue::theme_followed;
@@ -74,6 +75,8 @@ pub enum Request {
     Graph,
     Transport,
     Memory,
+    /// memory.lock, memory.unlock or memory.letGo from the app switcher: the apps it closes.
+    Switcher(Vec<String>),
     /// record.get: whether a take is recording and for how long, and how many seconds Capture keeps.
     Record,
     /// record.start or record.stop from the top bar's Record and Capture: the answer says whether it was done.
@@ -248,6 +251,11 @@ pub struct App {
     routing: routing::Screen,
     /// A menu over the screen that asked for it (menu.rs).
     menu: Option<(Screen, menu::Menu)>,
+    /// The app switcher, open over the screen (switcher.rs), and the busy app its question is about.
+    switcher: Option<crate::switcher::Switcher>,
+    closing: Option<String>,
+    /// The Performance app's screen as it was left for another app, while the same Performance is open: the switcher goes back to it.
+    left: Option<Screen>,
     chain: chain::Screen,
     sounds: sounds::Screen,
     params: params::Screen,
@@ -482,6 +490,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_more_changed(move || with_app(id, |a| a.show_bar()));
     ui.global::<Bar>().on_pill_tapped(move || with_app(id, |a| a.bar_pill()));
     ui.global::<Bar>().on_back_tapped(move || with_app(id, |a| a.bar_back()));
+    ui.global::<Bar>().on_apps_tapped(move || with_app(id, |a| a.switch_apps()));
     ui.on_key(move |text| key_in(id, &text));
     ui.on_shortcut(move |text, shift| {
         let mut taken = false;
@@ -589,6 +598,23 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     menu.on_turn(move |by| with_app(id, |a| a.menu_turn(by)));
     menu.on_scrolled(move |first| with_app(id, |a| a.menu_scroll_to(first)));
     menu.on_resized(move || with_app(id, |a| a.menu_shown()));
+    let apps = ui.global::<crate::SwitcherState>();
+    apps.on_tapped(move |row, stop| with_app(id, |a| a.switcher_tap(row, stop)));
+    apps.on_close(move || with_app(id, |a| a.close_switcher()));
+    apps.on_scrolled(move |offset| {
+        with_app(id, |a| {
+            if let Some(s) = a.switcher.as_mut() {
+                s.scroll_to(offset);
+            }
+        })
+    });
+    apps.on_resized(move || {
+        with_app(id, |a| {
+            if let Some(s) = a.switcher.as_mut() {
+                s.show();
+            }
+        })
+    });
     ui.global::<crate::LibraryState>().on_show_page(move |i| with_app(id, |a| a.on_library(|l| l.tap_page(i.max(0) as usize))));
     ui.global::<crate::LibraryState>().on_search_tapped(move || with_app(id, |a| a.library_act(|l| l.ask_search())));
     ui.global::<crate::LibraryState>().on_info_toggled(move || with_app(id, |a| a.on_library(|l| l.toggle_info())));
@@ -686,6 +712,9 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             controls: controls::Screen::new(ui),
             routing: routing::Screen::new(ui),
             menu: None,
+            switcher: None,
+            closing: None,
+            left: None,
             chain: chain::Screen::new(ui),
             sounds: sounds::Screen::new(ui),
             params: params::Screen::new(ui).coalescing(),
@@ -1095,9 +1124,17 @@ impl App {
                     let shown = self.screen == Screen::Params;
                     self.on_params(|p| p.controllers(&params, shown)); // the hollow handles of controls waiting to pick up (#545)
                     let actions = self.totals.read(&params["navigation"]);
+                    if self.totals.take_apps() {
+                        self.switch_apps();
+                    }
                     // DEC and INC: on the Setlist (nothing over it) the bank before or after; elsewhere the move they always were.
                     match self.totals.take_steps() {
                         0 => {}
+                        by if self.switcher.is_some() && !self.app_in_front() && self.question.is_none() && self.keyboard.is_none() && self.menu.is_none() => {
+                            if let Some(s) = self.switcher.as_mut() {
+                                s.sideways(by);
+                            }
+                        }
                         by if self.screen == Screen::Setlist && !self.app_in_front() && self.keyboard.is_none() && self.piano.is_none() && self.question.is_none() && self.menu.is_none() => {
                             self.on_setlist(|s| s.turn_bank(by))
                         }
@@ -1404,6 +1441,7 @@ impl App {
                         self.say(&format!("{}: {}", if what == "capture" { "Not captured" } else { "Not recorded" }, e.message));
                         self.ask(Request::Record, "record.get");
                     }
+                    Request::Switcher(_) if e.code != 0 => self.say(&crate::client::refusal(&e)),
                     Request::History if e.code != 0 => self.say(&crate::client::refusal(&e)),
                     Request::Reload | Request::ReloadCheck if e.code != 0 => self.say(&crate::client::refusal(&e)),
                     Request::Reopen if e.code != 0 => eprintln!("oscairn-ui: performance.reopen: {}", e.message),
@@ -1450,8 +1488,12 @@ impl App {
                 }
             }
             Request::Info => {
+                let was = (std::mem::take(&mut self.performance_id), std::mem::take(&mut self.performance_name));
                 self.performance_id = r["id"].as_str().unwrap_or_default().to_string();
                 self.performance_name = r["name"].as_str().unwrap_or_default().to_string();
+                if was != (self.performance_id.clone(), self.performance_name.clone()) {
+                    self.left = None; // the part or plugin it was left on may not be in this one
+                }
                 self.setlist.open_performance(&self.performance_id);
                 let name = self.performance_name.clone();
                 self.on_parts(|p| p.performance(&name));
@@ -1498,8 +1540,10 @@ impl App {
             }
             Request::Memory => {
                 let ram = topbar::ram(&r, self.device_memory);
-                self.show(|s| s.ram = ram)
+                self.show(|s| s.ram = ram);
+                self.switcher_read(&r);
             }
+            Request::Switcher(apps) => apps.iter().for_each(|app| self.app_closed(app)),
             Request::Reopen => {
                 if let Some(notice) = r["notice"].as_str().filter(|n| !n.is_empty()) {
                     eprintln!("oscairn-ui: the last Performance did not open: {notice}");
@@ -1660,7 +1704,7 @@ impl App {
             self.keyboard_outcome(outcome);
             return true;
         }
-        if text == "\t" && self.keyboard.is_none() && self.piano.is_none() {
+        if text == "\t" && self.keyboard.is_none() && self.piano.is_none() && self.switcher.is_none() {
             // Tab: the top bar's actions have the cursor, and Tab again gives it back.
             if self.bar_at.take().is_some() {
                 self.show_bar();
@@ -1705,6 +1749,9 @@ impl App {
         }
         if self.menu.is_some() {
             return self.menu_act(action);
+        }
+        if self.switcher.is_some() {
+            return self.switcher_act(action);
         }
         // Cancel is Back, in one step from anywhere on a screen (the bar's cursor, a list's cursor, a value being changed).
         if matches!(action, Action::Cancel(_)) && self.screen != Screen::Home {
@@ -1862,12 +1909,12 @@ impl App {
         self.screen != Screen::Home
     }
 
-    /// The stops before the actions: Back, then the Performance's name.
+    /// The stops before the actions: Back, the open apps, then the Performance's name.
     fn bar_lead(&self) -> usize {
-        usize::from(self.back_shown()) + usize::from(self.pill_shown())
+        usize::from(self.back_shown()) + 1 + usize::from(self.pill_shown())
     }
 
-    /// The stops the top bar's cursor visits: Back, the Performance's name (Save As New) when it is the
+    /// The stops the top bar's cursor visits: Back, the open apps, the Performance's name (Save As New) when it is the
     /// title, then each action, or "More" alone when the bar folds them into it.
     fn bar_stops(&self) -> usize {
         self.bar_lead() + if self.bar_more { 1.min(self.bar_list.len()) } else { self.bar_visible() + usize::from(self.bar_extra()) }
@@ -2030,7 +2077,11 @@ impl App {
         if bar.get_back_cursor() != on_back {
             bar.set_back_cursor(on_back);
         }
-        let on_pill = self.pill_shown() && self.bar_at == Some(usize::from(back));
+        let on_apps = self.bar_at == Some(usize::from(back));
+        if bar.get_apps_cursor() != on_apps {
+            bar.set_apps_cursor(on_apps);
+        }
+        let on_pill = self.pill_shown() && self.bar_at == Some(usize::from(back) + 1);
         if bar.get_pill_cursor() != on_pill {
             bar.set_pill_cursor(on_pill);
         }
@@ -2042,7 +2093,10 @@ impl App {
         if stop < back {
             return self.go_back();
         }
-        if self.pill_shown() && stop == back {
+        if stop == back {
+            return self.switch_apps();
+        }
+        if self.pill_shown() && stop == back + 1 {
             return self.save(true);
         }
         let lead = self.bar_lead();
@@ -2219,9 +2273,6 @@ impl App {
     /// for it: the third list pane (`move:2`), the Tab key, or the dial moving up out of the top
     /// of the screen's list. True when it did.
     fn bar_enter(&mut self, action: Action) -> bool {
-        if self.bar_stops() == 0 {
-            return false;
-        }
         let first = match action {
             Action::Move { pane: Some(2..), by } => by >= 0,
             Action::Move { pane: None | Some(0), by } if by < 0 && self.at_top() => false,
@@ -2250,7 +2301,7 @@ impl App {
             Screen::Settings => self.settings.at_top(),
             Screen::Recorder => self.recorder.at_top(),
             Screen::Setlist => self.setlist.at_top(),
-            _ => false,
+            Screen::Home => self.home.at_top(),
         }
     }
 
@@ -3111,6 +3162,7 @@ impl App {
         self.close_piano();
         self.close_menu();
         self.close_notice();
+        self.close_switcher();
         if let Some((_, k)) = self.keyboard.take() {
             k.close();
             self.saving = None;
@@ -3188,6 +3240,9 @@ impl App {
             }
         }
         let was = self.screen;
+        if let (Some("oscairn.performance"), true) = (crate::windows::app_of(was), crate::windows::app_of(was) != crate::windows::app_of(screen)) {
+            self.left = Some(was);
+        }
         self.screen = screen;
         self.front(crate::windows::app_of(screen));
         if was != screen {

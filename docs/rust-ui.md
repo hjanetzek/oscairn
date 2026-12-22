@@ -153,7 +153,7 @@ used, with the built-in Inter font.
 ## The top bar carries the chrome
 
 Every screen but Home has Back on the bar, and no screen draws a Back button or a title row of its own (a test reads
-the screens' .slint for one). The bar's left side is Home, Back and the title: the path of what is open (the
+the screens' .slint for one). The bar's left side is Home, Back, the open apps (below) and the title: the path of what is open (the
 Performance's name and scene in a field on Play, where a tap is Save As New; "Keys", "Keys › Insert effects › Chorus",
 "Parts › Mixer" below it), shortened from the left (`… › `), then its last part shrunk to 70% of the type, then cut. Then
 the screen's own actions (the parameter pages' Search, Routing's "+ Plugin", "Parts collapsed" and "Meters", the Mixer's
@@ -161,7 +161,7 @@ strip and send pagers), then Undo, Redo, Save and the rest, then the recording m
 folds all the actions to icons and then into one "More" before it cuts anything; Back and the recording mark stay. "More" is
 an icon button (the three dots, `ellipsis-vertical.svg`, labeled "More" for accessibility) at the right end of the action
 area, directly left of the meters, in the cursor's same order (after the title); the room it gives up goes to the title.
-Without touch: Back is the bar's first cursor stop, and Cancel (Escape; a device's back button, `cancel` in its panel
+Without touch: Back is the bar's first cursor stop and the open apps the second, and Cancel (Escape; a device's back button, `cancel` in its panel
 map, which the engine counts in `controllers`' `navigation`) is Back in one step from anywhere on a screen, whatever the
 screen's cursor or a value being changed is doing; a menu, a keyboard or a dropdown over the screen takes the Cancel
 first. Back goes one step up the path: out of a screen to the one it was opened from, up a level of the chain or the
@@ -170,7 +170,7 @@ for its content.
 
 ## The top bar
 
-From the left: Home (not on Home itself), where the musician is, the open Performance and its
+From the left: Home (not on Home itself), Back (the same), the open apps' icon, where the musician is, the open Performance and its
 scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), the tempo
 (`transport.get`) and the resource section. Everything right of the Performance has a fixed
 width, so a changing figure never moves anything.
@@ -240,6 +240,35 @@ The resource section shows two meters, CPU over RAM:
   shows changes (a whole percent, the tempo's text). The tests check that an update repaints a
   rectangle inside the section and that no pixel outside it changes, and that nothing is drawn at
   rest.
+
+## The app switcher
+
+`switcher.rs`, `slint/switcher.slint`, `shell/switcher_glue.rs` (#274): the open apps as a list over the screen, the one
+used last first, opened by the icon beside Back on every screen's bar, Home's included, and by a panel button whose map says
+`navigate` `apps` (a second press puts it away; no FANTOM button is mapped to it yet). The list is `memory.state`'s `recent`,
+with `running`'s `reason` and `locked`, read as it opens, after each thing done in it, and with every later `memory.state`.
+
+| Row | Drawn |
+|---|---|
+| In memory | the app's icon in the accent, its name, "In memory" or "On the screen" |
+| Busy (`reason`: the app reserved itself) | the reason as a chip with a steady dot ("Recording") |
+| Locked | a padlock and "Locked: stays in memory"; Unlock in place of Lock, Close off |
+| Let go by the engine for memory (`letGo`) | the icon without its color, the name in the muted ink, "Closed to free memory" |
+| Clear all, last | "Locked and busy apps stay"; off when nothing can be closed |
+
+Every color is the theme's. A row opens its app: on its own screen, or in its window on a computer; the Performance app on
+the screen it was left on while the same Performance is open, else on Play. Lock and Unlock (`memory.lock`, `memory.unlock`)
+are only on an app the engine runs as a program of its own: the shell's own apps are the shell's memory. Close is
+`memory.letGo`; a busy app is asked about first and then closed with `force`. The app on the screen closed, the shell
+goes Home (on a computer its window is hidden).
+
+Without touch: the dial, the first knob and up and down move over the rows; DEC and INC, the second knob and left and
+right move to the row's Lock and Close; a press does what the cursor is on; EXIT puts it away. The cursor starts on the first
+app that is not on the screen, so opening it and pressing goes back to the app before. The bar is reached as on every
+screen: the dial up out of the first item, Home's tiles included.
+
+An app that runs as a program of its own has no screen in the shell yet, so its row says so when opened; and such an app
+is in the list only once its host starts it through `memory.launch`, which `apps/host.rs` does not do yet.
 
 ## Waits
 

@@ -304,10 +304,10 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     f.screen.frame();
     assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
     let rows = || -> Vec<(String, bool)> { ui.global::<crate::MenuState>().get_rows().iter().map(|r| (r.label.to_string(), r.cursor)).collect() };
-    // By the dial: Back, then More (the bar's one other stop); a press opens it, Routing is first.
+    // By the dial: Back, the open apps, then More; a press opens it, Routing is first.
     shell::act(Action::Move { pane: Some(2), by: 1 });
     assert!(ui.global::<Bar>().get_back_cursor());
-    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Move { pane: None, by: 2 }); // past the open apps
     assert!(ui.global::<Bar>().get_more_cursor());
     shell::act(Action::Confirm(None));
     f.screen.frame();
@@ -352,14 +352,14 @@ fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
     shell::act(Action::Move { pane: None, by: 1 });
     assert_eq!(at(&ui).2, "Chorus");
     assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), true)]);
-    // By the dial at the keyboard's size: the bar (Back, then More), More's Move down; sent, and Chorus kept chosen.
+    // By the dial at the keyboard's size: the bar (Back, the open apps, then More), More's Move down; sent, and Chorus kept chosen.
     f.screen.resize(1280, 720);
     f.screen.set_scale(1.55);
     f.screen.frame();
     f.screen.frame();
     assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
     shell::act(Action::Move { pane: Some(2), by: 1 });
-    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Move { pane: None, by: 2 }); // past the open apps
     assert!(ui.global::<Bar>().get_more_cursor());
     shell::act(Action::Confirm(None));
     f.screen.frame();

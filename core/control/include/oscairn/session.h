@@ -577,6 +577,8 @@ namespace oscairn
         uint64_t memoryRoom() const;                            // beside the open Performance
         // Memory classes (RFC 0025): the apps reserved, a next entry prepared only to cut, and the arithmetic.
         std::vector<AppMemory> alwaysAvailable_, running_;
+        std::vector<RecentApp> recent_; // the most recent first
+        void usedNow(const std::string& app); // the first of recent_
         std::function<void(const std::string&)> appLetGo_;
         std::function<bool(const std::string&)> appRunning_;
         std::map<std::string, AppConsent> appConsent_; // confirmApps: what the person confirmed, for the install asked now

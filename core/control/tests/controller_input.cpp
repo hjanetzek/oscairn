@@ -387,12 +387,16 @@ namespace
         Navigation step; step.action = Navigation::Action::Step; step.steps = -1;
         s.controllerControl("dec", {Kind::Switch, 1}, step); s.controllerControl("dec", {Kind::Switch, 1}, step);
         check(total("step") == -2 && total("move") == 6, "a step is its own total, its steps summed, apart from the moves");
+        Navigation apps; apps.action = Navigation::Action::Apps; apps.steps = 5;
+        s.controllerControl("menu", {Kind::Switch, 1}, apps);
+        check(total("apps") == 1, "the app switcher's button counts its presses");
         check(s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 6 && s.controllerState().touched == "button:101", "a control that plays what it is assigned plays it and does not navigate");
         s.setControlView({std::nullopt, std::nullopt, true, {}});
         check(!s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 9 && s.controllerState().touches == 1, "with the screen showing lists it navigates and plays nothing");
         s.setControlView({std::nullopt, std::nullopt, false, {}});
         check(s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 9, "and plays again when it shows none");
         check(parseNavigationKey("move:12") && parseNavigationKey("move:12")->second == 12 && parseNavigationKey("cancel")->first == Navigation::Action::Cancel && parseNavigationKey("step")->first == Navigation::Action::Step
+              && parseNavigationKey("apps") && parseNavigationKey("apps")->first == Navigation::Action::Apps
               && !parseNavigationKey("move:") && !parseNavigationKey("jump") && !parseNavigationKey("move:x"), "keys parse");
     }
 

@@ -55,6 +55,7 @@ mod scan;
 mod panel;
 mod scene;
 mod sounds;
+mod switcher;
 mod setlist;
 mod settings;
 mod settings_app;
