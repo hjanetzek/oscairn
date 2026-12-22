@@ -281,6 +281,24 @@ echo 0.1.0-alpha.1 > oscairn-fantom-07.release
 gh release upload v0.1.0-alpha.1 oscairn-fantom-07.oupdate oscairn-fantom-07.release
 ```
 
+## The repository in system images
+
+A system image (the FANTOM-0's bundle, the others `os/build.sh` makes) carries the official repository's signed root, index
+and revocation list, so that a device that is never online still learns what was withdrawn, and one whose
+`packages.oscairn.org` is gone knows its mirrors ([RFC 0031](rfcs/0031-package-repository-and-distribution.md#the-revocation-list),
+issue 77). It carries no packages. The build itself fetches nothing: make the snapshot first, in `build-os/Preinstalled` (not in git):
+
+```sh
+rm -rf build-os/Preinstalled
+python3 -I tools/preinstall-fetch.py --oscairn-sign build/package-cargo/release/oscairn-sign \
+    --list /dev/null --platform linux-arm64 --out build-os/Preinstalled
+```
+
+`os/scripts/container-build.sh` copies it into the source it builds and `oscairn.mk` installs it as `/usr/bin/Preinstalled`, beside the
+engine, which reads it at the first start of each release. Without it the build says so and goes on, and
+the image ships no list. The `fantom-0` job of the release workflow makes it, and fails if the repository
+does not verify. Fetch it again for each release: it is as old as the day it was made.
+
 ## A prebuilt base for the bundle
 
 **State (issue 336, stage B).** Built and tried locally; nothing is published, run on GitHub, or enabled. The scripts:
