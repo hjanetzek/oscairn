@@ -389,7 +389,7 @@ mod tests {
             "pads.pressure", "params.changed", "params.get", "params.list",
             "params.text", "parts.meters", "presets.list", "properties.get",
             "properties.list", "scenes.select", "sounds.get", "state.info",
-            "transport", "transport.get", "transport.set", "window.info",
+            "transport", "transport.get", "transport.set", "widgets.data", "window.info",
             "wires.meters",
         ]),
         ("edit", "change the open Performance: its parts, sounds, routing and parameters", &[
@@ -415,7 +415,7 @@ mod tests {
             "scenes.name", "scenes.remove", "scenes.scope", "scenes.store",
             "scenes.tempo", "scenes.transition", "scenes.untouched", "settings.keepTempo",
             "sounds.discard", "sounds.get", "sounds.prepare", "sounds.select",
-            "state.info", "state.save", "transport", "transport.get",
+            "state.info", "state.save", "transport", "transport.get", "widgets.data",
             "window.info", "window.show", "wires.connect", "wires.disconnect",
             "wires.enable", "wires.meters", "wires.mix", "wires.zones",
         ]),
