@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod texts;
+
 /// `@oscairn/widget-1.slint`, served from memory: the contract's names with fixed tokens.
 const LIBRARY: &str = include_str!("../slint/widgets/widget-1.slint");
 const LIBRARY_DIR: &str = "/oscairn-library";
@@ -70,6 +72,10 @@ pub const MOST_STOPS: usize = 64;
 pub const MOST_IMAGE: u64 = 2 * 1024 * 1024;
 /// The most pixels an image may decode to (a 2048 by 2048 picture: 16 MiB as RGBA), read from its header first.
 pub const MOST_PIXELS: u64 = 2048 * 2048;
+/// The longest text a widget may build, in bytes: a text joined to itself doubles without a loop (src/widgets/texts.rs).
+pub const MOST_TEXT: usize = 64 * 1024;
+/// The longest value text a widget is given, in bytes: a plugin's longer one is cut.
+pub const MOST_VALUE_TEXT: usize = 256;
 /// How often the idle queue compiles its next widget.
 const IDLE: Duration = Duration::from_millis(100);
 /// How often the drawn widgets are watched: one whose inputs changed has its elements counted and a frame timed (one
@@ -267,7 +273,7 @@ fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
 /// What a widget compiled to, checked before it is drawn (RFC 0051, Security): every element of the allow list
 /// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
 /// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
-/// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn).
+/// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn), no text past `MOST_TEXT`.
 fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
@@ -402,7 +408,10 @@ fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Resu
         drop(el);
         visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
     }
-    refused.map_or(Ok(()), Err)
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    texts::bounded(&root.root_element, &elements)
 }
 
 /// How many times a repeater makes its element, at most: a count written in the file, an array's length, the
@@ -550,9 +559,7 @@ struct Runtime {
     /// Counts what the runtime finished (a compile, a refusal): a page whose widgets were waiting lays out again.
     epoch: u64,
     ui: Option<slint::Weak<Shell>>,
-    /// The instances drawn, whose `Theme` follows the host's.
-    lives: Vec<std::rc::Weak<RefCell<Option<ComponentInstance>>>>,
-    /// The drawn widgets the watch looks at, and whose turn is next.
+    /// The drawn widgets, whose `Theme` follows the host's and which the watch looks at, and whose turn is next.
     watched: Vec<std::rc::Weak<Inner>>,
     turn: usize,
 }
@@ -639,6 +646,12 @@ thread_local! {
 /// The person did something: the idle compile waits.
 pub fn input() {
     LAST_INPUT.with(|l| l.set(Some(Instant::now())));
+}
+
+/// The shell as if nobody had touched it yet.
+#[cfg(test)]
+pub fn forget_input() {
+    LAST_INPUT.with(|l| l.set(None));
 }
 
 /// Whether the shell has had no input for `QUIET_INPUT`.
@@ -813,11 +826,14 @@ pub fn idle() -> bool {
     true
 }
 
-/// The page showing widgets lays out again (what the runtime finished or refused changed what it draws).
+/// The page showing widgets lays out again (what the runtime finished or refused changed what it draws), after the event:
+/// the page may be the one feeding or calling the widget refused, and is in use until it returns.
 fn relayout() {
-    if let Some(ui) = RUNTIME.with(|r| r.borrow().ui.clone()).and_then(|w| w.upgrade()) {
-        ui.global::<crate::GridState>().invoke_resized();
-    }
+    slint::Timer::single_shot(Duration::ZERO, || {
+        if let Some(ui) = RUNTIME.with(|r| r.borrow().ui.clone()).and_then(|w| w.upgrade()) {
+            ui.global::<crate::GridState>().invoke_resized();
+        }
+    });
 }
 
 /// A drawn widget broke a limit: its fallback, for the rest of the session.
@@ -895,8 +911,8 @@ impl Alone {
 
 /// The widget tried in a window of its own at its size, with every input the host gives it: each value changing, the
 /// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each, each entry of
-/// the selection it shares chosen. Its elements counted and its frames timed after each change. Its stops, or why it
-/// shows its fallback.
+/// the selection it shares chosen. Its elements counted, its frames timed and its stops checked after each change. Its
+/// stops at the first, or why it shows its fallback.
 fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
     let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
     let instance_items = |a: &Alone| i_slint_core::window::WindowInner::from_pub(slint::platform::WindowAdapter::window(&*a.window)).try_component().map(i_slint_core::item_tree::ItemRc::new_root);
@@ -911,6 +927,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     for f in 0..4 {
         alone.contract.update(Some(&alone.instance), &values(f), &texts, &steps, &waiting, -1, -1);
         alone.checked_frame()?;
+        stops(&alone.instance, job.params)?;
     }
     let stops = stops(&alone.instance, job.params)?;
     // The cursor on each stop and each entry chosen, together where both have one: a frame for the more of them.
@@ -920,6 +937,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
         let selected = if choices == 0 { -1 } else { k.min(choices - 1) as i32 };
         alone.contract.update(Some(&alone.instance), &values(k + 4), &texts, &steps, &waiting, focused, selected);
         alone.checked_frame()?;
+        self::stops(&alone.instance, job.params)?;
     }
     let _ = alone.instance.hide();
     Ok(stops)
@@ -1105,17 +1123,18 @@ impl RowTrackedModel {
     }
 
     fn put_strings(&self, to: &[String]) {
+        let to: Vec<&str> = to.iter().map(|t| cut(t)).collect();
         if self.rows.borrow().len() != to.len() {
-            self.resize_and_reset(to.iter().map(|t| Value::String(t.as_str().into())).collect());
+            self.resize_and_reset(to.iter().map(|&t| Value::String(t.into())).collect());
             return;
         }
         let mut changed = Vec::new();
         {
             let mut rows = self.rows.borrow_mut();
-            for (i, t) in to.iter().enumerate() {
-                let same = matches!(&rows[i], Value::String(s) if s.as_str() == t.as_str());
+            for (i, &t) in to.iter().enumerate() {
+                let same = matches!(&rows[i], Value::String(s) if s.as_str() == t);
                 if !same {
-                    rows[i] = Value::String(t.as_str().into());
+                    rows[i] = Value::String(t.into());
                     changed.push(i);
                 }
             }
@@ -1176,6 +1195,11 @@ impl Model for RowTrackedModel {
     }
 }
 
+/// A value text as a widget is given it: at most `MOST_VALUE_TEXT` bytes, cut at a character's edge.
+pub fn cut(text: &str) -> &str {
+    text.get(..text.floor_char_boundary(MOST_VALUE_TEXT)).unwrap_or(text)
+}
+
 /// The contract's inputs as models the host changes in place, and the names the widget declares (only those are set).
 struct Contract {
     declared: Vec<String>,
@@ -1208,7 +1232,7 @@ impl Contract {
     }
 
     /// The inputs bound to a new instance, its `Theme` the host's (the library's own without a window).
-    fn bind(&self, instance: &ComponentInstance, ui: Option<&Shell>) {
+    fn bind(&self, instance: &ComponentInstance, ui: Option<(&Shell, &[(String, String)])>) {
         for (name, m) in INPUTS.into_iter().zip([&self.values, &self.texts, &self.steps, &self.waiting, &self.data]) {
             if self.has(name) {
                 let _ = instance.set_property(name, model(m));
@@ -1219,8 +1243,8 @@ impl Contract {
                 let _ = instance.set_property(name, Value::Number(-1.));
             }
         }
-        if let Some(ui) = ui {
-            theme(instance, ui);
+        if let Some((ui, palette)) = ui {
+            theme(instance, ui, palette);
         }
     }
 
@@ -1246,9 +1270,13 @@ impl Contract {
     }
 }
 
-/// The host's theme into an instance's `Theme` (the library's names; RFC 0051, Theming).
-fn theme(instance: &ComponentInstance, ui: &Shell) {
+/// The host's theme into an instance's `Theme` (the library's names; RFC 0051, Theming), with the layout's `palette`
+/// where the theme allows its color (`theme::palette_color`): the accent, positive and danger colors. The inks, the
+/// surfaces and the cursor's color stay the theme's, so its text contrast holds.
+fn theme(instance: &ComponentInstance, ui: &Shell, palette: &[(String, String)]) {
     let t = ui.global::<crate::Theme>();
+    let own = |name: &str| palette.iter().find(|p| p.0 == name).and_then(|p| crate::theme::palette_color(&p.1, &[t.get_background(), t.get_surface()]));
+    let accent = own("accent");
     let color = |c: slint::Color| Value::Brush(slint::Brush::SolidColor(c));
     let length = |l: f32| Value::Number(l as f64);
     let operators: Vec<Value> = t.get_operators().iter().map(color).collect();
@@ -1259,11 +1287,11 @@ fn theme(instance: &ComponentInstance, ui: &Shell) {
         ("border", color(t.get_border())),
         ("ink", color(t.get_text())),
         ("muted", color(t.get_muted())),
-        ("accent", color(t.get_accent())),
-        ("on-accent", color(t.get_on_accent())),
+        ("accent", color(accent.unwrap_or(t.get_accent()))),
+        ("on-accent", color(accent.map_or(t.get_on_accent(), crate::theme::contrasting))),
         ("focus", color(t.get_focus())),
-        ("positive", color(t.get_positive())),
-        ("danger", color(t.get_danger())),
+        ("positive", color(own("positive").unwrap_or(t.get_positive()))),
+        ("danger", color(own("danger").unwrap_or(t.get_danger()))),
         ("operators", Value::Model(ModelRc::new(VecModel::from(operators)))),
         ("stroke", length(t.get_cursor_width())),
         ("hair", length(t.get_hair())),
@@ -1286,15 +1314,11 @@ fn theme(instance: &ComponentInstance, ui: &Shell) {
 
 /// The host's theme changed: every widget drawn takes it.
 pub fn retheme(ui: &Shell) {
-    let lives: Vec<_> = RUNTIME.with(|r| {
-        let mut r = r.borrow_mut();
-        r.lives.retain(|l| l.strong_count() > 0);
-        r.lives.iter().filter_map(|l| l.upgrade()).collect()
-    });
-    for live in lives {
-        if let Some(instance) = live.borrow().as_ref() {
+    let drawn: Vec<Rc<Inner>> = RUNTIME.with(|r| r.borrow().watched.iter().filter_map(|w| w.upgrade()).collect());
+    for live in drawn {
+        if let Some(instance) = live.instance.borrow().as_ref() {
             let _ = guard("theme", || {
-                theme(instance, ui);
+                theme(instance, ui, &live.palette);
                 Ok(())
             });
         }
@@ -1309,7 +1333,12 @@ struct Inner {
     ready: Rc<Ready>,
     params: usize,
     contract: Contract,
-    instance: Rc<RefCell<Option<ComponentInstance>>>,
+    /// The layout's `palette`.
+    palette: Vec<(String, String)>,
+    instance: RefCell<Option<ComponentInstance>>,
+    /// Its stops as last read (its trial's until the instance is made), and whether they are to be read again.
+    stops: RefCell<Vec<Stop>>,
+    restop: std::cell::Cell<bool>,
     /// Where the shell's tree embeds it: the ComponentContainer's tree and index.
     at: RefCell<Option<(i_slint_core::item_tree::ItemTreeWeak, u32)>>,
     events: RefCell<Vec<Event>>,
@@ -1340,6 +1369,18 @@ impl Inner {
     /// Whether what the widget asks now answers the person: the host calling it, or a touch on it.
     fn answering(&self) -> bool {
         self.calling.get() || self.tree().is_some_and(touched)
+    }
+
+    /// Has the page take what the widget asked and where its stops are now, after the event that caused it (the page may
+    /// be the one calling the widget, in `adjust` or `activate`).
+    fn tell(&self) {
+        self.restop.set(true);
+        let ui = self.ui.clone();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<crate::GridState>().invoke_widget_input();
+            }
+        });
     }
 
     /// The limits again after its inputs changed: its elements in the shell's tree, and a frame of its shadow (the
@@ -1378,20 +1419,18 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize) -> Live {
+    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize, palette: Vec<(String, String)>) -> Live {
         let key = ready.key.clone();
         let contract = Contract::new(&ready.definition, params);
-        let instance: Rc<RefCell<Option<ComponentInstance>>> = Rc::new(RefCell::new(None));
-        RUNTIME.with(|r| {
-            let mut r = r.borrow_mut();
-            r.lives.retain(|l| l.strong_count() > 0);
-            r.lives.push(Rc::downgrade(&instance));
-        });
+        let stops = RefCell::new(ready.stops.clone());
         let inner = Rc::new(Inner {
             ready,
             params,
             contract,
-            instance,
+            palette,
+            instance: RefCell::new(None),
+            stops,
+            restop: Default::default(),
             at: RefCell::new(None),
             events: RefCell::default(),
             calling: Default::default(),
@@ -1408,7 +1447,7 @@ impl Live {
             let at = (ctx.parent_item_tree.clone(), ctx.parent_item_tree_index);
             let widget = guard("instance", || {
                 let widget = inner.ready.definition.create_embedded(ctx).map_err(|e| e.to_string())?;
-                inner.contract.bind(&widget, Some(&ui));
+                inner.contract.bind(&widget, Some((&ui, &inner.palette)));
                 // The cursor's stop and the selection's entry as the page last gave them (the page may have fed them before
                 // the instance was made).
                 let (.., focused, selected) = inner.inputs.borrow().clone();
@@ -1452,19 +1491,13 @@ impl Live {
                     };
                     if let Some(e) = event {
                         inner.events.borrow_mut().push(e);
-                        // What it asked is handed to the page after the event that caused it (the page may be the one
-                        // calling the widget, in `adjust` or `activate`).
-                        let ui = inner.ui.clone();
-                        slint::Timer::single_shot(Duration::ZERO, move || {
-                            if let Some(ui) = ui.upgrade() {
-                                ui.global::<crate::GridState>().invoke_widget_input();
-                            }
-                        });
+                        inner.tell();
                     }
                     Value::Void
                 });
             }
             *inner.instance.borrow_mut() = Some(widget.clone_strong());
+            inner.tell(); // its stops at the values it was made with
             Some(widget)
         });
         RUNTIME.with(|r| r.borrow_mut().watched.push(Rc::downgrade(&inner)));
@@ -1493,6 +1526,7 @@ impl Live {
         }
         *self.inner.inputs.borrow_mut() = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused, selected);
         self.inner.drawn.set(false);
+        self.inner.restop.set(true);
         self.inner.changed.set(Instant::now());
         let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
         let done = guard("update", || {
@@ -1502,6 +1536,37 @@ impl Live {
         if let Err(why) = done {
             refuse(&self.key, why);
         }
+    }
+
+    /// The widget's stops now.
+    pub fn stops(&self) -> Vec<Stop> {
+        self.inner.stops.borrow().clone()
+    }
+
+    /// Reads the stops again after its inputs changed or it asked something (they may move with the values): whether
+    /// they changed. Stops it may not have leave the last ones it might, so the cursor always has its stop.
+    pub fn restop(&self) -> bool {
+        let Some(instance) = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong()) else { return false };
+        if !self.inner.restop.replace(false) || !self.inner.contract.has("stops") {
+            return false;
+        }
+        match guard("stops", || Ok(stops(&instance, self.inner.params))) {
+            Ok(Ok(now)) => {
+                let changed = *self.inner.stops.borrow() != now;
+                *self.inner.stops.borrow_mut() = now;
+                changed
+            }
+            Ok(Err(_)) => false,
+            Err(why) => {
+                refuse(&self.key, why);
+                false
+            }
+        }
+    }
+
+    /// Whether it is drawn with the layout's `palette`.
+    pub fn has_palette(&self, palette: &[(String, String)]) -> bool {
+        self.inner.palette == palette
     }
 
     /// A knob turned `delta` on an `adjust` stop: the widget decides.

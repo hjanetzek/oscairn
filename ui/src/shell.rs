@@ -381,6 +381,14 @@ pub(crate) fn with_app(id: usize, f: impl FnOnce(&mut App)) {
     })
 }
 
+/// Runs `f` on the parameter page of window `id` for a touch on it, which the idle compile of a widget waits for as it
+/// does for a key or a knob.
+fn touched(id: usize, f: impl FnOnce(&mut params::Screen)) {
+    #[cfg(feature = "widgets")]
+    crate::widgets::input();
+    with_app(id, |a| a.on_params(f));
+}
+
 /// The window whose app is running now.
 pub(crate) fn me() -> usize {
     CURRENT.get()
@@ -596,30 +604,28 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     // A tap outside the control popup's card hides it at once (issue #513); the 1.5 s timer still runs.
     ui.global::<crate::ControlPopupState>().on_dismiss(move || with_app(id, |a| a.hide_popup()));
     let grid = ui.global::<GridState>();
-    grid.on_grab(move |t, part| with_app(id, |a| a.on_params(|p| p.grab(t, part))));
-    grid.on_drag(move |t, part, n| with_app(id, |a| a.on_params(|p| p.drag(t, part, n))));
-    grid.on_release(move |t| with_app(id, |a| a.on_params(|p| p.release(t))));
+    grid.on_grab(move |t, part| touched(id, |p| p.grab(t, part)));
+    grid.on_drag(move |t, part, n| touched(id, |p| p.drag(t, part, n)));
+    grid.on_release(move |t| touched(id, |p| p.release(t)));
     grid.on_tap(move |t, stop| {
-        with_app(id, |a| {
-            a.edit_focus_pane(true); // a tile touched in Part Edit's pane: the dial goes there too (#531)
-            a.on_params(|p| p.tap(t, stop))
-        })
+        with_app(id, |a| a.edit_focus_pane(true)); // a tile touched in Part Edit's pane: the dial goes there too (#531)
+        touched(id, |p| p.tap(t, stop));
     });
-    grid.on_wheel(move |t, by| with_app(id, |a| a.on_params(|p| p.wheel(t, by))));
-    grid.on_choose(move |k| with_app(id, |a| a.on_params(|p| p.choose(k))));
-    grid.on_show_page(move |k| with_app(id, |a| a.on_params(|p| p.show_page(k))));
-    grid.on_show_tab(move |k| with_app(id, |a| a.on_params(|p| p.show_tab(k))));
-    grid.on_show_sub(move |k| with_app(id, |a| a.on_params(|p| p.show_sub(k))));
-    grid.on_scrolled(move |by| with_app(id, |a| a.on_params(|p| p.scrolled(by))));
-    grid.on_list_scrolled(move |first| with_app(id, |a| a.on_params(|p| p.list_scroll_to(first))));
-    grid.on_scroll_tiles(move |first| with_app(id, |a| a.on_params(|p| p.scroll_tiles(first))));
+    grid.on_wheel(move |t, by| touched(id, |p| p.wheel(t, by)));
+    grid.on_choose(move |k| touched(id, |p| p.choose(k)));
+    grid.on_show_page(move |k| touched(id, |p| p.show_page(k)));
+    grid.on_show_tab(move |k| touched(id, |p| p.show_tab(k)));
+    grid.on_show_sub(move |k| touched(id, |p| p.show_sub(k)));
+    grid.on_scrolled(move |by| touched(id, |p| p.scrolled(by)));
+    grid.on_list_scrolled(move |first| touched(id, |p| p.list_scroll_to(first)));
+    grid.on_scroll_tiles(move |first| touched(id, |p| p.scroll_tiles(first)));
     grid.on_view_down(move |v, x, y| {
         let mut taken = false;
-        with_app(id, |a| taken = a.on_params(|p| p.view_down(v, x, y)));
+        touched(id, |p| taken = p.view_down(v, x, y));
         taken
     });
-    grid.on_view_move(move |v, x, y| with_app(id, |a| a.on_params(|p| p.view_move(v, x, y))));
-    grid.on_view_up(move |v, x, y| with_app(id, |a| a.on_params(|p| p.view_up(v, x, y))));
+    grid.on_view_move(move |v, x, y| touched(id, |p| p.view_move(v, x, y)));
+    grid.on_view_up(move |v, x, y| touched(id, |p| p.view_up(v, x, y)));
         grid.on_resized(move || with_app(id, |a| a.on_params(crate::params::Screen::shown)));
         grid.on_widget_input(move || with_app(id, |a| a.on_params(crate::params::Screen::widget_input)));
     let keys = ui.global::<KeyboardState>();

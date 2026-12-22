@@ -123,7 +123,9 @@ highlight `focused`) and makes each an accessible node named by its label.
 | `index` | `int` | the bound parameter it names |
 
 With bound parameters, a widget that lists none gets one stop, its whole rectangle, on its first parameter; with no bound
-parameters it gets none. The check warns when it binds more parameters than it has stops. A parameter no stop reaches is
+parameters it gets none. The stops may follow the values (a handle's stop where the handle is), and may come and go: the
+cursor stays on the parameter it was on. Keep every stop inside the widget at every value; one that is not is refused by
+the check, or leaves the last good stops while the widget is drawn. The check warns when it binds more parameters than it has stops. A parameter no stop reaches is
 available only on the generated editor.
 
 ### A shared selection
@@ -160,6 +162,9 @@ names it in its `selection` ([layout-file.md](layout-file.md#a-shared-selection)
 
 `Theme` is a global the host keeps current with its theme and the device's density. Use it for every color and size
 that should follow the theme, and the widget looks right on every theme and screen without work of its own.
+
+The layout's `palette` sets `accent` (`on-accent` follows it), `positive` and `danger` for its widgets, as `#RRGGBB`. A color
+under 3:1 against the theme's background or surface is not used on that theme: the theme's own is.
 
 | Name | Type |
 | --- | --- |
@@ -200,6 +205,8 @@ the first eight widgets on one page; later ones draw their fallback with a messa
 | Bytes in one image | 2097152 |
 | Pixels in one image (PNG or JPEG, read from its header) | 4194304 |
 | Elements a widget can make, repeated ones counted through every level | 1000 |
+| Bytes in a text the widget builds (a path's `commands` too) | 65536 |
+| Bytes in a value text it is given (a longer one is cut) | 256 |
 | Bound parameters | 128 |
 | Focus stops | 64 |
 | Milliseconds for a frame at the widget's size | 33 |
@@ -285,6 +292,9 @@ So a widget may not register a font, open a URL, read the clock, write to the lo
 grow an array (`push`, `insert`). It may not draw an image from a URL or from outside its folder, link out of its
 folder, or repeat over a count not written in the file (`for i in 10` is counted; `for i in some-property` is not, and
 is refused). Repeat over the contract's arrays (`for v in root.values`) or over arrays the file writes.
+
+A text may not be built from itself (`s = s + "x"`), and the digits of `to-fixed` and `to-precision` are a number written in
+the file: the check bounds every text before the widget runs.
 
 ## Testing a widget
 
