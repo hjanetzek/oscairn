@@ -552,6 +552,16 @@ pub enum ReplaceError {
     Failed(String),
 }
 
+impl From<oscairn_clap_host::Failure> for ReplaceError {
+    fn from(f: oscairn_clap_host::Failure) -> ReplaceError {
+        if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+            ReplaceError::Invalid(f.message)
+        } else {
+            ReplaceError::Failed(f.message)
+        }
+    }
+}
+
 impl Default for PadMap {
     /// Chromatic from C2 (36), each bank the next 16 notes, wrapping past 127; any channel, as played, poly pressure.
     fn default() -> Self {
@@ -620,7 +630,7 @@ pub struct Session {
     parameter_revisions: BTreeMap<u32, u64>,
     value_revisions: BTreeMap<u32, u64>,
     // graph.get's parameterRevision: a node's, kept while its plugin's description stays (Session::graphState).
-    info_revisions: BTreeMap<u32, (u64, u64)>,
+    info_revisions: BTreeMap<u32, (std::sync::Weak<oscairn_engine_core::pool::Host>, u64, u64)>,
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
@@ -1899,13 +1909,13 @@ impl Session {
     pub fn parameter_revisions(&mut self) -> BTreeMap<u32, u64> {
         let mut revisions = BTreeMap::new();
         let leaving = &self.performance.leaving;
-        let nodes: Vec<(u32, u64)> = self.graph.nodes().filter(|(id, _)| !leaving.contains(id)).map(|(id, n)| (id, n.host.revision())).collect();
-        for (id, seen) in nodes {
+        let nodes: Vec<_> = self.graph.nodes().filter(|(id, _)| !leaving.contains(id)).map(|(id, n)| (id, Arc::downgrade(&n.host), n.host.revision())).collect();
+        for (id, host, seen) in nodes {
             let revision = match self.info_revisions.get(&id) {
-                Some(&(known, revision)) if known == seen => revision,
+                Some((of, known, revision)) if of.ptr_eq(&host) && *known == seen => *revision,
                 _ => {
                     let revision = self.next_info_revision();
-                    self.info_revisions.insert(id, (seen, revision));
+                    self.info_revisions.insert(id, (host, seen, revision));
                     revision
                 }
             };
@@ -2243,12 +2253,13 @@ impl Session {
         let old_main_in = graph::main_ports(&old_host, true);
         let old_main_out = graph::main_ports(&old_host, false);
 
-        let instance = oscairn_clap_host::Instance::load_with_assets(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(|f| ReplaceError::Failed(f.message))?;
+        let instance = oscairn_engine_core::plugin::Plugin::load(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(ReplaceError::from)?;
+        instance.set_assets(self.graph.assets());
+        if !preset.is_empty() {
+            instance.load_preset(preset).map_err(ReplaceError::from)?; // before the pool: its first instance has it
+        }
         let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
         next_host.set_assets(self.graph.assets());
-        if !preset.is_empty() {
-            next_host.load_preset(preset).map_err(|f| ReplaceError::Failed(f.message))?;
-        }
 
         let old_routes = self.graph.audio_routes();
         let old_notes: Vec<_> = self.graph.note_connections().into_iter().map(|(f, t)| (f, t, self.graph.note_zones(f, t))).collect();
