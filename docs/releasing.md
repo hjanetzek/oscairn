@@ -214,6 +214,11 @@ not given it here, and skip themselves. It runs when `ui/`, `hosts/common/profil
 to `ui/` alone runs it and skips the C++ builds, and a change to the C++ alone skips it. Cached: `~/.cargo/registry` and
 `ui/target`, keyed by the toolchain, `Cargo.lock`, `Cargo.toml` and `ui/vendor`. Not on macOS: its runners are the scarce ones.
 
+## The installers
+
+`tools/release-macos.sh` also makes `Oscairn-<version>-macos-arm64.pkg` from the disk image's files, and the Linux
+tarball holds `install.sh`: [Desktop installers](desktop-installer.md).
+
 ## The FANTOM-0 bundle
 
 The `fantom-0` job runs `os/fantom-bundle.sh` ([the bundle](fantom-0.md#running-in-a-chroot-on-rolands-linux)):
