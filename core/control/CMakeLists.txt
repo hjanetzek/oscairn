@@ -539,13 +539,13 @@ set_tests_properties(control-moves-review-isolation PROPERTIES TIMEOUT 300 ENVIR
 endif()
 if(Python3_Interpreter_FOUND)
     # The package repository template's index builder (RFC 0031), signed with oscairn-sign.
-    add_test(NAME package-repository-index COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index.py" $<TARGET_FILE:oscairn-sign>)
+    add_test(NAME package-repository-index COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index.py" "${package_sign}")
     set_tests_properties(package-repository-index PROPERTIES TIMEOUT 120)
     # Its checks of revoked.json, at least as strict as a device's reading of the list.
     add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" "${package_sign}")
     set_tests_properties(package-repository-revocations PROPERTIES TIMEOUT 300)
     if(NOT CMAKE_CROSSCOMPILING)
-        # The index builder's version 4 path through the Rust oscairn-sign.
+        # What the index says of a package's parts (RFC 0050), and the rules across a repository's releases.
         add_test(NAME package-repository-index-4 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index_v4.py" "${package_sign}")
         set_tests_properties(package-repository-index-4 PROPERTIES TIMEOUT 300)
         # Installing packages with parts (RFC 0050) from a file and from a repository, each install rule, through RPC.

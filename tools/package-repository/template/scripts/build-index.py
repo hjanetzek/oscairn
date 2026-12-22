@@ -6,9 +6,9 @@ Checks every release on the way: the records' schema, each archive's hash, archi
 every signature (through `oscairn-sign verify`), the publisher's key, the platform builds each
 release claims, and that no build loads libraries from outside the system and its bundle. With --previous, also that no published release changed. Checks
 revoked.json at least as strictly as a device reads it, since a list a device refuses takes the
-whole repository off every device. Splits each release into pieces (RFC 0031, "Pieces: the
-format"), and assembles from the pieces a ready-made archive per platform of each version, each
-checked with `oscairn-sign verify`. Writes the repository's static tree to --out:
+whole repository off every device. Stores each release's blobs by hash and assembles from them a
+ready-made archive per platform of each version, each checked with `oscairn-sign verify`. Writes
+the repository's static tree to --out:
 
     repository.json            the root, unsigned: sign it with `oscairn-sign file`
     index/<sha256>.json.gz     the index
@@ -17,15 +17,12 @@ checked with `oscairn-sign verify`. Writes the repository's static tree to --out
     exports/<id>/<version>/<file>/index.html
                                each ready-made archive's stable address, a page sending the
                                browser on to <exportDownload><id>/<file>
-    blobs.txt                  the SHA-256 of every piece and pieces list, each in --cache under that name
+    blobs.txt                  the SHA-256 of every blob, each in --cache under that name
     exports.txt                "<package ID> <file>" for each ready-made archive, in --exports
 
-Releases in package format 4 (RFC 0050: a manifest of parts, each listing its files as packs,
-blobs and chunks) are checked through the Rust oscairn-sign's verify, with every blob the
-submission leaves out found in --cache; their blobs are stored in --cache as they are, and the
-index is version 2, naming each version's manifest and signature and listing its parts. A
-repository holds version 3 or version 4 releases, not both: the version 3 path goes at the
-cutover (#541).
+Releases are in package format 4 (RFC 0050: a manifest of parts, each listing its files as packs,
+blobs and chunks); an earlier format is refused. A submission may leave out blobs found in --cache.
+The index is version 2, naming each version's manifest and signature and listing its parts.
 
 Standard library only. Exits 1 and lists every problem when anything is wrong.
 """
@@ -46,7 +43,6 @@ from pathlib import Path
 
 MAX_ARCHIVE = 1900 * 2**20  # GitHub release assets must be under 2 GiB; headroom below it
 MAX_RECORD = 1 << 20
-MIN_SAMPLE = 1 << 20  # a file under Assets/ this large is a piece of its own, kept as itself
 PLATFORMS = {"linux-arm64", "linux-x86_64", "macos-arm64", "macos-x86_64", "windows-x86_64"}
 ID = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$")  # reverse-DNS
 VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$")
@@ -178,7 +174,7 @@ def fetch(record, record_path, cache, problems):
 def verify(tool, archive, where, problems, platform=None, blobs=None):
     """`oscairn-sign verify`: archive safety, every hash and every signature, and each build's
     libraries from outside the system and its bundle; with a platform, that its builds are there;
-    with blobs, a folder of <sha256> files holding what a version 4 package leaves out. Its report,
+    with blobs, a folder of <sha256> files holding what the package leaves out. Its report,
     or None."""
     try:
         run = subprocess.run([tool, "verify", *(["--platform", platform] if platform else []), *(["--blobs", str(blobs)] if blobs else []), str(archive)],
@@ -205,119 +201,14 @@ def verify(tool, archive, where, problems, platform=None, blobs=None):
     return report
 
 
-def facts(archive):
-    """What the index says of an archive besides its pieces: its manifest, the manifest's hash and size, and its types."""
-    with zipfile.ZipFile(archive) as z:  # only after oscairn-sign verify accepted it
-        manifest_bytes = z.read("library.json")
-    manifest = json.loads(manifest_bytes)
-    types = {}
-    for item in manifest["items"]:
-        kind = "oscairn." + item["kind"]
-        types[kind] = types.get(kind, 0) + 1
-    for plugin in manifest["plugins"]:
-        types[plugin["format"]] = types.get(plugin["format"], 0) + 1
-    if manifest["kind"] == "asset":
-        types["oscairn.asset"] = 1
-    return manifest, {"sha256": sha256(manifest_bytes), "size": len(manifest_bytes)}, types
-
-
-def store(cache, temporary):
-    """A blob into --cache under its SHA-256, once: the same piece in two versions is one blob."""
-    digest, size = sha256_file(temporary), temporary.stat().st_size
-    if (cache / digest).is_file():
-        temporary.unlink()
-    else:
-        temporary.replace(cache / digest)
-    return digest, size
-
-
-def zip_entry(name, size, method=zipfile.ZIP_DEFLATED):
-    """An entry as pieces and ready-made archives write it: the same bytes for the same content (RFC 0031)."""
+def zip_entry(name, size):
+    """An entry as ready-made archives write it: the same bytes for the same content (RFC 0031)."""
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-    info.compress_type = method
+    info.compress_type = zipfile.ZIP_STORED
     info.external_attr = 0o644 << 16
     info.create_system = 3
     info.file_size = size
     return info
-
-
-def copy_into(out, name, size, source):
-    with out.open(zip_entry(name, size), "w", force_zip64=size >= 1 << 31) as to:
-        shutil.copyfileobj(source, to, 1 << 20)
-
-
-def pieces(archive, manifest, cache):
-    """The archive split into pieces (RFC 0031, "Pieces: the format"), each a blob in --cache: the
-    pieces list's entries, in the order a device fetches them."""
-    builds = {b["path"]: b["platform"] for p in manifest["plugins"] for b in p["builds"]}
-    items = {i["path"] for i in manifest["items"]}
-    groups = {}
-    with zipfile.ZipFile(archive) as z:
-        # The folders of the types the archive declares that a handler keeps (samples, waveforms;
-        # RFC 0023): each file there is a piece of its own, whatever its size.
-        kept = set()
-        for info in z.infolist():
-            parts = info.filename.split("/")
-            if len(parts) == 3 and parts[0] == "Types" and parts[2].endswith(".json") and info.file_size <= 64 * 1024:
-                try:
-                    declared = json.loads(z.read(info))
-                except ValueError:
-                    continue
-                if isinstance(declared, dict) and declared.get("handler") and isinstance(declared.get("folder"), str):
-                    kept.add(declared["folder"])
-        for info in z.infolist():
-            if info.is_dir():
-                continue
-            name, parts = info.filename, info.filename.split("/")
-            build = next((p for p in ("/".join(parts[:k]) for k in range(len(parts), 0, -1)) if p in builds), None)
-            # A type not Oscairn's own keeps its items one level deeper, in Items/<type id> (#775).
-            depth = 2 if parts[0] == "Items" else 1
-            if name in ("library.json", "library.sig"):
-                key = ("file", name, None)
-            elif build:
-                key = ("zip", build, builds[build])
-            elif "/".join(parts[:depth + 1]) in items:
-                key = ("zip", "/".join(parts[:depth + 1]), None)
-            elif (parts[0] == "Assets" and info.file_size >= MIN_SAMPLE) or (len(parts) == depth + 1 and "/".join(parts[:depth]) in kept):
-                key = ("file", name, None)
-            else:
-                key = ("zip", "/".join(parts[:depth]), None)
-            groups.setdefault(key, []).append(info)
-        temporary = cache / ".piece.partial"
-        out = []
-        for (kind, path, platform), infos in sorted(groups.items(), key=lambda g: (g[0][2] or "", g[0][1] not in ("library.json", "library.sig"), g[0][1])):
-            if kind == "file":
-                with z.open(infos[0]) as source, open(temporary, "wb") as to:
-                    shutil.copyfileobj(source, to, 1 << 20)
-            else:
-                with zipfile.ZipFile(temporary, "w") as to:
-                    for info in sorted(infos, key=lambda i: i.filename):
-                        with z.open(info) as source:
-                            copy_into(to, info.filename, info.file_size, source)
-            digest, size = store(cache, temporary)
-            piece = {"sha256": digest, "size": size, "installed": sum(i.file_size for i in infos), "type": kind, "path": path}
-            if platform:
-                piece["platform"] = platform
-            out.append(piece)
-    return out
-
-
-def assemble(path, listed, platform, cache):
-    """A ready-made archive (RFC 0031) from the pieces alone: the manifest and its signature, what
-    every platform shares, and this platform's builds (none for None)."""
-    with zipfile.ZipFile(path, "w") as out:
-        for piece in listed:
-            if piece.get("platform") not in (None, platform):
-                continue
-            blob = cache / piece["sha256"]
-            if piece["type"] == "file":
-                with open(blob, "rb") as source:
-                    copy_into(out, piece["path"], piece["installed"], source)
-            else:
-                with zipfile.ZipFile(blob) as z:
-                    for info in z.infolist():
-                        with z.open(info) as source:
-                            copy_into(out, info.filename, info.file_size, source)
 
 
 def version_key(version):
@@ -358,85 +249,10 @@ def read_release(path, root, publishers, tool, cache, problems):
     archive = fetch(r, path, cache, problems)
     if not archive:
         return None
-    if manifest4(archive) is not None:
-        return read_release4(r, path, publishers, tool, archive, cache, claimed, problems, before)
-    # The report is lines of words, so an ID or version holding a space or a line break would split or
-    # forge a `build` line; refuse those before verifying (oscairn-sign refuses them too, #507), then
-    # require one line for each build the manifest lists.
-    with zipfile.ZipFile(archive) as z:
-        listed = json.loads(z.read("library.json"))["plugins"]
-    plain = lambda t: isinstance(t, str) and t != "" and all(c.isprintable() and not c.isspace() for c in t)
-    if not all(plain(p.get("id")) and plain(p.get("version")) for p in listed):
-        problems.add(path, "a plugin's ID or version holds a space or a control character")
+    if manifest4(archive) is None:
+        problems.add(path, "the archive is not a package of format 4 (RFC 0050); pack it with oscairn-sign")
         return None
-    report = verify(tool, archive, path, problems)
-    if not report:
-        return None
-    signer = key_id(publishers[publisher]["key"])
-    wanted = sorted((p["format"], p["id"], p["version"], b["platform"]) for p in listed for b in p["builds"])
-    if sorted([tuple(b[:4]) for b in report["builds"]] + [tuple(a) for a in report["absent"]]) != wanted:
-        problems.add(path, "oscairn-sign verify does not report each build the manifest lists")
-        return None
-    if report["archive"] is None or report["archive"][0] != pid:
-        problems.add(path, f"the archive's ID is not {pid}")
-    elif report["archive"][1] != signer:
-        problems.add(path, f"the archive is not signed by its publisher's key {signer} (it is {report['archive'][1]})")
-    for fmt, plugin, version, platform, signers in report["builds"]:
-        if signer not in signers:
-            problems.add(path, f"the {platform} build of {fmt} {plugin} {version} is not signed by its publisher's key {signer}")
-    for fmt, plugin, version, platform in report["absent"]:  # an archive made for one device is not a submission
-        problems.add(path, f"the archive leaves out the {platform} build of {fmt} {plugin} {version} its manifest lists; submit the whole release")
-    for fmt, plugin, version, platform, what in report["outside"]:
-        problems.add(path, f"the {platform} build of {fmt} {plugin} {version} loads a library from outside the system and its bundle, which a device does not have: {what}")
-    plugins = {(b[0], b[1], b[2]) for b in report["builds"]}
-    for plugin in sorted(plugins):
-        have = {b[3] for b in report["builds"] if b[:3] == plugin}
-        for platform in claimed:
-            if platform not in have:
-                problems.add(path, f"claims {platform} but {plugin[0]} {plugin[1]} {plugin[2]} has no build for it")
-    if claimed and not plugins:
-        problems.add(path, "claims platforms but holds no plugin builds")
-    if len(problems) > before:
-        return None
-
-    contents, manifest, types = facts(archive)
-    # The record's license and source are the archive's own (its §6 directions travel inside it).
-    if contents.get("license") and r.get("license") != contents["license"]:
-        problems.add(path, f"`license` is not the archive's ({contents['license']})")
-    source = r.get("source")
-    if source is not None and not (isinstance(source, dict) and set(source) == {"url", "revision"} and all(isinstance(v, str) for v in source.values())):
-        problems.add(path, "`source` is not {\"url\", \"revision\"}")
-    elif source != contents.get("source"):
-        problems.add(path, f"`source` is not the archive's ({json.dumps(contents.get('source'))})")
-    # The asset libraries and the packages of any kind it needs, as the archive names them; each is
-    # checked against the repository in main().
-    needs = contents.get("dependencies", {}).get("assets", [])
-    needs_packages = contents.get("dependencies", {}).get("packages", [])
-    named = {"assets": needs, **({"packages": needs_packages} if needs_packages else {})}
-    if r.get("dependencies", {"assets": []}) != named and not (needs == [] and needs_packages == [] and "dependencies" not in r):
-        problems.add(path, f"`dependencies` is not the archive's ({json.dumps(named)})")
-    if len(problems) > before:
-        return None
-    r["name"] = contents["name"]
-    r["_kind"], r["_needs"], r["_needs_packages"], r["_archive"], r["_manifest"], r["_signer"] = contents["kind"], needs, needs_packages, archive, contents, signer
-    return r, {
-        "version": release,
-        "channel": r.get("channel", "stable"),
-        "manifest": manifest,
-        "pieces": None,  # written in main() with the sizes below, once every release is checked
-        "packageSignature": True,
-        # The packages it needs, as RFC 0031's index names them: the asset libraries and packages its archive names.
-        "requires": {**r.get("requires", {}), **({"packages": needs + needs_packages} if needs or needs_packages else {})},
-        "types": types,
-        # Each plugin it holds and its platforms (RFC 0031), with its publisher's claim to open older
-        # versions' state (RFC 0043) when it makes one; oscairn-sign verify checked the claim's form.
-        "plugins": [{"format": p["format"], "id": p["id"], "version": p["version"], "platforms": sorted({b["platform"] for b in p["builds"]}),
-                     **({"opensStateFrom": p["opensStateFrom"]} if "opensStateFrom" in p else {})} for p in contents["plugins"]],
-        "platforms": {},
-        "common": {"size": 0, "installed": 0},
-        "estimates": {},
-        "yanked": r.get("yanked"),
-    }
+    return read_release4(r, path, publishers, tool, archive, cache, claimed, problems, before)
 
 
 CHUNK = 16 << 20  # a version 4 package's chunk size (RFC 0050)
@@ -569,7 +385,7 @@ def declared_type(listing, path, cache):
 def typed4(packages, cache, problems):
     """RFC 0052's per-part catalog entries, using declarations from this repository and its dependencies."""
     by_package, by_part = {}, {}
-    releases = [(r, v, f"packages/{r['id']}/{r['release']}.json") for rs in packages.values() for r, v in rs if r.get("_format4")]
+    releases = [(r, v, f"packages/{r['id']}/{r['release']}.json") for rs in packages.values() for r, v in rs]
     for r, _, where in releases:
         for part, _, _ in r["_parts"]:
             if part["kind"] != "library":
@@ -750,7 +566,7 @@ def read_release4(r, path, publishers, tool, archive, cache, claimed, problems, 
     for plugin in plugins:
         types[plugin["format"]] = types.get(plugin["format"], 0) + 1
     r["name"] = manifest["name"]
-    r["_format4"], r["_kind"], r["_needs"], r["_needs_packages"], r["_manifest"], r["_signer"] = True, "package", [], needs_packages, manifest, signer
+    r["_needs_packages"], r["_manifest"], r["_signer"] = needs_packages, manifest, signer
     r["_parts"] = list(zip(parts, listings, sizes))
     r["_blobs"], r["_manifest_bytes"], r["_signature_bytes"] = blobs, manifest_bytes, signature_bytes
     return r, {
@@ -815,11 +631,11 @@ def assemble4(path, r, platform, cache):
             wanted.update(named)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as out:
         for name, data in (("library.json", r["_manifest_bytes"]), ("library.sig", r["_signature_bytes"])):
-            out.writestr(zip_entry(name, len(data), zipfile.ZIP_STORED), data)
+            out.writestr(zip_entry(name, len(data)), data)
         for digest in sorted(wanted):
             with open(cache / digest, "rb") as source:
                 size = (cache / digest).stat().st_size
-                with out.open(zip_entry(f"blobs/{digest[:2]}/{digest}", size, zipfile.ZIP_STORED), "w") as to:
+                with out.open(zip_entry(f"blobs/{digest[:2]}/{digest}", size), "w") as to:
                     shutil.copyfileobj(source, to, 1 << 20)
 
 
@@ -1029,21 +845,12 @@ def main():
         owners = {r["publisher"] for r, _ in releases}
         if len(owners) > 1:
             problems.add(f"packages/{pid}", f"a package keeps its publisher; these releases name {sorted(owners)}")
-    formats = {bool(r.get("_format4")) for rs in packages.values() for r, _ in rs}
-    if len(formats) > 1:
-        problems.add("packages", "the releases are of package formats 3 and 4; a repository holds one (RFC 0050: re-release every package at a new version)")
-    format4 = formats == {True}
-    if format4:
-        check4(packages, problems)
-        typed4(packages, args.cache, problems)
-    # Dependencies: every asset library a release needs is an asset package here, at the version it needs or later.
+    check4(packages, problems)
+    typed4(packages, args.cache, problems)
+    # Dependencies: every package a release needs is here, at the version it needs or later.
     for pid, releases in sorted(packages.items()):
         for r, _ in releases:
-            for need in r["_needs"]:
-                have = [x for x, _ in packages.get(need.get("id"), []) if x["_kind"] == "asset" and x.get("yanked") is None]
-                if not any(version_key(x["release"]) >= version_key(need.get("version", "")) for x in have):
-                    problems.add(f"packages/{pid}/{r['release']}.json", f"needs the asset library {need.get('id')} {need.get('version')} or later, which this repository does not have")
-            for need in r["_needs_packages"]:  # a package of any kind
+            for need in r["_needs_packages"]:
                 have = [x for x, _ in packages.get(need.get("id"), []) if x.get("yanked") is None]
                 if not any(version_key(x["release"]) >= version_key(need.get("version", "")) for x in have):
                     problems.add(f"packages/{pid}/{r['release']}.json", f"needs the package {need.get('id')} {need.get('version')} or later, which this repository does not have")
@@ -1082,8 +889,7 @@ def main():
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 1
-    # Version 2 for version 4 packages (RFC 0050): a device that reads only pieces refuses it plainly.
-    index = {"format": "oscairn.repository-index", "version": 2 if format4 else 1, "repository": config["repository"], "serial": args.serial, "packages": index_packages}
+    index = {"format": "oscairn.repository-index", "version": 2, "repository": config["repository"], "serial": args.serial, "packages": index_packages}
     # Each ready-made archive's stable address, a page that sends the browser on to the file
     # (GitHub Pages sends no redirects of its own): exports/<package ID>/<version>/<file name>/.
     for pid, version, name in exported:
@@ -1116,9 +922,9 @@ def main():
 
 
 def publish(packages, publishers, revoked, export_download, args, exports_dir, problems):
-    """Each release split into pieces (blobs in --cache, deduplicated across versions) and its
-    ready-made archives assembled from them into exports_dir, each checked with `oscairn-sign
-    verify` (RFC 0031). Returns the index's packages, every blob and the archives made."""
+    """Each release's blobs, and its ready-made archives assembled from them into exports_dir, each
+    checked with `oscairn-sign verify` (RFC 0031). Returns the index's packages, every blob and the
+    archives made."""
     revoked_builds = {e["sha256"] for e in revoked["builds"]}
     withdrawn = {(e["id"], e["version"]) for e in revoked["versions"]}
     revoked_keys = {e["key"] for e in revoked["keys"]}
@@ -1126,43 +932,7 @@ def publish(packages, publishers, revoked, export_download, args, exports_dir, p
     for pid in sorted(packages):
         releases = sorted(packages[pid], key=lambda g: version_key(g[0]["release"]))
         for r, v in releases:
-            if r.get("_format4"):
-                publish4(pid, r, v, publishers[r["publisher"]]["key"] in revoked_keys or (pid, r["release"]) in withdrawn, revoked_builds, export_download, args, exports_dir, problems, blobs, exported)
-                continue
-            listed = pieces(r["_archive"], r["_manifest"], args.cache)
-            (args.cache / ".pieces.partial").write_bytes(dumps({"format": "oscairn.repository-pieces", "version": 1, "pieces": listed}))
-            digest, size = store(args.cache, args.cache / ".pieces.partial")
-            v["pieces"] = {"sha256": digest, "size": size}
-            blobs.add(digest)
-            for p in listed:
-                sizes = v["platforms"].setdefault(p["platform"], {"size": 0, "installed": 0}) if "platform" in p else v["common"]
-                sizes["size"] += p["size"]
-                sizes["installed"] += p["installed"]
-                blobs.add(p["sha256"])
-            # Its ready-made archives: one per platform with builds, or one for a package with none.
-            targets = sorted(v["platforms"]) or [None]
-            builds = {}
-            for plugin in r["_manifest"]["plugins"]:
-                for b in plugin["builds"]:
-                    builds.setdefault(b["platform"], set()).add(b["sha256"])
-            if (not export_download or (pid, r["release"]) in withdrawn or publishers[r["publisher"]]["key"] in revoked_keys
-                    or any(v["common"]["size"] + (v["platforms"][t]["size"] if t else 0) > MAX_ARCHIVE for t in targets)):
-                v["noExport"] = True
-                continue
-            missing = [t for t in targets if t and builds.get(t, set()) & revoked_builds]  # a revoked build's platform alone (decided 2026-11-12)
-            for t in targets:
-                if t in missing:
-                    continue
-                name = f"{pid}-{r['release']}-{t}.olib" if t else f"{pid}-{r['release']}.olib"
-                assemble(exports_dir / name, listed, t, args.cache)
-                where = f"packages/{pid}/{r['release']}.json: its ready-made archive {name}"
-                report = verify(args.oscairn_sign, exports_dir / name, where, problems, t)
-                have = sum(any(b["platform"] == t for b in p["builds"]) for p in r["_manifest"]["plugins"])  # each plugin's build for t
-                if report and (report["archive"] != (pid, r["_signer"]) or any(b[3] != t for b in report["builds"]) or len(report["builds"]) != have):
-                    problems.add(where, "is not the release's archive for that platform: " + json.dumps(report))
-                exported.append((pid, r["release"], name))
-            if missing:
-                v["noExport"] = missing
+            publish4(pid, r, v, publishers[r["publisher"]]["key"] in revoked_keys or (pid, r["release"]) in withdrawn, revoked_builds, export_download, args, exports_dir, problems, blobs, exported)
         newest = releases[-1][0]
         publisher = publishers[newest["publisher"]]
         index_packages.append({
