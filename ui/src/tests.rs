@@ -122,6 +122,25 @@ impl Screen {
         repainted
     }
 
+    /// The whole window drawn as a device with a turned panel draws it (rotated a quarter to the right, the FANTOM-07's
+    /// `rotation` 90), turned back to compare with `pixels`, which a desktop window draws.
+    pub fn turned(&mut self) -> Vec<Rgb8Pixel> {
+        use slint::platform::software_renderer::RenderingRotation;
+        let (w, h) = (self.w, self.h);
+        let mut buffer = vec![Rgb8Pixel::default(); w * h];
+        self.window.request_redraw();
+        self.window.draw_if_needed(|renderer| {
+            renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            renderer.set_rendering_rotation(RenderingRotation::Rotate90);
+            renderer.render(&mut buffer, h);
+            // The next frame is a desktop's again, whole.
+            renderer.set_rendering_rotation(RenderingRotation::NoRotation);
+            renderer.render(&mut self.pixels, w);
+            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+        });
+        (0..w * h).map(|i| buffer[(i % w) * h + (h - 1 - i / w)]).collect()
+    }
+
     /// Whether something on the screen animates, as of its last frame (the platform would ask for the next one).
     pub fn animating(&self) -> bool {
         self.ui.window().has_active_animations()
@@ -1890,6 +1909,7 @@ mod library_rows;
 mod library_tabs;
 mod panel_steps;
 mod theme_pictures;
+mod turned;
 mod knobbar;
 mod windows;
 mod popup;
