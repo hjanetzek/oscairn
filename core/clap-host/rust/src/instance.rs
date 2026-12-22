@@ -702,7 +702,7 @@ pub fn precise(v: f64) -> String {
     general(v, 17)
 }
 /// A double as printf's %.Pg writes it, P significant digits (an ostream at setprecision(P)).
-fn general(v: f64, p: usize) -> String {
+pub fn general(v: f64, p: usize) -> String {
     if !v.is_finite() {
         return cpp_to_string(v);
     }

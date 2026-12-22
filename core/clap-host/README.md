@@ -20,7 +20,7 @@ From the Oscairn root:
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-build/core/kick-clap-scan build/plugins/oscairn-basic-synth.clap
+build/clap-tools-cargo/*/release/kick-clap-scan build/plugins/oscairn-basic-synth.clap
 ```
 
 Oscairn's app is built with `OSCAIRN_STANDALONE=ON`;
@@ -74,7 +74,7 @@ optional state snapshots (each saved as the engine saves a plugin's state, to a 
 an audio device or measure ALSA xruns.
 
 ```sh
-build/core/kick-clap-bench --plugin /path/to/instrument.clap \
+build/clap-tools-cargo/*/release/kick-clap-bench --plugin /path/to/instrument.clap \
   --id plugin.unique.id --rate 48000 --frames 128 --instances 4 --notes 8 \
   --seconds 30 --warmup 3 --output baseline.json
 ```
@@ -108,7 +108,7 @@ hashes are reported as `null`.
 
 ```sh
 python3 tools/clap-host/benchmark_matrix.py \
-  --bench build/core/kick-clap-bench --plugin /path/to/instrument.clap \
+  --bench build/clap-tools-cargo/*/release/kick-clap-bench --plugin /path/to/instrument.clap \
   --id plugin.unique.id --frames 64,128,256 --instances 1,4,8 \
   --notes 8 --seconds 60 --warmup 3 --output target-matrix.json
 ```

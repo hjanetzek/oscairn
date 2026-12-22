@@ -51,7 +51,7 @@ Run from the repository root, with CMake 3.21+, Ninja and a C++20 compiler:
 cmake -S . -B build-dev -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build-dev
 ctest --test-dir build-dev --output-on-failure
-build-dev/core/kick-clap-scan build-dev/plugins/oscairn-basic-synth.clap
+build-dev/clap-tools-cargo/*/release/kick-clap-scan build-dev/plugins/oscairn-basic-synth.clap
 build-dev/hosts/oscairn-render reference.wav --seconds 4 \
     build-dev/plugins/oscairn-step-sequencer.clap \
     build-dev/plugins/oscairn-basic-synth.clap \
@@ -240,7 +240,7 @@ Programs in `tools/`, and the ones built beside the tests, for plugin work:
 
 | Program | Built as | Use |
 | --- | --- | --- |
-| `kick-clap-scan` | `build-dev/core/kick-clap-scan` | List a CLAP module's plugins and why any fails |
+| `kick-clap-scan` | `build-dev/clap-tools-cargo/*/release/kick-clap-scan` | List a CLAP module's plugins and why any fails |
 | `oscairn-render` | `build-dev/hosts/oscairn-render` | Render a chain of plugins offline to a WAV |
 | `oscairn-plugin-worker` | `build-dev/core/oscairn-plugin-worker` | The worker process that runs a plugin outside the engine |
 | `oscairn-plugin-check` | `build-dev/core/control/oscairn-plugin-check` | Check a plugin through the library, an archive and the plugin store ([below](#test-before-publishing-a-plugin)) |

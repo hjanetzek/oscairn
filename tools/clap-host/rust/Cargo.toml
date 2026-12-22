@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The CLAP tools that go into every image (RFC 0035): the scanner and its isolated helper, and the offline benchmark.
+# They call the CLAP host (core/clap-host/rust) directly. A workspace of its own, with no crates.io crate, so a build
+# needs no network and the core workspace's test runs do not compile it.
+[package]
+name = "oscairn-clap-tools"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# A sanitizer build: the scan helper sets no address-space limit, which the sanitizers' shadow memory would pass.
+sanitized = []
+
+[dependencies]
+oscairn-clap-host = { path = "../../../core/clap-host/rust" }
+clap-sys = { path = "../../../core/clap-host/rust/vendor/clap-sys-0.5.0" }
+
+[workspace]
+
+# As the core workspace's (core/Cargo.toml), so the benchmark measures the host as the engine has it.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
