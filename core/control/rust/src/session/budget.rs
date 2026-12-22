@@ -2667,6 +2667,9 @@ mod tests {
         session.budget.measured.clear();
         session.budget.measured.insert(format!("{key}#100"), measured);
         assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
+        // What it takes to render is shared by both sounds on it, so each is measured at its own share (RFC 0045).
+        let host = graph.node(second).map(|n| n.host.clone()).ok_or("no node")?;
+        assert_eq!(session.sounding_on(second, &host, 0).2, 2, "the sounds on its instance");
         Ok(())
     }
 
