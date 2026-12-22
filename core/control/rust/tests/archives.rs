@@ -805,6 +805,8 @@ fn an_asset_library_its_versions_and_who_needs_it() {
     assert!(early.notes.len() == 1 && early.notes[0].contains("needs the asset library org.test.factory 1.0 or later, which is not installed"), "{:?}", early.notes);
     assert_eq!(install(&mut l, &t.file("Factory1.olib"), false, false).added, 2);
     let tree = t.at("l/AssetLibraries/org.test.factory");
+    let registered: Vec<_> = l.asset_libraries().unwrap().into_iter().map(|a| (a.id, a.files)).filter(|a| a.0 != "user").collect();
+    assert_eq!(registered, [("org.test.factory".to_owned(), 2)], "listed under its own ID");
     let (here, stored) = (fs::metadata(tree.join("1.0/wavetables/basic.wt")).unwrap(), fs::metadata(t.at("l/assets/store").join(sha256(b"table bytes"))).unwrap());
     assert!(here.ino() == stored.ino() && here.mode() & 0o222 == 0, "its tree is read-only links to the store's files");
     assert!(install(&mut l, &t.file("Analog.olib"), false, true).notes.is_empty(), "with it installed, nothing is missing");
