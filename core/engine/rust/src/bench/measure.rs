@@ -2,7 +2,7 @@
 //! What the benches that run plugins share: the clocks, the engine audio thread's scheduling, blocks paced as a device's
 //! callback, and the worker processes running plugins.
 
-use crate::graph::{main_ports, Connection, Graph, GraphAudio, Zone, GRAPH_OUTPUT};
+use crate::graph::{Connection, Graph, GraphAudio, Zone, GRAPH_OUTPUT};
 pub use crate::worker::sys::{steady_ns, thread_cpu_ns};
 use crate::worker::sys::{self, ENGINE_AUDIO};
 pub(crate) use crate::worker_host::plugin_processes;
@@ -63,7 +63,7 @@ pub fn connect(graph: &mut Graph, from: u32, to: u32, gain: f64) -> Result<(), S
         if node == GRAPH_OUTPUT {
             return Ok(0);
         }
-        graph.node(node).and_then(|n| main_ports(&n.host, input)).ok_or_else(|| format!("node {node} has no main audio port"))
+        graph.node(node).and_then(|n| n.host.main_ports(input).ok()?.first().copied()).ok_or_else(|| format!("node {node} has no main audio port"))
     };
     let route = Connection { from: (from, port(from, false)?, 0), to: (to, port(to, true)?, 0), channels: 2, gain, live: [0; 4] };
     graph.connect_audio(&route).map_err(|e| e.0.to_owned())

@@ -2210,8 +2210,7 @@ impl Session {
         self.static_sends = static_sends;
         self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once
-        self.tell_active_outputs();
-        Ok(())
+        self.tell_active_outputs()
     }
 }
 

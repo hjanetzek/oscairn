@@ -318,5 +318,6 @@ void patchRun(LV2_Handle instance,uint32_t frames)
 const LV2_Descriptor patch{"urn:oscairn:test:patch",patchInstantiate,
     [](LV2_Handle h,uint32_t i,void* p){if(i<5)static_cast<PatchFixture*>(h)->ports[i]=p;},
     nullptr,patchRun,nullptr,[](LV2_Handle h){delete static_cast<PatchFixture*>(h);},nullptr};
+const LV2_Descriptor patchRead{"urn:oscairn:test:patch-read",patchInstantiate,patch.connect_port,nullptr,patchRun,nullptr,patch.cleanup,nullptr};
 }
-LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index){return index==0?&synth:index==1?&effect:index==2?&audit:index==3?&worker:index==4?&brokenWorker:index==5?&large:index==6?&state:index==7?&stereo:index==8?&instrument:index==9?&patch:nullptr;}
+LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index){return index==0?&synth:index==1?&effect:index==2?&audit:index==3?&worker:index==4?&brokenWorker:index==5?&large:index==6?&state:index==7?&stereo:index==8?&instrument:index==9?&patch:index==10?&patchRead:nullptr;}

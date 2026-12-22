@@ -4,8 +4,7 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load); LV2 bundles
-//! too in a graph rendering offline (lv2.rs).
+//! CLAP plugins in this process or in workers, where the placement policy puts them, and LV2 plugins (plugin.rs's Plugin::load).
 //!
 //! shortcut: notes, audio routes, parameter lanes (mappings and controls), MIDI taps and a listener; no shared engines or
 //! effect contexts or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for step 4).
@@ -49,7 +48,6 @@ const MAX_MIDI_OUT: usize = 1024; // Graph::maxMidiOut
 const RETIRED: usize = 8; // Graph::Retired's room
 const QUEUED_PARAMETERS: usize = 256; // Graph::queuedParameters
 const PARAM_IS_STEPPED: u32 = 1; // CLAP_PARAM_IS_STEPPED
-const AUDIO_PORT_IS_MAIN: u32 = 1; // CLAP_AUDIO_PORT_IS_MAIN
 const BEAT_SPACE: u16 = 1001; // kick::clap::Host::beatSpace
 const BEAT_FACTOR: f64 = (1u64 << 31) as f64; // CLAP_BEATTIME_FACTOR
 
@@ -187,14 +185,6 @@ fn count_channels(host: &Host, input: bool) -> Result<u32, Refused> {
         }
         Ok(count)
     })
-}
-
-/// PluginHost::mainAudioPorts: the port flagged main, else the only one; none when that is ambiguous.
-pub fn main_ports(host: &Host, input: bool) -> Option<u32> {
-    host.ports(input, main_port_of)
-}
-pub(crate) fn main_port_of(p: &[oscairn_clap_host::Port]) -> Option<u32> {
-    p.iter().find(|p| p.flags & AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| p.id)
 }
 
 /// A compiled graph (Graph::Plan): the steps in order, everything the block needs made beforehand.
@@ -752,7 +742,7 @@ impl Graph {
 
     /// Graph::connectAudio(from, to): the two nodes' main ports, as the C++ graph matches their channels.
     pub fn connect_nodes(&mut self, from: u32, to: u32) -> Result<(), Refused> {
-        let ambiguous = |id: u32, input| self.hosts.get(&id).is_some_and(|n| n.host.ports(input, |p| p.len() > 1) && n.host.main_bus(input).is_empty());
+        let ambiguous = |id: u32, input| self.hosts.get(&id).is_some_and(|n| n.host.ports(input, |p| p.len() > 1) && n.host.main_ports(input).is_err());
         if ambiguous(from, false) || ambiguous(to, true) {
             return Err(Refused("No unambiguous main audio bus; specify port/channel routes"));
         }
@@ -1787,11 +1777,9 @@ unsafe extern "C" fn fact_ports(c: *mut c_void, id: u32, outputs: bool, out: *mu
     })
 }
 unsafe extern "C" fn fact_main_ports(c: *mut c_void, id: u32, input: bool, out: *mut u32, capacity: u32) -> u32 {
-    let main = graph_of(c).hosts.get(&id).map_or_else(Vec::new, |n| n.host.main_bus(input));
-    for (i, port) in main.iter().take(capacity as usize).enumerate() {
-        // SAFETY: room for `capacity` IDs.
-        unsafe { *out.add(i) = *port };
-    }
+    let main = graph_of(c).hosts.get(&id).and_then(|n| n.host.main_ports(input).ok()).unwrap_or_default();
+    // SAFETY: room for `capacity` IDs.
+    unsafe { std::ptr::copy_nonoverlapping(main.as_ptr(), out, main.len().min(capacity as usize)) };
     main.len() as u32
 }
 unsafe extern "C" fn fact_rings_out(c: *mut c_void, id: u32) -> bool {
@@ -2358,7 +2346,7 @@ mod tests {
             };
             graph.add_host(Arc::new(Host::direct(Instance::stand_in(plugin))))
         };
-        let (main, unclear) = (node(&[0, AUDIO_PORT_IS_MAIN])?, node(&[0, 0])?);
+        let (main, unclear) = (node(&[0, clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN])?, node(&[0, 0])?);
         graph.connect_nodes(main, GRAPH_OUTPUT).map_err(|e| e.0)?;
         assert!(graph.audio_routes().iter().all(|c| c.from.1 == 2) && graph.audio_routes().len() == 2);
         assert_eq!(graph.connect_nodes(unclear, GRAPH_OUTPUT), Err(Refused("No unambiguous main audio bus; specify port/channel routes")));

@@ -1328,9 +1328,6 @@ impl Session {
                 if (format != "clap" && format != "lv2") || id.is_empty() || path.is_empty() || lv2_path(path) != (format == "lv2") {
                     return Err(bad("invalid plugin identity or format"));
                 }
-                if format == "lv2" {
-                    return Err(unheld("an LV2 plugin"));
-                }
                 let name = text(node.member("name"))?.to_owned();
                 let snapshot = root.join("nodes").join(&key);
                 let one = (|| -> Result<u32, String> {
