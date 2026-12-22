@@ -503,6 +503,8 @@ jobs:
             build-formats/hosts/plugin-clap/rust/Oscairn.*
             build-formats/Release/Oscairn.vst3
           if-no-files-found: ignore
+      - name: Package them as a release does
+        run: tools/release-daw-plugins.sh build-formats build-formats/daw-plugins
 
   windows:
     # RFC 0041 (#257): what builds with MSVC so far, then its tests. The Rust CLAP host (LoadLibraryExW), the plugin host and

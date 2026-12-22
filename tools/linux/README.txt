@@ -22,6 +22,8 @@ Older systems have an older C++ runtime than the build needs.
 share/applications/oscairn.desktop and share/icons/ are for a desktop that lists Oscairn in
 its menu: copy them under ~/.local/share/, with oscairn-ui on your PATH.
 
+daw-plugins/ holds Oscairn as a DAW plugin (CLAP and VST3); its README.txt says where to copy it.
+
 To try it without sound or a MIDI device: bin/oscairn-ui --audio null
 
 This release comes with the instruments Oscairn FM, VA, Organ, the Sampler, Effects and the

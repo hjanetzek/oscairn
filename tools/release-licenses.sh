@@ -1,7 +1,7 @@
 # Sourced by tools/release-macos.sh and tools/release-linux.sh, from the repository's root:
 # copy_licenses DIR DEPS puts Oscairn's license and the notices of what is built into the
 # app (CREDITS.md says what and where) in DIR; DEPS is the build's _deps folder, where the
-# fetched sources are (samplepack, and JUCE for the Modular instrument).
+# fetched sources are (samplepack, JUCE for the Modular instrument, and what carries the DAW plugin's formats).
 copy_licenses() {
 	licenses=$1 deps=$2
 	cp LICENSE "$licenses/Oscairn-AGPL-3.0.txt"
@@ -21,4 +21,10 @@ copy_licenses() {
 		mkdir "$licenses/JUCE"
 		cp "$juce/modules/juce_core/zip/zlib/LICENSE" "$licenses/JUCE/zlib.txt"
 	fi
+	# The DAW plugin's VST3 and, on macOS, AU (OSCAIRN_DAW_FORMATS).
+	if [ -d "$deps/clap_wrapper-src" ]; then
+		cp "$deps/clap_wrapper-src/LICENSE" "$licenses/clap-wrapper-MIT.txt"
+		cp "$deps/vst3sdk-src/LICENSE.txt" "$licenses/VST3-SDK-MIT.txt"
+	fi
+	if [ -d "$deps/audiounitsdk-src" ]; then cp "$deps/audiounitsdk-src/LICENSE.txt" "$licenses/AudioUnitSDK-Apache-2.0.txt"; fi
 }
