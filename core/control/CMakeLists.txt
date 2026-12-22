@@ -235,6 +235,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/version_move_choices.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_parts.txt")
     # POSIX only: on Windows the fixture's slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) does not take hold in this replay,

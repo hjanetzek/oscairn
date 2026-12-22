@@ -608,7 +608,7 @@ impl Replay {
             "plugin-store" => {
                 let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
                 let words: Vec<&str> = line.split_ascii_whitespace().collect();
-                if let ["plugin-store", format, id, version, key] = words[..] {
+                if let ["plugin-store", format, id, version, key, ref layouts @ ..] = words[..] {
                     let source = self.fixtures.get(key).ok_or_else(|| format!("no --fixture {key}=PATH given"))?;
                     let data = self.fixtures.get("data").ok_or("no data folder")?;
                     let folder = Path::new(data)
@@ -619,10 +619,33 @@ impl Replay {
                     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
                     let filename = Path::new(source).file_name().ok_or("plugin-store source has no filename")?;
                     std::fs::copy(source, folder.join(filename)).map_err(|e| e.to_string())?;
+                    match layouts {
+                        [] => {}
+                        [key] => {
+                            let beside = self.fixtures.get(*key).ok_or_else(|| format!("no --fixture {key}=PATH given"))?;
+                            let from = Path::new(beside).with_file_name("Layouts").join(id);
+                            let to = folder.join("Layouts").join(id);
+                            std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+                            for file in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+                                let file = file.map_err(|e| e.to_string())?;
+                                std::fs::copy(file.path(), to.join(file.file_name())).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        _ => return Err("plugin-store FORMAT ID VERSION FIXTURE [LAYOUTS]".into()),
+                    }
                 } else {
-                    return Err("plugin-store FORMAT ID VERSION FIXTURE".into());
+                    return Err("plugin-store FORMAT ID VERSION FIXTURE [LAYOUTS]".into());
                 }
                 mark(format!("! {line}").as_bytes());
+            }
+            "version-job" => {
+                // Wait for a version job's thread, so the next versions.job answers its end (replay.cpp's version-job).
+                let job = rest.strip_prefix("version-job").and_then(|j| j.trim().parse::<u64>().ok()).ok_or("version-job JOB")?;
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                while session.version_job(job).map_err(|e| format!("{e:?}"))?.state == "running" {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                mark(text);
             }
             "claim" => {
                 let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();

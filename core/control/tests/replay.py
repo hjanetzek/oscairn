@@ -33,7 +33,9 @@ a request may hold any byte but LF (the transports' framing).
   ! remove-tree FOLDER  remove a saved folder recursively (the take-over setup)
   ! touch FILE          create or truncate a marker file (the slow-load fixture)
   ! sound-id FILE ID   a saved Sound's deterministic info.id, with its content hash recomputed
-  ! plugin-store FORMAT ID VERSION FIXTURE  copy a fixture build into the version store
+  ! plugin-store FORMAT ID VERSION FIXTURE [LAYOUTS]  copy a fixture build into the version store, with the plugin's
+                        layouts from beside the fixture LAYOUTS when it is named
+  ! version-job JOB     wait until that version job (versions.plan, versions.move) no longer runs
   ! claim FORMAT ID FROM TO  sign both builds and trust a deterministic test claim key
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
