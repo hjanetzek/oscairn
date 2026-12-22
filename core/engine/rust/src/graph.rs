@@ -668,7 +668,8 @@ impl Graph {
     /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
     /// counted afresh.
     pub fn add_host(&mut self, host: Arc<Host>) -> Result<u32, String> {
-        self.add_hosted(host, Arc::default())
+        let group = host.context().map_or_else(Arc::default, |c| c.engine.group.clone()); // graph.cpp:282
+        self.add_hosted(host, group)
     }
     fn add_hosted(&mut self, host: Arc<Host>, group: Arc<u8>) -> Result<u32, String> {
         if self.next_id >= GRAPH_INPUT {
@@ -722,6 +723,7 @@ impl Graph {
         }
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         let mut node = node;
+        node.group = context.engine.group.clone(); // graph.cpp:291
         node.host = host;
         node.audio_inputs = audio_inputs;
         node.audio_outputs = audio_outputs;
@@ -1415,7 +1417,7 @@ impl Graph {
             let context = node.host.context();
             let engine = context.as_ref().map(|c| number(&mut host_ids, Arc::as_ptr(&c.engine.host))).unwrap_or(0);
             let group = if let Some(c) = context.as_ref() {
-                number_group(&mut group_ids, Arc::as_ptr(&c.engine.group))
+                number_group(&mut group_ids, Arc::as_ptr(&c.engine.group) as *const ())
             } else {
                 number_group(&mut group_ids, Arc::as_ptr(&node.group) as *const ())
             };
@@ -2427,6 +2429,29 @@ mod tests {
         assert_eq!(graph.effect_source(a, &[]), a);
         assert_eq!(graph.effect_source(a, &[a]), b);
         assert_eq!(graph.effect_source(b, &[b]), a);
+        Ok(())
+    }
+
+    #[test]
+    fn contexts_of_one_engine_are_one_effect_group() -> Result<(), String> {
+        use crate::context::{Engine, SoundContext};
+        let (mut graph, _audio) = Graph::new(48000.0, 256).map_err(|e| e.0)?;
+        let port = |id, flags| oscairn_clap_host::Port { id, name: Default::default(), channels: 2, flags };
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![port(1, 1), port(2, 0)],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host.clone(), 99);
+        let a = graph.add_host(host)?;
+        graph.share(a, Arc::new(Host::Context(SoundContext::new(engine.clone(), 0, 0, Some(1), true)?)))?;
+        let b = graph.add_host(Arc::new(Host::Context(SoundContext::new(engine, 1, 1, Some(2), true)?)))?;
+        assert_eq!(graph.effect_source(b, &[]), a, "a context added is in its engine's group");
+        assert_eq!(graph.effect_source(a, &[a]), b, "so is a node shared in place");
         Ok(())
     }
 }

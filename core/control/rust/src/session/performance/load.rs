@@ -974,13 +974,11 @@ fn warm_for_read(fresh: bool, take_warm: bool, warm: &mut Vec<Free>) -> Vec<Free
 }
 
 /// `holding`'s source-or-digest comparison (performance.cpp:1665-1667).
-fn same_saved_state(loaded: &Loaded, source: &str, folder: &Path, saved: Option<&str>) -> bool {
+fn same_saved_state(loaded: &Loaded, source: &str, saved: Option<&str>, digest: impl FnOnce() -> String) -> bool {
     if loaded.source == source {
         return true;
     }
-    let Some(saved) = saved.filter(|saved| !saved.is_empty()) else { return false };
-    let digest = super::super::budget::state_digest(folder);
-    !digest.is_empty() && digest == saved
+    saved.is_some_and(|saved| !saved.is_empty() && digest() == saved)
 }
 
 /// The playing effect-context capacity and one-adoption-per-source rule (performance.cpp:1881-1887).
@@ -1320,6 +1318,7 @@ impl Session {
         }
         let source = format!("{}@{}", root.join("nodes").join(key).display(), stamp(root)?);
         let folder = root.join("nodes").join(key);
+        let digest = std::cell::OnceCell::new(); // the state's files read once, however many instances are asked
         for &n in self.nodes.keys() {
             let Some(loaded) = self.performance.loaded.get(&n) else { continue };
             if skip.contains(&n) || self.performance.edited.contains(&n) {
@@ -1338,7 +1337,9 @@ impl Session {
             {
                 continue;
             }
-            if !same_saved_state(loaded, &source, &folder, self.budget.state_of.get(&n).map(String::as_str)) {
+            if !same_saved_state(loaded, &source, self.budget.state_of.get(&n).map(String::as_str), || {
+                digest.get_or_init(|| super::super::budget::state_digest(&folder)).clone()
+            }) {
                 continue;
             }
             // Silent three seconds: left to take, which compares it with the file. An effect engine is kept as it is.
@@ -1971,7 +1972,7 @@ impl Session {
                         }
                     }
                     // playing: adopt a playing effect context when its source has capacity for the whole group.
-                    if !fresh {
+                    if !fresh && !shared_root && !split_sibling {
                         let needed = group.get(&key).copied().unwrap_or(1);
                         let version = text(plugin.member("version"))?;
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
@@ -2234,7 +2235,10 @@ impl Session {
             for (key, (_, host)) in &splitting {
                 let root = definitions.get(key).copied().ok_or_else(|| bad("missing shared engine root"))?;
                 let place = sound_of(root)?.ok_or_else(|| bad("a node without a shared engine place"))?;
-                alone(host.as_ref(), host.as_ref(), place.channel, 0)?;
+                alone(host.as_ref(), host.as_ref(), place.channel, 0).map_err(|e| {
+                    let id = host.descriptor(|d| d.id.to_string_lossy().into_owned());
+                    bad(format!("cannot restore {} ({id}): {e}", text(root.member("name")).unwrap_or_default()))
+                })?;
             }
             Ok(())
         })();
@@ -3706,10 +3710,11 @@ mod tests {
         let digest = super::super::super::budget::state_digest(&folder.path);
         assert!(!digest.is_empty());
         let loaded = Loaded { build: String::new(), source: "old timestamp".into() };
-        assert!(same_saved_state(&loaded, "new timestamp", &folder.path, Some(&digest)));
-        assert!(!same_saved_state(&loaded, "new timestamp", &folder.path, Some("different")));
+        let read = || super::super::super::budget::state_digest(&folder.path);
+        assert!(same_saved_state(&loaded, "new timestamp", Some(&digest), read));
+        assert!(!same_saved_state(&loaded, "new timestamp", Some("different"), read));
         let exact = Loaded { build: String::new(), source: "new timestamp".into() };
-        assert!(same_saved_state(&exact, "new timestamp", &folder.path, None));
+        assert!(same_saved_state(&exact, "new timestamp", None, read));
     }
 
     #[test]

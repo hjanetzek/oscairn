@@ -70,7 +70,7 @@ pub struct Engine {
     pub bus_parameter: u32,
     pub channels: AtomicU32,
     pub buses: AtomicU32,
-    pub group: Arc<()>,
+    pub group: Arc<u8>, // the graph's effect group of every node on this engine
     pub activity: Arc<Activity>,
     service: UnsafeCell<Service>,
     build: UnsafeCell<String>,
@@ -88,7 +88,7 @@ impl Engine {
             bus_parameter,
             channels: AtomicU32::new(0),
             buses: AtomicU32::new(0),
-            group: Arc::new(()),
+            group: Arc::default(),
             activity: Arc::default(),
             service: UnsafeCell::new(Service::default()),
             build: UnsafeCell::new(String::new()),
