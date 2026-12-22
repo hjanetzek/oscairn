@@ -4,7 +4,7 @@
 //! Performance plays, paced as a device's callback: their workers use next to no CPU, and memory.release lets go of them
 //! alone. The four are plain instruments, not the C++'s Samplers, whose samples need the host's asset store. The C++
 //! test's other half (a replaced build let go, the budget's floor of available memory) waits for the Rust Session's
-//! tend_residents, which does neither yet.
+//! tend_residents, which does neither yet (#808).
 //! Its own test binary: the environment and the placement policy are the process's.
 #![cfg(unix)]
 use oscairn_control::session::{ChainPlace, PartInput, Session, SessionAudio};
@@ -159,7 +159,7 @@ fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
 
     let released = s.release_residents();
     assert_eq!(released.instances, 5, "memory.release lets go of every instance kept warm");
-    // Not released.bytes, which the C++ checks: the Rust Session's warm_memory is always 0 yet.
+    // Not released.bytes, which the C++ checks: the Rust Session's warm_memory is always 0 yet (#808).
     assert!(instances(&mut s, false).is_empty(), "none left");
     assert_eq!(instances(&mut s, true), used, "none in use let go");
     let deadline = Instant::now() + Duration::from_secs(10);
