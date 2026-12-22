@@ -19,12 +19,15 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
 #include <process.h>
 #define getpid _getpid
 #else
@@ -56,6 +59,13 @@ struct Plugin;
 Plugin* guiOwner = nullptr;
 bool guiShown = false;
 std::string guiTitle;
+#ifdef _WIN32
+// With KICK_FIXTURE_GUI_EMBEDDED, the effect's window goes in the host's: a child of 320 x 200 pixels at 100 %, resizable.
+bool guiEmbeds() { return std::getenv("KICK_FIXTURE_GUI_EMBEDDED") != nullptr; }
+HWND guiChild = nullptr;
+double guiScale = 1;
+uint32_t guiWidth = 0, guiHeight = 0;
+#endif
 // The memory fixture's engine bytes: one allocation per process (one engine per worker),
 // kept alive by every instance of it, as an engine outliving its first context must.
 std::shared_ptr<std::vector<char>> engineShared;
@@ -871,6 +881,30 @@ struct Plugin {
             [](const clap_plugin_t* p, const char* title) { get(p).main(); guiTitle = title ? title : ""; },
             [](const clap_plugin_t* p) { auto& s = get(p); s.main(); if (guiOwner != &s) return false; guiShown = true; return true; },
             [](const clap_plugin_t* p) { auto& s = get(p); s.main(); if (guiOwner != &s) return false; guiShown = false; return true; }};
+#ifdef _WIN32
+        static const clap_plugin_gui_t embedded{
+            [](const clap_plugin_t*, const char* api, bool floating) { return !floating && !std::strcmp(api, CLAP_WINDOW_API_WIN32); },
+            gui.get_preferred_api,
+            [](const clap_plugin_t* p, const char*, bool floating) {
+                auto& s = get(p); s.main(); if (floating || guiOwner) return false;
+                guiOwner = &s; guiScale = 1; guiWidth = 320; guiHeight = 200; return true;
+            },
+            [](const clap_plugin_t* p) { if (guiChild) DestroyWindow(guiChild); guiChild = nullptr; get(p).main(); guiOwner = nullptr; guiShown = false; },
+            [](const clap_plugin_t*, double scale) {
+                guiWidth = uint32_t(guiWidth * scale / guiScale + .5); guiHeight = uint32_t(guiHeight * scale / guiScale + .5); guiScale = scale; return true;
+            },
+            [](const clap_plugin_t*, uint32_t* w, uint32_t* h) { *w = guiWidth; *h = guiHeight; return true; },
+            [](const clap_plugin_t*) { return true; },
+            gui.get_resize_hints,
+            [](const clap_plugin_t*, uint32_t* w, uint32_t* h) { *w = std::max(*w, 100u); *h = std::max(*h, 100u); return true; },
+            [](const clap_plugin_t*, uint32_t w, uint32_t h) { guiWidth = w; guiHeight = h; return SetWindowPos(guiChild, nullptr, 0, 0, int(w), int(h), SWP_NOZORDER) != 0; },
+            [](const clap_plugin_t*, const clap_window_t* parent) {
+                guiChild = CreateWindowExW(0, L"STATIC", L"KICK", WS_CHILD | WS_VISIBLE, 0, 0, int(guiWidth), int(guiHeight), HWND(parent->win32), nullptr, nullptr, nullptr);
+                return guiChild != nullptr;
+            },
+            gui.set_transient, gui.suggest_title, gui.show, gui.hide};
+        if (!std::strcmp(id, CLAP_EXT_GUI) && get(plugin).kind == 1 && guiEmbeds()) return &embedded;
+#endif
         if (!std::strcmp(id, CLAP_EXT_GUI)) return get(plugin).kind == 1 ? &gui : nullptr;
         static const oscairn_plugin_item_choice_t itemChoice{
             [](const clap_plugin_t* p, const char* picker, const char* type, const oscairn_item_t* item, char* message, uint32_t message_capacity) -> bool {
@@ -982,7 +1016,13 @@ CLAP_EXPORT bool fixture_gui_request(int what) {
     case 0: return gui->request_hide(host);
     case 1: return gui->request_show(host);
     case 2: guiShown = false; gui->closed(host, true); return true;
-    default: return gui->request_resize(host, 300, 200);
+    default:
+        if (!gui->request_resize(host, 300, 200)) return false;
+#ifdef _WIN32
+        guiWidth = 300; guiHeight = 200; // the host resizes its window, the plugin its own
+        SetWindowPos(guiChild, nullptr, 0, 0, 300, 200, SWP_NOZORDER);
+#endif
+        return true;
     }
 }
 CLAP_EXPORT const clap_plugin_entry_t clap_entry{

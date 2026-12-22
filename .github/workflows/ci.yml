@@ -549,7 +549,7 @@ jobs:
   windows:
     # RFC 0041 (#257): what builds with MSVC so far, then its tests. The Rust CLAP host (LoadLibraryExW), the plugin host and
     # the engine build, with their in-process tests, the engine core's (engine-core-cargo among them) and the CLAP host's
-    # (kick-clap-host: isolated scans). The plugin worker and the scan helper build and
+    # (kick-clap-host: isolated scans, plugin windows embedded by HWND). The plugin worker and the scan helper build and
     # run (Job Objects, page-file mappings, events), with their own tests and the control tests that time the worker. The
     # control library, its JSON layer and the control socket (LocalServer and LocalClient over Winsock's AF_UNIX) build
     # too, with their tests. The desktop app (OSCAIRN_STANDALONE, OSCAIRN_ENGINE, OSCAIRN_UI):
