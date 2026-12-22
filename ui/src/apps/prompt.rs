@@ -440,7 +440,7 @@ mod tests {
             "apps.failed", "apps.front", "apps.removeData", "apps.started",
             "audio.set", "budget.forget", "budget.set", "controllers",
             "controllers.choose", "controllers.get", "controllers.ignore", "controllers.inputs",
-            "controllers.set", "controllers.view", "engine.attach", "engine.release",
+            "controllers.sceneSelect", "controllers.set", "controllers.view", "engine.attach", "engine.release",
             "engine.timing", "keys.list", "keys.make", "memory.alwaysAvailable",
             "memory.closed", "memory.launch", "memory.letGo", "memory.lock",
             "memory.release", "memory.shell", "memory.state", "memory.unlock",

@@ -10,12 +10,16 @@
 //! back to its default (`assignments.reset`: undone with Undo). The bar's action takes the part's panel
 //! mapping up to the Performance (`assignments.takeUp`): what the controls play for the part's plugins
 //! by default becomes the Performance's, stacked with other parts', so it works with the editor closed.
-//! Without touch: the left knob or the dial moves the cursor, a press on the first row starts changing it
-//! (the dial then steps the part), a press on a control resets it, Cancel ends a change, drops the
+//! Without touch: the left knob or the dial moves the cursor, a press on a row that is not a control starts
+//! changing it (on the first the dial then steps the part), a press on a control resets it, Cancel ends a change, drops the
 //! cursor, then goes back. Under Follows, one row per part shows how it takes the functioned control
 //! assigned to it — the part's own `input.receive` for that control's function: `own` is Replace
 //! (the Sound's mapping plays instead of the function), `all` is Both, `none` is Off — and the dial
-//! on the row steps it by sending `parts.input` for that part only, its assignment untouched.
+//! on the row (after a press, or its − and +) steps it by sending `parts.input` for that part only, its
+//! assignment untouched. The last row chooses the control that selects scenes by value in every
+//! Performance (`controllers.sceneSelect`, a system-wide setting, not an edit): the dial steps through
+//! the controls with a position and no function of their own, None first; a Performance's own
+//! assignment of that control plays instead there, and the row says so.
 
 use crate::browser::{Browser, Nav};
 use crate::nav::Action;
@@ -33,6 +37,10 @@ pub enum Request {
     TakeUp,
     /// parts.input: how a part takes the control assigned to it (its existing `receive`).
     Take,
+    /// controllers.sceneSelect: the control selecting scenes in every Performance, read.
+    SceneSelect,
+    /// controllers.sceneSelect, set.
+    SetSceneSelect,
 }
 
 pub type Out = (Request, &'static str, Value);
@@ -108,6 +116,7 @@ fn layer_text(layer: &str) -> &'static str {
         "convention" => "the built-in",
         "effects" => "the effects bank",
         "editor" => "the editor page",
+        "system" => "the system-wide",
         _ => "",
     }
 }
@@ -115,6 +124,12 @@ fn layer_text(layer: &str) -> &'static str {
 impl Control {
     fn custom(&self) -> bool {
         self.status != "default"
+    }
+
+    /// Whether it can select scenes by its position: no switch, no dial, and no standard function to lose.
+    fn selects_scenes(&self) -> bool {
+        let kind = self.id.split(':').next().unwrap_or_default();
+        !matches!(kind, "button" | "footswitch" | "jog" | "screen") && self.function.is_empty() && self.follows.is_empty()
     }
 
     /// What it plays now.
@@ -138,6 +153,7 @@ impl Control {
         let mut out = vec![match self.status.as_str() {
             "custom" => "Custom".to_string(),
             "replaced" => format!("Replaced: {}", self.default_label),
+            _ if self.layer == "system" => "Every Performance".to_string(),
             _ => "Default".to_string(),
         }];
         if self.also > 0 {
@@ -166,12 +182,14 @@ pub struct Screen {
     takes: Vec<PartTake>,
     /// Each part's `input` as `graph.get` gives it, kept to send a `parts.input` change whole.
     inputs: Vec<(u64, Value)>,
+    /// The control selecting scenes in every Performance; empty: none.
+    scene_select: String,
     pub out: Vec<Out>,
 }
 
 impl Screen {
     pub fn new(ui: &Shell) -> Screen {
-        Screen { b: Browser::new(ui), part: 0, parts: vec![], controls: vec![], takes: vec![], inputs: vec![], out: vec![] }
+        Screen { b: Browser::new(ui), part: 0, parts: vec![], controls: vec![], takes: vec![], inputs: vec![], scene_select: String::new(), out: vec![] }
     }
 
     pub fn at_top(&self) -> bool {
@@ -183,6 +201,7 @@ impl Screen {
         self.b.reset();
         self.b.say("");
         self.ask();
+        self.out.push((Request::SceneSelect, "controllers.sceneSelect", json!({})));
     }
 
     fn ask(&mut self) {
@@ -239,7 +258,26 @@ impl Screen {
                 ..Default::default()
             });
         }
+        rows.push(SettingData { label: "Scene select".into(), value: self.scene_value().into(), detail: self.scene_detail().into(), kind: 0, ..Default::default() });
         rows
+    }
+
+    /// The last row's place.
+    fn scene_row(&self) -> usize {
+        1 + self.controls.len() + self.parts.len()
+    }
+
+    fn scene_value(&self) -> String {
+        if self.scene_select.is_empty() { "None".into() } else { name(&self.scene_select) }
+    }
+
+    fn scene_detail(&self) -> String {
+        let here = self.controls.iter().find(|c| c.id == self.scene_select);
+        match here {
+            Some(c) if c.layer == "override" => format!("Every Performance · here it plays {}", c.plays()),
+            None if !self.scene_select.is_empty() => "Every Performance · not on this device".into(),
+            _ => "Every Performance".into(),
+        }
     }
 
     fn info(&self) -> Vec<InfoLine> {
@@ -254,6 +292,11 @@ impl Screen {
                 None => "Takes no control assigned to it (Off).".into(),
             }));
             out.push(line("The dial steps how it takes the control: Replace, Both, Off, round. The Sound's own assignment is kept either way.".into()));
+        }
+        if self.b.cursor.at == Some(self.scene_row()) {
+            out.push(head("Scene select"));
+            out.push(line("The control that selects scenes in every Performance that has scenes: its position picks one from the list, the bottom the first. Without scenes it plays its default.".into()));
+            out.push(line("A Performance that assigns this control something else plays that instead. An endless encoder has no position, so it selects nothing.".into()));
         }
         if let Some(c) = self.b.cursor.at.and_then(|at| at.checked_sub(1)).and_then(|i| self.controls.get(i)) {
             out.push(head(&name(&c.id)));
@@ -299,7 +342,12 @@ impl Screen {
 
     pub fn reply(&mut self, request: Request, result: Result<Value, crate::client::Error>) {
         match (request, result) {
-            (_, Err(e)) if e.code != 0 => self.b.say(&crate::client::refusal(&e)),
+            (request, Err(e)) if e.code != 0 => {
+                self.b.say(&crate::client::refusal(&e));
+                if request == Request::SetSceneSelect {
+                    self.out.push((Request::SceneSelect, "controllers.sceneSelect", json!({}))); // what it still is
+                }
+            }
             (Request::Controls, Ok(r)) => {
                 self.controls = r["controls"].as_array().into_iter().flatten().map(read).collect();
                 // How each part takes a functioned control assigned to it, the live list.
@@ -316,13 +364,14 @@ impl Screen {
                 self.ask();
             }
             (Request::Take, Ok(_)) => self.ask(),
+            (Request::SceneSelect, Ok(r)) => self.scene_select = text(&r["control"]),
             _ => {}
         }
         self.show();
     }
 
     /// The dial on a row: the first chooses the next or previous part (the Performance first);
-    /// a part's own row steps how it takes a control assigned to it.
+    /// a part's own row steps how it takes a control assigned to it; the last, the control that selects scenes.
     fn step(&mut self, at: usize, by: i64) {
         if at == 0 {
             let ids: Vec<u64> = std::iter::once(0).chain(self.parts.iter().map(|(id, _)| *id)).collect();
@@ -334,6 +383,14 @@ impl Screen {
             }
         } else if let Some((id, _)) = at.checked_sub(1 + self.controls.len()).and_then(|i| self.parts.get(i)) {
             self.part_cycle(*id, by);
+        } else if at == self.scene_row() {
+            let ids: Vec<&str> = std::iter::once("").chain(self.controls.iter().filter(|c| c.selects_scenes()).map(|c| c.id.as_str())).collect();
+            let now = ids.iter().position(|id| *id == self.scene_select).unwrap_or(0) as i64;
+            let to = ids[(now + by.signum()).clamp(0, ids.len() as i64 - 1) as usize].to_string();
+            if to != self.scene_select {
+                self.out.push((Request::SetSceneSelect, "controllers.sceneSelect", json!({"control": to})));
+                self.scene_select = to; // shown now; a refusal reads it again
+            }
         }
     }
 
@@ -365,9 +422,7 @@ impl Screen {
 
     fn press(&mut self, at: usize) {
         let Some(c) = at.checked_sub(1).and_then(|i| self.controls.get(i)) else {
-            if at == 0 {
-                self.b.editing = true;
-            }
+            self.b.editing = true; // Follows, a part's row or Scene select: the dial steps it
             return;
         };
         if c.resettable() {
