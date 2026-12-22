@@ -1267,7 +1267,7 @@ played nothing: no group named `fader:1`, so the control resolved to no target a
 pickup and the dead band never came into it. The engine now takes the groups from the profile
 itself, `--device-profile fantom-07` (built in under its id), which `engine-args.py` adds to
 the engine's options for a profile with a panel, until an app sends its own. The engine's
-start-up Performance has two parts, Synth (the Basic Synth into the Delay, which the keys play)
+start-up Performance has two parts, Synth (the Basic Synth, which the keys play)
 and Groovebox (the step sequencer, playing the same synth): it has parts, and slider 1 is the
 Synth part's level. A slider picks up: the Synth part starts at full level, so slider 1 does
 nothing until it has been brought up to the top, and then follows. `engine-panel-startup`

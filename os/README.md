@@ -138,7 +138,7 @@ against an offline render of the same pattern:
 os/build.sh record 20
 build/hosts/oscairn-render build-os/record/reference.wav --seconds 40 --rate 44100 \
     --map 0.0=1.Brightness build/plugins/oscairn-step-sequencer.clap \
-    build/plugins/oscairn-basic-synth.clap build/plugins/oscairn-delay.clap
+    build/plugins/oscairn-basic-synth.clap
 python3 os/scripts/compare-audio.py build-os/record/oscairn.wav build-os/record/reference.wav
 ```
 

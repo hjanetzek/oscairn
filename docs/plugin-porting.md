@@ -1840,7 +1840,8 @@ The bundled plugins are working references ([plugins](../plugins/README.md)):
   and MIDI note dialects, `oscairn.ui` hints with roles (Brightness is its cutoff, Level its
   level, the envelope's stages attack to release) and its envelope as an ADSR view, pitch bend and the mod wheel through `followControls`, choke fades through
   `amplitude`.
-- **Delay** (`plugins/delay/delay.cpp`): an effect with native effect contexts (`create` and
+- **Test Delay** (`core/engine/tests/test_delay.cpp`, built for the tests, not bundled; Oscairn Delay ships from
+  oscairn/effects): an effect with native effect contexts (`create` and
   `resources` with its tail), the state extension, and Wet declared as its `mix` role.
 - **Step Sequencer** (`plugins/step-sequencer/step_sequencer.cpp`): a note-only plugin with
   parameter-target lanes.
