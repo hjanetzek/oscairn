@@ -1372,7 +1372,7 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     // /a is no full path on Windows (refused); a full path as long is read in its place, and dumped as given.
                     if cfg!(windows) && given.starts_with('/') {
                         assert!(packages::checked(&r, &origin).is_err(), "a folder without its drive was taken: {given:.100}");
-                        r.address = format!("C:/{}", given.get(3..).unwrap_or_default());
+                        r.address = format!("C:/{}", given.get(if given.len() > 3 { 3 } else { 1 }..).unwrap_or_default()); // a short one whole, with the control character it may be refused for
                     }
                     let mut got = packages::checked(&r, &origin)?;
                     if got.address == r.address {

@@ -1394,7 +1394,7 @@ namespace
                         bool refused = false;
                         try { check(given); } catch(const std::invalid_argument&) { refused = true; }
                         if(!refused) throw std::logic_error("a folder without its drive was taken: " + given.substr(0, 100));
-                        address = "C:/" + (given.size() > 3 ? given.substr(3) : "");
+                        address = "C:/" + given.substr(given.size() > 3 ? 3 : 1); // a short one whole, with the control character it may be refused for
                     }
 #endif
                     auto r = check(address);
