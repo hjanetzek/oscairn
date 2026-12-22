@@ -498,3 +498,41 @@
 < {"silent":false,"hash":"f1658b97c2889383","midi":["0/0 18446744073709551614 813e00","0/0 18446744073709551614 813e00","0/0 18446744073709551614 813e00","0/0 18446744073709551614 913e64"]}
 > {"jsonrpc":"2.0","id":184,"method":"parts.meters","params":{}}
 < {"jsonrpc":"2.0","id":184,"result":{"meters":[{"part":1,"peak":3.0671510159896154,"channels":[3.0671510159896154],"stolen":0,"hardChokes":0},{"part":2,"peak":2.0447673439930774,"channels":[2.0447673439930774],"stolen":0,"hardChokes":0},{"part":3,"peak":0,"channels":[0],"stolen":0,"hardChokes":0},{"part":4,"peak":0.8179069375972307,"channels":[0.8179069375972307],"stolen":0,"hardChokes":0}]}}
+# a property only to write
+> {"jsonrpc":"2.0","id":185,"method":"graph.add","params":{"name":"write","path":"<lv2>","pluginId":"urn:oscairn:test:patch-write"}}
+< {"jsonrpc":"2.0","id":185,"result":{"node":48}}
+> {"jsonrpc":"2.0","id":186,"method":"properties.list","params":{"node":"write"}}
+< {"jsonrpc":"2.0","id":186,"result":{"properties":[{"uri":"urn:oscairn:test:value","name":"Value","type":"float","readable":false,"writable":true}]}}
+> {"jsonrpc":"2.0","id":187,"method":"properties.request","params":{"node":"write","uri":"urn:oscairn:test:value"}}
+< {"jsonrpc":"2.0","id":187,"error":{"code":-32602,"message":"Property is not readable","data":null}}
+> {"jsonrpc":"2.0","id":188,"method":"graph.remove","params":{"node":"write"}}
+< {"jsonrpc":"2.0","id":188,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":189,"method":"graph.commit","params":{}}
+< {"jsonrpc":"2.0","id":189,"result":{"revision":29}}
+# a property set is an edit: opened again, the plugin is not kept as it was
+> {"jsonrpc":"2.0","id":190,"method":"performance.save","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":190,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":191,"method":"performance.load","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":191,"result":{"loaded":true}}
+! render 2 256
+< {"silent":false,"hash":"f1658b97c2889383","midi":["0/0 18446744073709551614 813e00"]}
+> {"jsonrpc":"2.0","id":192,"method":"properties.set","params":{"node":"patch","uri":"urn:oscairn:test:value","value":{"type":"float","value":0.9}}}
+< {"jsonrpc":"2.0","id":192,"result":{"accepted":true}}
+! render 2 256
+< {"silent":false,"hash":"f1658b97c2889383"}
+> {"jsonrpc":"2.0","id":193,"method":"properties.request","params":{"node":"patch","uri":"urn:oscairn:test:value"}}
+< {"jsonrpc":"2.0","id":193,"result":{"accepted":true}}
+! render 2 256
+< {"silent":false,"hash":"f1658b97c2889383"}
+> {"jsonrpc":"2.0","id":194,"method":"properties.get","params":{"node":"patch","uri":"urn:oscairn:test:value"}}
+< {"jsonrpc":"2.0","id":194,"result":{"value":{"type":"float","value":0.8999999761581421}}}
+> {"jsonrpc":"2.0","id":195,"method":"performance.load","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":195,"result":{"loaded":true}}
+! render 2 256
+< {"silent":false,"hash":"f1658b97c2889383"}
+> {"jsonrpc":"2.0","id":196,"method":"properties.request","params":{"node":"patch","uri":"urn:oscairn:test:value"}}
+< {"jsonrpc":"2.0","id":196,"result":{"accepted":true}}
+! render 2 256
+< {"silent":false,"hash":"f1658b97c2889383"}
+> {"jsonrpc":"2.0","id":197,"method":"properties.get","params":{"node":"patch","uri":"urn:oscairn:test:value"}}
+< {"jsonrpc":"2.0","id":197,"result":{"value":{"type":"float","value":1.25}}}

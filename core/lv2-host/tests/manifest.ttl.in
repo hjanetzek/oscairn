@@ -36,3 +36,4 @@
 
 <urn:oscairn:test:patch> a lv2:Plugin; lv2:binary <fixture@CMAKE_SHARED_MODULE_SUFFIX@>; rdfs:seeAlso <fixture.ttl> .
 <urn:oscairn:test:patch-read> a lv2:Plugin; lv2:binary <fixture@CMAKE_SHARED_MODULE_SUFFIX@>; rdfs:seeAlso <fixture.ttl> .
+<urn:oscairn:test:patch-write> a lv2:Plugin; lv2:binary <fixture@CMAKE_SHARED_MODULE_SUFFIX@>; rdfs:seeAlso <fixture.ttl> .
