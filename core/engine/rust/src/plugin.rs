@@ -262,6 +262,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => Ok(h.sound_contexts()),
             Plugin::Worker(h) => h.try_sound_contexts(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => Ok(h.sound_contexts()),
         }
     }
     #[allow(clippy::too_many_arguments)]
