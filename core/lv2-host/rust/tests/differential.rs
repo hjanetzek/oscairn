@@ -6,7 +6,7 @@
 // OSCAIRN_LV2_INCLUDE (lilv's include directories, separated by |; ctest sets it), else the system's;
 // nothing opens a device.
 
-use oscairn_lv2_urids::{map, unmap, Urids};
+use oscairn_lv2_host::{map, unmap, Urids};
 use std::ffi::CStr;
 use std::os::raw::c_void;
 use std::path::PathBuf;
