@@ -16,7 +16,7 @@ parameters appear on which page, how they are shown, and where; for vocabulary e
 drawing and the theme, while a widget uses [the widget contract](layout-widgets.md#the-contract-widget-api-1).
 
 A layout file is **one screen mode** ([RFC 0048, "Screen sizes and
-fallback"](../rfcs/0048-plugin-sdk.md#screen-sizes-and-fallback)): a `full` or a `compact` mode,
+fallback"](rfcs/0048-plugin-sdk.md#screen-sizes-and-fallback)): a `full` or a `compact` mode,
 with the minimum screen it works at. A plugin covers the sizes it wants with one file each. A mode
 a file does not cover, and every plugin without a fitting file, gets the generated editor.
 
@@ -197,7 +197,7 @@ plugin declares.
 | `range` | `parameter` (the low end), `high` (the high end) (+ optional `label`) | one thin lane with two draggable ends for a parameter pair (a key range, a velocity range); the dial moves the end a press chose, and neither a drag nor the dial takes one end past the other (a screen knob turns the low end alone, stopped at the high end); its text at the right reads the pair, keys as notes (`C-1–G9`) and other pairs as plain numbers |
 | `label` | (optional `text`) | static text |
 | `image` | `source` | an image from the package |
-| `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
+| `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | the parameters of a rich view of `oscairn.ui`, drawn as [below](#the-rich-views) |
 | `table` | `id`, `rows`, `columns` | a table with one row per `rows`-numbered index (an FM plugin's operators, a sampler's elements or zones); each `columns` entry (`label`, `parameter`) a parameter column bound by `{i}` |
 | `detail` | `from` (a `table`'s or `selection`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
 | `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `knobs`, `data`, `selection`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
@@ -312,10 +312,12 @@ shown only while the selected row of table `ops` is one of `rows` (each from 1 t
 
 ## The rich views
 
-`oscairn.ui` already draws the rich views, and a layout's `view` names one of exactly those it uses:
+`oscairn.ui` describes the rich views, and a layout's `view` names one of exactly those the plugin uses:
 
-- `fm` — an FM operator view, from the parameters whose hints carry it (`OSCAIRN_FIELD_ALGORITHM`
-  and the operator fields).
+- `fm` — an FM operator view's parameters: every one in a view but a key or velocity map's. The host has no
+  drawing of its own for the operators: it shows a tile for each parameter, and an envelope for each operator that
+  describes one. A plugin that wants an algorithm diagram or an operator table ships them as [widgets](#widgets), as
+  Oscairn FM does.
 - `envelope` — an envelope (`OSCAIRN_FIELD_ATTACK` … `OSCAIRN_FIELD_RELEASE`,
   `LEVEL_n`/`TIME_n` or `RATE_n`).
 - `keymap` — a key or velocity map (`OSCAIRN_FIELD_KEY_LOW` … `OSCAIRN_FIELD_VELOCITY_CURVE`).

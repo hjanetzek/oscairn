@@ -673,20 +673,11 @@ panel; `Nav` turns an action into a press, a dial step, the right knob or back).
   `params.changed` while shown; the page shown is published with `controllers.view` `screen` for the
   device's screen knobs and withdrawn on leaving. Without touch: dial in reading order over the search, the
   pages, the tabs and the tiles (a page or tab opens on a press; the tiles stop at their end), left knob columns, right knob rows, press selects, dial changes, Cancel backs out.
-  The views of the reference are drawn above the tiles (`views.rs`: envelope, key and velocity map, FM
-  operators, LFO, filter; the node or handle a tile sets is marked under the cursor) and dragged by touch
+  The views of the reference are drawn above the tiles (`views.rs`: envelope, key and velocity map,
+  LFO, filter; the node or handle a tile sets is marked under the cursor) and dragged by touch
   where the reference drags them; a plugin of more than 24 parameters has the search field above the page
-  list (the on-screen keyboard for its text; back from the first tile reaches it). An FM operator view is the
-  top pane of a master and detail (an overview of every operator, with a table of them (mute, solo, level, coarse,
-  fine, ratio or frequency, detune: each cell edited in place), over the selected one's envelope as named stages
-  in a Time row and a Level row under a larger graph of that operator (the others dim behind it, where the height allows
-  it: at eight operators on the keyboard's screen it is a few lines high) and its other parameters as compact controls
-  (a knob under 28 px is a value cell with a thin bar, the whole tile the touch target; the operator's number is left off
-  their names under the heading "Operator N"); the overview's graph has a third of the width at least and the diagram's
-  share before the table's columns give up theirs; a handle that moves two parameters is one `params.set`, so one undo
-  step; a page higher than its view shows a mark at its right edge; a page whose tabs were the
-  operators' indexes is folded into it, no tab per operator: ui/GRID.md "Master and detail", "The operator table",
-  "The detail", ui/TABS.md "Tabs that are indexes"). The grid framework and the views are in ui/GRID.md.
+  list (the on-screen keyboard for its text; back from the first tile reaches it). A page higher than its view shows a mark at
+  its right edge. The host has no FM operator view: FM's own layout draws its operators (ui/GRID.md "FM"). The grid framework and the views are in ui/GRID.md.
 - **Sound chooser** (`sounds.rs`): `library.query` of kind `sound` (a search typed on the keyboard
   narrows it), and for the one pressed `parts.loadSound`, `parts.fromSound`, `audition.start` and
   `audition.stop`, and `parts.saveSound` (over its Sound, or new with a name typed). The engine's refusals
