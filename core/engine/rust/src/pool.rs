@@ -547,8 +547,7 @@ impl Host {
     pub fn effect_context(&self) -> Result<Plugin, Failure> {
         match self {
             Host::Direct(h) => h.effect_context(),
-            Host::Pool(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
-            Host::Context(c) => c.engine.host.effect_context(),
+            Host::Pool(_) | Host::Context(_) => Err(Failure::runtime("Plugin has no native effect contexts")), // sound_context.h has none
         }
     }
 
@@ -563,8 +562,7 @@ impl Host {
     pub fn effect_resources(&self) -> Option<oscairn_effect_resources_t> {
         match self {
             Host::Direct(h) => h.effect_resources(),
-            Host::Pool(_) => None,
-            Host::Context(c) => c.engine.host.effect_resources(),
+            Host::Pool(_) | Host::Context(_) => None,
         }
     }
 

@@ -91,9 +91,9 @@ impl Session {
             return Ok(None);
         }
         let Some(engine) = SharedSoundContext::lead(&host) else { return Ok(None) };
-        let path = host.descriptor(|d| d.path.to_string_lossy().into_owned());
-        let build = self.build_digest(&path, false);
-        engine.set_build(build);
+        if let Some(loaded) = self.performance.loaded.get(&node) {
+            engine.set_build(loaded.build.clone()); // session.cpp:133: the build it opened from, not the file there now
+        }
         let context = SharedSoundContext::new(engine, 0, 0, None, false)?;
         self.graph.share(node, Arc::new(Host::Context(context)))?;
         self.performance.loaded.remove(&node); // session.cpp:135: a context is not a free single instance.
@@ -220,6 +220,39 @@ mod tests {
         assert!(session.share_instrument(&name, source).is_err(), "the long sound name is refused");
         assert!(session.graph.node(source).and_then(|n| n.host.context()).is_some(), "lead ran");
         assert!(session.staged(), "the lead graph change remains staged");
+        Ok(())
+    }
+
+    #[test]
+    fn lead_keeps_the_build_the_instance_opened_from() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        for (name, opened) in [("opened", "the build it opened from"), ("added", "")] {
+            let node = session.add_instance(name, &path, "")?;
+            if !opened.is_empty() {
+                session.performance.loaded.entry(node).or_default().build = opened.into();
+            }
+            let context = session.lead(node)?.ok_or("the synth shares its instance")?;
+            assert_eq!(context.engine.build(), opened, "session.cpp's lead: {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_context_offers_no_effect_contexts() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_EFFECT") else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add_instance("delay", &path, "")?;
+        let host = session.graph.node(node).ok_or("delay node")?.host.clone();
+        assert!(host.effect_resources().is_some(), "the fixture offers effect contexts");
+        let engine = oscairn_engine_core::context::Engine::new(host, 99);
+        let context = Host::Context(SharedSoundContext::new(engine, 0, 0, Some(1), true)?);
+        assert!(context.effect_resources().is_none(), "a sound context lent its engine's effect contexts");
+        assert!(context.effect_context().is_err());
         Ok(())
     }
 

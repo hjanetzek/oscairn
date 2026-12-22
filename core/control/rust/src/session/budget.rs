@@ -1423,12 +1423,12 @@ impl Session {
         if let Some(context) = host.context().filter(|context| !context.leads()) {
             let lower = 1u32.checked_shl(u32::from(context.channel)).map_or(u32::MAX, |bit| bit - 1);
             let rank = (context.engine.channels.load(std::sync::atomic::Ordering::Relaxed) & lower).count_ones();
-            let measured = self.budget.measured.get(&key);
+            let measured = self.measurement_for(&key);
             let declared_total = declared
                 .map(|d| d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes))
-                .or_else(|| measured.map(|m| m.declared))
+                .or_else(|| measured.as_ref().map(|m| m.declared))
                 .unwrap_or(0);
-            if let Some(memory) = further_part(measured, rank, declared_total) {
+            if let Some(memory) = further_part(measured.as_ref(), rank, declared_total) {
                 c.memory = memory;
             }
             return c;
@@ -2368,10 +2368,12 @@ mod tests {
         graph.add_host(Arc::new(Host::Context(first)))?;
         let second = graph.add_host(Arc::new(Host::Context(second)))?;
         let key = session.plugin_key_in(&graph, second).ok_or("no plugin key")?;
-        session.budget.measured.insert(
-            key,
-            Measurement { declared: 100, memory: 40, sounds: 2, per_context: 30, ..Measurement::default() },
-        );
+        let measured = Measurement { declared: 100, memory: 40, sounds: 2, per_context: 30, ..Measurement::default() };
+        session.budget.measured.insert(key.clone(), measured.clone());
+        assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
+        // Measured only under a declaration of its own: found as measurementFor finds it (budget.cpp's nodeCost).
+        session.budget.measured.clear();
+        session.budget.measured.insert(format!("{key}#100"), measured);
         assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
         Ok(())
     }
