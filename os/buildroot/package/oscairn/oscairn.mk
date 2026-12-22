@@ -82,9 +82,10 @@ endif
 
 # The Rust UI (ui/, docs/rust-ui.md), built by cargo at the release above from the crates the
 # oscairn-ui-crates package downloaded (above), offline; linked against the image's libudev, libinput,
-# libxkbcommon and fontconfig. Installed as /usr/bin/oscairn-ui.
+# libxkbcommon, libwayland-client and fontconfig. Installed as /usr/bin/oscairn-ui, with the device's
+# Wayland compositor (ui/compositor) as /usr/bin/oscairn-compositor.
 ifeq ($(BR2_PACKAGE_OSCAIRN_UI),y)
-OSCAIRN_DEPENDENCIES += udev libinput libxkbcommon fontconfig
+OSCAIRN_DEPENDENCIES += udev libinput libxkbcommon wayland fontconfig
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI=ON
 # Widgets a plugin ships in its layout files (RFC 0051), drawn on the device too (+5.7 MB, the owner's gate).
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI_WIDGETS=ON
