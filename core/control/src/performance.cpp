@@ -1009,7 +1009,8 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                 for(const auto& [forPlatform,from]:here){
                     const auto digest=bundleDigest(from);
                     // Two parts never share a listing (RFC 0050): a build the same, file for file, as another platform's goes once.
-                    if(const auto same=std::find_if(builds.begin(),builds.end(),[&](const auto& b){return b.first.second==digest && b.first.first!=forPlatform;});same!=builds.end()){
+                    // The binding by an init-capture: Xcode 15.2's clang refuses one captured by a generic lambda's [&].
+                    if(const auto same=std::find_if(builds.begin(),builds.end(),[&,&target=forPlatform](const auto& b){return b.first.second==digest && b.first.first!=target;});same!=builds.end()){
                         notes.push_back(pluginName+" "+version+" ("+forPlatform+") was left out: it is the same as its "+same->first.first+" build, and a package holds one copy");continue;}
                     auto& b=builds[{forPlatform,digest}];
                     if(b.dir.empty()){
