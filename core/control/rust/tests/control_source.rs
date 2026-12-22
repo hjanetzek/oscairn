@@ -149,6 +149,7 @@ fn points(shape: u8, hz: f64, samples: usize) -> Vec<(usize, f64)> {
 }
 /// The LFO, `count` fixtures held to Main, B and then their right channels, and a control at 0.5 with the LFO's lane as its
 /// source and targets `a` and `b` in turn: (Session, LFO, the fixtures).
+#[allow(clippy::too_many_arguments)] // the LFO, then its two targets
 fn modulated(lfo: &str, fixture: &str, frames: usize, shape: u8, hz: f64, count: u32, a: &MacroTarget, b: &MacroTarget) -> Res<(Rig, u32, Vec<u32>)> {
     let mut s = two_outputs(frames)?;
     let l = s.add("lfo", lfo, "")?;
