@@ -5,7 +5,7 @@
 //! (`record.get`, `record.takes`, `record.delete`, `record.rename`, `record.storage`), and
 //! background tap updates / ring reclamation in [`Session::service_recording`].
 
-use super::{channels_of, main_port, pairs, sends_audio, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
+use super::{channels_of, main_port, pairs, sends_audio, Lamp, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
 use crate::files::{data_home, library::time_known, write_atomically};
 use crate::json::{self, Value};
 pub use oscairn_engine_core::recorder::{
@@ -86,6 +86,10 @@ pub(super) struct State {
     scanned_at: Option<SystemTime>,
     take_ids: BTreeMap<String, u32>,
     next_found: u32,
+    /// The panel's record button pressed since the last service, which starts or ends a take.
+    pub(super) pressed: bool,
+    /// Whether the record lamp was last set lit; none before the first service.
+    lamp: Option<bool>,
 }
 
 impl State {
@@ -105,6 +109,8 @@ impl State {
             scanned_at: None,
             take_ids: BTreeMap::new(),
             next_found: FIRST_FOUND_ID,
+            pressed: false,
+            lamp: None,
         };
         (state, audio)
     }
@@ -490,8 +496,32 @@ impl Session {
         Ok(())
     }
 
+    /// The panel's record button, as the Recordings app's: a take of the default taps, or the one recording ends.
+    pub(super) fn service_record_button(&mut self) {
+        if !std::mem::take(&mut self.recording.pressed) {
+            return;
+        }
+        let toggled = match self.recording.recorder.recording() {
+            0 => self.record_start(&[], "", RecordWhen::default()).map(drop),
+            take => self.record_stop(take),
+        };
+        if let Err(e) = toggled {
+            use RecordError::*;
+            let (Invalid(why) | Memory(why) | Busy(why) | Retro(why) | Drive(why) | Other(why)) = e;
+            eprintln!("oscairn: the record button: {why}");
+        }
+    }
+
     pub(super) fn service_recording(&mut self) {
         self.recording.recorder.service();
+        // The panel's record lamp (issue 345): off when a take ends any way (a stop, an error, a set length), and set once on
+        // startup, so one left lit by an engine before a restart goes off.
+        let recording = self.recording.recorder.recording() != 0;
+        if self.recording.lamp.replace(recording) != Some(recording) {
+            if let Err(e) = self.set_lamps(&[Lamp { control: "record".into(), on: recording, ..Lamp::default() }]) {
+                eprintln!("oscairn: the record lamp: {e}");
+            }
+        }
         if (!self.recording.record_taps.is_empty() || !self.recording.retro_taps.is_empty())
             && (self.revision != self.recording.record_revision || self.wires != self.recording.record_wires)
         {
