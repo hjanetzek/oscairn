@@ -274,7 +274,7 @@ impl Web {
             206
         } else {
             let mut first = true;
-            self.get(url, have, &mut |answer, data| {
+            let got = self.get(url, have, &mut |answer, data| {
                 if answer != 200 && answer != 206 {
                     return false;
                 }
@@ -289,7 +289,12 @@ impl Web {
                 }
                 have += data.len() as u64;
                 out.as_mut().is_some_and(|f| f.write_all(data).is_ok())
-            })?
+            });
+            match got {
+                // A connection lost midway (an error from libcurl, a status from NSURLSession): what came is kept, judged below.
+                Err(_) if !first => 206,
+                got => got?,
+            }
         };
         drop(out);
         if status != 200 && status != 206 {
@@ -1091,6 +1096,35 @@ fn kept(source: &mut dyn Source, root: &Value, index: &Index, cached: &Path, nam
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_lost_midway_keeps_what_came_and_resumes() {
+        let to = std::env::temp_dir().join(format!("oscairn-lost-midway-{}", std::process::id()));
+        let _ = std::fs::remove_file(&to);
+        std::fs::write(&to, b"").unwrap();
+        set_transport(Some(Arc::new(|url, from, sink| {
+            if url.starts_with("https://down/") {
+                return Err(format!("cannot reach {url}"));
+            }
+            let rest = b"0123456789".get(from as usize..).unwrap();
+            if from == 0 {
+                sink(200, &rest[..4]);
+                return Err(format!("cannot reach {url}")); // as libcurl ends it
+            }
+            sink(206, rest);
+            Ok(206)
+        })));
+        let sha = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+        let lost = web("https://up/", None).unwrap().fetch(sha, 10, &to).unwrap_err();
+        assert!(lost.contains("cut short; installing again resumes it") && !lost.contains("cannot reach"), "{lost}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"0123");
+        let down = web("https://down/", None).unwrap().fetch(sha, 10, &to).unwrap_err();
+        assert!(down.contains("cannot reach https://down/"), "{down}");
+        web("https://up/", None).unwrap().fetch(sha, 10, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"0123456789");
+        set_transport(None);
+        std::fs::remove_file(&to).unwrap();
+    }
 
     #[test]
     fn byte_noise_never_panics() {
