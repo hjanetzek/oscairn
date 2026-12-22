@@ -55,6 +55,8 @@
 > {"jsonrpc":"2.0","id":58,"method":"edit.history"}
 < {"jsonrpc":"2.0","id":58,"result":{"undo":"synth Brightness and 1 more","redo":""}}
 ! sound-id <data>/Sounds/CheckLead.osound/sound.json 0123456789abcdef
+# The fresh saveSound -> fromSound ID handoff is not captured by this replay format;
+# ! sound-id deliberately supplies a deterministic ID instead of claiming that round trip.
 > {"jsonrpc":"2.0","id":23,"method":"library.rescan"}
 < {"jsonrpc":"2.0","id":23,"result":{"items":1}}
 > {"jsonrpc":"2.0","id":24,"method":"parts.fromSound","params":{"id":"0123456789abcdef"}}
