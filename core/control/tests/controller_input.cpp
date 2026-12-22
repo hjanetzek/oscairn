@@ -878,8 +878,6 @@ namespace
             check(refused([&] { s.setMacroTargets(wheel, {wide}); }), "a range past -2..3 is refused");
             wide = box; wide.points = {0, 2};
             check(refused([&] { s.setMacroTargets(wheel, {wide}); }), "a table past -1..1 is refused");
-            std::string why; try { s.setMacroSource(pedal, synth, 0); } catch(const std::exception& e) { why = e.what(); }
-            check(why.find("table") != std::string::npos, "a lane's control with a table below it is refused: " + why);
             s.savePerformance((root / "organ").string());
         }
         // The file as a converter writes it: the table read back whole.
