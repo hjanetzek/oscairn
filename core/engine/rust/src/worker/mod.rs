@@ -201,10 +201,15 @@ extern "C" fn mark(signal: c_int) {
 struct Engine {
     socket: Socket,
     node: Cell<u32>,
+    listening: Cell<bool>, // a request is being served, so the engine answers asks
 }
 impl Engine {
     /// A request to the engine and its answer, past its Done.
     fn ask(&self, kind: u8, w: &Writer) -> Result<Reader, String> {
+        // From a plugin's timer or window between requests: the engine would take it for the next request's answer.
+        if !self.listening.get() {
+            return Err("The engine answers a plugin only during its own requests".into());
+        }
         let mut m = vec![kind];
         m.extend_from_slice(&w.0);
         send(self.socket, &m)?;
@@ -1489,7 +1494,7 @@ fn run<const H: u8>(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> 
     });
     let mut worker = Worker::<H> {
         socket,
-        engine: Box::new(Engine { socket, node: Cell::new(NONE) }),
+        engine: Box::new(Engine { socket, node: Cell::new(NONE), listening: Cell::new(false) }),
         nodes: Vec::new(),
         audio,
         audio_thread,
@@ -1522,6 +1527,9 @@ fn run<const H: u8>(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> 
         }
         match ready {
             Ok(0) => {
+                if windows {
+                    worker.nodes.iter().flatten().for_each(|n| n.host.service_window());
+                }
                 if rendered != refreshed {
                     refreshed = rendered;
                     worker.nodes.iter().flatten().for_each(|n| n.publish());
@@ -1534,7 +1542,9 @@ fn run<const H: u8>(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> 
         }
         let Ok(message) = receive(socket) else { break };
         let mut r = Reader::new(message);
+        worker.engine.listening.set(true);
         let served = worker.serve(&mut r);
+        worker.engine.listening.set(false);
         worker.serving(NONE); // this request only
         match served {
             Ok(true) => {
