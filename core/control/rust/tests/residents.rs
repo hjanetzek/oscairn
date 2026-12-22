@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! control-residents-workers (performance_switch.cpp, OSCAIRN_SWITCH_RESIDENTS) on the Rust Session: instances kept warm
+//! cost nothing but memory, and give it back (RFC 0045). An instrument and four of another kept warm while a third
+//! Performance plays, paced as a device's callback: their workers use next to no CPU, and memory.release lets go of them
+//! alone. The four are plain instruments, not the C++'s Samplers, whose samples need the host's asset store. The C++
+//! test's other half (a replaced build let go, the budget's floor of available memory) waits for the Rust Session's
+//! tend_residents, which does neither yet.
+//! Its own test binary: the environment and the placement policy are the process's.
+#![cfg(unix)]
+use oscairn_control::session::{ChainPlace, PartInput, Session, SessionAudio};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const FRAMES: u32 = 128;
+const RATE: f64 = 48000.0;
+
+fn blocks(s: &mut Session, audio: &mut SessionAudio, n: u32) -> Result<(), String> {
+    let (mut left, mut right) = ([0f32; FRAMES as usize], [0f32; FRAMES as usize]);
+    for _ in 0..n {
+        s.service()?;
+        audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], FRAMES);
+    }
+    Ok(())
+}
+/// Until the last Performance rang out, then past the three seconds of silence a plugin is free after.
+fn quiet(s: &mut Session, audio: &mut SessionAudio) -> Result<(), String> {
+    for _ in 0..(RATE * 31.0) as u32 / FRAMES {
+        if s.leaving().is_empty() {
+            break;
+        }
+        blocks(s, audio, 1)?;
+    }
+    blocks(s, audio, (RATE * 3.2) as u32 / FRAMES)
+}
+
+/// A Performance of one part for each of `chains`: plugins by path and ID.
+fn save(file: &str, chains: &[&[(&str, &str)]]) -> Result<(), String> {
+    let mut s = Session::new(RATE, FRAMES)?;
+    let mut audio = s.take_audio().ok_or("no audio half")?;
+    for (i, chain) in chains.iter().enumerate() {
+        let part = s.add_part(&format!("Part {i}"), PartInput::default(), None)?;
+        for (at, (path, id)) in (0..).zip(*chain) {
+            let n = s.add(&format!("plugin {i}-{at}"), path, id)?;
+            s.insert_into_part(part, at, n, ChainPlace::default())?;
+        }
+        s.commit()?;
+    }
+    blocks(&mut s, &mut audio, 2)?;
+    s.save_performance(file)
+}
+
+/// The instances in use or kept warm, by plugin.
+fn instances(s: &mut Session, in_use: bool) -> BTreeMap<String, usize> {
+    let mut n = BTreeMap::new();
+    for i in s.engine_timing(false).instances.into_iter().filter(|i| i.in_use == in_use) {
+        *n.entry(i.plugin).or_default() += 1;
+    }
+    n
+}
+/// This process's plugin workers.
+fn workers() -> Result<BTreeSet<i32>, String> {
+    let me = std::process::id().to_string();
+    let found = Command::new("pgrep").args(["-P", &me, "-f", "oscairn-plugin-worker"]).output().map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&found.stdout).split_whitespace().filter_map(|p| p.parse().ok()).collect())
+}
+
+/// A process's CPU time so far, in seconds.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, deprecated)] // proc_pidinfo, as sys.rs reads a worker's memory; libc deprecates its mach calls
+fn cpu(pid: i32) -> Option<f64> {
+    // SAFETY: plain data, filled below.
+    let (mut info, mut base) = unsafe { (std::mem::zeroed::<libc::proc_taskinfo>(), std::mem::zeroed::<libc::mach_timebase_info>()) };
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: each writes at most the structure it is given.
+    let read = unsafe {
+        libc::mach_timebase_info(&mut base);
+        libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, std::ptr::from_mut(&mut info).cast(), size)
+    };
+    (read == size).then(|| (info.pti_total_user + info.pti_total_system) as f64 * f64::from(base.numer) / f64::from(base.denom) / 1e9)
+}
+#[cfg(not(target_os = "macos"))]
+fn cpu(pid: i32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11); // utime and stime, in Linux's ticks of 10 ms
+    let (user, system): (u64, u64) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+    Some((user + system) as f64 / 100.0)
+}
+
+#[test]
+fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
+    let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+    let (Some(synth), Some(delay), Some(fixture), Some(worker)) =
+        (var("OSCAIRN_TEST_PLUGIN"), var("OSCAIRN_TEST_EFFECT"), var("OSCAIRN_TEST_MEMORY"), var("OSCAIRN_VERSIONS_WORKER"))
+    else {
+        eprintln!("OSCAIRN_TEST_PLUGIN, _EFFECT, _MEMORY or OSCAIRN_VERSIONS_WORKER not set: skipped");
+        return Ok(());
+    };
+    let home = std::env::temp_dir().join(format!("oscairn-residents-{}", std::process::id()));
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    std::env::set_var("OSCAIRN_DATA_HOME", home.join("data")); // never the user's own data folder
+    std::env::set_var("OSCAIRN_WORKER_BUDGET_US", "50000");
+    let mut policy = oscairn_engine_core::placement_policy();
+    (policy.worker, policy.hosts) = (worker, 0); // a worker for each instance
+    oscairn_engine_core::set_placement_policy(policy);
+
+    let file = |name: &str| home.join(name).to_string_lossy().into_owned();
+    let (one, four, playing) = (file("one"), file("four"), file("playing"));
+    save(&one, &[&[(&fixture, "org.kick.test.midi")]])?;
+    save(&four, &[&[(fixture.as_str(), "org.kick.test.synth")][..]; 4])?;
+    save(&playing, &[&[(&synth, ""), (&delay, "")]])?;
+
+    let mut s = Session::new(RATE, FRAMES)?;
+    let mut audio = s.take_audio().ok_or("no audio half")?;
+    // Plugins load only from installed builds: the test's, as bundled ones.
+    let folders: BTreeSet<PathBuf> = [&synth, &delay, &fixture].iter().filter_map(|p| Path::new(p).parent().map(PathBuf::from)).collect();
+    s.set_bundled_plugins(folders.into_iter().collect());
+    for performance in [&one, &four, &playing] {
+        s.load_performance(performance, false)?;
+        quiet(&mut s, &mut audio)?;
+    }
+    let warm = instances(&mut s, false);
+    let five = BTreeMap::from([("org.kick.test.midi".to_owned(), 1), ("org.kick.test.synth".to_owned(), 4)]);
+    assert_eq!(warm, five, "the first two Performances' instruments kept warm");
+    let used = instances(&mut s, true);
+    oscairn_engine_core::drop_spare_workers();
+    let in_use: BTreeSet<i32> = s.graph().nodes().flat_map(|(_, n)| n.host.workers()).filter_map(|w| w.worker_pid().try_into().ok()).collect();
+    let kept: Vec<i32> = workers()?.difference(&in_use).copied().collect();
+    assert_eq!(kept.len(), 5, "five workers kept warm, beside {in_use:?}");
+
+    let mut paced = |s: &mut Session, seconds: f64| -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs_f64(seconds);
+        while Instant::now() < end {
+            blocks(s, &mut audio, 1)?;
+            std::thread::sleep(Duration::from_micros(2667));
+        }
+        Ok(())
+    };
+    // Past their last request.
+    paced(&mut s, 0.5)?;
+
+    // 0.3% of a core, 0.5% on a CI runner. Other load on the machine only adds CPU time to a worker, never takes any away:
+    // the least of up to three windows is its own.
+    let limit = if var("CI").is_some() { 0.030 } else { 0.018 };
+    let mut most = f64::MAX;
+    for _ in 0..3 {
+        let times = || kept.iter().map(|&pid| cpu(pid).ok_or(format!("no CPU time of worker {pid}"))).collect::<Result<Vec<_>, _>>();
+        let before = times()?;
+        paced(&mut s, 6.0)?;
+        most = most.min(times()?.iter().zip(&before).map(|(now, then)| now - then).fold(0.0, f64::max));
+        if most <= limit {
+            break;
+        }
+    }
+    println!("the busiest of {} workers kept warm used {:.1} ms of CPU in 6 s", kept.len(), most * 1e3);
+    assert!(most <= limit, "a worker kept warm costs next to no CPU: {:.1} ms in 6 s, against {:.0}", most * 1e3, limit * 1e3);
+    assert_eq!(instances(&mut s, false), warm, "all still kept warm");
+
+    let released = s.release_residents();
+    assert_eq!(released.instances, 5, "memory.release lets go of every instance kept warm");
+    // Not released.bytes, which the C++ checks: the Rust Session's warm_memory is always 0 yet.
+    assert!(instances(&mut s, false).is_empty(), "none left");
+    assert_eq!(instances(&mut s, true), used, "none in use let go");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while workers()?.iter().any(|pid| kept.contains(pid)) {
+        assert!(Instant::now() < deadline, "their workers end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    Ok(())
+}
