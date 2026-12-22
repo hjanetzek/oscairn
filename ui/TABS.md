@@ -59,7 +59,7 @@ So the family has three users today: the parameter pages (two levels), and Play'
   and 0.77 of a touch target tall, the pages' lowest (nearest the screen knobs) and the tabs' over it, the joined docked
   cells (HTabs `fill`). `TabPages` publishes it as `mode` (0 strips, 1 rails, 2 along the bottom), the Grid as
   `GridState.layout` and the shell as `grid-layout`.
-- Along the bottom the cursor reads top to bottom: the rows over the tiles (an FM view's row), the tiles, then the tabs'
+- Along the bottom the cursor reads top to bottom: the tiles, then the tabs'
   strip and the pages' strip; the first tile is the top (Up leaves for the top bar), the dial goes from the last tile onto
   the tabs' strip (on the tab shown) and then the pages'; the arrows go down from the last row to the strips and up again;
   the page keys step pages and tabs as everywhere (tests/tab_placement.rs). The old third arrangement (the pages a column
@@ -213,34 +213,13 @@ Unverified on a unit.
 
 Touch: a tap on a tab opens it and lets the cursor go (one cursor at a time).
 
-## Tabs that are indexes (owner, 2026-11-16)
+## Numbered siblings (owner, 2026-11-16)
 
 Numbered siblings of one structure are not pages or tabs. The owner, on seeing a tab per FM operator: "I think there's got to
-be an interface design that would keep all operators on the same page." When a page's tabs are exactly the indexes of one
-view, the host does not draw them as a tab row or rail: the page is that view's master and detail (GRID.md "Master and
-detail"), the tab names are never shown as tabs (the detail's heading uses them: "Operator 5"), and the tab family shows
-only what is left (the pages, if there are two or more).
-
-**The rule** (src/tabs.rs `indexed_view`, `Model::fold_indexed`, run on every model, inferred from module paths or declared):
-a page with tabs is folded when
-- it has two or more tabs, and every one of them has a parameter;
-- every tab but at most one with no name (the page's own tab, "General": its parameters stay on the page, above where the
-  tabs were) has a name ending in a number, all with the same words before the number ("Operator 1", "Operator 2", ...), no
-  number twice;
-- every parameter on such a tab belongs to one view (the same for all the tabs) and carries the tab's number as its index
-  (every parameter under tab "Operator k" has that view and index k);
-- that view has an overview: today an FM operator view, one with an `algorithm` field (`grid::master_view`). A view without
-  one (an envelope per index, a key map's zones: no overview is built for them yet) keeps its tabs.
-
-Anything else stays tabs: a tab whose parameters have another index, names without numbers or with different words before
-them, parameters in no view, two views among the tabs, a tab that is not an index ("Routing" beside "Operator 1" to 8).
-Tested positive and negative: tests/fm_master.rs `tabs_that_are_the_indexes_of_one_view_fold_into_it_and_others_stay_tabs`.
-A page that is folded has no tabs (`Page::tabs` is empty, every parameter on the page, `Page::indexed` has the view and the
-names by index); a page of the view that was never tabs (a plugin of at most 24 parameters on one page, or without module
-paths) is the same master and detail from the view's presence alone, with the heading "Operator N".
-
-The same rule's dial order: pages' rail or strip, the master's overview, the tiles: the overview's row is one more stop
-above the tiles (`Strip::Overview`), after the tabs' row where a page has one.
+be an interface design that would keep all operators on the same page." That is the plugin's to do, in its layout file: one page
+whose `selection` (or a `table` with its `detail`) says which sibling the page's widgets and controls show
+(docs/layout-file.md "A shared selection"), as FM's own layout does for its operators (GRID.md "FM"). The host does not fold such
+tabs by itself: a plugin with a tab for each sibling, in its module paths or declared, gets those tabs.
 
 ## What a plugin can declare (draft 6 of the layout extension)
 
@@ -281,7 +260,7 @@ version (two columns as wide as the longest name, 104 and 109 for the five pages
 |---|---|---|---|
 | 5 pages, the first of 8 tabs | 814 x 309 = 251 072, 3 columns of tiles | 593 x 405 = 239 800, 2 columns | **668 x 405 = 270 138, 3 columns** |
 | 2 pages, no tabs | 814 x 357 = 290 135, 3 columns | 729 x 405 = 294 814 | **743 x 405 = 300 477, 3 columns** |
-| the FM fixture (one page) | 814 x 405 = 329 198 (no rows: nothing to switch) | 814 x 405 = 329 198 | 814 x 405 = 329 198 (no rails) |
+| one page | 814 x 405 = 329 198 (no rows: nothing to switch) | 814 x 405 = 329 198 | 814 x 405 = 329 198 (no rails) |
 
 The strips' numbers did not change. `side` leaves the tiles the full height (465 less the bar's 48 and the 6 px margin above and
 below) and now costs 142 + 4 + 6 + 6 + 6 of the width with both rails (the rails 2 x 71, the gap between them, the margin after
@@ -297,7 +276,7 @@ equal). Measured (tests/tabs.rs `auto_is_the_placement_with_the_larger_tile_area
 |---|---|---|---|
 | 5 pages, 8 tabs | 251 072 / 270 138: **side** (3 columns both) | 715 152 (4 columns) / 740 520 (4): **side** | 255 312 / 269 640 (3 both): **side** |
 | 2 pages, no tabs | 290 135 / 300 477: **side** (3 both) | 776 016 (6) / 790 020 (5): **side** | 293 136 / 301 140: **side** |
-| FM, one page | 329 198 / 329 198: **top** (equal) | 836 880 / 836 880: **top** | 330 960 / 330 960: **top** |
+| one page | 329 198 / 329 198: **top** (equal) | 836 880 / 836 880: **top** | 330 960 / 330 960: **top** |
 
 (Before, `auto` chose the strips at 826 x 465 and at 800 x 480, and the wide pages' column at 1280 x 720 at 1, whichever the plugin.)
 Area alone decides; where `side` costs a column of tiles (the two pages at 1280 x 720 at 1: 5 columns against 6) it still wins on area. A
