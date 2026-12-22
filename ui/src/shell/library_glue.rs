@@ -59,9 +59,9 @@ impl App {
         let (weak, id) = (self.ui.clone(), me());
         std::thread::spawn(move || {
             let (refused, passed) = crate::widgets::check_installed(&data, &program);
-            let _ = weak.upgrade_in_event_loop(move |ui| {
+            let _ = weak.upgrade_in_event_loop(move |_| {
                 crate::widgets::set_checking(false);
-                crate::widgets::precompile(&ui, passed);
+                crate::widgets::precompile(passed);
                 if !refused.is_empty() {
                     let message = format!("These widgets are shown as plain controls:\n{}", refused.join("\n"));
                     with_app(id, |a| a.open_notice(a.screen, "Widgets", &message, &["OK"]));

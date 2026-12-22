@@ -421,7 +421,7 @@ fn an_install_check_over_its_memory_is_stopped() {
 #[cfg(unix)]
 fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
     use std::os::unix::fs::PermissionsExt;
-    let s = crate::tests::Screen::new();
+    let _s = crate::tests::Screen::new();
     widgets::reset();
     widgets::UNCHECKED_ALLOWED.with(|u| u.set(false));
     let data = scratch("rule");
@@ -456,7 +456,7 @@ fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
     std::fs::write(&program, "#!/bin/sh\necho 'ok: widget check.json/pages/0/elements/0 widgets/w.slint (W) compiles'\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (_, passed) = widgets::check_installed(&data, &program);
-    widgets::precompile(&s.ui, passed);
+    widgets::precompile(passed);
     widgets::input();
     assert!(!widgets::quiet(), "the idle compile waits while the person acts");
     assert!(widgets::idle(), "one compiled");
@@ -576,7 +576,7 @@ fn a_store_plugins_widget_draws_in_part_edit_with_the_real_engine() {
     crate::shell::goto(crate::shell::Screen::Play);
     run_shell_until(&events, || crate::shell::probe_edit(id, None) == Some(node));
     assert_eq!(crate::shell::probe_edit(id, None), Some(node), "Part Edit on the store plugin; the engine's log:\n{}", engine.log());
-    widgets::precompile(&screen.ui, passed);
+    widgets::precompile(passed);
     let ui = screen.ui.clone_strong();
     let places = || ui.global::<crate::WidgetState>().get_places().row_count();
     run_shell_until(&events, || {
