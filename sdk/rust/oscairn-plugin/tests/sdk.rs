@@ -570,6 +570,7 @@ fn port_hooks_control_activation_buffers_events_and_state() {
     let mut out = stereo(8);
     h.process(&mut stereo(8), &mut out, &[Send::Param { time: 0, id: ODD, value: 3.0 }]);
     {
+        // SAFETY: clap.params is a clap_plugin_params.
         let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
         let mut value = 0.0;
         // SAFETY: the plugin's call with our out value.
@@ -583,11 +584,11 @@ fn port_hooks_control_activation_buffers_events_and_state() {
     assert_eq!(status, CLAP_PROCESS_ERROR);
     assert!(out[0].iter().all(|&x| x == -7.0));
     let mut out = stereo(16);
-    let (status, _) = h.process(&mut vec![vec![0.0f32; 16]], &mut out, &[]);
+    let (status, _) = h.process(&mut [vec![0.0f32; 16]], &mut out, &[]);
     assert_eq!(status, CLAP_PROCESS_ERROR);
     assert!(out.iter().flatten().all(|&x| x == 0.0));
     let mut out = stereo(16);
-    let (status, _) = h.process(&mut vec![], &mut out, &[]);
+    let (status, _) = h.process(&mut [], &mut out, &[]);
     assert_eq!(status, CLAP_PROCESS_ERROR);
 
     // save_state writes the whole state in the plugin's own format, bytes unchanged.
@@ -595,6 +596,7 @@ fn port_hooks_control_activation_buffers_events_and_state() {
 
     // value_to_text and text_to_value replace the table's text and parse; Err refuses.
     {
+        // SAFETY: clap.params is a clap_plugin_params.
         let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
         let text = |id, value| {
             let mut out = [0 as std::ffi::c_char; 64];
@@ -621,6 +623,7 @@ fn port_hooks_control_activation_buffers_events_and_state() {
     assert!(h.load(b"exact"));
     let mut value = 0.0;
     {
+        // SAFETY: clap.params is a clap_plugin_params.
         let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
         // SAFETY: the plugin's call with our out value.
         assert!(unsafe { params.get_value.unwrap()(h.plugin(), LEVEL, &mut value) });

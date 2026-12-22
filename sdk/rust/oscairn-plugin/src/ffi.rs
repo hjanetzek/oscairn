@@ -2,14 +2,17 @@
 //! The CLAP side: the entry, the factory and an instance's tables, each calling a [`Plugin`]. Every call is guarded
 //! against a panic (with `panic = "unwind"`; a plugin built with `panic = "abort"` ends its process instead, and
 //! Oscairn restarts a worker), and an instance whose plugin panicked outputs silence from then on.
+use crate::contexts::SoundContexts;
 use crate::state;
-use crate::{copy, Asset, Block, Event, Host, Note, Params, Plugin, RenderMode, Status, CLAP_VERSION};
+use crate::{copy, Asset, Block, Event, Host, Item, MainThread, Note, Params, Plugin, PresetLocation, RenderMode, Status, CLAP_VERSION};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
+use clap_sys::ext::audio_ports_activation::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
+use clap_sys::ext::preset_load::*;
 use clap_sys::ext::render::*;
 use clap_sys::ext::state::*;
 use clap_sys::ext::tail::*;
@@ -24,9 +27,13 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
+use std::sync::{Arc, OnceLock};
+
+/// [`crate::plugin_path`].
+pub(crate) static PLUGIN_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// One plugin type in a factory (what [`crate::entry!`] lists).
 pub struct Class {
@@ -81,8 +88,15 @@ impl Factory {
             null()
         }
     }
-    /// clap_entry.init: nothing to set up.
-    pub extern "C" fn init(_path: *const c_char) -> bool {
+    /// clap_entry.init: keeps the binary's path.
+    ///
+    /// # Safety
+    /// `path` is null or a NUL-terminated string.
+    pub unsafe extern "C" fn init(path: *const c_char) -> bool {
+        // SAFETY: the caller's.
+        if let Some(path) = unsafe { text(path) }.filter(|p| !p.is_empty()) {
+            PLUGIN_PATH.get_or_init(|| path.into());
+        }
         true
     }
     pub extern "C" fn deinit() {}
@@ -158,6 +172,17 @@ struct Inner<P> {
     max_frames: u32,
 }
 
+/// What the instance offers beside the plugin, reached without `busy`: set once at init.
+#[derive(Default)]
+struct Beside {
+    main: Option<Arc<dyn MainThread>>,
+    sounds: Option<Arc<dyn SoundContexts>>,
+    /// The host's ids of the event spaces the plugin asked for.
+    beat: Option<u16>,
+    harmony: Option<u16>,
+    target: Option<u16>,
+}
+
 #[repr(C)]
 struct Instance<P: Plugin> {
     raw: clap_plugin,
@@ -166,6 +191,9 @@ struct Instance<P: Plugin> {
     busy: AtomicBool,          // Inner is held (Guard)
     failed: AtomicBool,        // the plugin panicked
     reset_pending: AtomicBool, // a reset came while Inner was held: done at the next block
+    beside: OnceLock<Beside>,
+    active: [AtomicU64; 2],        // the input and output ports the host activated, a bit each
+    ring_out: AtomicPtr<*mut f32>, // the next process call's ring-out channels, or null
     inner: UnsafeCell<Inner<P>>,
 }
 
@@ -215,6 +243,12 @@ impl<P: Plugin> Instance<P> {
             std::thread::yield_now();
         }
     }
+    fn main_object(&self) -> Option<&dyn MainThread> {
+        self.beside.get()?.main.as_deref()
+    }
+    fn sounds(&self) -> Option<&dyn SoundContexts> {
+        self.beside.get()?.sounds.as_deref()
+    }
     /// Runs f, turning a panic into `fallback` and marking the instance failed.
     fn guarded<R>(&self, fallback: R, f: impl FnOnce() -> R) -> R {
         catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
@@ -258,6 +292,9 @@ unsafe fn create_with<P: Plugin>(host: *const clap_host, desc: *const clap_plugi
         busy: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         reset_pending: AtomicBool::new(false),
+        beside: OnceLock::new(),
+        active: [const { AtomicU64::new(!0) }; 2],
+        ring_out: AtomicPtr::new(null_mut()),
         inner: UnsafeCell::new(Inner { plugin, rate: 48000.0, max_frames: 0 }),
     }));
     // SAFETY: just made, not yet shared.
@@ -272,10 +309,16 @@ unsafe extern "C" fn init<P: Plugin>(p: *const clap_plugin) -> bool {
     let s = unsafe { Instance::<P>::of(p) };
     s.guarded(false, || {
         let mut g = s.lock();
-        if g.plugin.is_none() {
-            g.plugin = Some(P::new(s.host));
-        }
-        true
+        let plugin = g.plugin.get_or_insert_with(|| P::new(s.host));
+        s.beside.get_or_init(|| Beside {
+            main: plugin.main_thread(),
+            sounds: if P::SOUND_CONTEXTS { plugin.sound_contexts() } else { None },
+            beat: P::BEAT_EVENTS.then(|| s.host.event_space(sys::ids::OSCAIRN_EVENT_SPACE_BEAT)).flatten(),
+            harmony: P::HARMONY_EVENTS.then(|| s.host.event_space(sys::ids::OSCAIRN_EVENT_SPACE_HARMONY)).flatten(),
+            target: (!P::LANES.is_empty()).then(|| s.host.event_space(sys::ids::OSCAIRN_EVENT_SPACE_PARAM_TARGET)).flatten(),
+        });
+        // A plugin that offers sounds must have them: the host reads a missing object as an instance without any.
+        !P::SOUND_CONTEXTS || s.sounds().is_some()
     })
 }
 
@@ -348,6 +391,26 @@ unsafe fn slice<'a, T>(p: *const T, n: u32) -> &'a [T] {
     } else {
         // SAFETY: the caller's.
         unsafe { std::slice::from_raw_parts(p, n as usize) }
+    }
+}
+
+/// A host string, or None for null and for one that is not UTF-8.
+///
+/// # Safety
+/// `p` is null or a NUL-terminated string that lives for `'a`.
+unsafe fn text<'a>(p: *const c_char) -> Option<&'a str> {
+    // SAFETY: the caller's.
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_str().ok()).flatten()
+}
+
+/// Writes `message` into the host's buffer, when it gave one.
+///
+/// # Safety
+/// `to` is null or points at `capacity` chars.
+unsafe fn tell(message: &str, to: *mut c_char, capacity: u32) {
+    if !to.is_null() && capacity > 0 {
+        // SAFETY: the caller's.
+        copy(message, unsafe { std::slice::from_raw_parts_mut(to, capacity as usize) });
     }
 }
 
@@ -440,15 +503,68 @@ unsafe fn silence(outputs: &[clap_audio_buffer], frames: usize) {
     }
 }
 
+/// The whole event T that `h` heads, or None when its size says it is not one.
+///
+/// # Safety
+/// `h` heads `size` bytes of an event of T's type, if they are enough for a T.
+unsafe fn whole<T>(h: &clap_event_header) -> Option<&T> {
+    // SAFETY: the caller's; the size is checked, and CLAP events are aligned for their type.
+    (h.size as usize >= std::mem::size_of::<T>()).then(|| unsafe { &*std::ptr::from_ref(h).cast::<T>() })
+}
+
+/// Hands the plugin one event of a block or a flush. A space the plugin did not ask for is ignored, as is an event the
+/// crate does not know.
+///
+/// # Safety
+/// `h` heads a whole host event of its `size`, living as long as the block.
+unsafe fn deliver<'a, P: Plugin>(s: &Instance<P>, plugin: &mut P, h: &'a clap_event_header, block: &mut Block<'a>) {
+    // SAFETY (each `whole` below): the caller's, with the type each space and type of event has.
+    let event = if h.space_id == CLAP_CORE_EVENT_SPACE_ID {
+        match h.type_ {
+            CLAP_EVENT_TRANSPORT => {
+                // SAFETY: as above.
+                block.transport = unsafe { whole(h) }.or(block.transport);
+                None
+            }
+            CLAP_EVENT_MIDI_SYSEX => {
+                // SAFETY: as above; the message's bytes live through the call.
+                if let Some(e) = unsafe { whole::<clap_event_midi_sysex>(h) } {
+                    // SAFETY: as above.
+                    let data = unsafe { slice(e.buffer, e.size) };
+                    plugin.sysex(e.port_index, data, block);
+                }
+                None
+            }
+            // SAFETY: the caller's.
+            _ => unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) },
+        }
+    } else {
+        let beside = s.beside.get();
+        if beside.is_some_and(|b| b.beat == Some(h.space_id)) && h.type_ == sys::OSCAIRN_EVENT_BEAT as u16 {
+            // SAFETY: as above.
+            unsafe { whole::<sys::oscairn_event_beat>(h) }.map(|e| Event::Beat { beats: e.beats, tempo: e.tempo })
+        } else if beside.is_some_and(|b| b.harmony == Some(h.space_id)) && h.type_ == sys::OSCAIRN_EVENT_HARMONY as u16 {
+            // SAFETY: as above.
+            unsafe { whole::<sys::oscairn_event_harmony>(h) }.map(|e| Event::Harmony(e.harmony.into()))
+        } else {
+            None
+        }
+    };
+    if let Some(e) = event {
+        plugin.event(&e, block);
+    }
+}
+
 /// An event as [`Event`], or None for one the crate does not pass on. A parameter value for every note is stored in
 /// `params` here, so it holds even when the plugin is not called.
 ///
 /// # Safety
 /// `h` heads a whole event of its `size`.
-unsafe fn decode(h: &clap_event_header, params: &Params, clamp_first: bool) -> Option<Event> {
+pub(crate) unsafe fn decode(h: &clap_event_header, params: &Params, clamp_first: bool) -> Option<Event> {
+    // SAFETY: the caller's, and the T each type of event is (CLAP).
     fn get<T>(h: &clap_event_header) -> Option<&T> {
-        // SAFETY: decode's caller: h heads `size` bytes, checked to hold a T; CLAP events are aligned for their type.
-        (h.size as usize >= std::mem::size_of::<T>()).then(|| unsafe { &*std::ptr::from_ref(h).cast::<T>() })
+        // SAFETY: as above.
+        unsafe { whole(h) }
     }
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return None;
@@ -521,6 +637,10 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
     // SAFETY: the host's buffers for this block.
     let (inputs, outputs) = unsafe { (slice(pr.audio_inputs, pr.audio_inputs_count), slice(pr.audio_outputs.cast_const(), pr.audio_outputs_count)) };
     let frames = pr.frames_count;
+    // This call's alone: taken even when the block is not rendered.
+    let ring_out = s.ring_out.swap(null_mut(), Acquire);
+    // SAFETY: ring_out_set checked four channels, which live until this call returns.
+    let ring_out = (!ring_out.is_null()).then(|| unsafe { std::slice::from_raw_parts(ring_out.cast_const(), 4) });
     let failed = s.failed.load(Relaxed);
     let guard = if failed { None } else { s.try_lock() };
     let Some(mut g) = guard else {
@@ -538,12 +658,27 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
         let (events, out) = unsafe { (Events::new(pr.in_events), pr.out_events.as_ref()) };
         // SAFETY: the host's transport for this block, or null.
         let transport = unsafe { pr.transport.as_ref() };
-        let mut block = Block { inputs, outputs, out, transport, params: &s.params, start: 0, end: 0, rate, steady_time: pr.steady_time, frames };
+        let mut block = Block {
+            inputs,
+            outputs,
+            out,
+            transport,
+            params: &s.params,
+            start: 0,
+            end: 0,
+            rate,
+            steady_time: pr.steady_time,
+            frames,
+            target_space: s.beside.get().and_then(|b| b.target),
+            ring_out,
+            active: [s.active[0].load(Relaxed), s.active[1].load(Relaxed)],
+        };
+        plugin.begin_block(&mut block);
         if P::EVENTS_BEFORE_RENDER {
             for i in 0..events.1 {
-                // SAFETY: a host event, whole.
-                if let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) }) {
-                    plugin.event(&e, &mut block);
+                if let Some(h) = events.get(i) {
+                    // SAFETY: a host event, whole, living through the call.
+                    unsafe { deliver(s, plugin, h, &mut block) };
                 }
             }
             if !plugin.buffers_ok(&block) {
@@ -569,8 +704,9 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
                 continue;
             };
             next += 1;
-            // Events in another space are not this plugin's: ignore them without splitting the render.
-            if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
+            // Events in a space it did not ask for are not this plugin's: ignore them without splitting the render.
+            let asked = |b: &Beside| [b.beat, b.harmony].contains(&Some(h.space_id));
+            if h.space_id != CLAP_CORE_EVENT_SPACE_ID && !s.beside.get().is_some_and(asked) {
                 continue;
             }
             let at = h.time.min(frames);
@@ -583,10 +719,8 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
             // The event keeps its own time, even when it comes after an event with a later time.
             block.start = at;
             block.end = at;
-            // SAFETY: a host event, whole.
-            if let Some(e) = unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) } {
-                plugin.event(&e, &mut block);
-            }
+            // SAFETY: a host event, whole, living through the call.
+            unsafe { deliver(s, plugin, h, &mut block) };
         }
         block.start = done;
         block.end = frames;
@@ -636,12 +770,35 @@ impl<P: Plugin> Tables<P> {
         sys::oscairn_plugin_effect_contexts { create: Some(effect_contexts_create::<P>), resources: Some(effect_contexts_resources::<P>) };
     const UI: sys::oscairn_plugin_ui = sys::oscairn_plugin_ui {
         param_hint: Some(ui_param_hint::<P>),
-        algorithm: None,
-        seconds: None,
-        tab_count: None,
-        tab: None,
-        param_tab: None,
-        value_icon: None,
+        algorithm: Some(ui_algorithm::<P>),
+        seconds: Some(ui_seconds::<P>),
+        tab_count: Some(ui_tab_count::<P>),
+        tab: Some(ui_tab::<P>),
+        param_tab: Some(ui_param_tab::<P>),
+        value_icon: Some(ui_value_icon::<P>),
+    };
+    const ITEM_CHOICE: sys::oscairn_plugin_item_choice =
+        sys::oscairn_plugin_item_choice { set_item: Some(item_choice_set::<P>), get_item: Some(item_choice_get::<P>) };
+    const PRESET_LOAD: clap_plugin_preset_load = clap_plugin_preset_load { from_location: Some(preset_load::<P>) };
+    const PORT_ACTIVATION: clap_plugin_audio_ports_activation =
+        clap_plugin_audio_ports_activation { can_activate_while_processing: Some(ports_while_processing), set_active: Some(ports_set_active::<P>) };
+    const LANES: sys::oscairn_plugin_param_target_lanes = sys::oscairn_plugin_param_target_lanes { count: Some(lanes_count::<P>), get: Some(lanes_get::<P>) };
+    const SOUND_CONTEXTS: sys::oscairn_plugin_sound_contexts = sys::oscairn_plugin_sound_contexts {
+        capacity: Some(sounds_capacity::<P>),
+        get: Some(sounds_get::<P>),
+        prepare: Some(sounds_prepare::<P>),
+        select: Some(sounds_select::<P>),
+        discard: Some(sounds_discard::<P>),
+        state: &raw const *Self::STATE_REF,
+        prepare_preset: if P::PRESET_CONTEXTS { Some(sounds_prepare_preset::<P>) } else { None },
+    };
+    const STATE_REF: &'static clap_plugin_state = &Self::STATE;
+    const SOUND_SNAPSHOTS: sys::oscairn_plugin_sound_snapshots = sys::oscairn_plugin_sound_snapshots {
+        prepare: Some(snapshots_prepare::<P>),
+        ring_out: if P::RING_OUT { Some(ring_out_set::<P>) } else { None },
+        choke_retiring: if P::RING_OUT { Some(snapshots_choke::<P>) } else { None },
+        save_sound: if P::SAVES_SOUNDS { Some(snapshots_save_sound::<P>) } else { None },
+        sound_values: if P::SAVES_SOUNDS { Some(snapshots_values::<P>) } else { None },
     };
     const MEMORY: sys::oscairn_plugin_memory = sys::oscairn_plugin_memory { estimate: Some(memory_estimate::<P>), current: Some(memory_current::<P>) };
     const ASSETS: sys::oscairn_plugin_asset_dependencies =
@@ -668,7 +825,7 @@ unsafe extern "C" fn get_extension<P: Plugin>(_: *const clap_plugin, id: *const 
     // SAFETY: the host's NUL-terminated id.
     let id = unsafe { CStr::from_ptr(id) }.to_bytes_with_nul();
     let is = |name: &CStr| id == name.to_bytes_with_nul();
-    let any_hint = P::PARAMS.iter().any(|p| p.hint != crate::Hint::NONE);
+    let any_hint = !P::TABS.is_empty() || P::PARAMS.iter().any(|p| p.hint != crate::Hint::NONE || !p.icons.is_empty());
     match id {
         _ if is(CLAP_EXT_PARAMS) && !P::PARAMS.is_empty() => ptr(&Tables::<P>::PARAMS),
         _ if is(CLAP_EXT_STATE) => ptr(&Tables::<P>::STATE),
@@ -683,6 +840,12 @@ unsafe extern "C" fn get_extension<P: Plugin>(_: *const clap_plugin, id: *const 
         {
             ptr(&Tables::<P>::UI)
         }
+        _ if P::PRESET_LOAD && (is(CLAP_EXT_PRESET_LOAD) || is(CLAP_EXT_PRESET_LOAD_COMPAT)) => ptr(&Tables::<P>::PRESET_LOAD),
+        _ if P::PORT_ACTIVATION && (is(CLAP_EXT_AUDIO_PORTS_ACTIVATION) || is(CLAP_EXT_AUDIO_PORTS_ACTIVATION_COMPAT)) => ptr(&Tables::<P>::PORT_ACTIVATION),
+        x if P::ITEM_CHOICE && x == sys::OSCAIRN_EXT_ITEM_CHOICE => ptr(&Tables::<P>::ITEM_CHOICE),
+        x if !P::LANES.is_empty() && x == sys::OSCAIRN_EXT_PARAM_TARGET_LANES => ptr(&Tables::<P>::LANES),
+        x if P::SOUND_CONTEXTS && x == sys::OSCAIRN_EXT_SOUND_CONTEXTS => ptr(&Tables::<P>::SOUND_CONTEXTS),
+        x if P::SOUND_CONTEXTS && P::SOUND_SNAPSHOTS && x == sys::OSCAIRN_EXT_SOUND_SNAPSHOTS => ptr(&Tables::<P>::SOUND_SNAPSHOTS),
         x if P::DECLARES_MEMORY && x == sys::OSCAIRN_EXT_MEMORY => ptr(&Tables::<P>::MEMORY),
         x if P::LISTS_ASSETS && (x == sys::OSCAIRN_EXT_ASSET_DEPENDENCIES || x == sys::OSCAIRN_EXT_ASSET_DEPENDENCIES_DRAFT_1) => ptr(&Tables::<P>::ASSETS),
         x if P::VOICE_BUDGET && P::VOICE_IMPORTANCE && (x == sys::OSCAIRN_EXT_VOICE_BUDGET_DRAFT_2 || x == sys::OSCAIRN_EXT_VOICE_BUDGET) => {
@@ -739,25 +902,29 @@ unsafe extern "C" fn params_value<P: Plugin>(p: *const clap_plugin, id: clap_id,
     }
 }
 
-unsafe extern "C" fn params_to_text<P: Plugin>(_: *const clap_plugin, id: clap_id, value: f64, out: *mut c_char, capacity: u32) -> bool {
+unsafe extern "C" fn params_to_text<P: Plugin>(p: *const clap_plugin, id: clap_id, value: f64, out: *mut c_char, capacity: u32) -> bool {
     if !P::PARAMS.iter().any(|p| p.id == id) || out.is_null() || capacity == 0 {
         return false;
     }
-    let Ok(text) = catch_unwind(|| P::value_to_text(id, value)) else { return false };
-    let Ok(text) = text else { return false };
+    // SAFETY: as init.
+    let main = unsafe { p.as_ref() }.and_then(|p| unsafe { Instance::<P>::of(p) }.main_object());
+    let text = catch_unwind(AssertUnwindSafe(|| main.and_then(|m| m.value_to_text(id, value)).map_or_else(|| P::value_to_text(id, value), Ok)));
+    let Ok(Ok(text)) = text else { return false };
     // SAFETY: the host's buffer of `capacity` chars.
     copy(&text, unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) });
     true
 }
 
-unsafe extern "C" fn params_from_text<P: Plugin>(_: *const clap_plugin, id: clap_id, text: *const c_char, value: *mut f64) -> bool {
+unsafe extern "C" fn params_from_text<P: Plugin>(p: *const clap_plugin, id: clap_id, text: *const c_char, value: *mut f64) -> bool {
     if !P::PARAMS.iter().any(|p| p.id == id) || text.is_null() || value.is_null() {
         return false;
     }
     // SAFETY: the host's NUL-terminated UTF-8 text.
     let Ok(text) = (unsafe { CStr::from_ptr(text) }).to_str() else { return false };
-    let Ok(parsed) = catch_unwind(|| P::text_to_value(id, text)) else { return false };
-    let Ok(v) = parsed else { return false };
+    // SAFETY: as init.
+    let main = unsafe { p.as_ref() }.and_then(|p| unsafe { Instance::<P>::of(p) }.main_object());
+    let parsed = catch_unwind(AssertUnwindSafe(|| main.and_then(|m| m.text_to_value(id, text)).map_or_else(|| P::text_to_value(id, text), Ok)));
+    let Ok(Ok(v)) = parsed else { return false };
     if !v.is_finite() {
         return false;
     }
@@ -773,12 +940,28 @@ unsafe extern "C" fn params_flush<P: Plugin>(p: *const clap_plugin, input: *cons
         // Never concurrent with process (CLAP), so the lock is free; were it not, the values are still stored.
         let mut g = s.try_lock();
         let rate = g.as_ref().map_or(48000.0, |g| g.rate);
-        let mut block = Block { inputs: &[], outputs: &[], out, transport: None, params: &s.params, start: 0, end: 0, rate, steady_time: -1, frames: 0 };
+        let mut block = Block {
+            inputs: &[],
+            outputs: &[],
+            out,
+            transport: None,
+            params: &s.params,
+            start: 0,
+            end: 0,
+            rate,
+            steady_time: -1,
+            frames: 0,
+            target_space: s.beside.get().and_then(|b| b.target),
+            ring_out: None,
+            active: [!0; 2],
+        };
         for i in 0..events.1 {
-            // SAFETY: a host event, whole.
-            let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) }) else { continue };
-            if let Some(plugin) = g.as_mut().and_then(|g| g.plugin.as_mut()) {
-                plugin.event(&e, &mut block);
+            let Some(h) = events.get(i) else { continue };
+            match g.as_mut().and_then(|g| g.plugin.as_mut()) {
+                // SAFETY: a host event, whole, living through the call.
+                Some(plugin) => unsafe { deliver(s, plugin, h, &mut block) },
+                // SAFETY: as above.
+                None => drop(unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) }),
             }
         }
     })
@@ -847,31 +1030,56 @@ unsafe extern "C" fn state_load<P: Plugin>(p: *const clap_plugin, stream: *const
     // SAFETY: as init; the host's stream.
     let (s, bytes) = unsafe { (Instance::<P>::of(p), read_all(stream)) };
     let Some(bytes) = bytes else { return false };
-    s.guarded(false, || {
+    let read = |plugin: &mut P| match state::read(&bytes) {
+        Ok(Some(saved)) if saved.version > P::STATE_VERSION => {
+            Err(format!("state version {} is newer than this build reads ({})", saved.version, P::STATE_VERSION))
+        }
+        Ok(Some(saved)) => {
+            for (id, value) in saved.values {
+                s.params.set(id, value);
+            }
+            plugin.load(saved.version, saved.body, &s.params)
+        }
+        Ok(None) => plugin.load_foreign(&bytes, &s.params),
+        Err(e) => Err(e),
+    };
+    replace(s, read).is_ok()
+}
+
+/// Loads a whole sound with `load`, from every parameter at its default; on Err the parameters are as they were.
+fn replace<P: Plugin>(s: &Instance<P>, load: impl FnOnce(&mut P) -> Result<(), String>) -> Result<(), String> {
+    s.guarded(Err("the plugin failed".into()), || {
         let mut g = s.lock();
-        let Some(plugin) = g.plugin.as_mut() else { return false };
+        let plugin = g.plugin.as_mut().ok_or("not initialized")?;
         let before: Vec<f64> = (0..P::PARAMS.len()).map(|i| s.params.at(i)).collect();
         s.params.reset();
-        let loaded = match state::read(&bytes) {
-            Ok(Some(saved)) if saved.version > P::STATE_VERSION => {
-                Err(format!("state version {} is newer than this build reads ({})", saved.version, P::STATE_VERSION))
-            }
-            Ok(Some(saved)) => {
-                for (id, value) in saved.values {
-                    s.params.set(id, value);
-                }
-                plugin.load(saved.version, saved.body, &s.params)
-            }
-            Ok(None) => plugin.load_foreign(&bytes, &s.params),
-            Err(e) => Err(e),
-        };
-        if loaded.is_err() {
+        load(plugin).inspect_err(|_| {
             for (p, v) in P::PARAMS.iter().zip(before) {
-                s.params.set(p.id, v);
+                s.params.set_exact(p.id, v);
             }
-        }
-        loaded.is_ok()
+        })
     })
+}
+
+unsafe extern "C" fn preset_load<P: Plugin>(p: *const clap_plugin, kind: u32, location: *const c_char, key: *const c_char) -> bool {
+    // SAFETY: as init; the host's NUL-terminated strings.
+    let (s, at, k) = unsafe { (Instance::<P>::of(p), PresetLocation::read(kind, location), text(key)) };
+    let loaded = match at {
+        Some(at) if key.is_null() || k.is_some() => replace(s, |plugin| plugin.load_preset(at, k, &s.params)),
+        _ => Err("invalid preset location".into()),
+    };
+    let host = s.host.extension::<clap_host_preset_load>(CLAP_EXT_PRESET_LOAD.to_bytes_with_nul());
+    match (&loaded, host.and_then(|h| h.loaded), host.and_then(|h| h.on_error)) {
+        // SAFETY: the host's table, on the main thread, and the strings it gave.
+        (Ok(()), Some(f), _) => unsafe { f(s.host.as_ptr(), kind, location, key) },
+        (Err(e), _, Some(f)) => {
+            let e = std::ffi::CString::new(e.replace('\0', " ")).unwrap_or_default();
+            // SAFETY: as above, and our own string.
+            unsafe { f(s.host.as_ptr(), kind, location, key, 0, e.as_ptr()) }
+        }
+        _ => {}
+    }
+    loaded.is_ok()
 }
 
 unsafe extern "C" fn audio_ports_count<P: Plugin>(_: *const clap_plugin, input: bool) -> u32 {
@@ -912,9 +1120,15 @@ unsafe extern "C" fn note_ports_get<P: Plugin>(_: *const clap_plugin, index: u32
     true
 }
 
-unsafe extern "C" fn ui_param_hint<P: Plugin>(_: *const clap_plugin, id: clap_id, hint: *mut sys::oscairn_param_hint) -> bool {
+unsafe extern "C" fn ui_param_hint<P: Plugin>(plugin: *const clap_plugin, id: clap_id, hint: *mut sys::oscairn_param_hint) -> bool {
     let Some(p) = P::PARAMS.iter().find(|p| p.id == id && p.hint != crate::Hint::NONE) else { return false };
-    if hint.is_null() {
+    if hint.is_null() || plugin.is_null() {
+        return false;
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(plugin) };
+    // One the plugin hides now has no place in the editor; asked with the parameters' info, as param_hidden is.
+    if s.guarded(false, || s.lock().plugin.as_ref().is_some_and(|plugin| plugin.param_hidden(id) == Some(true))) {
         return false;
     }
     let h = p.hint;
@@ -932,6 +1146,265 @@ unsafe extern "C" fn ui_param_hint<P: Plugin>(_: *const clap_plugin, id: clap_id
         }
     };
     true
+}
+
+unsafe extern "C" fn ui_algorithm<P: Plugin>(_: *const clap_plugin, id: clap_id, value: u32, out: *mut sys::oscairn_fm_algorithm) -> bool {
+    // SAFETY: the host's out structure, when given.
+    unsafe { put(out, catch_unwind(|| P::algorithm(id, value)).ok().flatten()) }
+}
+
+unsafe extern "C" fn ui_seconds<P: Plugin>(_: *const clap_plugin, id: clap_id, value: f64, out: *mut f64) -> bool {
+    // SAFETY: as ui_algorithm.
+    unsafe { put(out, catch_unwind(|| P::seconds(id, value)).ok().flatten().filter(|s| s.is_finite())) }
+}
+
+unsafe extern "C" fn ui_tab_count<P: Plugin>(_: *const clap_plugin) -> u32 {
+    P::TABS.len() as u32
+}
+
+unsafe extern "C" fn ui_tab<P: Plugin>(_: *const clap_plugin, index: u32, out: *mut sys::oscairn_ui_tab) -> bool {
+    let tab = P::TABS.get(index as usize).map(|t| {
+        let mut raw = sys::oscairn_ui_tab { id: t.id, parent: t.parent, name: [0; 64] };
+        copy(t.name, &mut raw.name);
+        raw
+    });
+    // SAFETY: as ui_algorithm.
+    unsafe { put(out, tab) }
+}
+
+unsafe extern "C" fn ui_param_tab<P: Plugin>(_: *const clap_plugin, id: clap_id, out: *mut u32) -> bool {
+    // SAFETY: as ui_algorithm.
+    unsafe { put(out, P::PARAMS.iter().find(|p| p.id == id && p.tab != 0).map(|p| p.tab)) }
+}
+
+unsafe extern "C" fn ui_value_icon<P: Plugin>(_: *const clap_plugin, id: clap_id, value: f64, out: *mut u32) -> bool {
+    let icon = P::PARAMS.iter().find(|p| p.id == id && value >= p.min).and_then(|p| p.icons.get((value - p.min).round() as usize));
+    // SAFETY: as ui_algorithm.
+    unsafe { put(out, icon.copied().filter(|&i| i != 0)) }
+}
+
+/// Fills the host's out value; false for None or a null `out`.
+///
+/// # Safety
+/// `out` is null or the host's to write.
+unsafe fn put<T>(out: *mut T, value: Option<T>) -> bool {
+    match value {
+        Some(value) if !out.is_null() => {
+            // SAFETY: the caller's.
+            unsafe { out.write(value) };
+            true
+        }
+        _ => false,
+    }
+}
+
+unsafe extern "C" fn item_choice_set<P: Plugin>(
+    p: *const clap_plugin,
+    picker: *const c_char,
+    type_: *const c_char,
+    item: *const sys::oscairn_item,
+    message: *mut c_char,
+    capacity: u32,
+) -> bool {
+    // SAFETY: as init; the host's NUL-terminated strings and its item, for this call.
+    let (s, picker, type_, item) = unsafe { (Instance::<P>::of(p), text(picker), text(type_), item.as_ref()) };
+    let set = s.guarded(Err("the plugin failed".into()), || {
+        let (Some(picker), Some(type_)) = (picker, type_) else { return Err("invalid picker or type".into()) };
+        let main = s.main_object().ok_or("no item pickers")?;
+        main.set_item(picker, type_, item.map(Item::from_raw).as_ref(), &s.params)
+    });
+    match &set {
+        Ok(()) => s.host.mark_dirty(),
+        // SAFETY: the host's buffer of `capacity` chars.
+        Err(e) => unsafe { tell(e, message, capacity) },
+    }
+    set.is_ok()
+}
+
+unsafe extern "C" fn item_choice_get<P: Plugin>(p: *const clap_plugin, picker: *const c_char, id: *mut c_char, sha256: *mut c_char) -> bool {
+    // SAFETY: as init; the host's NUL-terminated string.
+    let (s, picker) = unsafe { (Instance::<P>::of(p), text(picker)) };
+    let Some((item, hash)) = s.guarded(None, || s.main_object()?.item(picker?)) else { return false };
+    if id.is_null() || sha256.is_null() {
+        return false;
+    }
+    // SAFETY: the host's two buffers of 65 chars (assets.h).
+    let (id, sha256) = unsafe { (std::slice::from_raw_parts_mut(id, 65), std::slice::from_raw_parts_mut(sha256, 65)) };
+    copy(&item, id) && copy(&hash, sha256)
+}
+
+// Told on the main thread while inactive, or on the audio thread between blocks.
+unsafe extern "C" fn ports_while_processing(_: *const clap_plugin) -> bool {
+    true
+}
+
+unsafe extern "C" fn ports_set_active<P: Plugin>(p: *const clap_plugin, input: bool, index: u32, active: bool, _sample_size: u32) -> bool {
+    let ports = if input { P::AUDIO_INPUTS } else { P::AUDIO_OUTPUTS };
+    if index as usize >= ports.len().min(64) {
+        return false;
+    }
+    // SAFETY: as init.
+    let mask = &unsafe { Instance::<P>::of(p) }.active[usize::from(!input)];
+    if active {
+        mask.fetch_or(1 << index, Relaxed);
+    } else {
+        mask.fetch_and(!(1 << index), Relaxed);
+    }
+    true
+}
+
+unsafe extern "C" fn lanes_count<P: Plugin>(_: *const clap_plugin) -> u32 {
+    P::LANES.len() as u32
+}
+
+unsafe extern "C" fn lanes_get<P: Plugin>(_: *const clap_plugin, index: u32, out: *mut sys::oscairn_param_target_lane_info) -> bool {
+    let info = P::LANES.get(index as usize).map(|l| {
+        let mut raw = sys::oscairn_param_target_lane_info { lane: l.lane, name: [0; 256] };
+        copy(l.name, &mut raw.name);
+        raw
+    });
+    // SAFETY: the host's out structure, when given.
+    unsafe { put(out, info) }
+}
+
+unsafe extern "C" fn sounds_capacity<P: Plugin>(p: *const clap_plugin) -> u32 {
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(0, || s.sounds().map_or(0, |x| x.capacity() as u32))
+}
+
+unsafe extern "C" fn sounds_get<P: Plugin>(p: *const clap_plugin, slot: u32, out: *mut sys::oscairn_sound_context_info) -> bool {
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    let info = s.guarded(None, || s.sounds()?.info(slot as usize)).map(|i| {
+        let mut raw = sys::oscairn_sound_context_info { id: i.id, name: [0; 64], selected_channels: i.selected, active_voices: i.voices, idle: i.idle };
+        copy(&i.name, &mut raw.name);
+        raw
+    });
+    // SAFETY: the host's out structure, when given.
+    unsafe { put(out, info) }
+}
+
+/// Runs a preparation, giving the host its reason when it is refused.
+///
+/// # Safety
+/// `message` is null or points at `capacity` chars.
+unsafe fn prepared<P: Plugin, R>(s: &Instance<P>, message: *mut c_char, capacity: u32, f: impl FnOnce(&dyn SoundContexts) -> Result<R, String>) -> Option<R> {
+    let result = s.guarded(Err("the plugin failed".into()), || f(s.sounds().ok_or("no sound contexts")?));
+    // SAFETY: the caller's.
+    result.map_err(|e| unsafe { tell(&e, message, capacity) }).ok()
+}
+
+unsafe extern "C" fn sounds_prepare<P: Plugin>(
+    p: *const clap_plugin,
+    name: *const c_char,
+    values: *const sys::oscairn_sound_parameter,
+    count: u32,
+    patch: *const c_char,
+    base: *const sys::oscairn_asset_ref,
+    message: *mut c_char,
+    capacity: u32,
+) -> u32 {
+    // SAFETY: as init; the host's strings, its `count` values, its base and its message buffer, for this call.
+    unsafe {
+        let base = base.as_ref().map(|b| Asset { library: crate::text(&b.library), path: crate::text(&b.path), ..Asset::default() });
+        let id = prepared(Instance::<P>::of(p), message, capacity, |x| {
+            let name = text(name).ok_or("invalid sound name")?;
+            let body = text(patch);
+            if body.is_none() && !patch.is_null() {
+                return Err("the patch is not UTF-8".into());
+            }
+            x.prepare(name, slice(values, count), body, base.as_ref())
+        });
+        id.unwrap_or(CLAP_INVALID_ID)
+    }
+}
+
+unsafe extern "C" fn sounds_prepare_preset<P: Plugin>(
+    p: *const clap_plugin,
+    name: *const c_char,
+    kind: u32,
+    location: *const c_char,
+    key: *const c_char,
+    message: *mut c_char,
+    capacity: u32,
+) -> u32 {
+    // SAFETY: as sounds_prepare.
+    unsafe {
+        let id = prepared(Instance::<P>::of(p), message, capacity, |x| {
+            let name = text(name).ok_or("invalid sound name")?;
+            let k = text(key);
+            let at = PresetLocation::read(kind, location).filter(|_| key.is_null() || k.is_some()).ok_or("invalid preset location")?;
+            x.prepare_preset(name, at, k)
+        });
+        id.unwrap_or(CLAP_INVALID_ID)
+    }
+}
+
+unsafe extern "C" fn sounds_select<P: Plugin>(p: *const clap_plugin, id: u32, channel: i16) -> bool {
+    let channel = match channel {
+        -1 => None,
+        0..=15 => Some(channel as u8),
+        _ => return false,
+    };
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(false, || s.sounds().is_some_and(|x| x.select(id, channel)))
+}
+
+unsafe extern "C" fn sounds_discard<P: Plugin>(p: *const clap_plugin, id: u32) -> bool {
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(false, || s.sounds().is_some_and(|x| x.discard(id)))
+}
+
+unsafe extern "C" fn snapshots_prepare<P: Plugin>(
+    p: *const clap_plugin,
+    snapshot: *const clap_istream,
+    selected: *mut u32,
+    message: *mut c_char,
+    capacity: u32,
+) -> bool {
+    // SAFETY: as init; the host's stream and message buffer.
+    let ids = unsafe {
+        prepared(Instance::<P>::of(p), message, capacity, |x| {
+            let bytes = read_all(snapshot).filter(|_| !selected.is_null()).ok_or("the snapshot could not be read")?;
+            x.prepare_snapshot(&bytes)
+        })
+    };
+    // SAFETY: the host's array of 16 ids (sound-contexts.h), checked non-null above.
+    unsafe { put(selected.cast::<[u32; 16]>(), ids) }
+}
+
+/// The four channels for the next process call alone, or none.
+unsafe extern "C" fn ring_out_set<P: Plugin>(p: *const clap_plugin, buffer: *const clap_audio_buffer) {
+    // SAFETY: the host's buffer, its channels living until the next process call returns.
+    let channels = unsafe { buffer.as_ref() }.filter(|b| (0..4).all(|c| unsafe { channel(b, c) }.is_some())).map_or(null_mut(), |b| b.data32);
+    // SAFETY: as init.
+    unsafe { Instance::<P>::of(p) }.ring_out.store(channels.cast(), Release);
+}
+
+unsafe extern "C" fn snapshots_choke<P: Plugin>(p: *const clap_plugin) -> bool {
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(false, || s.sounds().is_some_and(|x| x.choke_retiring()))
+}
+
+unsafe extern "C" fn snapshots_save_sound<P: Plugin>(p: *const clap_plugin, id: u32, stream: *const clap_ostream) -> bool {
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    let mut bytes = Vec::new();
+    // SAFETY: the host's stream.
+    s.guarded(false, || s.lock().plugin.as_ref().is_some_and(|p| p.save_sound(id, &mut bytes))) && unsafe { write_all(stream, &bytes) }
+}
+
+unsafe extern "C" fn snapshots_values<P: Plugin>(p: *const clap_plugin, id: u32, out: *mut sys::oscairn_sound_parameter, capacity: u32) -> u32 {
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    // SAFETY: as init; the host's array of `capacity` values, ours to write during this call.
+    let (s, out) = unsafe { (Instance::<P>::of(p), std::slice::from_raw_parts_mut(out, capacity as usize)) };
+    s.guarded(0, || s.sounds().map_or(0, |x| x.sound_values(id, out)) as u32)
 }
 
 unsafe extern "C" fn latency_get<P: Plugin>(p: *const clap_plugin) -> u32 {

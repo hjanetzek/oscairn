@@ -65,6 +65,9 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/Cargo.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/lib.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/ffi.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/contexts.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/presets.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/voices.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/state.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/testing.rs")
     add_custom_command(
@@ -115,7 +118,8 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
                 "${splitters_rust_dir}/src/lib.rs" "${splitters_rust_dir}/tests/splitters.rs"
                 "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
                 "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
-                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs"
+                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/contexts.rs"
+                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/presets.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/voices.rs"
         WORKING_DIRECTORY "${splitters_rust_dir}"
         COMMENT "cargo build the Rust Split and Join" VERBATIM)
     add_custom_target(oscairn_rust_splitters ALL DEPENDS "${splitters_rust_bundle}")
@@ -158,6 +162,9 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml"
             "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
             "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/contexts.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/presets.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/voices.rs"
             "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
             "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs"
             "${CMAKE_SOURCE_DIR}/core/clap-host/rust/vendor/oscairn-clap-sys/src/bindings.rs"
