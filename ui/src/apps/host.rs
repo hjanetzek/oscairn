@@ -414,8 +414,9 @@ impl Worker {
             return self.launch(app, true);
         }
         self.starting.remove(app);
-        for (_, _, to) in self.waiting.remove(app).unwrap_or_default() {
-            self.answer(to, Ok(String::new())); // their choice: canceled, no fault
+        for (action, _, to) in self.waiting.remove(app).unwrap_or_default() {
+            // Their choice: canceled, no fault.
+            self.answer(to, Ok(if action == super::OPEN { super::CANCELED.into() } else { String::new() }));
         }
     }
 
