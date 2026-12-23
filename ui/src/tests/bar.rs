@@ -187,11 +187,11 @@ fn the_bar_draws_in_every_theme_and_at_a_narrow_width() {
     }
 }
 
-// The bar's actions are the Performance app's: none on Home or the Setlist.
+// The bar's actions are the Performance app's: Home has only Record and Capture, which every screen has.
 #[test]
 fn only_the_performance_apps_screens_have_actions() {
     let f = Fixture::new("bar-home");
-    assert!(labels(&f).is_empty());
+    assert_eq!(labels(&f).iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Record", "Capture"]);
 }
 
 // A narrow bar gives up, in order: the actions' words (undo and redo to icons, then all the actions into one "More")

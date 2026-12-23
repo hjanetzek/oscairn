@@ -30,7 +30,7 @@ impl App {
     }
 
     #[cfg(unix)]
-    fn ask_app(&mut self, app: crate::apps::Manifest, action: &str, argument: &str, token: u64) {
+    pub(super) fn ask_app(&mut self, app: crate::apps::Manifest, action: &str, argument: &str, token: u64) {
         let host = self.apps_host.get_or_insert_with(|| {
             let (p, r) = (self.post.clone(), self.post.clone());
             let answered = move |token, answer: crate::apps::host::Answer| {
@@ -51,9 +51,9 @@ impl App {
     // shortcut: Windows has no descriptor passing for apps.connect (docs/control-protocol.md), so no app runs as a
     // process there yet (RFC 0041, #167).
     #[cfg(not(unix))]
-    fn ask_app(&mut self, app: crate::apps::Manifest, _action: &str, _argument: &str, token: u64) {
+    pub(super) fn ask_app(&mut self, app: crate::apps::Manifest, _action: &str, _argument: &str, token: u64) {
         let _ = app;
-        self.on_library(|l| l.app_answered(token, Err("apps run as programs of their own only on macOS and Linux".into())));
+        self.app_answered(&json!({"token": token, "error": "apps run as programs of their own only on macOS and Linux"}));
     }
 
     /// Whether an app's surface covers this UI: the panel's navigation is the app's.
@@ -90,6 +90,8 @@ impl App {
             Some(e) => Err(e.to_string()),
             None => Ok(params["result"].as_str().unwrap_or_default().to_string()),
         };
-        self.on_library(|l| l.app_answered(token, answer));
+        if !self.installed_opened(token, &answer) {
+            self.on_library(|l| l.app_answered(token, answer));
+        }
     }
 }

@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 mod apps_glue;
 mod edit_glue;
+pub mod home_glue;
 mod library_glue;
 mod recorder_glue;
 mod settings_glue;
@@ -196,6 +197,8 @@ pub struct App {
     /// The engine's socket, and the way to the UI thread, for the apps' host (apps_glue.rs).
     socket: PathBuf,
     post: apps_glue::Post,
+    /// The apps installed from packages, for Home (home_glue.rs).
+    installed: home_glue::Installed,
     /// The host of apps that run as programs of their own, made when one is first asked for; dropped, it stops them.
     #[cfg(unix)]
     apps_host: Option<crate::apps::host::Host>,
@@ -684,6 +687,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             client,
             socket,
             post,
+            installed: Default::default(),
             #[cfg(unix)]
             apps_host: None,
             device_memory: profile.memory,
@@ -781,7 +785,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
         knobs.set_count(profile.screen_knobs.map_or(0, |k| k.count as i32));
         knobs.set_edge(if profile.screen_knobs.is_some_and(|k| k.edge == crate::profile::Edge::Right) { crate::KnobEdge::Right } else { crate::KnobEdge::Bottom });
         knobs.set_labels(app.knobs.clone().into());
-        app.show_home();
+        app.start_home(profile.on_device);
         // What Oscairn opens to at start (the Settings' Start page): the splash over, Home as always
         // unless the choice says another screen. `go` sends nothing for Home, and what the others
         // ask is queued until the engine answers.
@@ -1079,7 +1083,7 @@ impl App {
                 apps_glue::ANSWERED => self.app_answered(&params),
                 #[cfg(unix)]
                 apps_glue::SURFACES => self.surfaces(&params),
-                apps_glue::STOPPED => self.say(params["text"].as_str().unwrap_or_default()),
+                apps_glue::STOPPED => self.app_stopped(&params),
                 "engine.busy" => self.busy_over(),
                 "performance.loading" => self.loading(&params),
                 "record" => {
@@ -1680,15 +1684,16 @@ impl App {
     /// A tile's line: what the JUCE Launcher says of each app, from what the shell knows.
     fn line(&self, app: &home::App) -> String {
         let s = &self.shown;
-        match app.id {
+        match app.id.as_str() {
+            _ if !self.home_fault(app).is_empty() => self.home_fault(app).into(),
             "oscairn.performance" if !s.performance.is_empty() => format!("{}: play or edit it", s.performance),
             "oscairn.library" => match (s.performances, s.sounds) {
                 (Some(p), Some(n)) => library::library_line(s.plugins, p, n),
-                _ => app.line.into(),
+                _ => app.line.clone(),
             },
             "oscairn.settings" if s.audio_device == "null" => "No audio device (--audio null)".into(),
             "oscairn.settings" if s.sample_rate > 0 => format!("Audio: {} kHz", s.sample_rate as f64 / 1000.0),
-            _ => app.line.into(),
+            _ => app.line.clone(),
         }
     }
 
@@ -1696,25 +1701,34 @@ impl App {
     /// numbers follow: how many tiles fit the window, where the view starts (the dial and cursor keep the cursor's
     /// row on a shown one), how many there are in all.
     fn show_home(&mut self) {
-        let apps = self.home.tiles.iter().map(|&i| &home::APPS[i]).map(|app| (app.name.into(), self.line(app).into(), app.icon));
-        let open = self.home.open().iter().map(|(_, title)| (title.into(), "Open".into(), home::OPEN_ICON));
         while self.tiles.row_count() > self.home.count() {
             self.tiles.remove(self.tiles.row_count() - 1);
         }
-        for (n, (name, line, icon)) in apps.chain(open).enumerate() {
-            let tile = TileData { name, line, icon, cursor: self.home.cursor.at == Some(n) };
+        let held = self.home.held();
+        let apps = self.home.tiles.iter().map(|app| TileData {
+            name: app.name.as_str().into(),
+            line: self.line(app).into(),
+            icon: app.icon,
+            image: app.image.clone().unwrap_or_default(),
+            cursor: false,
+            held: false,
+            fault: !self.home_fault(app).is_empty(),
+        });
+        let open = self.home.open().iter().map(|(_, title)| TileData { name: title.into(), line: "Open".into(), icon: home::NO_ICON, ..Default::default() });
+        for (n, tile) in apps.chain(open).enumerate() {
+            let tile = TileData { cursor: self.home.cursor.at == Some(n), held: held == Some(n), ..tile };
+            // Two images of nothing are never equal to Slint, so a tile's image counts only where it has one.
+            let shown = |t: &TileData| (t.name.clone(), t.line.clone(), t.icon, t.cursor, t.held, t.fault);
             match self.tiles.row_data(n) {
-                Some(was) if was == tile => {}
+                Some(was) if shown(&was) == shown(&tile) && (tile.icon >= 0 || was.image == tile.image) => {}
                 Some(_) => self.tiles.set_row_data(n, tile),
                 None => self.tiles.push(tile),
             }
         }
         if let Some(ui) = self.ui() {
-            let fit = ui.global::<HomeState>().get_per_view().max(self.home.columns.max(1) as i32) as usize;
-            if fit != self.home.per_view {
-                self.home.per_view = fit;
-            }
-            self.home.view = ui.global::<HomeState>().get_rows_view().max(1) as usize;
+            ui.global::<HomeState>().set_mode(self.home.mode as i32);
+            self.home.per_view = ui.get_home_per_view().max(self.home.columns.max(1) as i32) as usize;
+            self.home.view = ui.get_home_view().max(1) as usize;
             self.home.clamp_view();
             ui.global::<HomeState>().set_offset(self.home.offset());
             ui.global::<HomeState>().set_total(self.home.count() as i32);
@@ -1798,11 +1812,11 @@ impl App {
                     self.home.columns = ui.get_home_columns().max(1) as usize;
                 }
                 #[cfg(unix)]
-                if let (Action::Confirm(_), Some(id)) = (action, self.home.cursor.at.and_then(|at| self.home.surface(at))) {
+                if let (Action::Confirm(_), false, Some(id)) = (action, self.home.arranging, self.home.cursor.at.and_then(|at| self.home.surface(at))) {
                     return self.compositor.show(id);
                 }
                 let open = self.home.act(action);
-                self.show_home();
+                self.home_done();
                 if let Some(app) = open {
                     self.open(app);
                 }
@@ -1930,9 +1944,9 @@ impl App {
         self.screen == Screen::Play && !self.shown.performance.is_empty()
     }
 
-    /// Whether the bar has a Back button: every screen but Home has somewhere to go back to.
+    /// Whether the bar has a Back button: every screen but Home has somewhere to go back to, and Home while its apps are moved.
     fn back_shown(&self) -> bool {
-        self.screen != Screen::Home
+        self.screen != Screen::Home || self.home.arranging
     }
 
     /// The stops before the actions: Back, the open apps, then the Performance's name.
@@ -1963,7 +1977,10 @@ impl App {
         let ui = self.ui();
         let mut parts: Vec<String> = Vec::new();
         match self.screen {
-            Screen::Home => parts.push("Home".into()),
+            Screen::Home => {
+                parts.push("Home".into());
+                parts.extend(self.home.arranging.then(|| "Move apps".to_string()));
+            }
             Screen::Setlist => {
                 parts.push("Setlist".into());
                 parts.extend(ui.as_ref().map(|u| u.global::<SetlistState>().get_name().to_string()));
@@ -2049,6 +2066,9 @@ impl App {
         if has_actions(self.screen) {
             list.push(topbar::Act { what: topbar::Do::Reload, label: "Reload fresh".into(), enabled: true, on: false, menu_only: true });
         }
+        if self.screen == Screen::Home {
+            list.extend(self.home_menu());
+        }
         self.bar_list = list;
         let path = topbar::path_options(&self.path());
         let (back, field, home) = (self.back_shown(), self.screen == Screen::Play, self.screen != Screen::Home);
@@ -2130,7 +2150,7 @@ impl App {
         // stop after the buttons when some actions are menu-only (a menu of those).
         if self.bar_more || (self.bar_extra() && stop == lead + self.bar_visible()) {
             let all = self.bar_more;
-            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, ..menu::Item::choice(a.label.clone(), i) }).collect();
+            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, tick: (a.menu_only && a.on).then_some(true), ..menu::Item::choice(a.label.clone(), i) }).collect();
             self.bar_menu = true;
             return self.open_menu(self.screen, "More", items);
         }
@@ -2185,6 +2205,7 @@ impl App {
     /// The screen's own action `i` of the bar.
     fn run_tool(&mut self, i: usize) {
         match self.screen {
+            Screen::Home => self.home_tool(i),
             Screen::Setlist if i == 0 => self.go(Screen::Play),
             Screen::Setlist if i == 1 => self.on_setlist(setlist::Screen::toggle_editor),
             Screen::Setlist => self.on_setlist(setlist::Screen::manage_menu),
@@ -2312,6 +2333,7 @@ impl App {
     /// The screen's cursor is on its first row: moving up leaves for the bar.
     fn at_top(&self) -> bool {
         match self.screen {
+            Screen::Home => self.home.at_top(),
             Screen::Play => self.play.at_top(),
             Screen::Part => self.part.at_top(),
             Screen::Parts => self.parts.at_top(),
@@ -2327,7 +2349,6 @@ impl App {
             Screen::Settings => self.settings.at_top(),
             Screen::Recorder => self.recorder.at_top(),
             Screen::Setlist => self.setlist.at_top(),
-            Screen::Home => self.home.at_top(),
         }
     }
 
@@ -2354,9 +2375,9 @@ impl App {
             return;
         }
         let open = self.home.tap(tile.max(0) as usize);
-        self.show_home();
+        self.home_done();
         #[cfg(unix)]
-        if let Some(id) = self.home.surface(tile.max(0) as usize) {
+        if let Some(id) = self.home.surface(tile.max(0) as usize).filter(|_| !self.home.arranging) {
             return self.compositor.show(id);
         }
         if let Some(app) = open {
@@ -2941,6 +2962,10 @@ impl App {
     /// `act` before it gets here.
     fn go_back(&mut self) {
         match self.screen {
+            Screen::Home if self.home.arranging => {
+                self.home.act(Action::Cancel(None));
+                self.home_done();
+            }
             Screen::Home => {}
             Screen::Setlist if self.setlist.banks_open() => self.on_setlist(setlist::Screen::leave_banks),
             Screen::Setlist if self.setlist.editing() => self.on_setlist(setlist::Screen::back_editor),
@@ -3238,6 +3263,7 @@ impl App {
                 self.on_library(library::Screen::hidden);
             }
             // A cursor drops when its screen goes, as on focus loss in the JUCE lists.
+            self.home.arrange(false);
             self.home.cursor = self.home.cursor.clear();
             self.show_home();
             if self.screen == Screen::Setlist {
@@ -3296,6 +3322,10 @@ impl App {
             self.left = Some(was);
         }
         self.screen = screen;
+        if (was == Screen::Home) != (screen == Screen::Home) {
+            self.look_at_apps();
+            self.watch_apps();
+        }
         self.front(crate::windows::app_of(screen));
         if was != screen {
             self.light(screen, &[]); // the lamps the screen left lit go off
@@ -3413,15 +3443,15 @@ impl App {
         }
     }
 
-    /// An app's tile confirmed: its screen shows; an app id with no screen here does nothing.
-    fn open(&mut self, app: &'static home::App) {
-        match app.id {
+    /// An app's tile confirmed: its screen shows, or an installed app is opened.
+    fn open(&mut self, app: home::App) {
+        match app.id.as_str() {
             "oscairn.setlist" => self.go(Screen::Setlist),
             "oscairn.performance" => self.go(Screen::Play),
             "oscairn.library" => self.go(Screen::Library),
             "oscairn.settings" => self.go(Screen::Settings),
             "oscairn.recordings" => self.go(Screen::Recorder),
-            _ => {}
+            _ => self.open_installed(app),
         }
     }
 }
