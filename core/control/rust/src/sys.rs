@@ -555,6 +555,17 @@ mod windows {
         Ok(Identity { device: u64::from(info.dwVolumeSerialNumber), file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow) })
     }
 
+    /// Whether both paths lead to one file, links followed. Both are open while they are compared, so neither's index is reused.
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+        let open = |path: &Path| {
+            let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+            Ok::<_, io::Error>(Handle(file.into_raw_handle()))
+        };
+        let (Ok(a), Ok(b)) = (open(a), open(b)) else { return false };
+        matches!((identity_of(&a), identity_of(&b)), (Ok(a), Ok(b)) if a == b)
+    }
+
     /// As chmod 0600: the endpoint just bound gets a DACL of its own, the user and SYSTEM only, whatever its folder would
     /// pass on; and its identity.
     pub fn protect_endpoint(path: &Path) -> io::Result<Identity> {
