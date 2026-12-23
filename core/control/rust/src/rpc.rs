@@ -2550,6 +2550,11 @@ impl JsonRpc {
         }
     }
 
+    /// Whether the client follows the `status` topic.
+    pub(crate) fn follows_status(&self) -> bool {
+        self.status
+    }
+
     /// A topic subscribed to or left (JsonRpc::subscription).
     fn subscription(&mut self, session: &Session, topic: &str, enabled: bool, all_changes: bool) {
         match topic {
@@ -2863,8 +2868,10 @@ fn session_status_json(session: &Session) -> String {
         .iter()
         .map(|(source, keys)| format!(r#"{{"source":{source},"keys":[{}]}}"#, keys.iter().map(u8::to_string).collect::<Vec<_>>().join(",")))
         .collect();
+    // Only while one opens: absent at rest, as in the C++ Session, which does not tell it.
+    let loading = s.loading.as_ref().map(|l| format!(r#","loading":{}"#, l.json())).unwrap_or_default();
     format!(
-        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
+        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]{loading}}}"#,
         s.audio_ready,
         channels(&s.audio_inputs),
         channels(&s.audio_outputs),

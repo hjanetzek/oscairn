@@ -1078,6 +1078,7 @@ impl App {
                 apps_glue::SURFACES => self.surfaces(&params),
                 apps_glue::STOPPED => self.say(params["text"].as_str().unwrap_or_default()),
                 "engine.busy" => self.busy_over(),
+                "performance.loading" => self.loading(&params),
                 "record" => {
                     self.on_recorder(recorder::Screen::changed);
                     let takes = topbar::recording(&params);

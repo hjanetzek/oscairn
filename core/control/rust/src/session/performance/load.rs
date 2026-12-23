@@ -1197,7 +1197,7 @@ impl Session {
     /// plugin afresh, keeping and taking over none.
     pub fn load_performance(&mut self, directory: &str, fresh: bool) -> Result<(), String> {
         self.performance.fresh = fresh;
-        let result = self.open_performance(directory);
+        let result = self.while_loading(directory, |s| s.open_performance(directory));
         self.performance.fresh = false;
         if let Err(e) = &result {
             self.performance.app_notices.clear();
@@ -1307,6 +1307,7 @@ impl Session {
             let stats = std::mem::take(&mut prepared.stats);
             let publish_began = Instant::now();
             self.shared.timing.open_publishing();
+            self.load_step("opening", usize::MAX);
             self.open(&mut prepared, seamless, fades, &sharing.steps.released)?;
             Ok((stats, publish_began, kept_sounding))
         })();
@@ -1903,6 +1904,8 @@ impl Session {
                 source: String::new(),
             }
         };
+        self.load_step("plugins", 0);
+        let mut done = 0; // of nodes, in either pass
         let result = (|| -> Result<(), String> {
             for siblings in [false, true] {
                 for node in nodes {
@@ -1911,6 +1914,8 @@ impl Session {
                     if (key != engine) != siblings {
                         continue;
                     }
+                    self.load_step("plugins", done - later.len()); // those taken over get their state last
+                    done += 1;
                     let _placement = oscairn_engine_core::PlacementScope::new(placed.get(&key).cloned().unwrap_or_default());
                 let plugin = field(node, "plugin")?;
                 fields(plugin, &["format", "id", "version", "pathHint"])?;
@@ -2787,7 +2792,9 @@ impl Session {
         // refused gives none of them another. One that refuses it, or whose state file is gone, stands in its place
         // silent, in place: the node keeps its ID (#331).
         let given = (|| -> Result<(), String> {
-            for (runtime, key, f) in later {
+            let first = nodes.len() - later.len();
+            for (done, (runtime, key, f)) in later.into_iter().enumerate() {
+                self.load_step("plugins", first + done);
                 let node = definitions.get(&key).copied().ok_or("map::at:  key not found")?;
                 let plugin = field(node, "plugin")?;
                 let from = source(&key);
