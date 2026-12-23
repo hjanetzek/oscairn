@@ -515,7 +515,8 @@ impl Screen {
             let count = lines.len();
             let Some(cursor) = self.b.cursor_for(count) else { return };
             let shown = cursor.range().filter_map(|i| lines.get(i).map(|l| SettingData { cursor: cursor.at == Some(i), fluid: true, ..row(l.as_str(), "") })).collect();
-            self.b.show_prepared("", &title, noun, count, cursor, shown, info);
+            let view = crate::browser::view_line(noun, count, &cursor);
+            self.b.show_prepared("", &title, view, count, cursor, shown, info);
         } else {
             let rows = self.rows();
             self.b.show("", &title, noun, rows, info);
