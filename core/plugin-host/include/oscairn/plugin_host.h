@@ -358,6 +358,13 @@ namespace oscairn
     // any thread or worker, so they all run on the audio cores. Returns what could not be done,
     // empty when it was done or nothing was asked.
     std::string applyCpuPolicy();
+    // RFC 0025, Linux only: with a delegated cgroup v2 subtree (OSCAIRN_CGROUP), the engine moves itself into its
+    // engine/, before it allocates much: memory stays charged where it was first touched. Said on stderr where it cannot.
+    void joinEngineCgroup();
+    // RFC 0025, Linux only: tells the kernel what is held now. opportunistic: the lanes (PluginHost::lane) of the workers
+    // whose plugins are all opportunistic, which the out-of-memory killer takes first (at instrument and above); the
+    // others go back to a worker's score. The engine's cgroup's memory.min follows what the engine holds. Control thread.
+    void orderMemory(const std::vector<const void*>& opportunistic);
     // CLAP module or LV2 bundle directory; pluginId is a CLAP ID or an LV2 URI.
     std::shared_ptr<PluginHost> loadPlugin(const std::string& path, const std::string& pluginId,
                                            double sampleRate, uint32_t maxFrames, ProcessingMode mode = ProcessingMode::Realtime, Lv2BufferLimits lv2Buffers = {},

@@ -906,6 +906,7 @@ namespace oscairn
         }
         measure();
         pollPressure();
+        orderMemory();
         if( !staged_ ) record(); // changes that need no commit (scenes, controls, pads) are steps too
         advanceScenes();
         for( const auto& [node,name] : nodes_ )

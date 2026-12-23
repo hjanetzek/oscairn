@@ -718,6 +718,15 @@ pub extern "C" fn oscairn_worker_host_check_workers() -> usize {
     super::check_workers()
 }
 #[no_mangle]
+pub extern "C" fn oscairn_worker_host_join_engine_cgroup() {
+    super::join_engine_cgroup();
+}
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_order_memory(opportunistic: *const *const c_void, count: usize) {
+    // SAFETY: the caller's array of `count` lanes, compared only; null when there are none.
+    super::order_memory(if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(opportunistic, count) } });
+}
+#[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_prestart(
     program: *const c_char,
     size: usize,

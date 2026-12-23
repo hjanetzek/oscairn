@@ -126,6 +126,8 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.iter().any(|a| a == "--no-window") {
         std::process::exit(supervise_only(&args));
     }
+    #[cfg(target_os = "linux")]
+    apps::host::join_shell_cgroup();
     let profile = Profile::load(arg("--profile").or_else(|| std::env::var("OSCAIRN_PROFILE").ok()).as_deref()).unwrap_or_else(|e| {
         eprintln!("oscairn-ui: {e}");
         std::process::exit(2)

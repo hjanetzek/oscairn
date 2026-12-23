@@ -432,6 +432,8 @@ namespace oscairn
 
     void setPluginCost(const std::string& pluginId, double share) { oscairn_worker_host_set_plugin_cost(pluginId.data(), pluginId.size(), share); }
     size_t checkWorkers() { return oscairn_worker_host_check_workers(); }
+    void joinEngineCgroup() { oscairn_worker_host_join_engine_cgroup(); }
+    void orderMemory(const std::vector<const void*>& opportunistic) { oscairn_worker_host_order_memory(opportunistic.data(), opportunistic.size()); }
     void prestartWorkers(double sampleRate, uint32_t maxFrames, size_t count)
     {
         const auto& policy = placementPolicy();

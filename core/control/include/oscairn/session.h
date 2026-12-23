@@ -602,6 +602,8 @@ namespace oscairn
         void* pressureSource_ = nullptr;                                    // macOS: a dispatch source on the system's memory pressure, counting its firings
         void armPressure(bool on);
         void pollPressure();
+        void orderMemory(); // the kernel's out-of-memory order and the engine's memory.min (plugin_host.h's orderMemory)
+        std::chrono::steady_clock::time_point memoryOrdered_{}; // {}: at the next service tick
         uint32_t noteLimit(NodeId node) const; // its part's, or 0
         using Feeds = std::map<std::string, std::vector<std::string>>; // each part's buses (estimateOf)
         std::optional<Measurement> measurementFor(const std::string& key) const; // by plugin key, as costOf finds it: the build's, or the most of its builds'

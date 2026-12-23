@@ -101,6 +101,7 @@ int main(int argc,char** argv)
     oscairn::disableTransparentHugePages("oscairn-engine"); // the workers it starts inherit it
     // RFC 0035: on the audio cores before any thread or worker starts, so all of them are there.
     if(const auto missed=oscairn::applyCpuPolicy();!missed.empty())std::cerr<<"oscairn-engine: "<<missed<<'\n';
+    oscairn::joinEngineCgroup();
     // RFC 0025: at instrument and above, locked and last in the out-of-memory order (not -1000: it may be the leak).
     if(const auto missed=oscairn::applyMemoryPolicy(-999);!missed.empty() && std::getenv("OSCAIRN_RELIABILITY"))std::cerr<<"oscairn-engine: "<<missed<<'\n';
     // RFC 0010: every plugin in a worker process, the worker found beside this program (in the app)

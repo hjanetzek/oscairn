@@ -483,8 +483,8 @@ namespace oscairn
         return true;
     }
 
-    // Linux PSI: a trigger on the delegated subtree's memory.pressure (OSCAIRN_CGROUP), else the
-    // system's, firing when tasks stall on memory for 100 ms in a second (2 s windows, which an
+    // Linux PSI: a trigger on the system's memory pressure, not the engine's cgroups' (which would not show an app's), firing
+    // when tasks stall on memory for 100 ms in a second (2 s windows, which an
     // unprivileged process may ask for, when that is refused). It catches what admission cannot:
     // an app growing past its reservation, or estimates that were wrong.
     void Session::armPressure(bool on)
@@ -492,16 +492,15 @@ namespace oscairn
 #ifdef __linux__
         if(pressureFd_ >= 0) { ::close(pressureFd_); pressureFd_ = -1; }
         if(!on) return;
-        const char* root = std::getenv("OSCAIRN_CGROUP");
-        const auto file = root && *root ? fs::path(root) / "memory.pressure" : fs::path("/proc/pressure/memory");
+        const char* file = "/proc/pressure/memory";
         for(const char* trigger : {"some 100000 1000000", "some 150000 2000000"})
         {
-            const int fd = ::open(file.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            const int fd = ::open(file, O_RDWR | O_NONBLOCK | O_CLOEXEC);
             if(fd < 0) break;
             if(::write(fd, trigger, std::strlen(trigger) + 1) > 0) { pressureFd_ = fd; return; }
             ::close(fd);
         }
-        std::fprintf(stderr, "oscairn: no memory pressure trigger on %s (%s)\n", file.c_str(), std::strerror(errno));
+        std::fprintf(stderr, "oscairn: no memory pressure trigger on %s (%s)\n", file, std::strerror(errno));
 #elif defined(__APPLE__)
         // macOS: the system's warning and critical memory pressure. The source fires on a
         // dispatch queue, never the audio thread, and only counts; the count is read at the next
@@ -525,6 +524,26 @@ namespace oscairn
 #else
         (void)on;
 #endif
+    }
+
+    // Once a second, and at the first tick after a Performance opened. A worker shared with a committed plugin is not
+    // opportunistic. shortcut: a voice pool's workers past its first keep a worker's score; list each instance's lane if pools are kept warm.
+    void Session::orderMemory()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if(now < memoryOrdered_ + std::chrono::seconds(1)) return;
+        memoryOrdered_ = now;
+        std::set<const void*> opportunistic;
+        for(const auto& w : warm_) opportunistic.insert(w.host->lane());
+        const auto entry = [&](const Prepared& p) { for(const auto& [node, name] : p.names) if(p.next->contains(node)) opportunistic.insert(p.next->host(node).lane()); };
+        for(const auto& p : preparedMore_) entry(*p);
+        if(prepared_ && preparedOpportunistic_) entry(*prepared_);
+        const auto committed = [&](const Graph& g, NodeId node) { if(g.contains(node)) opportunistic.erase(g.host(node).lane()); };
+        if(prepared_ && !preparedOpportunistic_) for(const auto& [node, name] : prepared_->names) committed(*prepared_->next, node);
+        for(const auto& [node, name] : nodes_) committed(graph_, node);
+        for(const auto node : leaving_) committed(graph_, node);
+        opportunistic.erase(nullptr); // in the engine's process
+        oscairn::orderMemory({opportunistic.begin(), opportunistic.end()});
     }
 
     void Session::pollPressure()

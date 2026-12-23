@@ -941,6 +941,8 @@ fn an_app_over_its_memory_maximum_for_3_s_is_stopped() {
 import os, resource, subprocess, sys, time
 data = os.environ["OSCAIRN_APP_DATA"]
 open(os.path.join(data, "rlimit"), "w").write(str(resource.getrlimit(resource.RLIMIT_AS)[0]))
+if os.path.exists("/proc/self/oom_score_adj"):
+    open(os.path.join(data, "score"), "w").write(open("/proc/self/oom_score_adj").read())
 # A spike of a second, in a process of its group that then ends: memory freed in this one may stay counted (macOS
 # keeps a freed large block) or come back uncounted (a block marked reusable), so neither spike nor hold would be true.
 subprocess.run([sys.executable, "-c", "import time; b = b'x' * (120 << 20); time.sleep(1)"], check=True)
@@ -957,6 +959,9 @@ time.sleep(60)
     assert_eq!(r.text, "gig used more than its 50 MB of memory and was stopped.");
     let data = root.join("data/AppData/com.example.gig");
     assert!(data.join("held").exists(), "the second's spike was let be");
+    if cfg!(target_os = "linux") {
+        assert_eq!(std::fs::read_to_string(data.join("score")).unwrap().trim(), "800", "before a worker (300) in the out-of-memory order");
+    }
     if cfg!(target_os = "linux") && std::env::var_os("OSCAIRN_CGROUP").is_none() {
         assert_eq!(std::fs::read_to_string(data.join("rlimit")).unwrap(), (4u64 << 40).to_string(), "RLIMIT_AS at 4 TiB");
     }

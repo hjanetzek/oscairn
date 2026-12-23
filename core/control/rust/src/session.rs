@@ -1774,6 +1774,7 @@ impl Session {
         self.meter();
         self.measure();
         self.poll_pressure();
+        self.order_memory();
         self.advance_preinstall() // RFC 0031: the packages that come with the release, one job at a time
     }
 
