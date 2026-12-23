@@ -1605,6 +1605,9 @@ impl App {
                 self.on_panel(|p| p.graph(&r));
                 self.on_routing(|x| x.graph(&r));
                 self.on_chain(|c| c.graph(&r));
+                if self.screen == Screen::Params || self.library.picking().is_some() {
+                    self.on_params(|p| p.graph(&r));
+                }
                 self.on_sounds(|c| c.graph(&r));
                 self.on_scene(|c| c.graph(&r));
                 self.show(|s| s.scene = topbar::scene(&r))
@@ -2962,6 +2965,7 @@ impl App {
     fn open_params(&mut self, node: u64, name: &str, from: Screen) {
         self.params_from = from;
         self.params.open(node, name);
+        self.params.graph(&self.last_graph);
         let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
         self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
         self.params.set_part(self.edit.part);
