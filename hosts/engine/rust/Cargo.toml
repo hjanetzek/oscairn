@@ -3,10 +3,14 @@ name = "oscairn-engine-host"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "The engine's shell in Rust (RFC 0049): the control socket, the lease and the main loop on the Rust Session, on the null device so far"
+description = "The engine's shell in Rust (RFC 0049): the control socket, the lease and the main loop on the Rust Session, on the null device so far, and what of it the C++ shell links"
 publish = false
 # In the core's workspace: its lock, its profiles and the crates the device build vendors for it.
 workspace = "../../../core"
+
+# The C++ engine host's staticlib (src/lib.rs), and the Rust shell (src/main.rs).
+[lib]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 oscairn-control = { path = "../../../core/control/rust" }
@@ -14,9 +18,14 @@ oscairn-engine-core = { path = "../../../core/engine/rust" }
 oscairn-audio-host = { path = "../../audio/rust", default-features = false }
 oscairn-hosts-common = { path = "../../common/rust" }
 
-# As core/CMakeLists.txt builds the engine core (engine_core_features).
+# The engine core's features, as core/CMakeLists.txt builds its staticlib (engine_core_features): with OSCAIRN_CONTROL=rust the
+# engine host links this crate's staticlib first and the engine core's after it, so this one must hold every engine core symbol the
+# other does; the linker then takes the engine core from here alone, and never an object of the other's (hosts/engine).
 [features]
+package = ["oscairn-control/package"]
+sanitized = ["oscairn-control/sanitized"]
 lv2 = ["oscairn-control/lv2"]
+transcript = ["oscairn-control/transcript"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

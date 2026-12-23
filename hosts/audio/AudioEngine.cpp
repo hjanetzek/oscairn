@@ -67,7 +67,11 @@ namespace oscairn::host
 
     AudioEngine::AudioEngine( const std::string& pluginDir, AudioConfiguration audio, std::unique_ptr<AudioBackend> devices ) : channelMap_(std::move(audio),maxFrames)
     {
+#ifdef OSCAIRN_CONTROL_RUST
+        oscairn_host_use_web_transport(); // package repositories on the web (RFC 0031)
+#else
         useWebTransport(); // package repositories on the web (RFC 0031)
+#endif
         const auto& config=channelMap_.configuration();
         controllers_=std::make_unique<ControllerPorts>(config.controllers); // a bad profile file refuses to start before any device opens
         // A channel map names one device's channels: the profile's, the only one. --audio null is the only one too, and no choice of the user's applies to it.
@@ -126,8 +130,9 @@ namespace oscairn::host
         if(!started_)throw std::runtime_error("Requested audio channels are unavailable; no output fallback is permitted for explicit mappings");
 
 #ifdef OSCAIRN_CONTROL_RUST
-        // The Rust Session makes the startup Performance below itself (oscairn_session_new). shortcut: no Mackie surfaces.
+        // The Rust Session makes the startup Performance below itself (oscairn_session_new).
         session_ = std::make_unique<RustSession>( sampleRate_, maxFrames, channelMap_.layout(), pluginDir, placementPolicy().worker, placementPolicy().scan );
+        surfaces_ = std::make_unique<RustSurfaces>( *session_ );
 #else
         session_        = std::make_unique<Session>( sampleRate_, maxFrames, Lv2BufferLimits{}, channelMap_.layout() );
         surfaces_       = std::make_unique<ControllerSurfaces>( *session_ );
@@ -165,8 +170,7 @@ namespace oscairn::host
             try
             {
 #ifdef OSCAIRN_CONTROL_RUST
-                // The profile's reliability is the C++ SessionSetup's cpuBudget(), applied before recordRetro there too.
-                session_->setCpuBudget( profile.cpuBudget() );
+                session_->setUp( config.profile );
 #else
                 standalone::setUpSession( *session_, profile );
 #endif

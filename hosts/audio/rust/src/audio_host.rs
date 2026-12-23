@@ -5,9 +5,9 @@
 //! The threads: the control thread owns the `AudioEngine` and the Session; the device's callback (`callback`) the Session's
 //! audio half; the system's MIDI threads hand messages to both; one thread sends MIDI out.
 //!
-//! shortcut: no panel, keyboard or input-key readers (devices/roland-fantom0's), Mackie surfaces (`ControllerSurfaces` takes no
-//! Session yet), preinstalled packages, web repositories or plugin sound assets, and of a device's profile only its control
-//! groups; port each before this engine replaces the C++ one.
+//! shortcut: no panel, keyboard or input-key readers (devices/roland-fantom0's), preinstalled packages, web repositories or plugin
+//! sound assets, no Mackie surfaces (hosts/engine/rust's `surfaces` has them on the Session), and of a device's profile only
+//! its control groups; port each before this engine replaces the C++ one.
 
 mod callback;
 mod devices;

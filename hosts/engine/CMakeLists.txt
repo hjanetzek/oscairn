@@ -10,19 +10,37 @@ target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
     OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
 # RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine's AudioEngine (compiled here, in a namespace of its own)
-# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h). Its staticlib comes first on
-# the link line and is built with the engine core's features and flags (core/control/rust/Cargo.toml), so it holds every
+# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h). Its staticlib (rust/src/lib.rs)
+# comes first on the link line and is built with the engine core's features and flags (rust/Cargo.toml), so it holds every
 # symbol of the engine core's staticlib, which the C++ libraries bring after it: the linker resolves them all from it and
 # pulls no object of the other, so the binary has one engine core whatever the linker (GNU ld stops on a duplicate).
 if(OSCAIRN_CONTROL STREQUAL "rust")
     if(WIN32)
         message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
     endif()
+    set(host_lib_cmds)
+    set(host_libs)
+    foreach(triple IN LISTS _sp_triples)
+        list(APPEND host_lib_cmds COMMAND ${CMAKE_COMMAND} -E env ${OSCAIRN_CORE_CARGO_ENV} OSCAIRN_VERSION=${PROJECT_VERSION} ${SAMPLEPACK_CARGO} build --lib --release --locked ${OSCAIRN_CORE_CARGO_SOURCE}
+            --target ${triple} --target-dir "${CMAKE_BINARY_DIR}/control-cargo" ${OSCAIRN_CORE_CARGO_FEATURES})
+        list(APPEND host_libs "${CMAKE_BINARY_DIR}/control-cargo/${triple}/release/liboscairn_engine_host.a")
+    endforeach()
+    list(GET host_libs 0 host_lib)
+    if(NOT host_libs STREQUAL host_lib) # several macOS architectures: one universal library
+        set(host_lib "${CMAKE_BINARY_DIR}/control-cargo/liboscairn_engine_host.a")
+        list(APPEND host_lib_cmds COMMAND lipo -create ${host_libs} -output "${host_lib}")
+        list(APPEND host_libs "${host_lib}")
+    endif()
+    add_custom_target(oscairn_engine_host_rust_build ${host_lib_cmds} BYPRODUCTS ${host_libs}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the engine host's Rust (${_sp_triples})" VERBATIM)
+    add_library(oscairn_engine_host_rust STATIC IMPORTED)
+    set_target_properties(oscairn_engine_host_rust PROPERTIES IMPORTED_LOCATION "${host_lib}")
+    add_dependencies(oscairn_engine_host_rust oscairn_engine_host_rust_build)
     target_sources(oscairn_engine_host PRIVATE ../audio/AudioEngine.cpp)
     target_include_directories(oscairn_engine_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../audio-device/include)
     target_compile_definitions(oscairn_engine_host PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
         OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
-    target_link_libraries(oscairn_engine_host PRIVATE oscairn_control_rust_lib)
+    target_link_libraries(oscairn_engine_host PRIVATE oscairn_engine_host_rust)
 
     # The C++ engine beside it, so the profile budget test starts the same profile on both control layers.
     add_executable(oscairn_engine_cpp_host main.cpp)
@@ -55,9 +73,21 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
     target_include_directories(oscairn_midi_engine_rust_test PRIVATE ../audio ../audio-device/include)
     target_compile_definitions(oscairn_midi_engine_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
         OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
-    target_link_libraries(oscairn_midi_engine_rust_test PRIVATE oscairn_control_rust_lib oscairn_audio_host oscairn_control_json)
+    target_link_libraries(oscairn_midi_engine_rust_test PRIVATE oscairn_engine_host_rust oscairn_audio_host oscairn_control_json)
     add_dependencies(oscairn_midi_engine_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
     add_test(NAME engine-midi-rust COMMAND oscairn_midi_engine_rust_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
+
+    # hosts/audio's tests of what the engine does around its Session, built on the Rust one (RustSession.h): Mackie surfaces,
+    # web repositories, preinstalled packages.
+    foreach(test controller_surfaces web_rpc)
+        add_executable(oscairn_${test}_rust_test ../audio/${test}_test.cpp)
+        target_include_directories(oscairn_${test}_rust_test PRIVATE ../audio)
+        target_compile_definitions(oscairn_${test}_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>")
+        target_link_libraries(oscairn_${test}_rust_test PRIVATE oscairn_engine_host_rust oscairn_audio_host oscairn_control_json)
+        add_dependencies(oscairn_${test}_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay)
+    endforeach()
+    add_test(NAME engine-rust-surfaces COMMAND oscairn_controller_surfaces_rust_test)
+    set_tests_properties(engine-rust-surfaces PROPERTIES TIMEOUT 60)
 endif()
 
 # The engine's audio timing over an interval, from its socket (tools/engine-timing/rust), installed with the engine.
@@ -97,10 +127,18 @@ if(Python3_Interpreter_FOUND)
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
         set_tests_properties(engine-rust-session PROPERTIES TIMEOUT 120)
-        # The same real profile started on both engines must report the same CPU budget.
+        # The same real profile started on both engines sets the session up alike: budget, memory classes, repositories, capture.
         add_test(NAME engine-rust-profile-budget COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/profile_budget.py"
             $<TARGET_FILE:oscairn_engine_cpp_host> $<TARGET_FILE:oscairn_engine_host> "${PROJECT_SOURCE_DIR}/hosts/common/profiles/fantom-07.json")
         set_tests_properties(engine-rust-profile-budget PROPERTIES TIMEOUT 120)
+        # As hosts/audio's control-repository-web and control-preinstall-web.
+        set(package_tools "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}" $<TARGET_FILE:kick-clap-fixture-normal>
+            "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:oscairn_web_rpc_rust_test>)
+        add_test(NAME engine-rust-repository-web COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/core/control/tests/repository.py"
+            $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth> ${package_tools})
+        set_tests_properties(engine-rust-repository-web PROPERTIES TIMEOUT 180)
+        add_test(NAME engine-rust-preinstall COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/core/control/tests/preinstall.py" ${package_tools})
+        set_tests_properties(engine-rust-preinstall PROPERTIES TIMEOUT 120)
         # Its plugins' sound assets resolved, in a worker and in the engine: a plugin heard only once its asset resolved.
         add_library(oscairn-asset-synth MODULE tests/asset_synth.cpp)
         target_link_libraries(oscairn-asset-synth PRIVATE oscairn_clap_headers)

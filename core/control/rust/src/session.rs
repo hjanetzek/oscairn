@@ -43,6 +43,7 @@ mod packages_uninstall;
 mod parts;
 pub(crate) mod performance;
 mod plugins;
+mod preinstall;
 mod recording;
 mod repositories;
 mod scenes;
@@ -1752,7 +1753,7 @@ impl Session {
         self.meter();
         self.measure();
         self.poll_pressure();
-        Ok(())
+        self.advance_preinstall() // RFC 0031: the packages that come with the release, one job at a time
     }
 
     /// The parameter values and gestures waiting, to their plugins: what each takes now (Session::sendParameters).
