@@ -1227,7 +1227,7 @@ fn setlist_walked_with_panel_moves_only() {
     fn menu(f: &Fixture) -> crate::MenuState<'_> {
         f.screen.ui.global::<crate::MenuState>()
     }
-    let first_number = |f: &Fixture| f.screen.ui.global::<SetlistState>().get_slots().row_data(0).unwrap().number;
+    let bank_shown = |f: &Fixture| setlist_bar::shown(f).0;
     let silent = |f: &mut Fixture, what: &str| assert!(f.engine.try_request(std::time::Duration::from_millis(60)).is_none(), "{what} asked the engine for something");
     let n_stops = stops(&f).len();
     assert!(n_stops >= 4, "the screen declares its bar: {n_stops}");
@@ -1272,7 +1272,7 @@ fn setlist_walked_with_panel_moves_only() {
                 shell::act(Action::End(-1));
                 shell::act(Action::Move { pane: None, by: bank as i32 });
                 shell::act(Action::Confirm(None));
-                assert_eq!((first_number(&f), menu(&f).get_open()), (if bank == 0 { 1 } else { friday_slots.len() as i32 + 1 }, false), "row {bank} of the dropdown shows that bank");
+                assert_eq!((bank_shown(&f), menu(&f).get_open()), (bank as i32 + 1, false), "row {bank} of the dropdown shows that bank");
                 assert!(stops(&f)[i].text.ends_with(&format!("{}/{n_banks}", bank + 1)), "the dropdown says the bank: {}", stops(&f)[i].text);
             }
             silent(&mut f, "choosing a bank");
@@ -1280,14 +1280,14 @@ fn setlist_walked_with_panel_moves_only() {
             // Previous and Next: the bank before or after, when there is one. From the first bank Previous is off and
             // does nothing; Next shows the second, where Next is off and Previous comes back.
             let next = stop.text == "Next";
-            assert_eq!((stop.enabled, first_number(&f)), (next, 1), "{}: on the first bank", stop.text);
+            assert_eq!((stop.enabled, bank_shown(&f)), (next, 1), "{}: on the first bank", stop.text);
             shell::act(Action::Confirm(None));
-            assert_eq!(first_number(&f) > 1, next, "{} pressed on the first bank", stop.text);
+            assert_eq!(bank_shown(&f) > 1, next, "{} pressed on the first bank", stop.text);
             if next {
                 assert!(!stops(&f)[i].enabled, "Next is off on the last bank");
                 shell::act(Action::Move { pane: Some(0), by: -1 });
                 shell::act(Action::Confirm(None)); // Previous, now on: back to the first bank
-                assert_eq!(first_number(&f), 1, "Previous comes back");
+                assert_eq!(bank_shown(&f), 1, "Previous comes back");
                 shell::act(Action::Move { pane: Some(0), by: 1 });
             }
             silent(&mut f, "a bank turned");
@@ -1862,6 +1862,7 @@ mod library_setlist;
 mod setlist_bar;
 mod setlist_manage;
 mod setlist_edit;
+mod setlist_recall;
 mod library_install;
 mod library_manage;
 mod library_catalog;

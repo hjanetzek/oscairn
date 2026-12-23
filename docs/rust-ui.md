@@ -377,7 +377,7 @@ sidebar and no footer.
 
 - **Manage** (`setlist/manage.rs`; setlist management was the Library's Setlists tab, moved here by issue #41) opens the shared
   menu of three submenus: **Setlist** (New setlist..., Rename..., Tags..., Color, Duplicate, Delete...), **Bank** (New bank,
-  Rename..., Move earlier, Move later, Delete...) and **Slots** (Add a Performance..., Add an empty slot, Move up, Move down,
+  Rename..., Move earlier, Move later, Delete...) and **Slots** (Go to... ([quick access](#quick-access)), Add a Performance..., Add an empty slot, Move up, Move down,
   Remove). Names and tags are asked on the keyboard, a delete of a setlist or of a bank that holds slots is asked first. Slot
   entries act on the slot under the cursor, else the last one the cursor or a tap was on in the bank shown (a bank turn leaves
   it behind, and no slot of another bank is acted on); Add puts the Performance (chosen by name from the library's) last in the
@@ -387,6 +387,27 @@ sidebar and no footer.
   delete `library.delete`; an engine refusal is said in the top bar. Adding a Performance to a setlist from the Library
   (an action on a Performance) stays in the Library. Not here: exporting one setlist, a setlist's description, moving a slot to
   another bank, the stepping position (`current`) is not re-mapped when slots or banks move.
+
+### Quick access
+
+A Performance of the open setlist called up by its bank and its number (`setlist/recall.rs`, issue #21). A slot's
+number, on the screen and here, is its place in its bank, from 1, so it starts again in each bank.
+
+- **Numbered buttons**, where a device has them (its [panel map](panel-map.schema.json)'s `navigate` actions `number`
+  and `bank`; the FANTOM's are under its pads): a press opens that slot of the bank shown. BANK makes the next number a
+  bank's, which shows that bank and opens nothing; BANK again takes it back. So BANK, 2, 5 is the second bank's fifth
+  slot. A Performance that assigns such a button plays it instead, except on a screen with lists.
+- They work on every screen, which stays shown. Away from the Setlist and Play the engine is asked first
+  (`performance.info`) whether the Performance has unsaved edits: with any, the slot does not open and the bar says so.
+  Under a menu, a question or a keyboard, and in the setlist's editor, they do nothing.
+- **Typed**: Manage's Go to (Slots) asks for the number on the on-screen keyboard, open on its digits; with a computer's
+  keyboard a digit typed on the Setlist or Play starts it. `5` is a slot of the bank shown, `2.5` (or `2 5`, `2-5`) the second
+  bank's fifth slot; Return opens it, Escape does not. This reaches banks and slots past 16.
+- The slot opens as one chosen on the screen does: one at a time, the last chosen winning. A number with nothing there
+  is said in the top bar.
+
+Not built: a choice per setlist of how numbers are entered, a setlist kept for this while another is edited, pads and
+scene buttons as selectors, and Bank Select and Program Change ([RFC 0012](rfcs/0012-sync-external-midi-and-multi-device.md)).
 
 The setlist open and the slot playing are kept in the JUCE Setlist app's own state file (the data
 folder's `AppData/oscairn.setlist/state.json`), so either opens where the other left off.

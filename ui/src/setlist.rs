@@ -14,6 +14,7 @@
 mod banks;
 mod edit;
 mod manage;
+mod recall;
 
 use crate::library::files;
 use crate::menu::Item;
@@ -226,6 +227,8 @@ pub struct Screen {
     /// The slot the engine is opening (`current` may already be a later one waiting).
     opening_index: Option<usize>,
     queued: Option<usize>,
+    /// The device's BANK button was pressed: the next number is a bank's (recall.rs).
+    bank_next: bool,
     /// A load the engine refused as busy is to be asked again after `BUSY_RETRY` (the shell sets the timer).
     retry_wanted: bool,
     stops: Rc<VecModel<BarStop>>,
@@ -349,6 +352,7 @@ impl Screen {
             opening: false,
             opening_index: None,
             queued: None,
+            bank_next: false,
             retry_wanted: false,
             stops,
             rows,
@@ -617,7 +621,7 @@ impl Screen {
             tint.map(crate::theme::white_first).unwrap_or_default()
         };
         SlotData {
-            number: index as i32 + 1,
+            number: self.number(index) as i32,
             title: self.title(index).into(),
             note: note.into(),
             tint: tint.unwrap_or_default(),
@@ -727,7 +731,7 @@ impl Screen {
         self.keep();
         if self.opening {
             self.queued = Some(index);
-            self.say(format!("{}. {} opens once the last one has.", index + 1, self.title(index)));
+            self.say(format!("{}. {} opens once the last one has.", self.number(index), self.title(index)));
         } else {
             self.queued = None;
             self.opening = true;

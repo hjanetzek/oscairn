@@ -85,7 +85,7 @@ fn offered(f: &Fixture) -> Vec<(String, bool)> {
 }
 
 /// Manage, then the submenu and the entry: `Manage` > `group` > `entry`.
-fn manage(f: &mut Fixture, group: &str, entry: &str) {
+pub(super) fn manage(f: &mut Fixture, group: &str, entry: &str) {
     bar_press(f, "Manage");
     assert!(menu(f).get_open(), "Manage opens its menu");
     choose(f, group);

@@ -390,6 +390,10 @@ namespace
         Navigation apps; apps.action = Navigation::Action::Apps; apps.steps = 5;
         s.controllerControl("menu", {Kind::Switch, 1}, apps);
         check(total("apps") == 1, "the app switcher's button counts its presses");
+        Navigation number; number.action = Navigation::Action::Number; number.pane = 5;
+        Navigation bank; bank.action = Navigation::Action::Bank;
+        s.controllerControl("bank", {Kind::Switch, 1}, bank); s.controllerControl("tone5", {Kind::Switch, 1}, number); s.controllerControl("tone5", {Kind::Switch, 1}, number);
+        check(total("bank") == 1 && total("number:5") == 2 && total("cancel") == 0, "BANK and a numbered button count presses, by number");
         check(s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 6 && s.controllerState().touched == "button:101", "a control that plays what it is assigned plays it and does not navigate");
         s.setControlView({std::nullopt, std::nullopt, true, {}});
         check(!s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 9 && s.controllerState().touches == 1, "with the screen showing lists it navigates and plays nothing");
@@ -397,6 +401,7 @@ namespace
         check(s.controllerControl("button:101", {Kind::Switch, 1}, move) && total("move") == 9, "and plays again when it shows none");
         check(parseNavigationKey("move:12") && parseNavigationKey("move:12")->second == 12 && parseNavigationKey("cancel")->first == Navigation::Action::Cancel && parseNavigationKey("step")->first == Navigation::Action::Step
               && parseNavigationKey("apps") && parseNavigationKey("apps")->first == Navigation::Action::Apps
+              && parseNavigationKey("number:5") == std::pair{Navigation::Action::Number, 5} && parseNavigationKey("bank") == std::pair{Navigation::Action::Bank, -1}
               && !parseNavigationKey("move:") && !parseNavigationKey("jump") && !parseNavigationKey("move:x"), "keys parse");
     }
 

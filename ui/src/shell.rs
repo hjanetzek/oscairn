@@ -70,6 +70,8 @@ pub enum Request {
     Reopen,
     /// performance.info, asked by Reload fresh: are there unsaved edits to ask about.
     ReloadCheck,
+    /// performance.info, asked by a numbered button away from the Setlist and Play: are there unsaved edits it would lose.
+    RecallCheck(usize),
     /// performance.reload: the open Performance rebuilt from its saved files.
     Reload,
     Info,
@@ -1203,13 +1205,16 @@ impl App {
                                 s.sideways(by);
                             }
                         }
-                        by if self.screen == Screen::Setlist && !self.app_in_front() && self.keyboard.is_none() && self.piano.is_none() && self.question.is_none() && self.menu.is_none() => {
+                        by if self.screen == Screen::Setlist && !self.covered() => {
                             self.on_setlist(|s| s.turn_bank(by))
                         }
                         by => self.act(Action::Move { pane: None, by }),
                     }
                     for action in actions {
                         self.act(action);
+                    }
+                    for button in self.totals.take_recalls() {
+                        self.recall(button);
                     }
                 }
                 _ => {}
@@ -1511,7 +1516,7 @@ impl App {
                     }
                     Request::Switcher(_) if e.code != 0 => self.say(&crate::client::refusal(&e)),
                     Request::History if e.code != 0 => self.say(&crate::client::refusal(&e)),
-                    Request::Reload | Request::ReloadCheck if e.code != 0 => self.say(&crate::client::refusal(&e)),
+                    Request::Reload | Request::ReloadCheck | Request::RecallCheck(_) if e.code != 0 => self.say(&crate::client::refusal(&e)),
                     Request::Reopen if e.code != 0 => eprintln!("oscairn-ui: performance.reopen: {}", e.message),
                     Request::Shell if e.code != 0 => eprintln!("oscairn-ui: memory.shell: {}", e.message),
                     _ => {}
@@ -1540,6 +1545,13 @@ impl App {
                     self.open_notice(self.screen, "Reload fresh?", "Your unsaved changes will be lost.", &["Reload", "Cancel"]);
                 } else {
                     self.send(Request::Reload, "performance.reload", json!({}));
+                }
+            }
+            Request::RecallCheck(n) => {
+                if r["unsaved"] == true {
+                    self.say("Unsaved changes: save them, or open the slot from the Setlist or Play.");
+                } else {
+                    self.on_setlist(|s| s.number_button(n));
                 }
             }
             Request::Reload => {
@@ -1791,7 +1803,34 @@ impl App {
             }
             return true;
         }
+        if !self.text_on_screen && self.on_stage() && !self.covered() && text.len() == 1 && text.bytes().all(|c| c.is_ascii_digit()) {
+            self.on_setlist(|s| s.ask_number(text)); // a digit starts the number of the slot to open (#21)
+            return true;
+        }
         nav::from_key(text).map(|a| self.act(a)).is_some()
+    }
+
+    /// The screens a setlist is played from, where a slot opens without a question.
+    fn on_stage(&self) -> bool {
+        matches!(self.screen, Screen::Setlist | Screen::Play)
+    }
+
+    /// Something lies over the screen and takes what is pressed.
+    fn covered(&self) -> bool {
+        self.app_in_front() || self.switcher.is_some() || self.keyboard.is_some() || self.piano.is_some() || self.question.is_some() || self.menu.is_some()
+    }
+
+    /// BANK or a numbered button, on any screen (#21). A slot opened away from the Setlist and Play would lose unsaved edits
+    /// unseen: those are asked about first, and with any it does not open.
+    fn recall(&mut self, button: nav::Recall) {
+        if self.covered() {
+            return;
+        }
+        match button {
+            nav::Recall::Bank => self.on_setlist(setlist::Screen::bank_button),
+            nav::Recall::Number(n) if self.on_stage() || self.setlist.bank_waits() => self.on_setlist(|s| s.number_button(n)),
+            nav::Recall::Number(n) => self.send(Request::RecallCheck(n), "performance.info", json!({})),
+        }
     }
 
     /// A key with Command held (Control off a Mac): Command-Z and Shift-Command-Z are the top bar's Undo and Redo, where the
@@ -2496,12 +2535,16 @@ impl App {
         }
         if let Some((title, text)) = self.setlist.prompt.take() {
             self.open_keyboard(Screen::Setlist, &title, &text);
+            if let Some((_, k)) = self.keyboard.as_mut().filter(|_| self.setlist.asks_number()) {
+                k.digits();
+            }
         }
         if let Some((title, message, choices)) = self.setlist.take_notice() {
             self.open_notice(Screen::Setlist, &title, &message, &choices.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        // What it says (why a slot did not open) goes where the bar's actions say theirs, on the screens that step it.
-        if let Some(text) = self.setlist.said.take().filter(|_| matches!(self.screen, Screen::Setlist | Screen::Play)) {
+        // What it says (why a slot did not open) goes where the bar's actions say theirs, on any screen: a numbered button
+        // opens a slot from all of them.
+        if let Some(text) = self.setlist.said.take() {
             self.say(&text);
         }
         if self.setlist.take_retry() {
