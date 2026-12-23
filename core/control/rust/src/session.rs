@@ -36,6 +36,7 @@ mod library;
 mod packages_fetch;
 mod packages_choose;
 mod packages_install;
+mod packages_lookup;
 pub use hosts::{
     AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, HostError, Lamp, LampHost, Lamps, MidiPort,
     PlacementMode, PlacementPolicy,
@@ -98,6 +99,7 @@ pub use packages_install::{
     AppConsent, CodeRefused, FindItemError, FoundItem, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion,
     RepositoryPackage,
 };
+pub use packages_lookup::{Candidate, Found, LookedIn, Lookup, WantedPlugin, MAX_WANTED};
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
