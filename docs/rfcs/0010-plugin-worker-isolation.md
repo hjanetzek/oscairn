@@ -154,7 +154,7 @@ plugin's own data folder read-write (RFC 0006, 0009).
 
 ## Step 1 measurements
 
-[`oscairn-handoff-bench`](../../tools/worker-bench/handoff_bench.cpp) forks N workers, hands each
+[`oscairn-handoff-bench`](../../core/engine/rust/src/bench/handoff.rs) forks N workers, hands each
 a stereo block through shared memory and waits for it (futex on Linux,
 `os_sync_wait_on_address` on macOS), either one after another (a chain) or all at once
 (parallel branches). Each worker spends 50 µs of busy work or runs the Basic Synth. *Overhead*

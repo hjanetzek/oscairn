@@ -94,8 +94,10 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set(package_sanitized --features sanitized)
     list(APPEND engine_core_features --features sanitized)
 endif()
-if(OSCAIRN_LV2 AND OSCAIRN_LV2_HOST STREQUAL "rust")
-    list(APPEND engine_core_features --features lv2) # the Rust LV2 host's C ABI (lv2-host/rust/src/ffi.rs)
+if(OSCAIRN_LV2)
+    if(OSCAIRN_LV2_HOST STREQUAL "rust")
+        list(APPEND engine_core_features --features lv2) # the Rust LV2 host's C ABI (lv2-host/rust/src/ffi.rs)
+    endif()
     list(JOIN LILV_LINK_LIBRARIES "|" engine_core_lv2_libs)
     list(JOIN LILV_LIBRARY_DIRS "|" engine_core_lv2_lib_dirs)
     list(APPEND engine_core_env "OSCAIRN_LV2_LIBS=${engine_core_lv2_libs}" "OSCAIRN_LV2_LIB=${engine_core_lv2_lib_dirs}")
@@ -110,6 +112,9 @@ set(core_cargo_source "")
 if(OSCAIRN_UI_VENDOR)
     set(core_cargo_source --offline --config "source.crates-io.replace-with='oscairn-vendor'" --config "source.oscairn-vendor.directory='${OSCAIRN_UI_VENDOR}'")
 endif()
+# For the Rust programs on the engine core (hosts/CMakeLists.txt's oscairn_core_program).
+set(OSCAIRN_CORE_CARGO_ENV ${engine_core_env} PARENT_SCOPE)
+set(OSCAIRN_CORE_CARGO_SOURCE ${core_cargo_source} PARENT_SCOPE)
 set(engine_core_cmds)
 set(engine_core_libs)
 foreach(triple IN LISTS _sp_triples)
@@ -451,8 +456,8 @@ add_executable(oscairn-core-pool-test engine/tests/core_pool.cpp)
 target_link_libraries(oscairn-core-pool-test PRIVATE oscairn_engine)
 add_test(NAME engine-core-pool COMMAND oscairn-core-pool-test)
 add_test(NAME engine-core-cargo COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
-    ${SAMPLEPACK_CARGO} test --release --locked --offline --workspace --exclude oscairn-package --exclude oscairn-control --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo" WORKING_DIRECTORY "${engine_core_crate}")
-set_tests_properties(engine-core-cargo PROPERTIES TIMEOUT 300)
+    ${SAMPLEPACK_CARGO} test --release --locked --offline --workspace --exclude oscairn-package --exclude oscairn-control --exclude oscairn-plugin-core --exclude oscairn-plugin-clap --exclude oscairn-hosts-common --exclude oscairn-render --exclude oscairn-engine-host --exclude oscairn-engine-timing --exclude oscairn-lv2-host --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo" WORKING_DIRECTORY "${engine_core_crate}")
+set_tests_properties(engine-core-cargo PROPERTIES TIMEOUT 300) # oscairn-lv2-host, which links lilv, has its own (lv2-host/tests)
 # The package reader (package/rust, RFC 0050), apart from the engine core: its tests are compiled with the build (fetching
 # its crates), so that ctest only runs them, offline, and compiling its crates never competes with timing-sensitive tests.
 if(NOT CMAKE_CROSSCOMPILING)
@@ -845,29 +850,33 @@ target_include_directories(oscairn-effect-contexts-test PRIVATE clap-host/tests)
 add_test(NAME effect-contexts COMMAND oscairn-effect-contexts-test $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(effect-contexts PROPERTIES TIMEOUT 60)
 
-# RFC 0010 step 1: plugin worker hand-off measurements (tools/worker-bench).
+# The benches that play plugins at the real block rate, in Rust (core/engine/rust/src/bench; the graph's, RFC 0034, is
+# oscairn-graph-bench in control/rust): RFC 0010 step 1's hand-off to plugin workers, RFC 0045's plugin groups, and the engine
+# thread's cost for a session shaped like the unit's heavy take and at rest.
 if(UNIX)
-    add_executable(oscairn-handoff-bench ../tools/worker-bench/handoff_bench.cpp)
-    target_link_libraries(oscairn-handoff-bench PRIVATE oscairn_plugin_host)
-    add_test(NAME handoff-bench COMMAND oscairn-handoff-bench --check)
-    add_test(NAME handoff-bench-plugin COMMAND oscairn-handoff-bench --check --plugin $<TARGET_FILE:oscairn_basic_synth> --id org.oscairn.basic-synth)
-    # RFC 0045's plugin groups: a 22-plugin Performance's block by placement, groups on or off (tools/worker-bench).
-    add_executable(oscairn-group-bench ../tools/worker-bench/group_bench.cpp)
-    target_link_libraries(oscairn-group-bench PRIVATE oscairn_engine)
-    # RFC 0034: a graph block's time, serial and parallel (tools/graph-bench).
-    add_executable(oscairn-graph-bench ../tools/graph-bench/graph_bench.cpp)
-    target_link_libraries(oscairn-graph-bench PRIVATE oscairn_control)
+    set(engine_bench_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO})
+    set(engine_bench_dir "${CMAKE_BINARY_DIR}/engine-core-cargo/release")
+    if(NOT CMAKE_CROSSCOMPILING)
+        # Built with the build, so ctest only runs them.
+        add_custom_target(oscairn_engine_benches ALL COMMAND ${engine_bench_cargo} build --release --locked ${core_cargo_source} --bins
+            --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo"
+            BYPRODUCTS "${engine_bench_dir}/oscairn-handoff-bench" "${engine_bench_dir}/oscairn-session-bench"
+            WORKING_DIRECTORY "${engine_core_crate}" COMMENT "cargo build the engine's benches" VERBATIM)
+        add_dependencies(oscairn_engine_benches oscairn_engine_core_build) # one cargo at a time in the target directory
+        add_test(NAME handoff-bench COMMAND "${engine_bench_dir}/oscairn-handoff-bench" --check)
+        # Not in a sanitizer build, whose plugins an executable built without the sanitizer cannot load.
+        if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+            add_test(NAME handoff-bench-plugin COMMAND "${engine_bench_dir}/oscairn-handoff-bench" --check --plugin $<TARGET_FILE:oscairn_basic_synth> --id org.oscairn.basic-synth)
+            # The session bench plays what it times: its blocks reach the workers and its notes are held to the end.
+            add_test(NAME session-bench COMMAND "${engine_bench_dir}/oscairn-session-bench" $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:oscairn-voice-fixture> 5 1)
+            set_tests_properties(session-bench PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
     # RFC 0046: the voice budget's cost per block with held notes, reporting or not (core/engine/rust/src/bench.rs).
-    add_test(NAME engine-core-bench COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
-        ${SAMPLEPACK_CARGO} run --release --locked --offline --bin core_bench --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo" -- --check
+    add_test(NAME engine-core-bench COMMAND ${engine_bench_cargo} run --release --locked --offline --bin core_bench
+        --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo" -- --check
         WORKING_DIRECTORY "${engine_core_crate}")
     set_tests_properties(engine-core-bench PROPERTIES TIMEOUT 300)
-    # The engine thread's CPU per block for a session shaped like the unit's heavy take (tools/engine-bench).
-    add_executable(oscairn-session-bench ../tools/engine-bench/session_bench.cpp)
-    target_link_libraries(oscairn-session-bench PRIVATE oscairn_engine)
-    # The engine thread's CPU, syscalls and context switches per block at rest, instruments idle, one kept warm or not.
-    add_executable(oscairn-rest-bench ../tools/engine-bench/rest_bench.cpp)
-    target_link_libraries(oscairn-rest-bench PRIVATE oscairn_engine)
 endif()
 
 # RFC 0034: parts rendered at the same time render exactly what they render one after another.

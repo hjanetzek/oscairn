@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Oscairn.app in Release from a clean checkout and packs it, with its licenses, into
+# Builds Oscairn.app and the DAW plugin in Release from a clean checkout and packs them, with their licenses, into
 # build-release/Oscairn-<version>-macos-arm64.dmg (docs/releasing.md). The version is the CMake
 # project version and OSCAIRN_PRERELEASE in CMakeLists.txt.
 #
@@ -34,8 +34,10 @@ else
 	rm -rf "$build"
 fi
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_MODULAR=ON \
-	-DOSCAIRN_UI=ON -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DOSCAIRN_SOURCE_COMMIT="$commit"
-cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign
+	-DOSCAIRN_UI=ON -DOSCAIRN_DAW_FORMATS=ON -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DOSCAIRN_SOURCE_COMMIT="$commit"
+cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign \
+	oscairn_clap oscairn_vst3 oscairn_auv2 oscairn_vst3_validator
+ctest --test-dir "$build" -R '^plugin-vst3$' --no-tests=error --output-on-failure # Steinberg's validator, on the VST3 that ships
 
 # The Rust UI is the app (docs/rust-ui.md): the bundle's main executable, which starts the engine beside it in
 # Contents/MacOS (hosts/standalone/CMakeLists.txt). A bundle without both is not the product.
@@ -84,7 +86,8 @@ python3 -I "$here/preinstall-fetch.py" --oscairn-sign "$build/package-cargo/rele
 # Nothing may come from the build tree or Homebrew: only the system's libraries, and no rpaths.
 find "$app" -type f | while read -r file; do
 	file -b "$file" | grep -q '^Mach-O' || continue
-	foreign=$(otool -L "$file" | tail -n +2 | awk '{print $1}' | grep -vE '^/(usr/lib|System/Library)/' || true)
+	# otool -L lists a library's own name first (liboscairn_audio_device.dylib's, which the engine opens by path): not a link.
+	foreign=$(otool -L "$file" | tail -n +2 | awk '{print $1}' | grep -vxF "$(otool -D "$file" | tail -n +2)" | grep -vE '^/(usr/lib|System/Library)/' || true)
 	rpaths=$(otool -l "$file" | awk '$1 == "cmd" && $2 == "LC_RPATH" {getline; getline; print $2}')
 	[ -z "$foreign$rpaths" ] || fail "$file links outside the system: $foreign $rpaths"
 done
@@ -101,6 +104,8 @@ done
 sign "$app"
 codesign --verify --deep --strict "$app"
 
+OSCAIRN_SIGN_IDENTITY=$identity "$here/release-daw-plugins.sh" "$build" "$stage/DAW Plugins"
+
 cp -R "$licenses" "$stage/Licenses"
 ln -s /Applications "$stage/Applications"
 hdiutil create -volname "Oscairn $version" -srcfolder "$stage" -format UDZO -ov "$dmg"
@@ -112,3 +117,6 @@ if [ -n "${OSCAIRN_NOTARY_PROFILE:-}" ]; then
 	xcrun stapler staple "$dmg"
 fi
 echo "$dmg ($(du -h "$dmg" | cut -f1))"
+
+# The installer, from the same files (docs/desktop-installer.md).
+"$here/installer/macos.sh" "$stage" "${dmg%.dmg}.pkg"

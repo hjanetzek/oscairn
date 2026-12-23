@@ -410,6 +410,22 @@ int main(int argc, char** argv)
             d.loadPerformanceFromLibrary(performance.id);
             check(d.sessionStatus().failures.empty(), "and plays again once it is installed again");
         }
+        // Device L: its data folder is written through a link, while a host names its build by where it really is.
+        {
+            fs::create_directories(temp.path / "real-l");
+            fs::create_directory_symlink(temp.path / "real-l", temp.path / "l");
+            device(temp.path / "l");
+            Session l(48000, 64);
+            l.installArchive(archive.string(), false, {}, true);
+            l.loadPerformanceFromLibrary(items(l, "performance").at(0).id);
+            const auto plugin = l.installedPlugins().at(0);
+            check(l.sessionStatus().failures.empty() && plugin.open, "a store reached through a link says the open Performance plays its build");
+            bool refused = false; try { l.removePlugin(plugin.format, plugin.id, plugin.version); } catch(const std::exception&) { refused = true; }
+            check(refused && !l.installedPlugins().empty(), "and does not remove it");
+            l.remove(l.graphState().topology.nodes.at(0).id); l.commit();
+            const auto held = l.installedPlugins().at(0).keptBy;
+            check(std::any_of(held.begin(), held.end(), [](const auto& k) { return k.kind == "undo"; }), "and once removed from the Performance, the undo history holds it");
+        }
         // Device G: a broken build in the store, where the Performance last found it, opens as a
         // stand-in, which plays nothing: the build can be removed.
         {

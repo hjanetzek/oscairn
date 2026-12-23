@@ -28,6 +28,8 @@ mod packages_install;
 mod packages_read;
 mod packages_uninstall;
 mod plugins;
+#[cfg(feature = "lv2")]
+mod properties;
 mod recording;
 mod repositories;
 mod scenes;
@@ -1010,11 +1012,16 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
                 .collect();
             Ok(format!(r#"{{"presets":{}}}"#, join(&values)))
         }
+        #[cfg(feature = "lv2")]
+        "properties.list" | "properties.get" | "properties.request" | "properties.set" => properties::answer(method, p, session),
+        // Without LV2 no plugin has properties.
+        #[cfg(not(feature = "lv2"))]
         "properties.list" => {
             fields(p, &["node"])?;
             let _ = node(session, p.member("node"))?;
             Ok(r#"{"properties":[]}"#.into())
         }
+        #[cfg(not(feature = "lv2"))]
         "properties.get" | "properties.request" | "properties.set" => {
             if method == "properties.set" {
                 fields(p, &["node", "uri", "value"])?;

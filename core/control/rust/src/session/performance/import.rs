@@ -2,7 +2,7 @@
 //! Inspecting and importing parts and scenes from another Performance
 //! (`performanceContents` and `importPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: non-null shared sounds, sound assets, installed LV2 plugins and audio inputs are
+//! shortcut: non-null shared sounds, sound assets and audio inputs are
 //! refused; port them from `importPerformance` when the corresponding host support lands.
 
 use super::load::{
@@ -482,9 +482,6 @@ impl Session {
                     } else {
                         for candidate in [saved_candidate, stored_candidate].into_iter().flatten() {
                             let at = candidate.to_string_lossy().into_owned();
-                            if format == "lv2" && Path::new(&at).exists() {
-                                return Err(unheld("an LV2 plugin"));
-                            }
                             match self.graph.add(&at, id) {
                                 Ok(n) => {
                                     let have = self

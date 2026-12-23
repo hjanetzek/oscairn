@@ -191,7 +191,7 @@ jobs:
       - name: Clippy (core Rust workspace)
         if: runner.os == 'Linux' && matrix.shard == 0
         working-directory: core
-        run: cargo +$(sed -n 's/^set(OSCAIRN_RUST_VERSION \([0-9.]*\))$/\1/p' ../CMakeLists.txt) clippy --locked --no-deps --all-targets -p oscairn-layout -p oscairn-package -p oscairn-control -p oscairn-engine-core -p oscairn-clap-host -- -D warnings
+        run: cargo +$(sed -n 's/^set(OSCAIRN_RUST_VERSION \([0-9.]*\))$/\1/p' ../CMakeLists.txt) clippy --locked --no-deps --all-targets -p oscairn-layout -p oscairn-package -p oscairn-control -p oscairn-engine-core -p oscairn-clap-host -p oscairn-plugin-core -p oscairn-plugin-clap -p oscairn-hosts-common -p oscairn-render -p oscairn-engine-host -p oscairn-engine-timing -p oscairn-lv2-host -- -D warnings
 
       - name: Test
         run: tools/ci-ctest-shard.sh build ${{ matrix.shards }} ${{ matrix.shard }} "" tools/ci-costs/release.txt
@@ -344,7 +344,7 @@ jobs:
           build-dir: build-standalone
 
       - name: Test
-        run: ctest --test-dir build-standalone -R "^(desktop-rust-ui|plugin-clap)$" --output-on-failure  # plugin-clap: the DAW plugin's bundle opened as a host does; the others click a real window or time real audio, which a shared runner cannot do
+        run: ctest --test-dir build-standalone -R "^(desktop-rust-ui|plugin-clap|common-rust-differential)$" --output-on-failure  # plugin-clap: the DAW plugin's bundle opened as a host does; the others click a real window or time real audio, which a shared runner cannot do
       - name: The apps' host against the real engine, and its supervision on macOS (ui/src/tests/apps_host.rs)
         working-directory: ui
         run: |
@@ -452,9 +452,10 @@ jobs:
 
   daw-formats:
     # The DAW plugin as VST3 and, on macOS, AU (RFC 0047 steps 3 and 4), built through clap-wrapper (OSCAIRN_DAW_FORMATS),
-    # then checked without a DAW: Steinberg's validator on Oscairn.vst3 (the plugin-vst3 test) and auval on
-    # Oscairn.component. Windows waits for the plugin core's port (RFC 0041): it is not built there yet. The bundles are
-    # kept as an artifact, unsigned, to try by hand.
+    # then checked without a DAW: Steinberg's validator on Oscairn.vst3 (the plugin-vst3 tests), auval on Oscairn.component,
+    # and a test host of our own that plays a Performance through each (plugin-vst3-host, plugin-auv2-host). Each check runs
+    # on the C++ shell's and on the Rust one's (rust/), until RFC 0049's flip leaves one. Windows waits for the plugin
+    # core's port (RFC 0041): it is not built there yet. The bundles are kept as an artifact, unsigned, to try by hand.
     name: daw-formats (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
@@ -476,18 +477,21 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-formats -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_DAW_FORMATS=ON
       - name: Build
-        run: cmake --build build-formats --target oscairn_clap oscairn_vst3 oscairn_vst3_validator ${{ runner.os == 'macOS' && 'oscairn_auv2' || '' }}
-      - name: VST3 validator
-        run: ctest --test-dir build-formats -R "^plugin-vst3$" --output-on-failure
+        run: cmake --build build-formats --target oscairn_clap oscairn_clap_rust oscairn_vst3_validator oscairn-daw-formats-test # which builds every format
+      - name: VST3 validator and test hosts
+        run: ctest --test-dir build-formats -R "^plugin-(vst3|auv2)" --output-on-failure
       - name: auval
         if: runner.os == 'macOS'
         # auval finds only installed units; the registrar is restarted so it sees the new folder at once (a throwaway runner)
         run: |
           mkdir -p ~/Library/Audio/Plug-Ins/Components
-          cp -R build-formats/hosts/plugin-clap/Oscairn.component ~/Library/Audio/Plug-Ins/Components/
-          killall -9 AudioComponentRegistrar || true
-          for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
-          auval -strict -v aumu Oscr Oscn
+          for shell in . rust; do
+            rm -rf ~/Library/Audio/Plug-Ins/Components/Oscairn.component
+            cp -R build-formats/hosts/plugin-clap/$shell/Oscairn.component ~/Library/Audio/Plug-Ins/Components/
+            killall -9 AudioComponentRegistrar || true
+            for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
+            auval -strict -v aumu Oscr Oscn
+          done
       - name: Keep the bundles
         uses: actions/upload-artifact@v4
         with:
@@ -496,8 +500,11 @@ jobs:
             build-formats/hosts/plugin-clap/Oscairn.clap
             build-formats/hosts/plugin-clap/Oscairn.vst3
             build-formats/hosts/plugin-clap/Oscairn.component
+            build-formats/hosts/plugin-clap/rust/Oscairn.*
             build-formats/Release/Oscairn.vst3
           if-no-files-found: ignore
+      - name: Package them as a release does
+        run: tools/release-daw-plugins.sh build-formats build-formats/daw-plugins
 
   windows:
     # RFC 0041 (#257): what builds with MSVC so far, then its tests. The Rust CLAP host (LoadLibraryExW), the plugin host and
@@ -546,6 +553,20 @@ jobs:
           path: build/oscairn-windows-x86_64.zip
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Build the desktop installer (unsigned)
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(oscairn VERSION ([0-9.]+)').Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DStage=$PWD\build\package" "/DVersion=$version" "/O$PWD\build" tools\installer\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Keep the desktop installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: oscairn-windows-x86_64-setup
+          path: build/Oscairn-*-setup.exe
+          if-no-files-found: error
+      - name: Install, change and uninstall with it (on stand-ins)
+        run: python tools/installer/test_installers.py --setup
 
   clap-host-replay-arm:
     # The Rust CLAP host against the deleted C++ host's recorded vectors for Linux-aarch64 (core/clap-host/tests/vectors),
@@ -644,7 +665,7 @@ jobs:
   control-rust:
     # RFC 0049 step 4: the engine on the Rust control layer (OSCAIRN_CONTROL=rust): its link (the control staticlib before the
     # engine core's, one engine core), the engine's tests on the Rust Session, engine-midi-rust and engine-rust-session among
-    # them, and the control replay through the Rust. Linux only; the default (cpp) build runs everywhere above.
+    # them, the Rust engine shell's own (audio-rust), and the control replay through the Rust. Linux only; the default (cpp) build runs everywhere above.
     name: control layer in Rust (ubuntu-24.04)
     needs: changes
     if: needs.changes.outputs.build == 'true'
@@ -662,7 +683,7 @@ jobs:
       - name: Test
         # engine-midi and engine-midi-rust open ports through the ALSA sequencer, which a hosted runner lacks (no snd-seq
         # module for its kernel); they run on macOS (CoreMIDI) and on the device.
-        run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|control-replay)' -E '^engine-midi(-rust)?$'
+        run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|control-replay|audio-rust$)' -E '^engine-midi(-rust)?$'
 
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,

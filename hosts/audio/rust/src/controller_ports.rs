@@ -248,7 +248,7 @@ fn validate_input(input: &str) -> Result<(), ControllerPortsError> {
     }
 }
 
-fn data_home() -> Result<PathBuf, String> {
+pub(crate) fn data_home() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("OSCAIRN_DATA_HOME").filter(|home| !home.is_empty()) {
         return Ok(PathBuf::from(home));
     }
@@ -321,7 +321,8 @@ fn passwd_home() -> PathBuf {
     PathBuf::from("/")
 }
 
-fn configuration_folder() -> Result<PathBuf, String> {
+/// `SessionSetup.cpp`'s `configurationFolder`: the user's configuration folder.
+pub fn configuration_folder() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("OSCAIRN_CONFIG_HOME").filter(|home| !home.is_empty()) {
         return Ok(PathBuf::from(home));
     }
@@ -378,7 +379,7 @@ fn write_state(state: &State, data_home: &Path) -> Result<(), ControllerPortsErr
     write_atomically(&data_home.join("controllers.json"), text.as_bytes()).map_err(error)
 }
 
-fn write_atomically(file: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomically(file: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let failed = || format!("cannot write {}", file.display());

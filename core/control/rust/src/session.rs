@@ -6,7 +6,7 @@
 //! Split by thread as the C++ is by convention: `Session` is the control thread's (one owner: Send, not Sync),
 //! `SessionAudio` the audio thread's; they share `Shared`, atomics only, so the audio thread never waits.
 
-use crate::transport::{ClockSource, TempoCurve, Transport};
+use crate::transport::{ClockSource, HostTransport, TempoCurve, Transport};
 use clap_sys::events::{
     clap_event_param_gesture, clap_event_param_value, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
     CLAP_EVENT_PARAM_VALUE,
@@ -53,6 +53,8 @@ mod undo;
 mod versions;
 mod workers;
 pub use workers::{EngineTiming, InstanceTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
+#[cfg(unix)]
+pub(crate) use assets::store as asset_store;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use item_choice::{ChoiceError, ItemChoice};
 
@@ -186,7 +188,7 @@ impl Session {
             midi_port_list: h.port_list,
             refused_loads: self.performance.refused_loads,
             refusal: self.performance.refusal.clone(),
-            graph_event_drops: 0,
+            graph_event_drops: self.graph.event_drops(),
             midi_event_drops: h.midi_drops + self.midi_event_drops(),
             notices,
             held_notes: self.held_notes(),
@@ -215,8 +217,7 @@ impl Session {
         held
     }
 
-    /// Session::setHostStatus for its MIDI outputs: the clock outputs resolve against them again.
-    // shortcut: the parts' MIDI out selectors are not re-resolved, as the Rust parts send no MIDI out yet (RFC 0049 step 4's parts slice).
+    /// Session::setHostStatus for its MIDI outputs: the clock outputs resolve against them again, and the parts' MIDI out.
     pub fn set_midi_outputs(&mut self, outputs: Vec<MidiEndpoint>) {
         if outputs == self.midi_outputs {
             return;
@@ -224,6 +225,9 @@ impl Session {
         self.midi_outputs = outputs;
         let rules = self.clock_outputs.clone();
         let _ = self.set_clock_outputs(rules); // valid: they were taken before
+        if self.parts.iter().any(|p| !p.midi_out.devices.is_empty()) {
+            self.resolve_selectors();
+        }
     }
 }
 
@@ -307,7 +311,7 @@ impl AtomicF64 {
 struct Shared {
     rate: AtomicF64,
     playing: AtomicBool,
-    stopped: AtomicBool, // set_playing(false) since the last service
+    stopped: AtomicBool, // set_playing(false), or a followed host's stop, since the last service: note effects to stop
     tempo: AtomicF64,    // written by the control thread only (issue #471)
     // A ramp request (target, length: seconds, or beats when negative, curve) under the seqlock ramp_seq.
     ramp_seq: AtomicU32,
@@ -318,6 +322,7 @@ struct Shared {
     status_playing: AtomicBool,
     status_tempo: AtomicF64,
     status_beat: AtomicF64,
+    status_bar: [AtomicF64; 2], // where a bar starts and how long it is, in beats
     // The note queue: one producer (the control thread), one consumer (the audio thread); each event as its words.
     notes: Box<[[AtomicU64; 8]]>,
     note_sources: Box<[AtomicU8]>,
@@ -547,6 +552,16 @@ pub enum ReplaceError {
     Failed(String),
 }
 
+impl From<oscairn_clap_host::Failure> for ReplaceError {
+    fn from(f: oscairn_clap_host::Failure) -> ReplaceError {
+        if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+            ReplaceError::Invalid(f.message)
+        } else {
+            ReplaceError::Failed(f.message)
+        }
+    }
+}
+
 impl Default for PadMap {
     /// Chromatic from C2 (36), each bank the next 16 notes, wrapping past 127; any channel, as played, poly pressure.
     fn default() -> Self {
@@ -614,8 +629,11 @@ pub struct Session {
     output_drops: BTreeMap<u32, u64>,
     parameter_revisions: BTreeMap<u32, u64>,
     value_revisions: BTreeMap<u32, u64>,
+    values_compared: u64, // Session::parametersCompared
+    // Nodes whose worker gave up refusing the state it was given back, already noticed (oscairn#331).
+    state_refusal_noticed: BTreeSet<u32>,
     // graph.get's parameterRevision: a node's, kept while its plugin's description stays (Session::graphState).
-    info_revisions: BTreeMap<u32, (u64, u64)>,
+    info_revisions: BTreeMap<u32, (std::sync::Weak<oscairn_engine_core::pool::Host>, u64, u64)>,
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
@@ -788,7 +806,8 @@ fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
         let first = layout_ports(graph, node, input).and_then(<[_]>::first);
         return first.map(|p| p.id).ok_or_else(|| "the graph has no such audio port".to_owned());
     }
-    graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
+    let main = graph.node(node).ok_or("no main audio port")?.host.main_ports(input)?;
+    main.first().copied().ok_or_else(|| "no main audio port".to_owned())
 }
 /// An audio wire's channel pairs and gains at `gain` (parts.cpp's pairs), or none when the ports do not fit.
 fn pairs(graph: &Graph, w: &Wire, gain: f64) -> Option<Vec<(u32, u32, f64)>> {
@@ -857,6 +876,7 @@ impl Session {
             status_playing: AtomicBool::new(false),
             status_tempo: AtomicF64::new(120.0),
             status_beat: AtomicF64::new(0.0),
+            status_bar: [AtomicF64::new(0.0), AtomicF64::new(4.0)],
             notes: (0..NOTE_QUEUE).map(|_| Default::default()).collect(),
             note_sources: (0..NOTE_QUEUE).map(|_| AtomicU8::new(0)).collect(),
             note_head: AtomicU64::new(0),
@@ -932,6 +952,8 @@ impl Session {
             output_drops: BTreeMap::new(),
             parameter_revisions: BTreeMap::new(),
             value_revisions: BTreeMap::new(),
+            values_compared: 0,
+            state_refusal_noticed: BTreeSet::new(),
             info_revisions: BTreeMap::new(),
             info_revision: 0,
             info_reserved: 0,
@@ -1137,6 +1159,18 @@ impl Session {
     pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
         let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
         Ok(n.host.presets())
+    }
+
+    /// The node's LV2 host, for the properties only LV2 plugins have; none for any other plugin.
+    #[cfg(feature = "lv2")]
+    pub fn lv2(&self, node: u32) -> Option<&oscairn_engine_core::lv2::Lv2Plugin> {
+        self.graph.node(node)?.host.lv2()
+    }
+    /// Session::setProperty: false when the plugin's host refuses it.
+    #[cfg(feature = "lv2")]
+    pub fn set_property(&mut self, node: u32, uri: &str, value: &oscairn_engine_core::lv2::PropertyValue) -> bool {
+        self.performance.edited.insert(node);
+        self.lv2(node).is_some_and(|h| h.set_property(uri, value))
     }
 
     /// Session::dropNode: the node out of the graph and everything kept of it.
@@ -1516,10 +1550,10 @@ impl Session {
         })
     }
 
-    /// Session::syncWires: the wires compiled into the graph, with the parts' harmonies, staged.
-    // shortcut: no MIDI taps yet (midiTaps); they come with MIDI out.
+    /// Session::syncWires: the wires compiled into the graph, with the parts' MIDI out and harmonies, staged.
     fn sync_wires(&mut self) -> Result<(), String> {
         self.compile_wires()?;
+        self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
         let harmonies = self.harmonies(&self.parts, self.key);
         self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
@@ -1528,7 +1562,7 @@ impl Session {
 
     /// Session::tellActiveOutputs: each plugin with several outputs told which it plays (its main ports and any other a
     /// route leaves), once, then at each change.
-    fn tell_active_outputs(&mut self) {
+    fn tell_active_outputs(&mut self) -> Result<(), String> {
         let routes = self.graph.audio_routes();
         let mut told = BTreeMap::new();
         let mut hosts = BTreeMap::new();
@@ -1543,7 +1577,7 @@ impl Session {
             if ports.len() < 2 {
                 continue;
             }
-            let main = host.ports(false, |ps| ps.iter().filter(|p| p.flags & 1 != 0).map(|p| p.id).collect::<Vec<_>>());
+            let main = host.main_ports(false)?;
             let key = Arc::as_ptr(&host) as usize;
             hosts.insert(key, host);
             let mask = told.entry(key).or_insert(0u64);
@@ -1562,6 +1596,7 @@ impl Session {
             }
         }
         self.active_outputs = told;
+        Ok(())
     }
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
@@ -1593,6 +1628,18 @@ impl Session {
         self.revision
     }
 
+    /// Session::stopNoteEffects: a stop ends what note effects hold (a latched arpeggio), all notes off to each plugin
+    /// whose notes feed another, and to no other part's.
+    fn stop_note_effects(&self) {
+        // shortcut: released, never cut (setStopNoteEffects): no host sets the cut.
+        let effects: BTreeSet<u32> = self.wires.iter().filter(|w| w.kind == WireKind::Notes && w.from != GRAPH_INPUT).map(|w| w.from).collect();
+        for host in effects.iter().filter_map(|&node| self.graph.node(node)).map(|n| &n.host) {
+            for channel in 0..16 {
+                host.send_event(&Event::midi(0xb0 | channel, 123, 0, 0));
+            }
+        }
+    }
+
     /// Session::service, the control tick: plans let go freed, each plugin's main-thread work, what the plugins said of
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
@@ -1602,7 +1649,9 @@ impl Session {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
         self.service_controllers();
-        self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
+        if self.shared.stopped.swap(false, Acquire) {
+            self.stop_note_effects();
+        }
         self.graph.service();
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
@@ -1615,6 +1664,15 @@ impl Session {
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            // A plugin whose worker restarted and refused the state it was given back is left a silent failed part (it gives up
+            // after a few restarts): said once, as the engine says it at an open (oscairn#331).
+            let fail = host.failure();
+            if fail.contains("refused the saved state it was given back on restart") && self.state_refusal_noticed.insert(node) {
+                let (name, id) = (self.nodes.get(&node).cloned().unwrap_or_default(), host.descriptor(|d| d.id.to_string_lossy().into_owned()));
+                let notice = format!("{name} ({id}) refused the saved state it was given back after its worker restarted, so it is silent and its state is kept as saved: {fail}");
+                eprintln!("oscairn: {notice}");
+                self.performance.notices.push(notice);
+            }
             let drops = host.output_event_drops();
             let lost = self.output_drops.get(&node).copied().unwrap_or(0) != drops; // values whose events were dropped
             if lost {
@@ -1657,6 +1715,7 @@ impl Session {
                 continue;
             }
             let current: Vec<(u32, f64)> = host.parameters(|ps| ps.iter().map(|p| (p.id, host.parameter_value(p.id))).collect());
+            self.values_compared += current.len() as u64;
             for (param, value) in current {
                 if self.observed.insert((node, param), value) != Some(value) {
                     self.publish(ChangeKind::Value, node, param, value, true);
@@ -1731,6 +1790,11 @@ impl Session {
         }
         self.sequence += 1;
         self.history.push_back(Change { sequence: self.sequence, kind, node, param, value, plugin });
+    }
+
+    /// The parameter values service() compared so far (Session::parametersCompared).
+    pub fn parameters_compared(&self) -> u64 {
+        self.values_compared
     }
     /// The latest change's sequence number.
     pub fn change_sequence(&self) -> u64 {
@@ -1879,13 +1943,13 @@ impl Session {
     pub fn parameter_revisions(&mut self) -> BTreeMap<u32, u64> {
         let mut revisions = BTreeMap::new();
         let leaving = &self.performance.leaving;
-        let nodes: Vec<(u32, u64)> = self.graph.nodes().filter(|(id, _)| !leaving.contains(id)).map(|(id, n)| (id, n.host.revision())).collect();
-        for (id, seen) in nodes {
+        let nodes: Vec<_> = self.graph.nodes().filter(|(id, _)| !leaving.contains(id)).map(|(id, n)| (id, Arc::downgrade(&n.host), n.host.revision())).collect();
+        for (id, host, seen) in nodes {
             let revision = match self.info_revisions.get(&id) {
-                Some(&(known, revision)) if known == seen => revision,
+                Some((of, known, revision)) if of.ptr_eq(&host) && *known == seen => *revision,
                 _ => {
                     let revision = self.next_info_revision();
-                    self.info_revisions.insert(id, (seen, revision));
+                    self.info_revisions.insert(id, (host, seen, revision));
                     revision
                 }
             };
@@ -2169,20 +2233,20 @@ impl Session {
     }
 
     /// Session::remapPorts (`parts.cpp`): move audio wires on a replaced node to the matching port role.
-    fn remap_ports(&mut self, node: u32, old_inputs: &[u32], old_outputs: &[u32], old_main_in: Option<u32>, old_main_out: Option<u32>) -> Result<(), String> {
+    fn remap_ports(&mut self, node: u32, old_inputs: &[u32], old_outputs: &[u32], old_main_in: &[u32], old_main_out: &[u32]) -> Result<(), String> {
         const UNMAPPED_MAIN_PORT: u32 = 0xFFFF_FFFE;
         const UNMAPPED_PORT: u32 = 0xFFFF_FFFF;
         let Some(hosted) = self.graph.node(node) else { return Ok(()) };
         let new_inputs: Vec<u32> = hosted.host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
         let new_outputs: Vec<u32> = hosted.host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
-        let new_main_in = graph::main_ports(&hosted.host, true);
-        let new_main_out = graph::main_ports(&hosted.host, false);
-        let counterpart = |port: u32, before: &[u32], after: &[u32], old_main: Option<u32>, new_main: Option<u32>| -> u32 {
-            if port == UNMAPPED_MAIN_PORT || old_main == Some(port) {
-                return new_main.unwrap_or(UNMAPPED_MAIN_PORT);
+        let new_main_in = hosted.host.main_ports(true).unwrap_or_default();
+        let new_main_out = hosted.host.main_ports(false).unwrap_or_default();
+        let counterpart = |port: u32, before: &[u32], after: &[u32], old_main: &[u32], new_main: &[u32]| -> u32 {
+            if port == UNMAPPED_MAIN_PORT || old_main.contains(&port) {
+                return new_main.first().copied().unwrap_or(UNMAPPED_MAIN_PORT);
             }
-            let others: Vec<u32> = before.iter().copied().filter(|&id| old_main != Some(id)).collect();
-            let new_others: Vec<u32> = after.iter().copied().filter(|&id| new_main != Some(id)).collect();
+            let others: Vec<u32> = before.iter().copied().filter(|id| !old_main.contains(id)).collect();
+            let new_others: Vec<u32> = after.iter().copied().filter(|id| !new_main.contains(id)).collect();
             others.iter().position(|&id| id == port).and_then(|i| new_others.get(i).copied()).unwrap_or(UNMAPPED_PORT)
         };
         for w in &mut self.wires {
@@ -2190,10 +2254,10 @@ impl Session {
                 continue;
             }
             if w.from == node {
-                w.from_port = counterpart(w.from_port, old_outputs, &new_outputs, old_main_out, new_main_out);
+                w.from_port = counterpart(w.from_port, old_outputs, &new_outputs, old_main_out, &new_main_out);
             }
             if w.to == node {
-                w.to_port = counterpart(w.to_port, old_inputs, &new_inputs, old_main_in, new_main_in);
+                w.to_port = counterpart(w.to_port, old_inputs, &new_inputs, old_main_in, &new_main_in);
             }
         }
         self.build_parts()
@@ -2220,15 +2284,16 @@ impl Session {
         let old_host = old_hosted.host.clone();
         let old_inputs: Vec<u32> = old_host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
         let old_outputs: Vec<u32> = old_host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
-        let old_main_in = graph::main_ports(&old_host, true);
-        let old_main_out = graph::main_ports(&old_host, false);
+        let old_main_in = old_host.main_ports(true).unwrap_or_default();
+        let old_main_out = old_host.main_ports(false).unwrap_or_default();
 
-        let instance = oscairn_clap_host::Instance::load_with_assets(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(|f| ReplaceError::Failed(f.message))?;
+        let instance = oscairn_engine_core::plugin::Plugin::load(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(ReplaceError::from)?;
+        instance.set_assets(self.graph.assets());
+        if !preset.is_empty() {
+            instance.load_preset(preset).map_err(ReplaceError::from)?; // before the pool: its first instance has it
+        }
         let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
         next_host.set_assets(self.graph.assets());
-        if !preset.is_empty() {
-            next_host.load_preset(preset).map_err(|f| ReplaceError::Failed(f.message))?;
-        }
 
         let old_routes = self.graph.audio_routes();
         let old_notes: Vec<_> = self.graph.note_connections().into_iter().map(|(f, t)| (f, t, self.graph.note_zones(f, t))).collect();
@@ -2268,8 +2333,9 @@ impl Session {
             return Err(ReplaceError::Failed(e));
         }
         let apply = (|| -> Result<(), String> {
-            self.remap_ports(node, &old_inputs, &old_outputs, old_main_in, old_main_out)?;
+            self.remap_ports(node, &old_inputs, &old_outputs, &old_main_in, &old_main_out)?;
             self.compile_wires()?;
+            self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
             let harmonies = self.harmonies(&self.parts, self.key);
             self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
             self.graph.commit(false).map_err(|r| r.0.to_owned())?;
@@ -2280,6 +2346,8 @@ impl Session {
             restore_edges(&mut self.graph);
             self.parts = old_parts;
             self.wires = old_wires;
+            let _ = self.graph.set_midi_taps(&self.midi_taps()); // staged above for the refused ones
+            let _ = self.graph.set_harmonies(&self.harmonies(&self.parts, self.key));
             return Err(ReplaceError::Failed(e));
         }
         if self.disabled.contains(&node) {
@@ -2412,6 +2480,17 @@ impl SessionAudio {
         *sent = top;
         *event = Event::pressure(event.time(), port, channel as i16, -1, top);
         true
+    }
+
+    /// The DAW's transport at the next block's first frame, over the clock source; none: it has none (Transport::follow_host).
+    /// Its stop ends what note effects hold, as the panel's does; playing again before the control tick took the stop
+    /// takes it back, so that it does not end the new notes. Allocates nothing, takes no lock.
+    pub fn follow_host(&mut self, host: Option<HostTransport>) {
+        let played = self.transport.host_playing();
+        self.transport.follow_host(host);
+        if played != self.transport.host_playing() {
+            self.shared.stopped.store(played, Release);
+        }
     }
 
     /// Session::process for the graph's outputs alone, with no audio inputs, events from outside or MIDI clock.
@@ -2569,6 +2648,9 @@ impl SessionAudio {
         s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
         s.status_tempo.store(t.tempo, Relaxed);
         s.status_beat.store(t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
+        let [bar_start, bar_beats] = &s.status_bar;
+        bar_start.store(t.bar_start as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
+        bar_beats.store(f64::from(t.tsig_num) * 4.0 / f64::from(t.tsig_denom), Relaxed);
         let (events, tags) = (self.merged.get(..count).unwrap_or_default(), self.merged_sources.get(..count));
         let frames_before = s.frames_processed.load(Relaxed);
         self.recorder.begin(frames_before, &t);
@@ -2709,6 +2791,28 @@ mod tests {
         assert_eq!(queued, NOTE_QUEUE);
         assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
         Ok(())
+    }
+
+    // A followed host's stop is for the control tick to act on once; playing again before it did takes the stop back.
+    #[test]
+    fn a_hosts_stop_ends_note_effects_unless_it_plays_again() {
+        let mut session = Session::new(48000.0, 256).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        let host = |playing| Some(HostTransport { playing, ..HostTransport::default() });
+        let stopped = |s: &Session| s.shared.stopped.load(SeqCst);
+        audio.follow_host(host(false));
+        audio.follow_host(host(true));
+        assert!(!stopped(&session), "no stop yet");
+        audio.follow_host(host(false));
+        assert!(stopped(&session));
+        session.service().unwrap();
+        audio.follow_host(host(false));
+        assert!(!stopped(&session), "taken once, though it stays stopped");
+        audio.follow_host(host(true));
+        audio.follow_host(None);
+        assert!(stopped(&session), "a transport gone is a stop");
+        audio.follow_host(host(true));
+        assert!(!stopped(&session), "it plays again before the tick");
     }
 
     // input.aftertouch channel: key pressure folds into its channel's, the highest key's, sent only on change

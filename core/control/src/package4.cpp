@@ -65,8 +65,13 @@ namespace oscairn
         {
             std::string out;
             for(const auto& h : list)
+            {
+                std::string builds;
+                for(const auto& [format, id, version] : h.builds)
+                    builds += (builds.empty() ? "[" : ",[") + detail::quote(format) + "," + detail::quote(id) + "," + detail::quote(version) + "]";
                 out += (out.empty() ? "" : ",") + std::string("{\"kind\":") + detail::quote(h.kind) + ",\"id\":" + detail::quote(h.id) +
-                       ",\"version\":" + detail::quote(h.version) + ",\"platform\":" + detail::quote(h.platform) + ",\"listing\":" + detail::quote(h.listing) + '}';
+                       ",\"version\":" + detail::quote(h.version) + ",\"platform\":" + detail::quote(h.platform) + ",\"listing\":" + detail::quote(h.listing) + ",\"builds\":[" + builds + "]}";
+            }
             return "[" + out + "]";
         }
         std::string request(const char* op, const PackageSource& s, const std::string& device, const std::vector<std::string>& optional, const std::vector<HeldPart>& skip)
@@ -169,6 +174,12 @@ namespace oscairn
         size_t n = 0; // a part not here is marked by a root it never has: "-"
         each(detail::member(doc.get(), "here"), [&](V h) { if(n < p.parts.size() && h->type == json_type_false) p.parts[n].root = "-"; ++n; });
         return p;
+    }
+
+    bool holdsBuilds(const Package4::Part& part, const BuildKeys& builds)
+    {
+        return part.builds.size() == builds.size() && std::all_of(part.builds.begin(), part.builds.end(), [&](const auto& b) {
+            return std::find(builds.begin(), builds.end(), std::tuple{b.format, b.id, b.version}) != builds.end(); });
     }
 
     std::vector<std::pair<std::string, uint64_t>> missingBlobs(const PackageSource& source, const std::string& device, const std::vector<std::string>& optional, const std::vector<HeldPart>& skip)

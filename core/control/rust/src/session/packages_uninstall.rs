@@ -446,12 +446,12 @@ impl Session {
             }
         }
         if for_platform.is_empty() || for_platform == this_platform {
-            let here = format!("{}/", folder.join(&this_platform).to_string_lossy());
+            let here = crate::files::real_folder(&folder.join(&this_platform));
             for &node_id in self.nodes.keys() {
                 if let Some(node) = self.graph.node(node_id) {
                     if node.host.failure().is_empty() {
                         let path = node.host.descriptor(|d| d.path.to_string_lossy().into_owned());
-                        if path.starts_with(&here) {
+                        if crate::files::build_inside(&path, &here) {
                             let label = if p.name.is_empty() { id } else { &p.name };
                             return Err(bad(format!("the open Performance plays {label}; remove it from the Performance or open another first")));
                         }

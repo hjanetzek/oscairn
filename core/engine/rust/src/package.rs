@@ -62,6 +62,12 @@ fn selection(r: &Value) -> Selection {
                     version: x["version"].as_str().unwrap_or_default().to_owned(),
                     platform: x["platform"].as_str().unwrap_or_default().to_owned(),
                     listing: x["listing"].as_str()?.to_owned(),
+                    builds: x["builds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|b| Some((b[0].as_str()?.to_owned(), b[1].as_str()?.to_owned(), b[2].as_str()?.to_owned())))
+                        .collect::<Option<_>>()?,
                 })
             })
             .collect(),

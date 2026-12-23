@@ -7,6 +7,18 @@
 //! ported below). The lanes stay well within their limits: the budget's cost when nothing has to be given up. An
 //! "admit" row strikes one note into each piano every block.
 //!   oscairn-core-bench [--check] [blocks]
+//! The benches that load plugins and run worker processes are the modules below.
+
+#[cfg(unix)]
+pub mod group;
+#[cfg(unix)]
+pub mod handoff;
+#[cfg(unix)]
+pub mod measure;
+#[cfg(unix)]
+pub mod rest;
+#[cfg(unix)]
+pub mod session;
 
 use crate::bindings::{oscairn_voice_budget_context_t as Context, oscairn_voice_budget_importance_t as Listed, oscairn_voice_budget_least_t as Least};
 use crate::budget::Activity;

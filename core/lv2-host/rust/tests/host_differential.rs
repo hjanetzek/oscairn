@@ -5,11 +5,11 @@
 // precision. The C++ side is tests/host_oracle.cpp, built by CMake and named in OSCAIRN_LV2_HOST_ORACLE;
 // the fixture bundle is OSCAIRN_LV2_TEST_BUNDLE. Nothing opens a device.
 
-use oscairn_lv2_urids::clap::*;
-use oscairn_lv2_urids::host::Host;
-use oscairn_lv2_urids::load::load_lv2_plugin;
-use oscairn_lv2_urids::patch::PropertyValue;
-use oscairn_lv2_urids::state_bridge::{AssetError, AssetReference, AssetResolver};
+use oscairn_lv2_host::clap::*;
+use oscairn_lv2_host::host::Host;
+use oscairn_lv2_host::load::load_lv2_plugin;
+use oscairn_lv2_host::patch::PropertyValue;
+use oscairn_lv2_host::state_bridge::{AssetError, AssetReference, AssetResolver};
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;

@@ -2,12 +2,13 @@
 
 The Rust SDK of [RFC 0048](../../docs/rfcs/0048-plugin-sdk.md#4-the-sdk) (step 12, issue 403), MIT. A crate that
 lets you write a CLAP instrument or effect in safe Rust, with the Oscairn extensions a plugin needs to behave well
-on the instrument ([the porting guide](../../docs/plugin-porting.md#the-rust-sdk)). This is its first slice: what an
-effect or a plain instrument needs. What it does not do yet is listed [below](#not-yet).
+on the instrument ([the porting guide](../../docs/plugin-porting.md#the-rust-sdk)). What it does not do yet is listed
+[below](#not-yet).
 
 ```text
 sdk/rust/
-  oscairn-plugin/     the crate (src/lib.rs: the API; src/ffi.rs: the CLAP side; src/testing.rs: a test host)
+  oscairn-plugin/     the crate (src/lib.rs: the API; src/contexts.rs, voices.rs, presets.rs: sound contexts, voice order,
+                      preset discovery; src/ffi.rs: the CLAP side; src/testing.rs: a test host)
   examples/gain/      a stereo gain effect, with a layout file in Layouts/
   examples/sine/      a sixteen-voice sine instrument with the voice budget
 ```
@@ -69,13 +70,15 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   `Plugin::value_to_text` and `Plugin::text_to_value` replace the table's text and parse for a parameter and return
   `Err(())` to refuse a value; `Param::text` and `Param::parse` are the defaults. `Plugin::param_default` overrides a
   parameter's default at runtime, and `Plugin::param_hidden` overrides `CLAP_PARAM_IS_HIDDEN` at runtime; call
-  `Host::rescan_params(CLAP_PARAM_RESCAN_INFO)` when either changes.
+  `Host::rescan_params(CLAP_PARAM_RESCAN_INFO)` when either changes; a parameter hidden so has no `oscairn.ui` hint.
+- **The rest of `oscairn.ui`:** `TABS` with `Param::tab` for the editor's own pages and tabs, `Param::icons` for a
+  stepped parameter's value icons, `Plugin::seconds` for an envelope time and `Plugin::algorithm` for FM routings.
 - **Ports:** `AUDIO_INPUTS`, `AUDIO_OUTPUTS` (the first of each is the main port), `NOTE_INPUTS`, `NOTE_OUTPUTS`.
   `Block::input_channels`, `Block::input_has_channel` and `Block::output_has_channel` report the host's channel
   counts and non-null channel pointers.
 - **Processing, sample-accurate:** the crate splits each block at every event: `event` gets the event at its own
   sample (even when it follows a later-timed event), `render` the run of samples up to the next one. Events in
-  another event space are ignored without splitting the render, and `render` is called once at the end of every
+  an event space the plugin did not ask for are ignored without splitting the render, and `render` is called once at the end of every
   block for the remaining run, possibly with zero frames. Each input port is copied into the output port of the same
   index first (and outputs without an input are zeroed), so an effect works in place on `block.outputs`. MIDI note
   on and off arrive as `Event::NoteOn` and `Event::NoteOff` (note id -1), so a plugin handles notes once in both
@@ -85,6 +88,12 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   needs (CLAP_PROCESS_ERROR, outputs untouched); and `EVENTS_BEFORE_RENDER` delivers every event first, with an
   empty run, then calls `render` once for the whole block (the C++ Split and Join apply a mid-block change to the
   whole block).
+- **More in and out of a block:** `begin_block` comes before a block's first event. `sysex` gets a System Exclusive
+  message; `BEAT_EVENTS` and `HARMONY_EVENTS` ask for `Event::Beat` and `Event::Harmony` (`Host::harmony` reads the
+  last one). `block.transport()` follows a transport event inside the block. Out go notes, expressions, MIDI and
+  parameter changes (`block.send`), sysex (`send_sysex`), gestures (`gesture`), and the output lanes of `LANES`
+  (`param_target`). With `PORT_ACTIVATION`, `block.input_active` and `block.output_active` say which ports the host
+  uses.
 - **No allocation or lock on the audio thread:** events are read where the host keeps them, parameters are
   atomics and the audio is the host's buffers; `tests/sdk.rs` counts the allocations of a block of 64 events (none).
   Your `render` and `event` must keep it so.
@@ -108,14 +117,31 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
     SHA-256, or a `sample:<id>`, and whether it is optional); `Host::resolve` asks the host's `oscairn.assets` for a
     local, verified path;
   - `VOICE_BUDGET`: `oscairn.voice-budget` draft 1 (`set_voice_limits`, `active_voices`, `voice_notes`, and
-    `HONORS_VOLUME`), and with `VOICE_IMPORTANCE` draft 2's `voice_importance` too.
+    `HONORS_VOLUME`), and with `VOICE_IMPORTANCE` draft 2's `voice_importance` too. The `voices` module does the
+    work over the plugin's own pool, in the order of `voice-budget-plugin.hpp`: `Limits`, `victim`, `Importance` and
+    `Report`;
+  - `ITEM_CHOICE`: `oscairn.item-choice`, answered by the object `main_thread()` returns; `Host::items` lists the
+    installed library items;
+  - `SOUND_CONTEXTS`: `oscairn.sound-contexts`, with `PRESET_CONTEXTS` for sounds prepared from presets, and with
+    `SOUND_SNAPSHOTS` `oscairn.sound-snapshots` (`RING_OUT` and `SAVES_SOUNDS` for its optional parts). The
+    `contexts` module has the slots, the queue of selections and the pins that keep a sound while a voice of it
+    sounds: `Contexts::new` gives a half for each thread, and the plugin implements `Sounds` (how a sound is built and
+    read) and returns it from `sound_contexts()`. The voices stay the plugin's own. `tests/contexts.rs` has a small
+    instrument that does all of it.
+- **Presets:** `entry!(Synth; presets = Factory)` exports a preset provider (`Presets`: what it declares, and the
+  presets at a location), and `PRESET_LOAD` offers `clap.preset-load` through `load_preset`; a refused preset leaves
+  the parameters as they were.
+- **Host:** besides the calls named here, `mark_dirty`, `request_flush` and `log`; `plugin_path()` is the binary's
+  path; `Host::as_ptr` reaches an extension the crate has no method for.
 - **Layout files** (docs/layout-file.md) are data shipped beside the build in `Layouts/`; they bind parameters by
   module path, `oscairn.ui` field and index, which the table sets. The gain example has one; `oscairn-plugin-check`
   validates it.
 - **Threads:** `&mut self` is safe: the crate never runs two of your methods at once. A main-thread call (state
   save or load, memory, assets) that comes during a block waits for it to end; a block that would start during one
   is output as silence instead of waiting. Oscairn's host does neither (it keeps control calls and blocks apart),
-  but a DAW may.
+  but a DAW may. What a host does ask while a block runs is answered without that lock, by objects the plugin gives
+  out once and shares with its audio side by atomics or a queue: `main_thread()`'s (`MainThread`: the item choice, and
+  value texts that depend on the instance) and `sound_contexts()`'s.
 - **Panics:** with `panic = "unwind"` a panic in your code is caught at the CLAP boundary; the instance then
   outputs silence and returns CLAP_PROCESS_ERROR. With `panic = "abort"` it ends the process (in Oscairn, the
   plugin's worker, which is restarted).
@@ -133,12 +159,9 @@ CLAP host.
 
 Listed on issue 403 for the next slices:
 
-- native sound contexts and sound snapshots (`oscairn.sound-contexts`, `oscairn.sound-snapshots`: multitimbral
-  parts sharing one instance and instant switching, what `sound-contexts-plugin.hpp` gives a C++ plugin) and a
-  voice-importance helper with RFC 0046's order (`voice-budget-plugin.hpp`'s);
-- CLAP preset discovery;
-- `oscairn.ui`'s tabs, value icons, envelope seconds and FM algorithms (only `param_hint` now);
-- parameter-target lanes, beat and harmony events, sysex, output parameter events and gestures;
+- the note handling of `sound-contexts-plugin.hpp`'s Engine (its voice pool with the sustain pedal and chokes);
+- methods for `oscairn.hardware` and for `oscairn.assets`' library folders, item creation and sample lookup (reach them
+  through `Host::as_ptr` and `sys`);
 - the parameter table as a derive macro (RFC 0048 names one; the table here is a `const` array, which needs no
   proc-macro crates in an offline build), and a template repository with CI and signing.
 

@@ -1,0 +1,31 @@
+[package]
+name = "oscairn-plugin-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The DAW plugin's core (RFC 0047 step 1) on the Rust Session: one Performance per instance, under every plugin format"
+publish = false
+autotests = false # the test host is the example below
+# In the core's workspace: its lock, its profiles and the crates the build vendors for it.
+workspace = "../../../core"
+
+[dependencies]
+oscairn-control = { path = "../../../core/control/rust" }
+oscairn-engine-core = { path = "../../../core/engine/rust" }
+
+# The test host, an example so that it is built at a path of its own (release/examples/plugin_core) and ctest runs it without cargo.
+[[example]]
+name = "plugin_core"
+path = "tests/plugin_core.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"

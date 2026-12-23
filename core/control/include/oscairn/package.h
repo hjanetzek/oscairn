@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace oscairn
@@ -194,7 +195,11 @@ namespace oscairn
     std::optional<Package4> openPackage4(const std::filesystem::path& container);
     // A part already held on this device (or superseded), matched by its full identity so a
     // listing held under one part never skips a different part reusing the same listing hash.
-    struct HeldPart { std::string kind, id, version, platform, listing; };
+    // builds: a build part's plugins (format, ID, version), as it has no ID of its own (#585).
+    using BuildKeys = std::vector<std::tuple<std::string, std::string, std::string>>;
+    struct HeldPart { std::string kind, id, version, platform, listing; BuildKeys builds = {}; };
+    // Whether `part` holds exactly these builds, in any order (none, for a part that is not a build).
+    bool holdsBuilds(const Package4::Part& part, const BuildKeys& builds);
     // The blobs a download must still fetch to read the parts this device needs (its platform's
     // builds, every other required part and the optional parts named), by SHA-256 and size: the
     // listings first, then once they are there what they name.

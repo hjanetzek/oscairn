@@ -2,7 +2,10 @@
 
 Programs built on the core: a file renderer, a live audio/MIDI engine and a desktop UI.
 
-- `render/`: `oscairn-render`, the headless file renderer used in CI.
+- `render/`: `oscairn-render`, the headless file renderer used in CI, in Rust (`render/rust`) on the Rust graph.
+- `engine/rust/`: the engine's shell in Rust, `oscairn-engine-rust`: command line, managed lease, control socket, main loop
+  and the null device on the Rust `Session`. Built only with `OSCAIRN_CONTROL=rust`, for its tests (`engine-shell-*`), and not
+  installed: `oscairn-engine` stays the C++ shell until the devices, MIDI, panel, profiles and sound assets are Rust too.
 - `audio/`: shared audio/MIDI adapter. It opens the audio output (cpal, through `audio-device/`,
   behind the `AudioBackend` interface of `AudioBackend.h`) and all MIDI inputs and outputs (midir through the
   same library, on the desktops, and ALSA raw MIDI where a Linux kernel has no sequencer),
@@ -16,7 +19,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   with everything allocated when the stream opens, and a duplex stream's input crosses a lock-free ring.
   MIDI ports, by identifier and name, are listed, opened as a receiving callback or a sending connection, and
   noticed coming and going by a poll of the library's own. Its tests (`audio-device-cargo`) run without a device, with a counting allocator proving a callback
-  allocates nothing. Its own `Cargo.lock`; the device bundle builds it offline from `oscairn-ui-crates`.
+  allocates nothing. The table is a thin layer over the crate's Rust API, which the Rust engine shell's
+  `CpalBackend` (`audio/rust/src/cpal_backend.rs`) calls directly; on Linux that crate's `cpal_live` test plays real
+  cpal streams on ALSA's `file` and `null` plugins and compares each answer with `CpalBackend.cpp`'s.
+  Its own `Cargo.lock`; the device bundle builds it offline from `oscairn-ui-crates`.
   On Linux without the ALSA sequencer it reads ALSA raw MIDI devices itself (`RawMidi.h`,
   parsed by `MidiStream.h`) into the same path.
   The startup Performance has two parts: Synth (the keys play the Basic Synth into the
@@ -24,6 +30,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   `sequencer`, `synth` and `delay`, which the panel layouts bind to.
   MIDI notes, polyphonic/channel pressure, sustain (CC64), emergency releases (CC120/123)
   and optional MIDI clock enter here.
+  `rust/` is its Rust port (RFC 0049), beside it until it does all it does: the parts, their tests against the C++, and
+  `AudioEngine` (`rust/src/audio_host.rs`), the same adapter on the Rust `Session`. `oscairn-audio-rust` runs it with the
+  control socket (`cargo run --bin oscairn-audio-rust -- --help` in `audio/rust`); no package installs it. What it
+  lacks is listed at the top of those two files.
 - `engine/`: `oscairn-engine`, a console process that owns that audio/MIDI adapter and a
   local JSON-RPC server. No JUCE GUI modules are linked. Closing a connected controller
   does not close the audio engine or reset its transport/held notes.
@@ -31,12 +41,19 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   a library every plugin format wraps: one Performance per instance, picked from the library and
   loaded on a control thread of its own while the DAW's blocks keep playing, its state the whole
   Performance as the engine saves it. No device layer: the DAW's blocks are the clock.
+- `plugin-core/rust/` and `plugin-clap/rust/`: the same core and its CLAP shell in Rust on the Rust `Session`
+  ([RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)), built and tested beside the C++ (`plugin-core-rust`,
+  `plugin-core-workers-rust`, `plugin-clap-rust`), and alone in following the DAW's tempo and transport
+  (`plugin-clap-transport`). `OSCAIRN_CONTROL=rust` makes `Oscairn.clap`, and the VST3 and AU around it,
+  from them; the C++ stays the default until that is the control layer's. With `OSCAIRN_DAW_FORMATS` the Rust shell's VST3 and
+  AU are built beside the C++ one's too, and each is played by a test host (`plugin-vst3-host-rust`, `plugin-auv2-host-rust`).
 - `process/`: process startup and lifetime locks for the engine, independent of JUCE (`EngineLease` for a `--managed`
   engine, `spawnChild`). The desktop app's own start and supervision of the engine is in the Rust UI (`ui/src/desktop.rs`).
 - The Rust UI, `oscairn-ui`, is in [`ui/`](../ui) and is not built by default ([Rust UI](../docs/rust-ui.md)).
 - `common/`: what the engine and the apps share, apart from any UI: device profiles (`Profile`, `profiles/`),
   session setup (`SessionSetup`), app manifests (`AppManifest`), `Executable.h`, the built-in themes (`themes/`,
   which the Rust UI embeds) and their tests (`common-profile`, `common-executable-file`). They use the core's JSON and `std::filesystem`, no JUCE.
+  `common/rust` is their Rust port (#23), checked against the C++ by `common-rust-differential`; the C++ engine still uses the C++.
 - `standalone/`: the desktop app's build: no program of its own. `oscairn-ui` ([Rust UI](../docs/rust-ui.md), "On a computer")
   is the app; it starts `oscairn-engine` from beside it, restarts it when it ends, and stops it on quit. The folder holds
   the CMake target that puts them together (the macOS bundle `Oscairn.app`, or a folder), the bundle's `Info.plist.in`, the

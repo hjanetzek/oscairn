@@ -5,8 +5,9 @@
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
+use clap_sys::ext::event_registry::{clap_host_event_registry, CLAP_EXT_EVENT_REGISTRY};
 use clap_sys::ext::params::{clap_host_params, clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS};
-use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
+use clap_sys::ext::state::{clap_host_state, clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
@@ -26,17 +27,40 @@ pub enum Send {
     /// A parameter value in a space other than CLAP_CORE_EVENT_SPACE_ID (ignored by the crate).
     OtherSpaceParam { time: u32, id: u32, value: f64 },
     Midi { time: u32, data: [u8; 3] },
+    Sysex { time: u32, data: &'static [u8] },
+    /// `oscairn.beat` and `oscairn.harmony`, in the spaces this host gives a plugin that asks for them.
+    Beat { time: u32, beats: i64, tempo: f64 },
+    Harmony { time: u32, harmony: crate::sys::oscairn_harmony },
+    /// The transport from this sample on, playing at `tempo`.
+    Transport { time: u32, tempo: f64 },
 }
+
+/// What the plugin sent out of a block besides its NOTE_ENDs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sent {
+    Event { time: u32, event: crate::Event },
+    Sysex { time: u32, size: u32 },
+    Gesture { time: u32, id: u32, begin: bool },
+    Target { time: u32, lane: u32, mode: crate::TargetMode, value: f64, note: crate::Note },
+}
+
+// This host's event spaces.
+const BEAT: u16 = 101;
+const HARMONY: u16 = 102;
+const TARGET: u16 = 103;
 
 /// Every event type the harness sends, as one block of bytes CLAP's list hands out.
 #[repr(C)]
-#[derive(Clone, Copy)]
 union Raw {
     header: clap_event_header,
     note: clap_event_note,
     expression: clap_event_note_expression,
     param: clap_event_param_value,
     midi: clap_event_midi,
+    sysex: clap_event_midi_sysex,
+    beat: std::mem::ManuallyDrop<crate::sys::oscairn_event_beat>,
+    harmony: std::mem::ManuallyDrop<crate::sys::oscairn_event_harmony>,
+    transport: clap_event_transport,
 }
 
 fn header(time: u32, type_: u16, size: usize) -> clap_event_header {
@@ -98,6 +122,40 @@ impl Send {
                     value,
                 },
             },
+            Send::Sysex { time, data } => Raw {
+                sysex: clap_event_midi_sysex {
+                    header: header(time, CLAP_EVENT_MIDI_SYSEX, std::mem::size_of::<clap_event_midi_sysex>()),
+                    port_index: 0,
+                    buffer: data.as_ptr(),
+                    size: data.len() as u32,
+                },
+            },
+            Send::Beat { time, beats, tempo } => {
+                let header = clap_event_header { space_id: BEAT, ..header(time, 0, std::mem::size_of::<crate::sys::oscairn_event_beat>()) };
+                Raw { beat: std::mem::ManuallyDrop::new(crate::sys::oscairn_event_beat { header, beats, tempo }) }
+            }
+            Send::Harmony { time, harmony } => {
+                let header = clap_event_header { space_id: HARMONY, ..header(time, 0, std::mem::size_of::<crate::sys::oscairn_event_harmony>()) };
+                Raw { harmony: std::mem::ManuallyDrop::new(crate::sys::oscairn_event_harmony { header, harmony }) }
+            }
+            Send::Transport { time, tempo } => Raw {
+                transport: clap_event_transport {
+                    header: header(time, CLAP_EVENT_TRANSPORT, std::mem::size_of::<clap_event_transport>()),
+                    flags: CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_IS_PLAYING,
+                    song_pos_beats: 0,
+                    song_pos_seconds: 0,
+                    tempo,
+                    tempo_inc: 0.0,
+                    loop_start_beats: 0,
+                    loop_end_beats: 0,
+                    loop_start_seconds: 0,
+                    loop_end_seconds: 0,
+                    bar_start: 0,
+                    bar_number: 0,
+                    tsig_num: 4,
+                    tsig_denom: 4,
+                },
+            },
             Send::Midi { time, data } => {
                 Raw { midi: clap_event_midi { header: header(time, CLAP_EVENT_MIDI, std::mem::size_of::<clap_event_midi>()), port_index: 0, data } }
             }
@@ -116,6 +174,8 @@ pub struct NoteEnd {
 struct Lists {
     input: Vec<Raw>,
     output: Vec<NoteEnd>,
+    sent: Vec<Sent>,
+    params: crate::Params, // no parameters: decode stores none
 }
 
 unsafe extern "C" fn list_size(l: *const clap_input_events) -> u32 {
@@ -138,7 +198,38 @@ unsafe extern "C" fn list_push(l: *const clap_output_events, h: *const clap_even
         lists.output.push(NoteEnd { time: h.time, id: e.note_id, key: e.key });
         return true;
     }
-    false
+    if lists.sent.len() == lists.sent.capacity() {
+        return false;
+    }
+    let time = h.time;
+    let sent = match (h.space_id, h.type_) {
+        (TARGET, 0) => {
+            // SAFETY: the plugin's event, whole for its space and type.
+            let e = unsafe { &*std::ptr::from_ref(h).cast::<crate::sys::oscairn_event_param_target>() };
+            let mode = if e.mode == 0 { crate::TargetMode::Set } else { crate::TargetMode::Modulate };
+            Some(Sent::Target {
+                time,
+                lane: e.lane,
+                mode,
+                value: e.value,
+                note: crate::Note { id: e.note_id, port: e.port_index, channel: e.channel, key: e.key },
+            })
+        }
+        (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_GESTURE_BEGIN | CLAP_EVENT_PARAM_GESTURE_END) => {
+            // SAFETY: as above.
+            let e = unsafe { &*std::ptr::from_ref(h).cast::<clap_event_param_gesture>() };
+            Some(Sent::Gesture { time, id: e.param_id, begin: h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN })
+        }
+        (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX) => {
+            // SAFETY: as above.
+            let e = unsafe { &*std::ptr::from_ref(h).cast::<clap_event_midi_sysex>() };
+            Some(Sent::Sysex { time, size: e.size })
+        }
+        // SAFETY: as above.
+        _ => unsafe { crate::ffi::decode(h, &lists.params, false) }.map(|event| Sent::Event { time, event }),
+    };
+    lists.sent.extend(sent);
+    sent.is_some()
 }
 
 /// What the plugin asked of the harness's host: a main-thread callback, and the parameter rescans' flags.
@@ -146,6 +237,7 @@ unsafe extern "C" fn list_push(l: *const clap_output_events, h: *const clap_even
 struct Asked {
     callback: std::sync::atomic::AtomicBool,
     rescan: std::sync::atomic::AtomicU32,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 fn asked<'a>(h: *const clap_host) -> &'a Asked {
@@ -160,12 +252,33 @@ unsafe extern "C" fn host_clear(_: *const clap_host, _: clap_sys::id::clap_id, _
 unsafe extern "C" fn host_flush(_: *const clap_host) {}
 static HOST_PARAMS: clap_host_params = clap_host_params { rescan: Some(host_rescan), clear: Some(host_clear), request_flush: Some(host_flush) };
 
+unsafe extern "C" fn host_dirty(h: *const clap_host) {
+    asked(h).dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+static HOST_STATE: clap_host_state = clap_host_state { mark_dirty: Some(host_dirty) };
+
+unsafe extern "C" fn host_query(_: *const clap_host, name: *const c_char, id: *mut u16) -> bool {
+    use crate::sys::ids::*;
+    // SAFETY: the plugin's NUL-terminated name and its out value.
+    let name = unsafe { CStr::from_ptr(name) };
+    let spaces = [(OSCAIRN_EVENT_SPACE_BEAT, BEAT), (OSCAIRN_EVENT_SPACE_HARMONY, HARMONY), (OSCAIRN_EVENT_SPACE_PARAM_TARGET, TARGET)];
+    let space = spaces.into_iter().find(|s| s.0 == name);
+    // SAFETY: as above.
+    space.map(|s| unsafe { *id = s.1 }).is_some()
+}
+static HOST_REGISTRY: clap_host_event_registry = clap_host_event_registry { query: Some(host_query) };
+
 unsafe extern "C" fn host_extension(_: *const clap_host, id: *const c_char) -> *const c_void {
-    // SAFETY: the plugin's NUL-terminated id.
-    if !id.is_null() && unsafe { CStr::from_ptr(id) } == CLAP_EXT_PARAMS {
-        return std::ptr::from_ref(&HOST_PARAMS).cast();
+    if id.is_null() {
+        return null();
     }
-    null()
+    // SAFETY: the plugin's NUL-terminated id.
+    match unsafe { CStr::from_ptr(id) } {
+        id if id == CLAP_EXT_PARAMS => std::ptr::from_ref(&HOST_PARAMS).cast(),
+        id if id == CLAP_EXT_STATE => std::ptr::from_ref(&HOST_STATE).cast(),
+        id if id == CLAP_EXT_EVENT_REGISTRY => std::ptr::from_ref(&HOST_REGISTRY).cast(),
+        _ => null(),
+    }
 }
 unsafe extern "C" fn host_request(_: *const clap_host) {}
 unsafe extern "C" fn host_callback(h: *const clap_host) {
@@ -214,7 +327,7 @@ impl Harness {
                 plugin,
                 _host: host,
                 asked,
-                lists: Box::new(Lists { input: Vec::new(), output: Vec::with_capacity(1024) }),
+                lists: Box::new(Lists { input: Vec::new(), output: Vec::with_capacity(1024), sent: Vec::with_capacity(1024), params: crate::Params::new(&[]) }),
                 frames: max_frames,
                 steady: 0,
             };
@@ -241,6 +354,16 @@ impl Harness {
             }
         }
         self.asked.rescan.swap(0, Relaxed)
+    }
+
+    /// Whether the plugin marked its state changed since the last call.
+    pub fn marked_dirty(&mut self) -> bool {
+        self.asked.dirty.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What the last block sent out, in order, its NOTE_ENDs aside ([`Harness::process`] returns those).
+    pub fn sent(&self) -> &[Sent] {
+        &self.lists.sent
     }
 
     /// Parameter `id`'s info as the plugin reports it now (CLAP param info), or None for an unknown id.
@@ -292,6 +415,7 @@ impl Harness {
         self.lists.input.clear();
         self.lists.input.extend(events.iter().map(|e| e.raw()));
         self.lists.output.clear();
+        self.lists.sent.clear();
         let mut in_channels = [null_mut::<f32>(); 16];
         let mut out_channels = [null_mut::<f32>(); 16];
         for (p, c) in in_channels.iter_mut().zip(inputs.iter_mut()) {

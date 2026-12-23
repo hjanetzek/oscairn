@@ -20,7 +20,7 @@ fn descriptor(host: &Host) -> (String, String, String) {
     })
 }
 
-fn same_path(a: &str, b: &str) -> bool {
+pub(super) fn same_path(a: &str, b: &str) -> bool {
     a == b || match (std::fs::canonicalize(Path::new(a)), std::fs::canonicalize(Path::new(b))) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -127,7 +127,7 @@ impl Session {
                 }
                 let host = &self.graph.node(node)?.host;
                 let context = host.context()?;
-                let (id, path, _) = descriptor(host);
+                let (path, id, _) = descriptor(host);
                 (id == plugin_id && path == plugin_path && context.engine.room() != 0).then(|| context.engine.clone())
             });
         }

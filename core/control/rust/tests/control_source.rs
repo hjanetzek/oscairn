@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! control_source.cpp on the Rust Session: RFC 0011's controls driven by a plugin's param-target lane (RFC 0002), flattened
+//! into the graph at commit, so each parameter under a control moves at the lane's own samples. The fixture's instrument
+//! plays exactly its gain (its modulation added) while a note is held, so its output is the parameter at every sample. The
+//! LFO's lane, and a knob, reach a relative target as CLAP modulation, which no saved file holds and which leaves the
+//! parameter's value be; a parameter that takes none gets the summed value. In the engine, in workers and in plugin hosts.
+//! Its own test binary: the environment and the placement policy are the process's.
+mod common;
+use common::*;
+use oscairn_control::session::{ChainPlace, InputKind, MacroTarget, PartInput, TargetKind, GRAPH_INPUT, GRAPH_OUTPUT};
+use oscairn_control::Session;
+use oscairn_engine_core::graph::{Connection, Port};
+use oscairn_engine_core::Event;
+use std::path::Path;
+
+const RATE: f64 = 48000.0;
+const BLOCK: usize = 256;
+const GAIN: u32 = 7;
+/// A sixteenth at 120 BPM, and its gate, in samples.
+const STEP: usize = 6000;
+const GATE: usize = 3000;
+/// The step sequencer's Lock A values.
+const LOCKS: [f64; 16] = [0.8, 0.2, 0.5, 0.35, 0.8, 0.2, 0.5, 0.35, 0.65, 0.15, 0.4, 0.25, 0.65, 0.15, 0.4, 0.25];
+/// The LFO's parameters.
+const LFO_RATE: u32 = 1;
+const LFO_SHAPE: u32 = 4;
+const LFO_DEPTH: u32 = 5;
+const SINE: u8 = 0;
+const TRIANGLE: u8 = 1;
+const SQUARE: u8 = 3;
+
+/// Blocks are compared sample for sample, rendered as fast as they run: no notes given up for load, and time for each.
+fn begin(name: &str) -> Res<Home> {
+    let home = Home::new(name)?;
+    std::env::set_var("OSCAIRN_LOAD_GUARD", "off");
+    std::env::set_var("OSCAIRN_WORKER_BUDGET_US", "50000");
+    Ok(home)
+}
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+/// A Session with two outputs, Main and B.
+fn two_outputs(frames: usize) -> Res<Rig> {
+    let ports = vec![Port { id: 0, channels: 2 }, Port { id: 1, channels: 2 }];
+    let folders = session(frames)?.bundled_plugins().to_vec();
+    let mut s = Session::with_layout(RATE, frames as u32, Vec::new(), ports)?;
+    s.set_bundled_plugins(folders);
+    let audio = s.take_audio().ok_or("no audio half")?;
+    Ok(Rig { audio, s })
+}
+/// A node's left channel alone to an output's channel.
+fn wire(s: &mut Rig, node: u32, port: u32, channel: u32) -> Res {
+    s.connect_route(&Connection { from: (node, 0, 0), to: (GRAPH_OUTPUT, port, channel), channels: 1, gain: 1.0, live: [0; 4] })
+}
+/// Main's and B's left channels, then their right ones, from sample `start` of what the Session has played.
+struct Take {
+    start: usize,
+    out: [Vec<f32>; 4],
+}
+impl Take {
+    fn at(&self, output: usize, sample: usize) -> f64 {
+        self.out.get(output).and_then(|o| o.get(sample - self.start)).map_or(f64::NAN, |&v| f64::from(v))
+    }
+    fn first(&self, output: usize) -> f64 {
+        self.at(output, self.start)
+    }
+    fn end(&self) -> usize {
+        self.start + self.out.iter().map(Vec::len).min().unwrap_or(0)
+    }
+}
+/// `seconds` in blocks of `block`; `note`: a key down at the first sample.
+fn render(s: &mut Rig, block: usize, position: &mut usize, seconds: f64, note: bool) -> Res<Take> {
+    let mut take = Take { start: *position, out: Default::default() };
+    let down = [Event::midi(0x90, 60, 100, 0)];
+    for i in 0..((seconds * RATE) as usize).div_ceil(block) {
+        s.service()?;
+        let mut out = [(); 4].map(|()| vec![0f32; block]);
+        let [l, r, bl, br] = &mut out;
+        let events: &[Event] = if note && i == 0 { &down } else { &[] };
+        assert!(s.audio.process_with(&[], &[l.as_mut_ptr(), r.as_mut_ptr(), bl.as_mut_ptr(), br.as_mut_ptr()], block as u32, events, &[], &[]), "the block renders");
+        for (whole, o) in take.out.iter_mut().zip([0, 2, 1, 3]) {
+            whole.extend(out.get(o).into_iter().flatten());
+        }
+        *position += block;
+    }
+    Ok(take)
+}
+/// The steps the take holds whole: each one's first sample and its lock.
+fn steps(take: &Take) -> impl Iterator<Item = (usize, f64)> + '_ {
+    (take.start.div_ceil(STEP)..).map_while(|k| (k * STEP + GATE <= take.end()).then(|| (k * STEP, LOCKS.iter().cycle().nth(k % LOCKS.len()).copied().unwrap_or(0.0))))
+}
+/// Every whole step, from its first sample to its gate's last: A at a(lock), B at b(lock), silent before.
+fn follows(take: &Take, a: fn(f64) -> f64, b: fn(f64) -> f64, what: &str) {
+    let mut checked = 0;
+    for (at, lock) in steps(take) {
+        for (output, expected) in [(0, a(lock)), (1, b(lock))] {
+            for sample in [at, at + GATE - 1] {
+                assert!(near(take.at(output, sample), expected), "{what}: sample {sample} of output {output} is {}, not {expected}", take.at(output, sample));
+            }
+            assert!(at == take.start || take.at(output, at - 1) == 0.0, "{what}: silent before {at}");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 5, "{what}: {checked} steps");
+}
+fn gain_of(node: u32, start: f64, end: f64, relative: bool) -> MacroTarget {
+    MacroTarget { node, param: GAIN, start, end, relative, ..MacroTarget::default() }
+}
+/// A sequencer playing two fixtures, A to Main and B to its own output, and a control over both gains, B's reversed.
+fn sequenced(sequencer: &str, fixture: &str) -> Res<(Rig, [u32; 3], u32)> {
+    let mut s = two_outputs(BLOCK)?;
+    let (seq, a, b) = (s.add("seq", sequencer, "")?, s.add("a", fixture, "")?, s.add("b", fixture, "")?);
+    for (port, node) in [(0, a), (1, b)] {
+        s.connect_notes(seq, node)?;
+        wire(&mut s, node, port, 0)?;
+    }
+    let control = s.add_macro("Lock", 0)?;
+    s.set_macro_targets(control, &[gain_of(a, 0.2, 0.6, false), gain_of(b, 0.6, 0.2, false)])?;
+    s.commit()?;
+    Ok((s, [seq, a, b], control))
+}
+
+/// The LFO's rate is a position on its log scale, 0.01 Hz to 1,357 Hz.
+fn rate_position(hz: f64) -> f64 {
+    (hz / 0.01).ln() / (1357.0f64 / 0.01).ln()
+}
+fn rate_hz(position: f64) -> f64 {
+    0.01 * (1357.0f64 / 0.01).powf(position)
+}
+/// Its points come every 32 samples, closer at high rates to keep 16 a cycle.
+fn spacing(hz: f64) -> usize {
+    (RATE / (rate_hz(rate_position(hz)) * 16.0) + 1e-6).floor().clamp(1.0, 32.0) as usize
+}
+/// The LFO's points over `samples`: each one's sample and the shape there, -1..1.
+fn points(shape: u8, hz: f64, samples: usize) -> Vec<(usize, f64)> {
+    let step = rate_hz(rate_position(hz)) / RATE;
+    let (mut phase, mut out) = (0.0f64, Vec::new());
+    for n in 0..samples {
+        if n % spacing(hz) == 0 {
+            let triangle = if phase < 0.5 { 4.0 * phase - 1.0 } else { 3.0 - 4.0 * phase };
+            out.push((n, if shape == TRIANGLE { triangle } else { (std::f64::consts::TAU * phase).sin() }));
+        }
+        phase += step;
+        if phase >= 1.0 {
+            phase -= phase.floor();
+        }
+    }
+    out
+}
+/// The LFO, `count` fixtures held to Main, B and then their right channels, and a control at 0.5 with the LFO's lane as its
+/// source and targets `a` and `b` in turn: (Session, LFO, the fixtures).
+#[allow(clippy::too_many_arguments)] // the LFO, then its two targets
+fn modulated(lfo: &str, fixture: &str, frames: usize, shape: u8, hz: f64, count: u32, a: &MacroTarget, b: &MacroTarget) -> Res<(Rig, u32, Vec<u32>)> {
+    let mut s = two_outputs(frames)?;
+    let l = s.add("lfo", lfo, "")?;
+    for (param, value) in [(LFO_RATE, rate_position(hz)), (LFO_SHAPE, f64::from(shape)), (LFO_DEPTH, 0.5)] {
+        s.set_parameter(l, param, value)?;
+    }
+    let (mut nodes, mut targets) = (Vec::new(), Vec::new());
+    for i in 0..count {
+        let node = s.add(["a", "b", "c", "d"].get(i as usize).ok_or("four at most")?, fixture, "")?;
+        s.connect_notes(GRAPH_INPUT, node)?;
+        wire(&mut s, node, i % 2, i / 2)?;
+        targets.push(MacroTarget { node, param: GAIN, ..if i % 2 == 0 { a } else { b }.clone() });
+        nodes.push(node);
+    }
+    let control = s.add_macro("LFO", 0)?;
+    s.set_macro_targets(control, &targets)?;
+    s.set_macro_source(control, l, 0)?;
+    s.commit()?;
+    s.set_macro(control, 0.5)?;
+    Ok((s, l, nodes))
+}
+fn swings() -> (MacroTarget, MacroTarget) {
+    (gain_of(0, 0.3, 0.7, true), gain_of(0, 0.7, 0.3, true))
+}
+
+#[test]
+fn a_lane_drives_a_control_as_a_knob_would() -> Res {
+    let Some([sequencer, fixture]) = fixtures(["OSCAIRN_TEST_SEQUENCER", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = begin("source-set")?;
+    let up: fn(f64) -> f64 = |x| 0.2 + 0.4 * x;
+    let down: fn(f64) -> f64 = |x| 0.6 - 0.4 * x;
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        for block in [BLOCK, 37] {
+            let (mut s, [seq, a, _], control) = sequenced(&sequencer, &fixture)?;
+            s.set_macro_source(control, seq, 0)?;
+            s.commit()?;
+            assert_eq!(s.macros().first().map(|m| (m.source_node, m.source_lane)), Some((seq, 0)));
+            s.set_playing(true);
+            let mut at = 0;
+            follows(&render(&mut s, block, &mut at, 1.0, false)?, up, down, &format!("{name}, blocks of {block}"));
+            // A knob's relative target on A adds to it: +0.1 at full. Moving it is no edit, so no commit.
+            let knob = s.add_macro("Knob", 0)?;
+            s.set_macro_targets(knob, &[gain_of(a, 0.4, 0.6, true)])?;
+            s.commit()?;
+            s.set_macro(knob, 1.0)?;
+            follows(&render(&mut s, block, &mut at, 1.0, false)?, |x| 0.3 + 0.4 * x, down, &format!("{name}, beside a knob, blocks of {block}"));
+        }
+
+        // A lane reaching its own plugin is refused, through the control or through the graph.
+        let (mut s, [seq, a, _], control) = sequenced(&sequencer, &fixture)?;
+        assert!(s.set_macro_source(control, a, 0).is_err(), "a lane driving its own plugin's parameter");
+        s.set_macro_source(control, seq, 0)?;
+        s.commit()?;
+        let params = s.parameters(seq)?;
+        let (first, last) = (params.first().ok_or("no parameters")?.id, params.last().ok_or("no parameters")?.id);
+        assert!(s.set_macro_targets(control, &[MacroTarget { node: seq, param: last, ..MacroTarget::default() }]).is_err(), "a target on the lane's own plugin");
+        s.map_parameter(a, 0, seq, first)?;
+        assert!(s.set_macro_source(control, seq, 1).is_err(), "a lane reaching its own plugin through the graph");
+        s.unmap_parameter(a, 0);
+        s.commit()?;
+
+        // Saved and loaded with the Performance.
+        let saved = home.path(&format!("lane-{name}"));
+        s.save_performance(&saved)?;
+        let mut t = two_outputs(BLOCK)?;
+        t.load_performance(&saved, false)?;
+        let source = t.macros().first().map(|m| (m.source_node, m.source_lane));
+        assert_eq!(source, Some((node(&t, "seq")?, 0)), "the source is saved and loaded");
+        t.set_playing(true);
+        follows(&render(&mut t, BLOCK, &mut 0, 1.0, false)?, up, down, &format!("{name}, loaded"));
+
+        // Undone, the lane drives nothing: the fixtures' default gain.
+        assert!(s.undo()?);
+        assert_eq!(s.macros().first().map(|m| m.source_node), Some(0), "undo takes the source away");
+        s.set_playing(true);
+        let take = render(&mut s, BLOCK, &mut 0, 0.2, false)?;
+        assert!(near(take.first(0), 0.5) && near(take.first(1), 0.5), "undone: {} and {}", take.first(0), take.first(1));
+    }
+    Ok(())
+}
+
+/// The LFO's lane through a control to relative targets modulates each gain from each point to the next, every sample
+/// checked; the gains keep their values. At 1,000 Hz its points are 3 samples apart, each reaching four targets, none lost.
+#[test]
+fn an_lfo_modulates_at_every_point() -> Res {
+    let Some([lfo, fixture]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let _home = begin("source-lfo")?;
+    let (a, b) = swings();
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        for (shape, hz, count, apart) in [(SINE, 3.0, 2, 32), (TRIANGLE, 3.0, 2, 32), (SINE, 1000.0, 4, 3)] {
+            assert_eq!(spacing(hz), apart);
+            for block in [BLOCK, 37] {
+                let what = format!("{name}, shape {shape} at {hz} Hz, blocks of {block}");
+                let (mut s, l, nodes) = modulated(&lfo, &fixture, BLOCK, shape, hz, count, &a, &b)?;
+                let take = render(&mut s, block, &mut 0, 0.5, true)?;
+                let all = points(shape, hz, take.end());
+                let mut most = 0.0f64;
+                for (&(at, w), &(next, _)) in all.iter().zip(all.iter().skip(1)) {
+                    let x = (0.5 + 0.5 * w).clamp(0.0, 1.0);
+                    for sample in at..next {
+                        for output in 0..count as usize {
+                            let expected = if output % 2 == 0 { 0.3 + 0.4 * x } else { 0.7 - 0.4 * x };
+                            assert!(near(take.at(output, sample), expected), "{what}: sample {sample} of output {output} is {}, not {expected}", take.at(output, sample));
+                        }
+                    }
+                    most = most.max((take.at(0, at) - 0.5).abs());
+                }
+                assert!(all.len() > if hz < 100.0 { 700 } else { 7900 } && near(most, 0.2), "{what}: {} points, each gain swung 0.2 either way: {most}", all.len());
+                assert_eq!(s.session_status().graph_event_drops, 0, "{what}: none dropped");
+                for &node in &nodes {
+                    assert!(near(s.parameter(node, GAIN)?, 0.5), "{what}: modulation leaves the gain's value");
+                }
+                assert!(s.macros().first().is_some_and(|m| near(m.value, 0.5)), "{what}: the control keeps its own value");
+                let graph = ask(&mut oscairn_control::JsonRpc::new(), &mut s, "graph.get", "{}");
+                assert!(l != 0 && graph.contains(r#""LFO""#), "{what}: the LFO's lane is listed by name");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A square at 3 Hz has its two values only; at 1,000 Hz it is band-limited, with points between them at each step.
+#[test]
+fn a_fast_square_is_band_limited() -> Res {
+    let Some([lfo, fixture]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let _home = begin("source-square")?;
+    place("", 0);
+    let (a, b) = swings();
+    for (hz, limited) in [(3.0, false), (1000.0, true)] {
+        let (mut s, ..) = modulated(&lfo, &fixture, BLOCK, SQUARE, hz, 2, &a, &b)?;
+        let take = render(&mut s, BLOCK, &mut 0, 0.1, true)?;
+        let between = (0..take.end()).filter(|&i| !near(take.at(0, i), 0.3) && !near(take.at(0, i), 0.7)).count();
+        assert!(if limited { between > 100 } else { between == 0 }, "at {hz} Hz, {between} samples between its two values");
+    }
+    Ok(())
+}
+
+/// Three controls on the LFO's lane at its top rate bring one gain 768 points a block, past the 512 a block holds: the newest
+/// replace the last waiting, each counted, and its plugin is never reset (its held note sounds on).
+#[test]
+fn a_full_target_thins_the_points() -> Res {
+    let Some([lfo, fixture]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let _home = begin("source-thinned")?;
+    place("", 0);
+    let (a, b) = swings();
+    let (mut s, l, nodes) = modulated(&lfo, &fixture, 512, SINE, 1357.0, 2, &a, &b)?;
+    for _ in 0..2 {
+        let more = s.add_macro("More", 0)?;
+        s.set_macro_targets(more, &[gain_of(*nodes.first().ok_or("no node")?, 0.3, 0.7, true)])?;
+        s.set_macro_source(more, l, 0)?;
+    }
+    s.commit()?;
+    let take = render(&mut s, 512, &mut 0, 0.5, true)?;
+    let (blocks, drops) = (take.end() as u64 / 512, s.session_status().graph_event_drops);
+    assert!((0..take.end()).all(|i| take.at(0, i) != 0.0), "its note sounds throughout");
+    assert!(drops > 0 && drops <= 256 * blocks, "the points thinned are counted: {drops} in {blocks} blocks");
+    Ok(())
+}
+
+/// The Basic Synth's Brightness modulated: the sound moves, the parameter does not.
+#[test]
+fn a_synths_sound_moves_and_its_parameter_stays() -> Res {
+    let Some([lfo, synth]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
+    let _home = begin("source-synth")?;
+    place("", 0);
+    let play = |driven: bool| -> Res<Vec<f32>> {
+        let mut s = two_outputs(BLOCK)?;
+        let (l, v) = (s.add("lfo", &lfo, "")?, s.add("synth", &synth, "")?);
+        s.set_parameter(l, LFO_RATE, rate_position(5.0))?;
+        s.set_parameter(v, 1, 0.5)?;
+        s.connect_notes(GRAPH_INPUT, v)?;
+        s.connect_audio(v, GRAPH_OUTPUT)?;
+        let bright = s.add_macro("Bright", 0)?;
+        s.set_macro_targets(bright, &[MacroTarget { node: v, param: 1, relative: true, ..MacroTarget::default() }])?;
+        if driven {
+            s.set_macro_source(bright, l, 0)?;
+        }
+        s.commit()?;
+        s.set_macro(bright, 0.5)?;
+        let take = render(&mut s, BLOCK, &mut 0, 0.5, true)?;
+        assert!(near(s.parameter(v, 1)?, 0.5), "Brightness keeps its value");
+        let [left, ..] = take.out;
+        Ok(left)
+    };
+    let (still, moved) = (play(false)?, play(true)?);
+    let difference: f32 = still.iter().zip(&moved).map(|(a, b)| (a - b).abs()).sum();
+    let level: f32 = still.iter().map(|v| v.abs()).sum();
+    assert!(level > 0.0 && difference > 0.05 * level, "the LFO on Brightness changes the sound: {difference} of {level}");
+    Ok(())
+}
+
+/// Saved mid-swing: an absolute target loads where the control's own value puts it, a relative one at its value, as when
+/// saved with the LFO removed. A Sound the same.
+#[test]
+fn a_save_holds_no_modulation() -> Res {
+    let Some([lfo, sequencer, fixture]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_SEQUENCER", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = begin("source-saved")?;
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        let (mut s, l, nodes) = modulated(&lfo, &fixture, BLOCK, TRIANGLE, 3.0, 2, &gain_of(0, 0.2, 0.6, false), &gain_of(0, 0.3, 0.7, true))?;
+        let a = *nodes.first().ok_or("no node")?;
+        render(&mut s, BLOCK, &mut 0, 0.1, true)?; // 0.3 of a cycle
+        let driven = s.parameter(a, GAIN)?;
+        assert!((driven - 0.4).abs() > 0.02, "{name}: mid-swing the absolute target is driven away from 0.4: {driven}");
+        let (swing, still) = (home.path(&format!("swing-{name}")), home.path(&format!("still-{name}")));
+        s.save_performance(&swing)?;
+        s.remove(l, false)?;
+        s.commit()?;
+        assert!(near(s.parameter(a, GAIN)?, 0.4), "{name}: with the LFO gone it is where the control puts it");
+        s.save_performance(&still)?;
+        for saved in [&swing, &still] {
+            let mut t = two_outputs(BLOCK)?;
+            t.load_performance(saved, false)?;
+            assert!(near(t.parameter(node(&t, "a")?, GAIN)?, 0.4) && near(t.parameter(node(&t, "b")?, GAIN)?, 0.5), "{saved}: loaded unmodulated");
+            assert!(t.macros().first().is_some_and(|m| near(m.value, 0.5)), "{saved}: the control at its own value");
+            if let Ok(l) = node(&t, "lfo") {
+                assert!(near(t.parameter(l, LFO_RATE)?, rate_position(3.0)), "{saved}: the LFO's own parameters are saved");
+            }
+        }
+
+        // A Sound, its control driven by its own sequencer's lane.
+        let mut s = two_outputs(BLOCK)?;
+        let (seq, a) = (s.add("seq", &sequencer, "")?, s.add("a", &fixture, "")?);
+        let part = s.add_part("Locks", PartInput { kind: InputKind::None, ..PartInput::default() }, None)?;
+        s.insert_into_part(part, 0, seq, ChainPlace::default())?;
+        s.insert_into_part(part, 1, a, ChainPlace::default())?;
+        s.commit()?;
+        let control = s.add_macro("Lock", part)?;
+        s.set_macro_targets(control, &[gain_of(a, 0.2, 0.6, false)])?;
+        s.set_macro_source(control, seq, 0)?;
+        s.commit()?;
+        s.set_macro(control, 0.5)?;
+        s.set_playing(true);
+        render(&mut s, BLOCK, &mut 0, 0.2, false)?;
+        s.set_playing(false);
+        render(&mut s, BLOCK, &mut 0, 0.01, false)?;
+        let driven = s.parameter(a, GAIN)?;
+        assert!((driven - 0.4).abs() > 0.02, "{name}: the lane has the target away from 0.4 as the Sound is saved: {driven}");
+        let saved = s.save_part_as_sound(part, &format!("Locks {name}"), false)?.id;
+        s.load_sound(part, &saved)?;
+        let new = s.part_from_sound(&saved)?;
+        for into in [part, new] {
+            let node = s.parts().iter().find(|p| p.id == into).and_then(|p| p.chain.get(1).copied()).ok_or("no instrument in the part")?;
+            assert!(s.macros().iter().any(|m| m.part == into && near(m.value, 0.5) && m.source_node != 0), "{name}: its control at its own value, driven by its lane");
+            assert!(near(s.parameter(node, GAIN)?, 0.4), "{name}: its target where the control puts it: {}", s.parameter(node, GAIN)?);
+        }
+    }
+    Ok(())
+}
+
+fn delivery(s: &Rig, control: u32) -> String {
+    s.macros().iter().find(|m| m.id == control).and_then(|m| m.targets.first()).map(|t| format!("{:?}", t.delivery)).unwrap_or_default()
+}
+/// RFC 0011: every relative target on a parameter that takes CLAP modulation is modulation, however its control is driven: by
+/// a knob, through a second control, by a lane through both. Its value and saved state stay, and moving the knob is no edit.
+#[test]
+fn a_knob_modulates_too() -> Res {
+    let Some([sequencer, fixture]) = fixtures(["OSCAIRN_TEST_SEQUENCER", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = begin("source-knob")?;
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        let mut s = two_outputs(BLOCK)?;
+        let (a, b, plain) = (s.add("a", &fixture, "")?, s.add("b", &fixture, "")?, s.add("fx", &fixture, "org.kick.test.effect")?);
+        for (port, node) in [(0, a), (1, b)] {
+            s.connect_notes(GRAPH_INPUT, node)?;
+            wire(&mut s, node, port, 0)?;
+        }
+        let knob = s.add_macro("Knob", 0)?;
+        s.set_macro_targets(knob, &[gain_of(a, 0.3, 0.7, true)])?;
+        s.set_macro(knob, 0.5)?;
+        s.commit()?;
+        assert_eq!(delivery(&s, knob), "Modulation", "{name}");
+        let state = |s: &mut Rig, file: &str| -> Res<Vec<u8>> {
+            let folder = home.path(&format!("{file}-{name}"));
+            s.save_state(a, &folder).map_err(|e| e.message)?;
+            std::fs::read(Path::new(&folder).join("state.clap")).map_err(|e| e.to_string())
+        };
+        let rest = state(&mut s, "rest")?;
+        let undo = s.history().0;
+        s.set_macro(knob, 1.0)?;
+        let mut at = 0;
+        let take = render(&mut s, BLOCK, &mut at, 0.02, true)?;
+        assert!(near(take.first(0), 0.7) && near(take.at(0, take.end() - 1), 0.7), "{name}: the knob at its top modulates A's 0.5 by 0.2: {}", take.first(0));
+        assert!(near(s.parameter(a, GAIN)?, 0.5) && s.history().0 == undo, "{name}: its value stays, and moving the knob is no edit");
+        assert_eq!(state(&mut s, "up")?, rest, "{name}: A's state is the same with the knob at rest and at its top");
+        let saved = home.path(&format!("knob-{name}"));
+        s.save_performance(&saved)?;
+        let mut t = two_outputs(BLOCK)?;
+        t.load_performance(&saved, false)?;
+        let take = render(&mut t, BLOCK, &mut 0, 0.02, true)?;
+        assert!(near(t.parameter(node(&t, "a")?, GAIN)?, 0.5) && near(take.first(0), 0.7), "{name}: loaded, the saved knob modulates it again: {}", take.first(0));
+        s.set_macro(knob, 0.5)?;
+        assert!(near(render(&mut s, BLOCK, &mut at, 0.02, false)?.first(0), 0.5), "{name}: back at the middle, none");
+        s.set_macro(knob, 0.0)?;
+        s.set_macro_targets(knob, &[])?;
+        assert!(near(render(&mut s, BLOCK, &mut at, 0.02, false)?.first(0), 0.5), "{name}: a target taken away takes its modulation with it");
+
+        // Super drives Assign, whose relative target modulates B: by a knob, then by the sequencer's lane.
+        let (assign, over) = (s.add_macro("Assign", 0)?, s.add_macro("Super", 0)?);
+        s.set_macro_targets(assign, &[gain_of(b, 0.3, 0.7, true)])?;
+        s.set_macro_targets(over, &[MacroTarget { kind: TargetKind::Macro, macro_id: assign, ..MacroTarget::default() }])?;
+        s.commit()?;
+        s.set_macro(over, 0.0)?;
+        let take = render(&mut s, BLOCK, &mut at, 0.02, false)?;
+        assert!(near(take.first(1), 0.3) && near(s.parameter(b, GAIN)?, 0.5), "{name}: Super at 0 modulates B by -0.2: {}", take.first(1));
+        let seq = s.add("seq", &sequencer, "")?;
+        s.connect_notes(seq, b)?;
+        s.set_macro_source(over, seq, 0)?;
+        s.commit()?;
+        assert_eq!(delivery(&s, assign), "LaneModulation", "{name}");
+        s.set_playing(true);
+        let take = render(&mut s, BLOCK, &mut 0, 0.7, false)?;
+        let heard: Vec<_> = steps(&take).map(|(at, lock)| (take.at(1, at), 0.3 + 0.4 * lock)).collect();
+        assert!(heard.len() >= 5 && heard.iter().all(|&(got, expected)| near(got, expected)), "{name}: the lane through two controls: {heard:?}");
+        assert!(near(s.parameter(b, GAIN)?, 0.5), "{name}: the lane leaves B's value");
+        s.set_playing(false);
+
+        // A parameter that takes no modulation gets the sum as its value.
+        let sum = s.add_macro("Plain", 0)?;
+        s.set_macro_targets(sum, &[gain_of(plain, 0.3, 0.7, true)])?;
+        s.commit()?;
+        assert_eq!(delivery(&s, sum), "Value", "{name}");
+        s.set_macro(sum, 1.0)?;
+        s.service()?;
+        assert!(near(s.parameter(plain, GAIN)?, 0.7), "{name}: {}", s.parameter(plain, GAIN)?);
+    }
+    Ok(())
+}

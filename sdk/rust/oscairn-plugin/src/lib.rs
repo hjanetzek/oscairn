@@ -13,9 +13,12 @@
 pub use clap_sys;
 pub use oscairn_clap_sys as sys;
 
+pub mod contexts;
 mod ffi;
+mod presets;
 mod state;
 pub mod testing;
+pub mod voices;
 
 /// The README's example, compiled.
 #[cfg(doctest)]
@@ -24,11 +27,16 @@ pub struct ReadmeExample;
 
 #[doc(hidden)]
 pub use ffi::{Class, Factory};
+#[doc(hidden)]
+pub use presets::PresetFactory;
+pub use presets::{Declarations, Listing, PresetLocation, Presets};
 pub use state::{read as read_state, write as write_state, SavedState};
 
-use clap_sys::events::clap_event_transport;
-use std::ffi::CStr;
+use clap_sys::events::*;
+use std::ffi::{CStr, CString};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// The CLAP version the entry announces: the vendored headers' (1.2.10), as the Rust host's.
 pub const CLAP_VERSION: clap_sys::version::clap_version = clap_sys::version::clap_version { major: 1, minor: 2, revision: 10 };
@@ -90,13 +98,17 @@ pub struct Param {
     /// A stepped parameter's value names, from `min` up.
     pub labels: &'static [&'static str],
     pub hint: Hint,
+    /// The page or tab it is on, an id of [`Plugin::TABS`]; 0: where its module path puts it.
+    pub tab: u32,
+    /// A stepped parameter's value icons (`sys::oscairn_icon`), from `min` up; 0 for a value without one.
+    pub icons: &'static [u32],
 }
 
 use clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_STEPPED};
 
 impl Param {
     pub const fn new(id: u32, name: &'static str, min: f64, max: f64, default: f64) -> Param {
-        Param { id, name, module: "", min, max, default, flags: CLAP_PARAM_IS_AUTOMATABLE, unit: "", labels: &[], hint: Hint::NONE }
+        Param { id, name, module: "", min, max, default, flags: CLAP_PARAM_IS_AUTOMATABLE, unit: "", labels: &[], hint: Hint::NONE, tab: 0, icons: &[] }
     }
     pub const fn module(mut self, module: &'static str) -> Param {
         self.module = module;
@@ -145,6 +157,16 @@ impl Param {
         self.hint.view = view;
         self.hint.field = field;
         self.hint.index = index;
+        self
+    }
+    /// On the page or tab `id` of [`Plugin::TABS`].
+    pub const fn tab(mut self, id: u32) -> Param {
+        self.tab = id;
+        self
+    }
+    /// A stepped parameter's icons (`sys::oscairn_icon`), from `min` up.
+    pub const fn icons(mut self, icons: &'static [u32]) -> Param {
+        self.icons = icons;
         self
     }
     pub fn is_stepped(&self) -> bool {
@@ -287,6 +309,7 @@ impl Note {
 
 /// What reaches a plugin between runs of samples, at its sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Event {
     NoteOn {
         note: Note,
@@ -321,6 +344,63 @@ pub enum Event {
         port: u16,
         data: [u8; 3],
     },
+    /// The free-running beat position (`oscairn.beat`, with [`Plugin::BEAT_EVENTS`]) in CLAP_BEATTIME_FACTOR units,
+    /// and the beats per minute it moves at.
+    Beat {
+        beats: i64,
+        tempo: f64,
+    },
+    /// The part's key, scale and held chord changed (`oscairn.harmony`, with [`Plugin::HARMONY_EVENTS`]).
+    Harmony(Harmony),
+}
+
+/// A part's harmony (`oscairn.harmony`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Harmony {
+    /// The key's root, 0 (C) to 11.
+    pub key_root: u8,
+    /// The chord's root, 0 to 11; 0 with no chord.
+    pub chord_root: u8,
+    /// `sys::oscairn_chord_type`.
+    pub chord_type: u8,
+    /// The lowest held key's pitch class; 0 with no keys.
+    pub chord_bass: u8,
+    /// Bit n: the pitch class n semitones above `key_root` is in the scale.
+    pub scale: u16,
+    /// The keys held at the part's input: bit k of `held[k / 64]` for MIDI key k.
+    pub held: [u64; 2],
+}
+
+impl From<sys::oscairn_harmony> for Harmony {
+    fn from(h: sys::oscairn_harmony) -> Harmony {
+        Harmony { key_root: h.key_root, chord_root: h.chord_root, chord_type: h.chord_type, chord_bass: h.chord_bass, scale: h.scale, held: h.held }
+    }
+}
+
+/// An output lane of `oscairn.param-target`: what [`Block::param_target`] sends on, mapped by the user to another
+/// plugin's parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lane {
+    pub lane: u32,
+    pub name: &'static str,
+}
+
+/// What a [`Block::param_target`] does to its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetMode {
+    /// The value, 0 to 1 over the target's range.
+    Set,
+    /// A modulation, -1 to 1 of the target's range.
+    Modulate,
+}
+
+/// A page (`parent` 0) or a tab under one of the plugin's own editor layout (`oscairn.ui`). Ids are nonzero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub id: u32,
+    pub parent: u32,
+    /// At most 63 bytes.
+    pub name: &'static str,
 }
 
 /// What `process` returns: whether the host may stop calling it (docs/plugin-porting.md, "Say when you are
@@ -339,14 +419,17 @@ pub enum Status {
 pub struct Block<'a> {
     inputs: &'a [clap_sys::audio_buffer::clap_audio_buffer],
     outputs: &'a [clap_sys::audio_buffer::clap_audio_buffer],
-    out: Option<&'a clap_sys::events::clap_output_events>,
+    out: Option<&'a clap_output_events>,
     transport: Option<&'a clap_event_transport>,
     params: &'a Params,
     start: u32,
     end: u32,
     rate: f64,
     steady_time: i64,
-    frames: u32, // the host's whole block
+    frames: u32,                      // the host's whole block
+    target_space: Option<u16>,        // oscairn.param-target's, when the host has it
+    ring_out: Option<&'a [*mut f32]>, // four channels of the whole block
+    active: [u64; 2],                 // the input and output ports the host activated, a bit each
 }
 
 impl<'a> Block<'a> {
@@ -384,6 +467,27 @@ impl<'a> Block<'a> {
     }
     pub fn input_ports(&self) -> usize {
         self.inputs.len()
+    }
+    /// Whether the host uses input `port`; always true without [`Plugin::PORT_ACTIVATION`].
+    pub fn input_active(&self, port: usize) -> bool {
+        port >= 64 || self.active[0] >> port & 1 != 0
+    }
+    /// As [`Block::input_active`], for output `port`: nothing need be rendered to one that is not active.
+    pub fn output_active(&self, port: usize) -> bool {
+        port >= 64 || self.active[1] >> port & 1 != 0
+    }
+    /// This run of the stereo pair the retiring sounds' main output is added into instead of the main port, when the
+    /// host gave one ([`Plugin::RING_OUT`]): the sounds no channel plays, or, `fading`, those that
+    /// [`contexts::Change::ChokeRetiring`] is fading out.
+    pub fn ring_out(&mut self, fading: bool) -> Option<[&mut [f32]; 2]> {
+        let pair = self.ring_out?.get(if fading { 2..4 } else { 0..2 })?;
+        let (left, right, frames) = (pair[0], pair[1], self.frames());
+        if left == right {
+            return None;
+        }
+        // SAFETY: two distinct channels of the host's buffer for this block (ffi.rs checked them non-null), this run's
+        // frames, borrowed through &mut self.
+        Some([left, right].map(|p| unsafe { std::slice::from_raw_parts_mut(p.add(self.start as usize), frames) }))
     }
     /// Output `port`'s channel count (0 for no such port).
     pub fn channels(&self, port: usize) -> usize {
@@ -451,24 +555,115 @@ impl<'a> Block<'a> {
     /// frames (it may be the block's end). An instrument sends one for every note it ends, so the host stops
     /// charging it for the voice. False when the host's queue is full.
     pub fn note_end(&mut self, note: Note, at: u32) -> bool {
-        let Some(out) = self.out else { return false };
-        let event = clap_sys::events::clap_event_note {
-            header: clap_sys::events::clap_event_header {
-                size: std::mem::size_of::<clap_sys::events::clap_event_note>() as u32,
-                time: self.start.saturating_add(at).min(self.frames),
-                space_id: clap_sys::events::CLAP_CORE_EVENT_SPACE_ID,
-                type_: clap_sys::events::CLAP_EVENT_NOTE_END,
-                flags: 0,
+        self.push(&self.note(CLAP_EVENT_NOTE_END, note, 0.0, at))
+    }
+    /// Sends an event to the host at `start + at` (capped at the block's frames): a note, choke, expression or MIDI
+    /// message on a note output port, or a parameter the plugin changed itself, which is stored in [`Params`] too when
+    /// it is for every note. False when the host refuses it, for a parameter the table does not have or a value that
+    /// is not finite, and for [`Event::Beat`] and [`Event::Harmony`], which only a host sends.
+    pub fn send(&mut self, event: &Event, at: u32) -> bool {
+        match *event {
+            Event::NoteOn { note, velocity } => self.push(&self.note(CLAP_EVENT_NOTE_ON, note, velocity, at)),
+            Event::NoteOff { note, velocity } => self.push(&self.note(CLAP_EVENT_NOTE_OFF, note, velocity, at)),
+            Event::Choke(note) => self.push(&self.note(CLAP_EVENT_NOTE_CHOKE, note, 0.0, at)),
+            Event::Expression { note, kind, value } => self.push(&clap_event_note_expression {
+                header: self.header::<clap_event_note_expression>(CLAP_EVENT_NOTE_EXPRESSION, at),
+                expression_id: kind,
+                note_id: note.id,
+                port_index: note.port,
+                channel: note.channel,
+                key: note.key,
+                value,
+            }),
+            Event::Param { id, value, note } => {
+                if !value.is_finite() || self.params.index(id).is_none() {
+                    return false;
+                }
+                let value = if note == Note::ANY && self.params.set_clamped(id, value) { self.params.get(id) } else { value };
+                self.push(&clap_event_param_value {
+                    header: self.header::<clap_event_param_value>(CLAP_EVENT_PARAM_VALUE, at),
+                    param_id: id,
+                    cookie: std::ptr::null_mut(),
+                    note_id: note.id,
+                    port_index: note.port,
+                    channel: note.channel,
+                    key: note.key,
+                    value,
+                })
+            }
+            Event::Modulation { id, amount, note } => {
+                amount.is_finite()
+                    && self.params.index(id).is_some()
+                    && self.push(&clap_event_param_mod {
+                        header: self.header::<clap_event_param_mod>(CLAP_EVENT_PARAM_MOD, at),
+                        param_id: id,
+                        cookie: std::ptr::null_mut(),
+                        note_id: note.id,
+                        port_index: note.port,
+                        channel: note.channel,
+                        key: note.key,
+                        amount,
+                    })
+            }
+            Event::Midi { port, data } => self.push(&clap_event_midi { header: self.header::<clap_event_midi>(CLAP_EVENT_MIDI, at), port_index: port, data }),
+            Event::Beat { .. } | Event::Harmony(_) => false,
+        }
+    }
+    /// Sends a whole System Exclusive message (0xF0 to 0xF7) on a note output port.
+    pub fn send_sysex(&mut self, port: u16, data: &[u8], at: u32) -> bool {
+        let header = self.header::<clap_event_midi_sysex>(CLAP_EVENT_MIDI_SYSEX, at);
+        u32::try_from(data.len()).is_ok_and(|size| self.push(&clap_event_midi_sysex { header, port_index: port, buffer: data.as_ptr(), size }))
+    }
+    /// Says the user began (or ended) turning parameter `id` in the plugin; its values between go by [`Block::send`].
+    pub fn gesture(&mut self, id: u32, begin: bool, at: u32) -> bool {
+        let type_ = if begin { CLAP_EVENT_PARAM_GESTURE_BEGIN } else { CLAP_EVENT_PARAM_GESTURE_END };
+        self.params.index(id).is_some() && self.push(&clap_event_param_gesture { header: self.header::<clap_event_param_gesture>(type_, at), param_id: id })
+    }
+    /// Sends a value on output lane `lane` of [`Plugin::LANES`] (`oscairn.param-target`), for one note or
+    /// [`Note::ANY`]. False when the host does not know the extension or refuses it, or `value` is not finite.
+    pub fn param_target(&mut self, lane: u32, mode: TargetMode, value: f64, note: Note, at: u32) -> bool {
+        let Some(space_id) = self.target_space.filter(|_| value.is_finite()) else { return false };
+        let header = self.header::<sys::oscairn_event_param_target>(sys::OSCAIRN_EVENT_PARAM_TARGET as u16, at);
+        self.push(&sys::oscairn_event_param_target {
+            header: clap_event_header { space_id, ..header },
+            lane,
+            mode: match mode {
+                TargetMode::Set => sys::oscairn_param_target_mode::OSCAIRN_PARAM_TARGET_SET,
+                TargetMode::Modulate => sys::oscairn_param_target_mode::OSCAIRN_PARAM_TARGET_MODULATE,
             },
             note_id: note.id,
             port_index: note.port,
             channel: note.channel,
             key: note.key,
-            velocity: 0.0,
-        };
-        // SAFETY: the host's queue, during its process or flush call; the event is copied before try_push returns.
-        out.try_push.is_some_and(|push| unsafe { push(out, &event.header) })
+            value,
+        })
     }
+    /// The header of a core event T at `start + at`, capped at the block's frames.
+    fn header<T>(&self, type_: u16, at: u32) -> clap_event_header {
+        clap_event_header {
+            size: std::mem::size_of::<T>() as u32,
+            time: self.start.saturating_add(at).min(self.frames),
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_,
+            flags: 0,
+        }
+    }
+    fn note(&self, type_: u16, note: Note, velocity: f64, at: u32) -> clap_event_note {
+        let header = self.header::<clap_event_note>(type_, at);
+        clap_event_note { header, note_id: note.id, port_index: note.port, channel: note.channel, key: note.key, velocity }
+    }
+    /// Gives the host an event, T being a CLAP event that starts with its header.
+    fn push<T>(&self, event: &T) -> bool {
+        let Some(out) = self.out else { return false };
+        // SAFETY: the host's queue, during its process or flush call; the event is copied before try_push returns.
+        out.try_push.is_some_and(|push| unsafe { push(out, std::ptr::from_ref(event).cast()) })
+    }
+}
+
+/// The plugin binary's path, as the host gave it to `clap_entry.init` (a bundle's folder on macOS), to find files
+/// shipped beside it.
+pub fn plugin_path() -> Option<&'static Path> {
+    ffi::PLUGIN_PATH.get().map(PathBuf::as_path)
 }
 
 /// The host, as a plugin may call it. `request_process` and `request_callback` are for any thread; `resolve` is
@@ -537,6 +732,70 @@ impl Host {
             unsafe { f(self.0, flags) }
         }
     }
+    /// [thread-safe] Asks for a parameter flush or a block, so a parameter the plugin changed reaches the host.
+    pub fn request_flush(&self) {
+        let flush =
+            self.extension::<clap_sys::ext::params::clap_host_params>(clap_sys::ext::params::CLAP_EXT_PARAMS.to_bytes_with_nul()).and_then(|e| e.request_flush);
+        if let Some(f) = flush {
+            // SAFETY: the host's table; request_flush is for any thread but the audio thread's process (CLAP).
+            unsafe { f(self.0) }
+        }
+    }
+    /// [main-thread] Tells the host the plugin's state changed by something other than a parameter, so it is saved.
+    pub fn mark_dirty(&self) {
+        let dirty =
+            self.extension::<clap_sys::ext::state::clap_host_state>(clap_sys::ext::state::CLAP_EXT_STATE.to_bytes_with_nul()).and_then(|e| e.mark_dirty);
+        if let Some(f) = dirty {
+            // SAFETY: the host's table, on the main thread (this method's contract).
+            unsafe { f(self.0) }
+        }
+    }
+    /// [thread-safe] Writes to the host's log at `severity` (`clap_sys::ext::log::CLAP_LOG_*`). It allocates, so not
+    /// from the audio thread.
+    pub fn log(&self, severity: i32, message: &str) {
+        let log = self.extension::<clap_sys::ext::log::clap_host_log>(clap_sys::ext::log::CLAP_EXT_LOG.to_bytes_with_nul()).and_then(|e| e.log);
+        if let (Some(f), Ok(message)) = (log, CString::new(message.replace('\0', " "))) {
+            // SAFETY: the host's table and our NUL-terminated text, live through the call.
+            unsafe { f(self.0, severity, message.as_ptr()) }
+        }
+    }
+    /// [main-thread] The harmony of the last [`Event::Harmony`] the host sent; None before the first, and without
+    /// [`Plugin::HARMONY_EVENTS`].
+    pub fn harmony(&self) -> Option<Harmony> {
+        let get = self.extension::<sys::oscairn_host_harmony>(sys::OSCAIRN_EXT_HARMONY).and_then(|e| e.get)?;
+        let mut h = sys::oscairn_harmony::default();
+        // SAFETY: the host's table and our structure, on the main thread (this method's contract).
+        unsafe { get(self.0, &mut h) }.then(|| h.into())
+    }
+    /// [main-thread] The installed library items of `type_` whose document version is at most `max_version` (0: any),
+    /// by name (`oscairn.assets` draft 5); empty from a host without it.
+    pub fn items(&self, type_: &str, max_version: u32) -> Vec<Item> {
+        // Draft 5's id only: an older host's table ends before these two.
+        let ext = self.extension::<sys::oscairn_host_assets>(sys::OSCAIRN_EXT_ASSETS);
+        let Some((count, get)) = ext.and_then(|e| Some((e.item_count?, e.item_get?))) else { return Vec::new() };
+        let Ok(type_) = CString::new(type_) else { return Vec::new() };
+        // SAFETY: the host's calls with our NUL-terminated text and structure, on the main thread (this method's contract).
+        unsafe {
+            (0..count(self.0, type_.as_ptr(), max_version).min(sys::OSCAIRN_ITEMS_MAX))
+                .filter_map(|i| {
+                    let mut item = sys::oscairn_item::default();
+                    get(self.0, i, &mut item).then(|| Item::from_raw(&item))
+                })
+                .collect()
+        }
+    }
+    /// The host's own table, for an extension this has no method for (`sys` and `clap_sys` have their types).
+    pub fn as_ptr(&self) -> *const clap_sys::host::clap_host {
+        self.0
+    }
+    /// The id the host gives the event space `name`, or None when it does not know it. [main-thread]
+    fn event_space(&self, name: &CStr) -> Option<u16> {
+        use clap_sys::ext::event_registry::{clap_host_event_registry, CLAP_EXT_EVENT_REGISTRY};
+        let query = self.extension::<clap_host_event_registry>(CLAP_EXT_EVENT_REGISTRY.to_bytes_with_nul()).and_then(|e| e.query)?;
+        let mut id = CLAP_CORE_EVENT_SPACE_ID;
+        // SAFETY: the host's table, our NUL-terminated name and out value.
+        (unsafe { query(self.0, name.as_ptr(), &mut id) } && id != CLAP_CORE_EVENT_SPACE_ID).then_some(id)
+    }
     fn extension<T>(&self, id: &[u8]) -> Option<&T> {
         // SAFETY: the host's table; get_extension takes a NUL-terminated id (the sys constants are).
         unsafe { (*self.0).get_extension.map(|f| f(self.0, id.as_ptr().cast()).cast::<T>()).and_then(|p| p.as_ref()) }
@@ -571,7 +830,7 @@ fn text(chars: &[std::ffi::c_char]) -> String {
 /// Copies `s` into a fixed C array with its NUL; false when it does not fit.
 fn copy(s: &str, to: &mut [std::ffi::c_char]) -> bool {
     let fits = s.len() < to.len();
-    let n = s.len().min(to.len().saturating_sub(1));
+    let n = s.floor_char_boundary(to.len().saturating_sub(1));
     for (d, b) in to.iter_mut().zip(&s.as_bytes()[..n]) {
         *d = *b as std::ffi::c_char;
     }
@@ -604,6 +863,66 @@ impl Asset {
     }
 }
 
+/// An installed library item (`oscairn.assets` draft 5, RFC 0052).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub type_: String,
+    pub id: String,
+    pub name: String,
+    /// Its contents' SHA-256 as the host computed it.
+    pub sha256: String,
+    /// The library holding it; empty for the user's own storage.
+    pub library: String,
+    /// Its document, read-only.
+    pub path: PathBuf,
+    pub version: u32,
+}
+
+impl Item {
+    fn from_raw(i: &sys::oscairn_item) -> Item {
+        Item {
+            type_: text(&i.type_),
+            id: text(&i.id),
+            name: text(&i.name),
+            sha256: text(&i.sha256),
+            library: text(&i.library),
+            path: text(&i.path).into(),
+            version: i.version,
+        }
+    }
+}
+
+/// What the host may ask on the main thread while a block is being processed: the item choice, and value texts that
+/// depend on the instance. A [`Plugin`] method could not answer then without silencing the block (`&mut self` is held
+/// by it), so the plugin gives out this object, sharing what it needs with the audio side by atomics or a queue the
+/// audio thread never waits on. Return it from [`Plugin::main_thread`].
+pub trait MainThread: Send + Sync {
+    /// A value's text when it is not [`Plugin::value_to_text`]'s: a loaded model's name.
+    fn value_to_text(&self, _id: u32, _value: f64) -> Option<String> {
+        None
+    }
+    /// The other way; None leaves the text to [`Plugin::text_to_value`].
+    fn text_to_value(&self, _id: u32, _text: &str) -> Option<f64> {
+        None
+    }
+    /// The user chose `item` in the layout's item picker `picker`, of type `type_`; None is the plugin's built-in
+    /// model, which is never refused (`oscairn.item-choice`, with [`Plugin::ITEM_CHOICE`]). Read and check it here,
+    /// play it from one of the next blocks, and keep picker, type, id and SHA-256 in the state; `params` may be set to
+    /// go with it (then call [`Host::rescan_params`]). On Ok the crate tells the host the state changed; on Err change
+    /// nothing: the reason is shown to the user.
+    fn set_item(&self, _picker: &str, _type_: &str, _item: Option<&Item>, _params: &Params) -> Result<(), String> {
+        Err("no such picker".into())
+    }
+    /// The id and SHA-256 of `picker`'s item; None for the built-in model or a picker there is not.
+    fn item(&self, _picker: &str) -> Option<(String, String)> {
+        None
+    }
+}
+
+/// A sound context's parameter value, as the host prepares one and reads it back.
+pub type SoundParameter = sys::oscairn_sound_parameter;
+/// An FM algorithm's routing, for [`Plugin::algorithm`].
+pub type Algorithm = sys::oscairn_fm_algorithm;
 /// What activating allocates (`oscairn.memory`, RFC 0025): bytes once per instance, per context, and of assets.
 pub type Memory = sys::oscairn_memory;
 /// An effect context's shared and per-context resource report (`oscairn.effect-contexts`).
@@ -655,6 +974,35 @@ pub trait Plugin: Sized + Send + 'static {
     const VOICE_IMPORTANCE: bool = false;
     /// Every voice follows CLAP_NOTE_EXPRESSION_VOLUME, so the host's own fade before a choke works.
     const HONORS_VOLUME: bool = false;
+    /// Offer `oscairn.item-choice`, answered by [`Plugin::main_thread`]'s object.
+    const ITEM_CHOICE: bool = false;
+    /// Offer `clap.preset-load` ([`Plugin::load_preset`]).
+    const PRESET_LOAD: bool = false;
+    /// Offer `clap.audio-ports-activation`: [`Block::input_active`] and [`Block::output_active`] say which ports the
+    /// host uses.
+    const PORT_ACTIVATION: bool = false;
+    /// Offer `oscairn.sound-contexts`, answered by [`Plugin::sound_contexts`]'s object. Its snapshot is the plugin's
+    /// state, so [`Plugin::save_state`] and [`Plugin::load_foreign`] must hold every sound, not the parameters alone.
+    const SOUND_CONTEXTS: bool = false;
+    /// Offer sound contexts prepared from the plugin's presets ([`contexts::Sounds::preset`]).
+    const PRESET_CONTEXTS: bool = false;
+    /// With [`Plugin::SOUND_CONTEXTS`], offer `oscairn.sound-snapshots` ([`contexts::Sounds::read_snapshot`]).
+    const SOUND_SNAPSHOTS: bool = false;
+    /// With [`Plugin::SOUND_SNAPSHOTS`], the plugin renders retiring sounds into [`Block::ring_out`] and fades them on
+    /// [`contexts::Change::ChokeRetiring`].
+    const RING_OUT: bool = false;
+    /// With [`Plugin::SOUND_SNAPSHOTS`], one sound can be saved and read alone ([`Plugin::save_sound`] and
+    /// [`contexts::Sounds::values`]), so a host may share the instance between parts.
+    const SAVES_SOUNDS: bool = false;
+    /// Ask the host for [`Event::Beat`] at the start of every block.
+    const BEAT_EVENTS: bool = false;
+    /// Ask the host for [`Event::Harmony`], and so [`Host::harmony`].
+    const HARMONY_EVENTS: bool = false;
+    /// The output lanes of `oscairn.param-target`, sent on with [`Block::param_target`].
+    const LANES: &'static [Lane] = &[];
+    /// The editor's pages and tabs in order (`oscairn.ui`): at most 16 pages of 16 tabs. [`Param::tab`] puts a
+    /// parameter on one. Empty: they come from the module paths.
+    const TABS: &'static [Tab] = &[];
     /// Apply every event before rendering the block, ignoring CLAP event times (the C++ Split and
     /// Join do: a parameter change inside the block applies to the whole block). `render` is called
     /// once for the whole block; `event` receives every event first with an empty run.
@@ -679,6 +1027,11 @@ pub trait Plugin: Sized + Send + 'static {
     /// [audio-thread] An event at its own sample time (even when it comes after a later-timed event), before the
     /// run of samples that follows it.
     fn event(&mut self, _event: &Event, _block: &mut Block) {}
+    /// [audio-thread] A whole System Exclusive message on a note port, at its own sample time; `data` lives for the call.
+    fn sysex(&mut self, _port: u16, _data: &[u8], _block: &mut Block) {}
+    /// [audio-thread] A block begins, before its first event: apply what the main thread queued
+    /// ([`contexts::Playing::next_change`]) and give up the voices past a limit.
+    fn begin_block(&mut self, _block: &mut Block) {}
     /// [audio-thread] Renders one run of samples between two events. The crate calls it once at the end of every
     /// block for the remaining run, possibly with zero frames; events outside the core event space are ignored.
     fn render(&mut self, block: &mut Block);
@@ -691,6 +1044,24 @@ pub trait Plugin: Sized + Send + 'static {
     /// (no voice, no tail). `input_silent`: every input sample of the block was zero (true with no inputs).
     fn status(&self, _input_silent: bool) -> Status {
         Status::Continue
+    }
+    /// [main-thread] The object that answers the host while a block runs, asked once when the plugin is made.
+    fn main_thread(&self) -> Option<Arc<dyn MainThread>> {
+        None
+    }
+    /// [main-thread] The plugin's [`contexts::Sounds`], asked once when it is made ([`Plugin::SOUND_CONTEXTS`]).
+    fn sound_contexts(&self) -> Option<Arc<dyn contexts::SoundContexts>> {
+        None
+    }
+    /// [main-thread, no block running] Writes a whole state holding only sound `id`, as its default played by every
+    /// channel on the main output ([`Plugin::SAVES_SOUNDS`]); false for an unknown id.
+    fn save_sound(&self, _id: u32, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+    /// [main-thread] Loads one of the plugin's presets ([`Plugin::PRESET_LOAD`]). `params` is at the defaults; on Err
+    /// the crate puts it back as it was.
+    fn load_preset(&mut self, _location: PresetLocation, _key: Option<&str>, _params: &Params) -> Result<(), String> {
+        Err("no such preset".into())
     }
     /// [main-thread] What [`Plugin::request_callback`](Host::request_callback) asked for.
     fn on_main_thread(&mut self) {}
@@ -722,16 +1093,28 @@ pub trait Plugin: Sized + Send + 'static {
         None
     }
     /// [main-thread] Whether parameter `id` is hidden (`CLAP_PARAM_IS_HIDDEN`) when it differs from the table's
-    /// `.hidden()` flag: `Some(true)` hides it, `Some(false)` shows it, `None` keeps the table's flag. Call
+    /// `.hidden()` flag: `Some(true)` hides it and its `oscairn.ui` hint, `Some(false)` shows it, `None` keeps the
+    /// table's flag. Call
     /// [`Host::rescan_params`] with CLAP_PARAM_RESCAN_INFO when it changes.
     fn param_hidden(&self, _id: u32) -> Option<bool> {
         None
     }
+    /// [main-thread] How long the envelope stage of the time or rate parameter `id` takes at `value`, in seconds
+    /// (`oscairn.ui`), so its curve is drawn by time; None when it has none. Approximate is enough.
+    fn seconds(_id: u32, _value: f64) -> Option<f64> {
+        None
+    }
+    /// [main-thread] The operator routing of the algorithm parameter `id` at `value` (`oscairn.ui`).
+    fn algorithm(_id: u32, _value: u32) -> Option<Algorithm> {
+        None
+    }
     /// [main-thread] A value's text; the default is [`Param::text`]. Return Err(()) to refuse the value.
+    #[allow(clippy::result_unit_err)] // there is nothing to say: CLAP takes only false
     fn value_to_text(id: u32, value: f64) -> Result<String, ()> {
         Self::PARAMS.iter().find(|p| p.id == id).map(|p| p.text(value)).ok_or(())
     }
     /// [main-thread] Parameter `id`'s value from `text`; the default is [`Param::parse`]. Return Err(()) to refuse.
+    #[allow(clippy::result_unit_err)]
     fn text_to_value(id: u32, text: &str) -> Result<f64, ()> {
         Self::PARAMS.iter().find(|p| p.id == id).and_then(|p| p.parse(text)).ok_or(())
     }
@@ -795,14 +1178,23 @@ pub trait Plugin: Sized + Send + 'static {
 }
 
 /// Exports plugins as this binary's `clap_entry`: `oscairn_plugin::entry!(Gain, Sine);` once, at the crate's root
-/// (a `cdylib`). One binary may hold several plugins; each needs its own id.
+/// (a `cdylib`). One binary may hold several plugins; each needs its own id. `entry!(Synth; presets = Factory);` also
+/// exports a preset provider ([`Presets`]).
 #[macro_export]
 macro_rules! entry {
-    ($($plugin:ty),+ $(,)?) => {
+    ($($plugin:ty),+ $(,)? $(; presets = $presets:ty)?) => {
         #[doc(hidden)]
         static OSCAIRN_PLUGIN_FACTORY: $crate::Factory = $crate::Factory::new(&[$($crate::Class::of::<$plugin>()),+]);
         #[doc(hidden)]
         unsafe extern "C" fn oscairn_plugin_get_factory(id: *const ::std::ffi::c_char) -> *const ::std::ffi::c_void {
+            $(
+                static PRESETS: $crate::PresetFactory = $crate::PresetFactory::of::<$presets>();
+                // SAFETY: the host's NUL-terminated id (CLAP).
+                let presets = unsafe { PRESETS.get(id) };
+                if !presets.is_null() {
+                    return presets;
+                }
+            )?
             // SAFETY: the host's NUL-terminated id (CLAP).
             unsafe { OSCAIRN_PLUGIN_FACTORY.get(id) }
         }

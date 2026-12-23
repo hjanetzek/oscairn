@@ -332,6 +332,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "oscairn-audio-host"
+version = "0.1.0"
+
+[[package]]
 name = "oscairn-clap-host"
 version = "0.1.0"
 dependencies = [
@@ -374,9 +378,28 @@ dependencies = [
  "clap-sys",
  "oscairn-clap-host",
  "oscairn-clap-sys",
- "oscairn-lv2-urids",
+ "oscairn-lv2-host",
  "oscairn-package",
  "serde_json",
+]
+
+[[package]]
+name = "oscairn-engine-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "oscairn-audio-host",
+ "oscairn-control",
+ "oscairn-engine-core",
+ "oscairn-hosts-common",
+]
+
+[[package]]
+name = "oscairn-engine-timing"
+version = "0.1.0"
+dependencies = [
+ "oscairn-engine-core",
+ "oscairn-layout",
 ]
 
 [[package]]
@@ -384,11 +407,20 @@ name = "oscairn-hardware-timeline"
 version = "0.1.0"
 
 [[package]]
+name = "oscairn-hosts-common"
+version = "0.1.0"
+dependencies = [
+ "oscairn-audio-host",
+ "oscairn-control",
+ "oscairn-hardware-timeline",
+]
+
+[[package]]
 name = "oscairn-layout"
 version = "0.1.0"
 
 [[package]]
-name = "oscairn-lv2-urids"
+name = "oscairn-lv2-host"
 version = "0.1.0"
 
 [[package]]
@@ -405,10 +437,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscairn-plugin-clap"
+version = "0.1.0"
+dependencies = [
+ "clap-sys",
+ "oscairn-control",
+ "oscairn-plugin-core",
+]
+
+[[package]]
+name = "oscairn-plugin-core"
+version = "0.1.0"
+dependencies = [
+ "oscairn-control",
+ "oscairn-engine-core",
+]
+
+[[package]]
 name = "oscairn-private-file"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
+]
+
+[[package]]
+name = "oscairn-render"
+version = "0.1.0"
+dependencies = [
+ "clap-sys",
+ "oscairn-engine-core",
 ]
 
 [[package]]

@@ -9,6 +9,7 @@ use crate::plugin::Plugin;
 use crate::event::{Event, CORE_SPACE, GESTURE_BEGIN, GESTURE_END, MIDI, NOTE_CHOKE, NOTE_END, NOTE_ID, NOTE_ON, NOTE_SIZE, PARAM_MOD, PARAM_NOTE, PARAM_VALUE};
 use crate::route::{NoteRoute, Slot};
 use clap_sys::events::clap_event_transport;
+use clap_sys::ext::params::CLAP_PARAM_IS_READONLY;
 use oscairn_clap_host::state::{self, Bundle};
 use oscairn_clap_host::{
     oscairn_clap_assets, oscairn_clap_statistics, Descriptor, Failure, Parameter, Port, Statistics,
@@ -34,7 +35,6 @@ const EVENT_CAPACITY: usize = 2 * 512 + 1 + 32;
 /// Bounded retired-plan queue capacity (BoundedQueue<Plan*, 32>).
 const RETIRED_CAPACITY: usize = 32;
 const CLAP_INVALID_ID: u32 = u32::MAX;
-const PARAM_IS_READONLY: u32 = 1 << 2;
 
 /// kick::clap::Statistics{}: every count 0.
 pub fn no_statistics() -> oscairn_clap_statistics {
@@ -339,6 +339,25 @@ impl Host {
         }
     }
 
+    /// PluginHost::mainAudioPorts: the ports of the plugin's main bus, or why there is none.
+    pub fn main_ports(&self, input: bool) -> Result<Vec<u32>, String> {
+        match self {
+            Host::Direct(h) => h.main_ports(input),
+            Host::Pool(p) => p.base().main_ports(input),
+            Host::Context(c) if !input => Ok(vec![c.port().id]),
+            Host::Context(_) => Err(crate::plugin::NO_MAIN_BUS.to_owned()),
+        }
+    }
+    /// The LV2 host answering for the node's properties: a pool's selected instance (PreparedInstrument.cpp).
+    #[cfg(feature = "lv2")]
+    pub fn lv2(&self) -> Option<&crate::lv2::Lv2Plugin> {
+        match self {
+            Host::Direct(h) => h.lv2(),
+            Host::Pool(p) => p.selected_host().lv2(),
+            Host::Context(_) => None,
+        }
+    }
+
     pub fn note_input_ports(&self) -> u32 {
         match self {
             Host::Direct(h) => h.note_input_ports(),
@@ -575,6 +594,12 @@ impl Host {
             Host::Pool(p) => p.selected_call(|h| h.parameter_gesture(id, begin)),
             Host::Context(c) => c.parameter_gesture(id, begin),
         }
+    }
+
+    /// PluginHost::sendEvent: an event straight to the plugin at its next block, past the graph's note routing (the
+    /// transport's stop to a note effect). Control thread. False: not taken, or a pool or sound context, which cannot.
+    pub fn send_event(&self, e: &Event) -> bool {
+        matches!(self, Host::Direct(h) if h.send_event(&oscairn_clap_host::event::Event { bytes: e.0 }))
     }
 
     pub fn pop_output(&self) -> Option<oscairn_clap_host::event::Event> {
@@ -1329,7 +1354,7 @@ impl PreparedInstrument {
                     let Some(p) = parameters.iter().find(|p| p.id == v.id) else {
                         return Err(Failure::invalid("Invalid prepared sound parameter"));
                     };
-                    if (p.flags & PARAM_IS_READONLY) != 0
+                    if (p.flags & CLAP_PARAM_IS_READONLY) != 0
                         || !v.value.is_finite()
                         || v.value < p.minimum
                         || v.value > p.maximum
@@ -1343,7 +1368,7 @@ impl PreparedInstrument {
             let (path, plugin_id) = base.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
             (slot, c.next_context, c.rate, c.room, c.assets, c.active_outputs, path, plugin_id)
         };
-        let h = Plugin::load(&path, &plugin_id, rate, self.frames, false, room, assets)?;
+        let h = Plugin::load(&path, &plugin_id, rate, self.frames, self.base().offline(), room, assets)?;
         h.set_assets(assets);
         if let Some(mask) = active_outputs {
             h.set_active_outputs(mask);
@@ -1472,7 +1497,7 @@ impl PreparedInstrument {
                 reused += 1;
                 h
             } else {
-                let loaded = Plugin::load(&base_path, &base_id, rate, self.frames, false, room, assets)?;
+                let loaded = Plugin::load(&base_path, &base_id, rate, self.frames, self.base().offline(), room, assets)?;
                 if let Some(mask) = active_outputs {
                     loaded.set_active_outputs(mask);
                 }

@@ -119,6 +119,13 @@ pub struct Part {
     pub signatures: Vec<Signature>,
 }
 
+impl Part {
+    /// Whether it holds exactly these builds (format, ID, version), in any order: none, for a part that is not a build.
+    pub fn holds_builds(&self, builds: &[(String, String, String)]) -> bool {
+        self.builds.len() == builds.len() && self.builds.iter().all(|b| builds.iter().any(|(f, i, v)| (f, i, v) == (&b.format, &b.id, &b.version)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsFor {
     pub id: String,
@@ -458,6 +465,9 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
                 return Err(refused(format!("a {} part's ID, version or name is wrong: {}", kind.name(), p.id)));
             }
             if kind == Kind::Assets {
+                if p.id.eq_ignore_ascii_case("user") {
+                    return Err(refused("an assets part takes the ID of the user's own sample library"));
+                }
                 p.license = o.str("license")?.to_owned();
                 if p.license.is_empty() || p.license.len() > 256 {
                     return Err(refused(format!("an assets part names no license, or one too long: {}", p.id)));

@@ -10,10 +10,13 @@ mod bindings;
 pub mod context;
 mod budget;
 pub mod bench;
+pub mod device_thread;
 mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
+#[cfg(feature = "lv2")]
+pub mod lv2;
 pub mod math;
 pub mod graph;
 mod notes;
@@ -22,12 +25,14 @@ mod package;
 mod plan;
 pub mod plugin;
 pub mod pool;
+pub mod process;
 pub mod recorder;
 mod route;
 mod run;
 #[cfg(test)]
 mod samples;
 pub mod timing;
+pub mod transport;
 mod work;
 mod worker;
 mod worker_host;
@@ -36,6 +41,8 @@ pub use worker_host::face::{
     set_answer, worker_failures, worker_requests, Answer, PlacementGroup, PlacementScope, ReplyBound, WorkerPlugin, load_in_worker,
 };
 pub use worker_host::{PlacementMode, PlacementPolicy};
+/// The messages between a worker and its host, for what answers a worker's asset requests (set_answer).
+pub use worker::wire;
 
 use audio::{Audio, Bus};
 use bindings::*;
@@ -49,9 +56,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
 // The CLAP host (core/clap-host/rust): its rust_clap_* functions go out in this crate's static library, the one the engine links.
 use oscairn_clap_host as _;
-// The LV2 host (core/lv2-host/rust): its rust_lv2_* functions go out in the same static library when enabled.
-#[cfg(feature = "lv2")]
-use oscairn_lv2_urids as _;
 
 /// An object the C++ owns and keeps alive, unmoved, for as long as the plan or call naming it
 /// (engine_core.h's contract); shared with other threads only through atomics.

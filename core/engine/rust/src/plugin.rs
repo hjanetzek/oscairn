@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A plugin instance as the graph and PreparedInstrument hold it (plugin_host.h's PluginHost): in the engine's process (the
 //! CLAP host's Instance, ClapHost) or in a worker process (the worker host's face, RustWorkerHost), where the placement
-//! policy puts it (loadPlugin). Each call is the Instance's, answered by the worker's node for a plugin in a worker.
+//! policy puts it (loadPlugin), or an LV2 plugin in the engine's process (lv2.rs; only in a build with the lv2 feature). Each
+//! call is the Instance's, answered by the worker's node for a plugin in a worker.
 use crate::worker_host::GroupRoute;
 use crate::worker_host::face::{load_in_worker, placement_policy, WorkerPlugin};
+#[cfg(feature = "lv2")]
+use crate::lv2::Lv2Plugin;
 use crate::PlacementMode;
 use clap_sys::events::clap_event_transport;
+use clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN;
 use oscairn_clap_host::event::Event;
 use oscairn_clap_host::{oscairn_clap_assets, Descriptor, Failure, Instance, Parameter, Port, Statistics};
 use oscairn_clap_sys::{
@@ -14,9 +18,14 @@ use oscairn_clap_sys::{
 };
 use std::ffi::c_void;
 
+/// What PluginHost::mainAudioPorts throws.
+pub(crate) const NO_MAIN_BUS: &str = "No unambiguous main audio bus; specify port/channel routes";
+
 pub enum Plugin {
     Clap(Instance),
     Worker(Box<WorkerPlugin>),
+    #[cfg(feature = "lv2")]
+    Lv2(Box<Lv2Plugin>),
 }
 impl From<Instance> for Plugin {
     fn from(i: Instance) -> Plugin {
@@ -29,6 +38,8 @@ macro_rules! each {
         match $self {
             Plugin::Clap($h) => $e,
             Plugin::Worker($h) => $e,
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2($h) => $e,
         }
     };
 }
@@ -46,7 +57,11 @@ impl Plugin {
             source.pop();
         }
         if source.extension().is_some_and(|e| e == "lv2") {
-            return Instance::load_with_assets(path, id, rate, frames, offline, memory_room, assets).map(Plugin::Clap);
+            oscairn_clap_host::note_plugin_load();
+            #[cfg(feature = "lv2")]
+            return Lv2Plugin::load(path, id, rate, frames, offline).map(|p| Plugin::Lv2(Box::new(p)));
+            #[cfg(not(feature = "lv2"))]
+            return Err(Failure::runtime("LV2 support is disabled; build with -DOSCAIRN_LV2=ON"));
         }
         let policy = placement_policy();
         if !policy.worker.is_empty() && policy.placement(id) == PlacementMode::Worker {
@@ -58,7 +73,7 @@ impl Plugin {
     pub fn worker(&self) -> Option<&WorkerPlugin> {
         match self {
             Plugin::Worker(w) => Some(w),
-            Plugin::Clap(_) => None,
+            _ => None,
         }
     }
     pub fn in_worker(&self) -> bool {
@@ -69,6 +84,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.failure().to_owned(),
             Plugin::Worker(w) => w.failure(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => String::new(),
         }
     }
     pub fn descriptor<R>(&self, f: impl FnOnce(&Descriptor) -> R) -> R {
@@ -79,6 +96,23 @@ impl Plugin {
     }
     pub fn ports<R>(&self, input: bool, f: impl FnOnce(&[Port]) -> R) -> R {
         each!(self, h => h.ports(input, f))
+    }
+    /// PluginHost::mainAudioPorts: the port flagged main, else the only one; an LV2 plugin's one or two. Else why not.
+    pub fn main_ports(&self, input: bool) -> Result<Vec<u32>, String> {
+        #[cfg(feature = "lv2")]
+        if let Plugin::Lv2(h) = self {
+            return h.main_ports(input);
+        }
+        self.ports(input, |p| p.iter().find(|p| p.flags & CLAP_AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| vec![p.id]))
+            .ok_or_else(|| NO_MAIN_BUS.to_owned())
+    }
+    /// The plugin's LV2 host, for what only LV2 has (properties).
+    #[cfg(feature = "lv2")]
+    pub fn lv2(&self) -> Option<&Lv2Plugin> {
+        match self {
+            Plugin::Lv2(h) => Some(h),
+            _ => None,
+        }
     }
     pub fn note_input_ports(&self) -> u32 {
         each!(self, h => h.note_input_ports())
@@ -106,6 +140,10 @@ impl Plugin {
     }
     pub fn prepares_snapshots(&self) -> bool {
         each!(self, h => h.prepares_snapshots())
+    }
+    /// The mode it was loaded in (ProcessingMode::Offline).
+    pub fn offline(&self) -> bool {
+        each!(self, h => h.offline())
     }
     pub fn rings_out(&self) -> bool {
         each!(self, h => h.rings_out())
@@ -148,6 +186,8 @@ impl Plugin {
             Plugin::Clap(h) => h.set_assets(assets),
             // The worker's requests are answered from the resolver the table is over (face.rs's answer), its list from the table's items.
             Plugin::Worker(w) => w.set_assets(assets),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => h.set_assets(assets),
         }
     }
     pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {
@@ -163,6 +203,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.effect_context().map(Plugin::Clap),
             Plugin::Worker(w) => w.effect_context().map(|c| Plugin::Worker(Box::new(c))),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
         }
     }
     pub fn presets(&self) -> Vec<(String, String)> {
@@ -237,6 +279,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.discard_sound(id),
             Plugin::Worker(w) => w.discard_sound(id, cut_tail),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(_) => Err(Failure::invalid("Plugin has no sound contexts")),
         }
     }
     pub fn choke_retiring(&self) -> bool {
@@ -334,6 +378,8 @@ impl Plugin {
         match self {
             Plugin::Clap(h) => h.statistics().last_microseconds,
             Plugin::Worker(w) => w.block_microseconds(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => h.statistics().last_microseconds,
         }
     }
     /// A block started on a worker, its result taken by finish_process; false where it renders in process() instead.

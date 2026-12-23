@@ -87,11 +87,46 @@ jobs:
         if: matrix.kind == 'macos'
         run: brew install ccache ninja
 
-      # Signing and notarization need the owner's Apple Developer secrets, and the step that imports them
-      # is not written yet (docs/releasing.md), so the dmg is signed ad hoc and the artifact says so.
-      - name: Say that the dmg is unsigned
+      # Signing and notarization, from the repository secrets docs/releasing.md lists. Without them the dmg is signed
+      # ad hoc (or signed and not notarized), and the artifact's name says so.
+      - name: Import the signing certificate and the notary key
+        id: signing
         if: matrix.kind == 'macos'
-        run: echo "::notice::the dmg is signed ad hoc, not with a Developer ID, and not notarized (no signing step yet)"
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::notice::the dmg is signed ad hoc, not with a Developer ID, and not notarized (no APPLE_CERTIFICATE_P12 secret)"
+            echo "suffix=-unsigned" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -k "$keychain" -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application/ && !id {id = $2} END {print id}')
+          [ -n "$identity" ] || { echo "::error::APPLE_CERTIFICATE_P12 holds no valid Developer ID Application identity"; exit 1; }
+          echo "OSCAIRN_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [ -z "$NOTARY_KEY" ]; then
+            echo "::notice::the dmg is signed and not notarized (no APPLE_NOTARY_KEY secret)"
+            echo "suffix=-not-notarized" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf %s "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials oscairn-release --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+          rm "$RUNNER_TEMP/notary.p8"
+          echo "OSCAIRN_NOTARY_PROFILE=oscairn-release" >> "$GITHUB_ENV"
 
       # Linux ---------------------------------------------------------------------------------
       - name: Install the build's packages
@@ -116,11 +151,30 @@ jobs:
           rust: ${{ matrix.kind != 'fantom' }}
           build-dir: build-release
 
+      # The pkg is signed with a certificate of its own kind, when the keychain has one (docs/desktop-installer.md).
+      - name: Find the installer's signing identity
+        if: matrix.kind == 'macos'
+        run: |
+          identity=$(security find-identity -v | awk '/"Developer ID Installer/ && !id {id = $2} END {print id}')
+          if [ -n "$identity" ]; then echo "OSCAIRN_INSTALLER_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          else echo "::notice::the pkg is not signed (no Developer ID Installer identity)"
+          fi
+
       - name: Build
         if: matrix.kind != 'fantom'
         env:
           OSCAIRN_KEEP_CARGO: '1'
         run: tools/release-${{ matrix.kind }}.sh
+
+      # The Audio Unit as it ships, signature and all; auval finds only installed units (as ci.yml's daw-formats job).
+      - name: auval
+        if: matrix.kind == 'macos'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build-release/dmg/DAW Plugins/Oscairn.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
+          auval -strict -v aumu Oscr Oscn
 
       - name: Save the build caches
         if: matrix.kind != 'fantom' && !cancelled()
@@ -132,6 +186,24 @@ jobs:
           variant: release-standalone-ui
           rust: ${{ matrix.kind != 'fantom' }}
           build-dir: build-release
+
+      # A real install, on the throwaway runner: the app and every format the stage held, then one format out, then all.
+      - name: Install and uninstall with the pkg
+        if: matrix.kind == 'macos'
+        run: |
+          sudo installer -pkg build-release/*.pkg -target /
+          uninstall="/Library/Application Support/Oscairn/Uninstall Oscairn.command"
+          installed() { find /Applications/Oscairn.app /Library/Audio/Plug-Ins -maxdepth 2 -name 'Oscairn.*' -prune 2> /dev/null | wc -l | tr -d ' '; }
+          staged=$(find build-release/dmg -maxdepth 2 -name 'Oscairn.*' -prune | wc -l | tr -d ' ')
+          codesign --verify --deep --strict /Applications/Oscairn.app
+          [ "$(installed)" = "$staged" ] || { echo "::error::$(installed) of $staged bundles were installed"; exit 1; }
+          if [ -e "build-release/dmg/DAW Plugins/Oscairn.vst3" ]; then
+            "$uninstall" vst3
+            [ ! -e /Library/Audio/Plug-Ins/VST3/Oscairn.vst3 ]
+            [ "$(installed)" = $((staged - 1)) ]
+          fi
+          "$uninstall" all
+          [ "$(installed)" = 0 ]
 
       # The FANTOM-0 bundle ---------------------------------------------------------------------
       # Buildroot's toolchain and packages in the builder container (os/fantom-bundle.sh). What a run
@@ -214,7 +286,7 @@ jobs:
         if: inputs.publish
         run: |
           set -e
-          files=$(ls build-release/*.dmg build-release/*.tar.gz)
+          files=$(find build-release -maxdepth 1 '(' -name '*.dmg' -o -name '*.pkg' -o -name '*.tar.gz' ')')
           for f in $files; do
             case $f in (*"${TAG#v}"*) ;; (*) echo "::error::$f does not carry the version of $TAG"; exit 1;; esac
           done
@@ -224,7 +296,7 @@ jobs:
       - name: SHA-256 sums
         run: |
           mkdir dist
-          cp build-release/*.dmg build-release/*.tar.gz dist/ 2>/dev/null || true
+          cp build-release/*.dmg build-release/*.pkg build-release/*.tar.gz dist/ 2>/dev/null || true
           cd dist
           [ -n "$(ls)" ] || { echo "::error::no files were built"; exit 1; }
           for f in *; do
@@ -235,7 +307,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: oscairn-${{ matrix.target }}${{ matrix.kind == 'macos' && '-unsigned' || '' }}
+          name: oscairn-${{ matrix.target }}${{ steps.signing.outputs.suffix }}
           path: dist/*
           if-no-files-found: error
 

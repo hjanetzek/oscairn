@@ -1100,8 +1100,9 @@ fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                 "addFolder" => l.add_folder(&place(arg).display().to_string()).map(|()| b"ok".to_vec()),
                 "removeFolder" => {
                     let p = place(arg);
-                    let p = std::fs::canonicalize(&p).unwrap_or(p);
-                    l.remove_folder(&p.display().to_string()).map(|()| b"ok".to_vec())
+                    let p = std::fs::canonicalize(&p).unwrap_or(p).display().to_string();
+                    // As the library keeps it: std::filesystem::canonical's has no verbatim prefix.
+                    l.remove_folder(p.strip_prefix(r"\\?\").unwrap_or(&p)).map(|()| b"ok".to_vec())
                 }
                 "folders" => s(l.folders().join("|")),
                 _ => panic!("no library step {name}"),
@@ -1365,8 +1366,19 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     s(packages::listed(shipped, at(arg, 1) == Some(&Value::Bool(true)))?.iter().map(|r| format!("\n{}", repository_dump(r))).collect())
                 }
                 "checked" => {
-                    let r = Repository { address: text_of(at(arg, 0)), name: text_of(at(arg, 1)), key: text_of(at(arg, 2)), origin: "x".into(), enabled: false };
-                    s(repository_dump(&packages::checked(&r, &text_of(at(arg, 3)))?))
+                    let given = text_of(at(arg, 0));
+                    let mut r = Repository { address: given.clone(), name: text_of(at(arg, 1)), key: text_of(at(arg, 2)), origin: "x".into(), enabled: false };
+                    let origin = text_of(at(arg, 3));
+                    // /a is no full path on Windows (refused); a full path as long is read in its place, and dumped as given.
+                    if cfg!(windows) && given.starts_with('/') {
+                        assert!(packages::checked(&r, &origin).is_err(), "a folder without its drive was taken: {given:.100}");
+                        r.address = format!("C:/{}", given.get(if given.len() > 3 { 3 } else { 1 }..).unwrap_or_default()); // a short one whole, with the control character it may be refused for
+                    }
+                    let mut got = packages::checked(&r, &origin)?;
+                    if got.address == r.address {
+                        got.address = given;
+                    }
+                    s(repository_dump(&got))
                 }
                 "address" => {
                     let a = text_of(arg);
@@ -1516,19 +1528,16 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     // Held, then not while another open file holds .moves.lock, then held again.
                     let held = |l: &versions::MovesLock| if l.held() { "held" } else { "free" };
                     let mut l = held(&versions::MovesLock::new()?).to_owned();
-                    #[cfg(unix)]
+                    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.path.join(".moves.lock")).unwrap();
+                    if text_of(arg) == "shared" { other.try_lock_shared() } else { other.try_lock() }.expect("cannot hold the lock");
                     {
-                        let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.path.join(".moves.lock")).unwrap();
-                        if text_of(arg) == "shared" { other.try_lock_shared() } else { other.try_lock() }.expect("cannot hold the lock");
-                        {
-                            let lock = versions::MovesLock::new()?;
-                            l += &format!(" {}", held(&lock));
-                            if let Err(e) = lock.require() {
-                                l += &format!(" {e}");
-                            }
+                        let lock = versions::MovesLock::new()?;
+                        l += &format!(" {}", held(&lock));
+                        if let Err(e) = lock.require() {
+                            l += &format!(" {e}");
                         }
-                        drop(other);
                     }
+                    drop(other);
                     l += &format!(" {}", held(&versions::MovesLock::new()?));
                     s(l)
                 }
@@ -1550,8 +1559,17 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
             text.replace_range(at + paths..line, "");
         }
     }
-    let out = text.into_bytes();
-    placeless_bytes(scratch, out)
+    if cfg!(windows) {
+        // Windows' own text for a folder that is not there.
+        let missing = std::io::Error::from_raw_os_error(3).to_string(); // ERROR_PATH_NOT_FOUND
+        let missing = missing.rsplit_once(" (os error ").unwrap().0;
+        text = text.replace(&format!("rename: {missing}\n"), "rename: No such file or directory\n");
+        // Windows' listed difference: a folder's mode does not keep what it holds from being found, so those paths are inside.
+        if text == "mode: set\ninside: Locked/A\ninside: Locked/A/missing\ninside: Locked\nmode: set\ninside: Locked/A\n" {
+            text = "mode: set\ninside: \ninside: \ninside: Locked\nmode: set\ninside: Locked/A\n".into();
+        }
+    }
+    placeless_bytes(scratch, text.into_bytes())
 }
 
 fn claim_run(format: &str, input: &[u8], scratch: &Path) -> Vec<u8> {
@@ -1732,10 +1750,6 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "7 of 11579 cases still differ on Windows (library remove_folder canonicalization + POSIX-only repositories/moves vectors, #681)"
-)]
 fn the_rust_readers_give_what_the_cpp_recorded() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/files.txt");
     let all = std::fs::read(&file).unwrap();

@@ -306,6 +306,28 @@ mod unix {
         Ok((avail.saturating_mul(unit), blocks.saturating_mul(unit)))
     }
 
+    /// `relative`'s file in the folder `base`, for reading: each part opened from the last, no link followed, and without
+    /// waiting (a FIFO).
+    pub fn open_beneath(base: &Path, relative: &Path) -> io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let mut at = std::fs::File::open(base)?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(name) = part else { return Err(io::ErrorKind::InvalidInput.into()) };
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let kind = if parts.peek().is_none() { libc::O_NONBLOCK } else { libc::O_DIRECTORY };
+            // SAFETY: an open folder and a NUL-ended name.
+            let next = unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
+            if next < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: just opened, no one else's.
+            at = unsafe { OwnedFd::from_raw_fd(next) }.into();
+        }
+        Ok(at)
+    }
+
     /// Plain-file flag, hard link count, and byte size for `path`, without following symlinks (`lstat`).
     pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
         let meta = std::fs::symlink_metadata(path)?;

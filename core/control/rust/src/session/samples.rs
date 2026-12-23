@@ -4,8 +4,11 @@
 //! samplepack format it links (CMakeLists.txt's OSCAIRN_SAMPLEPACK_COMMIT).
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 // samplepack.h: SP_PACK_PAGE, SP_PACK_MAX_BYTES, SP_PACK_MAX_RECORDS, SP_SAMPLE_ID_BYTES.
 const PAGE: usize = 4096;
@@ -195,10 +198,31 @@ fn page_up(value: usize) -> Option<usize> {
     value.checked_add(PAGE - 1).map(|v| v / PAGE * PAGE)
 }
 
+/// What a pack's index is read from: its first page, its footer and its trailer (empty where the footer names none), never
+/// the audio between them.
+struct PackEnds {
+    len: usize,
+    head: Vec<u8>,
+    foot: Vec<u8>,
+    trailer: Vec<u8>,
+}
+fn pack_ends(file: &Path, len: usize) -> std::io::Result<PackEnds> {
+    let mut from = std::fs::File::open(file)?;
+    let mut read = |at: usize, n: usize| {
+        let mut out = vec![0; n];
+        from.seek(SeekFrom::Start(at as u64)).and_then(|_| from.read_exact(&mut out)).map(|()| out)
+    };
+    let head = read(0, len.min(PAGE))?;
+    let foot = read(len.saturating_sub(FOOTER), len.min(FOOTER))?;
+    let at = usize::try_from(u64_at(&foot, 8)).unwrap_or(len);
+    let trailer = if magic_of(&foot) == *b"OSPF" && (PAGE..len).contains(&at) { read(at, len - at)? } else { Vec::new() };
+    Ok(PackEnds { len, head, foot, trailer })
+}
+
 // samplepack Pack::open + Pack::index (read.rs:115-214): the committed trailer's live records.
-fn pack_index(data: &[u8]) -> Result<Vec<Entry>, i32> {
-    check_header(data)?;
-    let len = data.len();
+fn pack_index(PackEnds { len, head, foot, trailer }: &PackEnds) -> Result<Vec<Entry>, i32> {
+    check_header(head)?;
+    let len = *len;
     if len > MAX_PACK {
         return Err(35);
     }
@@ -208,7 +232,6 @@ fn pack_index(data: &[u8]) -> Result<Vec<Entry>, i32> {
     if !len.is_multiple_of(PAGE) {
         return Err(34); // SP_ERR_NO_FOOTER
     }
-    let foot = data.get(len - FOOTER..).unwrap_or(&[]);
     if magic_of(foot) != *b"OSPF" || crc32c(foot.get(..28).unwrap_or(&[])) != u32_at(foot, 28) {
         return Err(34);
     }
@@ -221,7 +244,6 @@ fn pack_index(data: &[u8]) -> Result<Vec<Entry>, i32> {
         return Err(38); // SP_ERR_BAD_FOOTER
     }
     let trailer_offset = usize::try_from(trailer_offset).map_err(|_| 38)?;
-    let trailer = data.get(trailer_offset..).unwrap_or(&[]);
     if magic_of(trailer) != *b"OSPI" || u64_at(trailer, 8) != trailer_length {
         return Err(38);
     }
@@ -430,9 +452,25 @@ fn waveform_id(data: &[u8]) -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sample_pack(root: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+/// `SamplePacks::Location`: a sample's record in the pack that holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub pack: PathBuf,
+    pub offset: u64,
+    pub length: u64,
+    pub preload: u64,
+}
+
+// The packs' indexes, each read again when its pack's size or time changed (an append).
+type Index = Arc<HashMap<[u8; ID_BYTES], Entry>>;
+type Packs = HashMap<PathBuf, (u64, Option<SystemTime>, Index)>;
+static PACKS: Mutex<Option<Packs>> = Mutex::new(None);
+
+/// `SamplePacks::find`. A pack torn by a stopped append is refused, not cut back to its last commit as the C++ does.
+pub fn locate(root: &Path, id: &str) -> Result<Option<Location>, String> {
     let Some(key) = decode_id(id) else { return Ok(None) };
-    let Ok(folder) = std::fs::read_dir(root.join("samples")) else { return Ok(None) };
+    let samples = root.join("samples");
+    let Ok(folder) = std::fs::read_dir(&samples) else { return Ok(None) };
     let mut files = Vec::new();
     for entry in folder.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -441,16 +479,28 @@ fn sample_pack(root: &Path, id: &str) -> Result<Option<PathBuf>, String> {
         }
     }
     files.sort();
+    let mut packs = PACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let packs = packs.get_or_insert_default();
+    packs.retain(|file, _| file.parent() != Some(&samples) || files.contains(file));
     for file in files {
         let Ok(metadata) = std::fs::metadata(&file) else { continue };
-        if metadata.len() > MAX_PACK as u64 {
-            return Err(format!("the sample pack {} does not open: {}", file.display(), status(35)));
+        let refused = |why: String| format!("the sample pack {} does not open: {why}", file.display());
+        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        if len > MAX_PACK as u64 {
+            return Err(refused(status(35)));
         }
-        let Ok(data) = std::fs::read(&file) else { continue };
-        let entries = pack_index(&data)
-            .map_err(|code| format!("the sample pack {} does not open: {}", file.display(), status(code)))?;
-        if entries.iter().any(|entry| entry.id == key) {
-            return Ok(Some(file));
+        let index = match packs.get(&file) {
+            Some((l, m, index)) if *l == len && *m == modified => index.clone(),
+            _ => {
+                let ends = pack_ends(&file, len as usize).map_err(|e| refused(e.to_string()))?;
+                let entries = pack_index(&ends).map_err(|code| refused(status(code)))?;
+                let index = Arc::new(entries.into_iter().map(|e| (e.id, e)).collect::<HashMap<_, _>>());
+                packs.insert(file.clone(), (len, modified, index.clone()));
+                index
+            }
+        };
+        if let Some(e) = index.get(&key) {
+            return Ok(Some(Location { pack: file, offset: e.offset, length: e.length, preload: e.preload }));
         }
     }
     Ok(None)
@@ -479,15 +529,15 @@ fn installed_waveform(root: &Path, id: &str) -> Result<(PathBuf, Vec<String>), S
 /// assets.cpp:593-609: resolve a content reference through the data folder's installed stores.
 pub fn resolve(root: &Path, handler: &str, id: &str) -> Result<String, String> {
     if handler == "sample" {
-        return match sample_pack(root, id)? {
-            Some(pack) => Ok(pack.to_string_lossy().into_owned()),
+        return match locate(root, id)? {
+            Some(at) => Ok(at.pack.to_string_lossy().into_owned()),
             None => Err(format!("sample {id} is not installed")),
         };
     }
     if handler == "waveform" {
         let (file, samples) = installed_waveform(root, id)?;
         for sample in samples {
-            if sample_pack(root, &sample)?.is_none() {
+            if locate(root, &sample)?.is_none() {
                 return Err(format!("waveform {id} names sample {sample}, which is not installed"));
             }
         }
@@ -572,6 +622,14 @@ mod tests {
         assert_eq!(Path::new(&got), pack_a);
         let got = assets::resolve_here_at(&root.0, "", &format!("waveform:{WAVE}"), "")?;
         assert_eq!(Path::new(&got), waveform);
+
+        // Its record's place, and a pack that changed is read again, one damaged refused.
+        assert_eq!(locate(&root.0, A)?, Some(Location { pack: pack_a.clone(), offset: 4096, length: 8192, preload: 4096 }));
+        let mut damaged = real_pack_fixture()?;
+        damaged.push(0);
+        write(&root.0, "samples/pack-000001.osp", &damaged)?;
+        assert!(locate(&root.0, A).is_err_and(|e| e.contains("SP_ERR_NO_FOOTER")));
+        write(&root.0, "samples/pack-000001.osp", &real_pack_fixture()?)?;
 
         let wrong = assets::resolve_here_at(&root.0, "", &format!("sample:{A}"), &"0".repeat(64));
         assert!(wrong.is_err_and(|e| e.contains("its digest is not its id")));

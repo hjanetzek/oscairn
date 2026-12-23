@@ -2,7 +2,8 @@
 // The device thread's work apart from cpal: block conversion, a duplex stream's ring, and that a callback allocates nothing
 // (a counting allocator, as the audio spike used: every allocation made while a thread has COUNTING set is counted).
 
-use oscairn_audio_device::core::{input_block, Core, Ring, Sample, Stats};
+use oscairn_audio_device::c_callback;
+use oscairn_audio_device::core::{block_frames, input_block, Core, Ring, Sample, Stats};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -58,7 +59,9 @@ unsafe extern "C" fn process(user: *mut c_void, inputs: *const *const f32, ni: u
 
 fn core(out: usize, input: usize, max: usize, ring: Option<Arc<Ring>>, calls: &AtomicU64) -> (Core, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
-    (Core::new(out, input, max, process, calls as *const AtomicU64 as *mut c_void, ring, stats.clone()), stats)
+    // SAFETY: `calls` outlives the core in every test, and both stay on its thread.
+    let callback = unsafe { c_callback(process, calls as *const AtomicU64 as *mut c_void) };
+    (Core::new(out, input, max, callback, ring, stats.clone()), stats)
 }
 
 #[test]
@@ -146,4 +149,41 @@ fn channels_are_chosen_as_the_engine_plays_them() {
     assert_eq!(pick_channels(&[8], 2, true), None, "a profile's channel map asks for exactly its channels");
     assert_eq!(pick_channels(&[6, 8], 6, true), Some(6));
     assert_eq!(pick_channels(&[], 2, false), None);
+}
+
+/// A Rust callback is handed each channel exactly the block's length, and cleared, in a cut block too.
+#[test]
+fn a_rust_callback_gets_channels_of_the_blocks_length() {
+    let ring = Arc::new(Ring::new(1 << 10));
+    let stats = Arc::new(Stats::default());
+    let mut blocks = 0;
+    let process = move |inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], frames: u32| {
+        assert_eq!((inputs.len(), outputs.len()), (2, 2));
+        assert!(inputs.iter().chain(outputs.iter()).all(|c| c.len() == frames as usize));
+        assert!(outputs.iter().flatten().all(|&x| x == 0.0), "the last block's samples are gone");
+        assert_eq!(frames, [4, 2, 4, 2][blocks % 4]);
+        blocks += 1;
+        outputs[0].copy_from_slice(&inputs[1]);
+        outputs[1].copy_from_slice(&inputs[0]);
+    };
+    let mut core = Core::new(2, 2, 4, Box::new(process), Some(ring.clone()), stats.clone());
+    let input: Vec<f32> = (0..12).map(|i| i as f32 / 16.0).collect();
+    let mut out = [0f32; 12];
+    for _ in 0..2 {
+        input_block(&ring, &stats, &input);
+        core.output(&mut out);
+    }
+    let swapped: Vec<f32> = input.chunks(2).flat_map(|f| [f[1], f[0]]).collect();
+    assert_eq!(out.as_slice(), swapped);
+}
+
+/// What a device reports is never trusted: a range given backward and blocks of any length give a bounded stream, not a panic.
+#[test]
+fn hostile_device_numbers_are_bounded() {
+    use oscairn_audio_device::pick_frames;
+    assert_eq!(pick_frames(32, 4096, 128), 128);
+    assert_eq!(pick_frames(32, 4096, 8), 32);
+    assert_eq!(pick_frames(32, 4096, u32::MAX), 4096);
+    assert_eq!(pick_frames(4096, 32, 128), 32);
+    assert_eq!([0, 512, 2048, 2049, 8192, u32::MAX].map(block_frames), [2048, 2048, 2048, 4096, 8192, 65536]);
 }

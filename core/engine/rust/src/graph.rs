@@ -4,11 +4,10 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load).
+//! CLAP plugins in this process or in workers, where the placement policy puts them, and LV2 plugins (plugin.rs's Plugin::load).
 //!
-//! shortcut: notes, audio routes, parameter lanes (mappings and controls) and a listener; no shared engines or effect
-//! contexts, MIDI taps or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for
-//! step 4).
+//! shortcut: notes, audio routes, parameter lanes (mappings and controls), MIDI taps and a listener; no shared engines or
+//! effect contexts or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -27,6 +26,7 @@ pub use crate::route::Zone;
 use crate::route::Zones;
 use crate::run::Run;
 use clap_sys::events::clap_event_transport;
+use clap_sys::ext::params::CLAP_PARAM_IS_READONLY;
 use crate::plugin::Plugin;
 use crate::worker_host::GroupRoute;
 use oscairn_clap_host::{oscairn_clap_assets, TransportWatch};
@@ -47,9 +47,7 @@ const MIXING_RESERVE: f32 = 0.15; // worker::mixingReserve
 const MAX_MIDI_OUT: usize = 1024; // Graph::maxMidiOut
 const RETIRED: usize = 8; // Graph::Retired's room
 const QUEUED_PARAMETERS: usize = 256; // Graph::queuedParameters
-const PARAM_IS_READONLY: u32 = 1 << 2; // CLAP_PARAM_IS_READONLY
 const PARAM_IS_STEPPED: u32 = 1; // CLAP_PARAM_IS_STEPPED
-const AUDIO_PORT_IS_MAIN: u32 = 1; // CLAP_AUDIO_PORT_IS_MAIN
 const BEAT_SPACE: u16 = 1001; // kick::clap::Host::beatSpace
 const BEAT_FACTOR: f64 = (1u64 << 31) as f64; // CLAP_BEATTIME_FACTOR
 
@@ -152,6 +150,19 @@ pub struct Hosted {
 }
 
 
+/// Graph::MidiTap: the notes and controllers leaving a node (or GRAPH_INPUT), through zones, sent to hardware MIDI outputs
+/// (`ports`, a bit each) on `channel` (0: each message's own). A `destination` that changed releases the held notes where
+/// they were played; renumbered `ports` alone do not.
+#[derive(Clone, PartialEq)]
+pub struct MidiTap {
+    pub key: u32,
+    pub from: u32,
+    pub zones: Vec<Zone>,
+    pub ports: u64,
+    pub channel: u8,
+    pub destination: u64,
+}
+
 /// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
 pub struct Harmony {
     pub key: u32,
@@ -174,11 +185,6 @@ fn count_channels(host: &Host, input: bool) -> Result<u32, Refused> {
         }
         Ok(count)
     })
-}
-
-/// PluginHost::mainAudioPorts: the port flagged main, else the only one; none when that is ambiguous.
-pub fn main_ports(host: &Host, input: bool) -> Option<u32> {
-    host.ports(input, |p| p.iter().find(|p| p.flags & AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| p.id))
 }
 
 /// A compiled graph (Graph::Plan): the steps in order, everything the block needs made beforehand.
@@ -268,6 +274,7 @@ struct Exchange {
     pause_held: AtomicBool,   // Graph::pause_ (AudioPause): control thread wants audio blocks paused
     pause_inside: AtomicBool, // audio thread is currently inside GraphAudio::process
     voice_budget: AtomicU32,  // Graph::setVoiceBudget's microseconds (f32 bits): RFC 0018's budget, -1 RFC 0045's load guard
+    drops: AtomicU64,         // Graph::eventDrops_: events lost past a plugin's block or the MIDI out, counted by the audio thread
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -314,6 +321,7 @@ pub struct Graph {
     grouped: Vec<u32>,
     settle_at: u64,                          // the frame a played change's ramp is over by, or 0 (settled)
     assets: Option<oscairn_clap_assets>,     // where its plugins resolve sound assets (Graph::assets_): the Session's store
+    offline: bool,                           // Graph::mode_: the plugins it loads render offline
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -361,7 +369,6 @@ pub struct GraphAudio {
     free_beats: f64,
     watch: TransportWatch,
     next_note_id: u32,
-    drops: u64,
     midi: Box<[oscairn_midi]>, // MAX_MIDI_OUT, made with the graph: off the stack of whoever builds or moves it
     midi_count: u32,
     params: Box<[oscairn_param]>, // QUEUED_PARAMETERS: this block's queued values and modulation (Graph::blockParameters_)
@@ -430,6 +437,7 @@ impl Graph {
             pause_held: AtomicBool::new(false),
             pause_inside: AtomicBool::new(false),
             voice_budget: AtomicU32::new(0f32.to_bits()),
+            drops: AtomicU64::new(0),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -446,7 +454,6 @@ impl Graph {
             free_beats: 0.0,
             watch: TransportWatch::default(),
             next_note_id: 0,
-            drops: 0,
             midi: vec![oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
             midi_count: 0,
             params: (0..QUEUED_PARAMETERS).map(|_| oscairn_param { node: 0, event: Event([0; 64]) }).collect(),
@@ -479,6 +486,7 @@ impl Graph {
             grouped: Vec::new(),
             settle_at: 0,
             assets: None,
+            offline: false,
         };
         Ok((graph, audio))
     }
@@ -596,7 +604,7 @@ impl Graph {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets); // a pool passes it on to the instances it loads later
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
@@ -648,7 +656,7 @@ impl Graph {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets);
         self.set_host(id, Arc::new(host))
@@ -732,6 +740,22 @@ impl Graph {
         refused(unsafe { edit::connect(self.routes, &facts, &route, 1) })
     }
 
+    /// Graph::connectAudio(from, to): the two nodes' main ports, as the C++ graph matches their channels.
+    pub fn connect_nodes(&mut self, from: u32, to: u32) -> Result<(), Refused> {
+        let ambiguous = |id: u32, input| self.hosts.get(&id).is_some_and(|n| n.host.ports(input, |p| p.len() > 1) && n.host.main_ports(input).is_err());
+        if ambiguous(from, false) || ambiguous(to, true) {
+            return Err(Refused("No unambiguous main audio bus; specify port/channel routes"));
+        }
+        let facts = self.facts();
+        // SAFETY: this graph's table and facts, used during the call.
+        refused(unsafe { edit::connect_nodes(self.routes, &facts, from, to) })
+    }
+    /// Graph::disconnectAudio(from, to): every route between the two nodes.
+    pub fn disconnect_nodes(&mut self, from: u32, to: u32) {
+        // SAFETY: this graph's table.
+        unsafe { edit::disconnect_nodes(self.routes, from, to) };
+    }
+
     /// The staged audio routes, a channel each (Graph::describe's audioRoutes).
     pub fn audio_routes(&self) -> Vec<Connection> {
         self.staged_routes()
@@ -796,6 +820,45 @@ impl Graph {
         let facts = self.facts();
         // SAFETY: this graph's table and facts, the route read during the call.
         refused(unsafe { edit::disconnect(self.routes, &facts, &route, true) })
+    }
+
+    /// Graph::setMidiTaps: what plays to hardware MIDI outputs, staged. A tap whose chosen destination changed is a different
+    /// tap: the next block sends its held notes' offs with the old ports and channel.
+    pub fn set_midi_taps(&mut self, taps: &[MidiTap]) -> Result<(), Refused> {
+        let facts = self.facts();
+        for t in taps {
+            // SAFETY: this graph's facts and the tap's zones, read during the call.
+            refused(unsafe { edit::check_tap(&facts, t.from, t.zones.as_ptr(), t.zones.len() as u32, t.channel) })?;
+        }
+        let old: Vec<edit::Tap> = self.staged_taps().iter().map(|t| edit::Tap { key: t.key, from: t.from, destination: t.destination }).collect();
+        let next: Vec<edit::Tap> = taps.iter().map(|t| edit::Tap { key: t.key, from: t.from, destination: t.destination }).collect();
+        let mut kept = vec![-1i32; next.len()];
+        // SAFETY: the lists above, read during the call; `kept` has an entry for each of `next`.
+        unsafe { edit::keep_taps(old.as_ptr(), old.len() as u32, next.as_ptr(), next.len() as u32, kept.as_mut_ptr()) };
+        let set: Vec<edit_notes::Tap> = taps
+            .iter()
+            .map(|t| edit_notes::Tap {
+                key: t.key,
+                from: t.from,
+                destination: t.destination,
+                ports: t.ports,
+                channel: t.channel,
+                zones: t.zones.as_ptr(),
+                zone_count: t.zones.len() as u32,
+                ledger: null_mut(),
+            })
+            .collect();
+        // SAFETY: this graph's table; the taps and their zones read during the call.
+        unsafe { edit_notes::set_taps(self.notes, set.as_ptr(), set.len() as u32, kept.as_ptr()) };
+        Ok(())
+    }
+    fn staged_taps(&self) -> &[edit_notes::Tap] {
+        let mut data = std::ptr::null();
+        // SAFETY: this graph's table; the list lives until its next edit, after this borrow of self.
+        unsafe {
+            let n = edit_notes::taps(self.notes, &mut data);
+            edit::slice(data, n)
+        }
     }
 
     /// Graph::setHarmonies: each part's harmony (RFC 0033) for the plugins of its chain, with the chord held at its note
@@ -966,7 +1029,7 @@ impl Graph {
             return Err(Refused("a parameter mapping needs two different nodes"));
         }
         let Some(t) = self.hosts.get(&target) else { return Err(Refused("a parameter mapping needs two different nodes")) };
-        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & PARAM_IS_READONLY == 0)) {
+        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & CLAP_PARAM_IS_READONLY == 0)) {
             return Err(Refused("the target has no such parameter, or it is read-only"));
         }
         self.param_targets.insert((source, lane), (target, param));
@@ -1058,10 +1121,16 @@ impl Graph {
     /// Graph::prepareReplacement: an empty graph like this one, its node IDs going on from here, built beside it and
     /// published whole (publish_replacement). Its own plans go nowhere: it has no audio thread.
     pub fn prepare_replacement(&self) -> Result<Graph, Refused> {
-        let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
+        let (mut next, _) = Graph::with_layout(self.rate, self.max_frames, self.inputs.clone(), self.outputs.clone())?;
         next.next_id = self.next_id;
         next.assets = self.assets;
+        next.offline = self.offline;
         Ok(next)
+    }
+
+    /// ProcessingMode::Offline for the plugins it loads from now on.
+    pub fn set_offline(&mut self) {
+        self.offline = true;
     }
 
     /// Graph::setAssets: where the plugins it loads from now on resolve sound assets (none: they cannot), and those it
@@ -1196,11 +1265,18 @@ impl Graph {
         Ok(())
     }
 
-    /// Graph::noteCost(node, true)'s load guard half, as the audio thread keeps it (none if not here). Each node is an
-    /// instance of its own: the Rust graph shares none yet.
+    /// Graph::noteCost(node): `node`'s own, as the audio thread keeps it (none if not here).
     pub fn note_cost(&self, node: u32) -> Option<NoteCost> {
-        let a = &*self.hosts.get(&node)?.activity;
-        Some(NoteCost {
+        Some(Self::cost_of(&self.hosts.get(&node)?.activity))
+    }
+    /// Graph::noteCost(node, true): its instance's, which a shared instance's sounds have in common and the load guard's
+    /// lane is.
+    pub fn instance_note_cost(&self, node: u32) -> Option<NoteCost> {
+        let n = self.hosts.get(&node)?;
+        Some(Self::cost_of(n.host.context_ref().map_or(&*n.activity, |c| &*c.engine.activity)))
+    }
+    fn cost_of(a: &Activity) -> NoteCost {
+        NoteCost {
             rest: f64::from(a.rest.get()),
             per_note: f64::from(a.per_note.get()),
             lane_limit: a.lane_limit.get(),
@@ -1214,7 +1290,7 @@ impl Graph {
             unfit_blocks: a.unfit.load(Relaxed),
             importance_mismatch: a.importance_mismatch.load(Relaxed),
             held_off: a.held_off.load(Relaxed),
-        })
+        }
     }
     /// Graph::outputGuard: the output guard's total and current run for `node` (none if not here).
     pub fn output_guard(&self, node: u32) -> (u64, u32) {
@@ -1222,6 +1298,11 @@ impl Graph {
             let a = &n.activity;
             (a.bad_output.load(Relaxed), a.bad_run.load(Relaxed))
         })
+    }
+
+    /// Graph::eventDrops: events lost since the graph was made, past what a plugin's block or the MIDI out holds.
+    pub fn event_drops(&self) -> u64 {
+        self.exchange.drops.load(Relaxed)
     }
 
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
@@ -1285,7 +1366,7 @@ impl Graph {
                         minimum: p.minimum,
                         maximum: p.maximum,
                         stepped: p.flags & PARAM_IS_STEPPED != 0,
-                        readonly: p.flags & PARAM_IS_READONLY != 0,
+                        readonly: p.flags & CLAP_PARAM_IS_READONLY != 0,
                     })
                     .collect()
             })
@@ -1383,6 +1464,8 @@ impl Graph {
         let harmony_list = self.staged_harmonies();
         // SAFETY: each harmony's nodes, alive with the table.
         input.harmonies = harmony_list.iter().map(|h| unsafe { edit::slice(h.nodes, h.node_count) }.to_vec()).collect();
+        let tap_list = self.staged_taps();
+        input.taps = tap_list.iter().map(|t| t.from).collect();
         input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
         let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
         input.controls = self
@@ -1629,6 +1712,14 @@ impl Graph {
             .zip(&harmony_zones)
             .map(|(h, z)| oscairn_harmony_source { route: h.ledger, zones: z, input: h.input, root: h.root, scale: h.scale, last: h.last.cast() })
             .collect();
+        // The taps to hardware MIDI outputs, each reading the step of the node it leaves.
+        // SAFETY: each tap's zones, alive with the table.
+        let tap_zones: Vec<Zones> = tap_list.iter().map(|t| Zones::of(unsafe { edit::slice(t.zones, t.zone_count) })).collect();
+        let mut taps = Vec::with_capacity(out.taps.len());
+        for &(tap, step) in &out.taps {
+            let (t, zones) = tap_list.get(tap as usize).zip(tap_zones.get(tap as usize)).ok_or(Refused(plan::Fail::Range.message()))?;
+            taps.push(oscairn_tap { step, route: t.ledger, zones, ports: t.ports, channel: t.channel });
+        }
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -1643,8 +1734,8 @@ impl Graph {
                 out.waves.len() as u32,
                 harmonies.as_ptr(),
                 harmonies.len() as u32,
-                std::ptr::null(),
-                0,
+                taps.as_ptr(),
+                taps.len() as u32,
                 controls.as_ptr(),
                 controls.len() as u32,
             );
@@ -1698,12 +1789,10 @@ unsafe extern "C" fn fact_ports(c: *mut c_void, id: u32, outputs: bool, out: *mu
     })
 }
 unsafe extern "C" fn fact_main_ports(c: *mut c_void, id: u32, input: bool, out: *mut u32, capacity: u32) -> u32 {
-    let Some(main) = graph_of(c).hosts.get(&id).and_then(|n| main_ports(&n.host, input)) else { return 0 };
-    if capacity > 0 {
-        // SAFETY: room for `capacity` IDs.
-        unsafe { *out = main };
-    }
-    1
+    let main = graph_of(c).hosts.get(&id).and_then(|n| n.host.main_ports(input).ok()).unwrap_or_default();
+    // SAFETY: room for `capacity` IDs.
+    unsafe { std::ptr::copy_nonoverlapping(main.as_ptr(), out, main.len().min(capacity as usize)) };
+    main.len() as u32
 }
 unsafe extern "C" fn fact_rings_out(c: *mut c_void, id: u32) -> bool {
     graph_of(c).hosts.get(&id).is_some_and(|n| n.host.rings_out())
@@ -1935,6 +2024,10 @@ impl GraphAudio {
     pub fn set_callback_deadline(&mut self, at: i64) {
         self.callback_deadline = at;
     }
+    /// Graph::setParallel (RFC 0034): from the next block, a wave's workers started together (the default) or one after another.
+    pub fn set_parallel(&mut self, parallel: bool) {
+        self.parallel = parallel;
+    }
     /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True: it is a
     /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
@@ -1969,7 +2062,7 @@ impl GraphAudio {
                     ((self.rate * 0.005) as u32).max(1),
                     self.midi.as_mut_ptr(),
                     &mut self.midi_count,
-                    &mut self.drops,
+                    x.drops.as_ptr(),
                 );
             }
             if let Some(slot) = x.retired.get(head % RETIRED) {
@@ -2204,7 +2297,7 @@ impl GraphAudio {
             live_from: self.live_from.as_ptr(),
             live_to: self.live_to.as_ptr(),
             next_id: &mut self.next_note_id,
-            drops: &mut self.drops,
+            drops: self.exchange.drops.as_ptr(),
             midi: self.midi.as_mut_ptr(),
             midi_count: &mut self.midi_count,
         };
@@ -2245,6 +2338,32 @@ mod tests {
         activity.observe(100.0, 1);
         assert!(activity.per_note.get() >= 0.0, "a live per-note measurement replaces the seed");
         assert_eq!(activity.note_now(), activity.per_note.get());
+        Ok(())
+    }
+
+    // PluginHost::mainAudioPorts refuses a bus it cannot tell; connecting nothing would play silence.
+    #[test]
+    fn nodes_connect_by_their_main_ports_or_not_at_all() -> Result<(), String> {
+        let (mut graph, _audio) = Graph::new(48000.0, 512).map_err(|e| e.0)?;
+        let mut node = |flags: &[u32]| {
+            let outputs = flags.iter().zip(1..).map(|(&flags, id)| oscairn_clap_host::Port { id, name: Default::default(), channels: 2, flags }).collect();
+            let plugin = StandInPlugin {
+                descriptor: Descriptor::default(),
+                inputs: Vec::new(),
+                outputs,
+                note_inputs: 0,
+                note_outputs: 0,
+                parameters: Vec::new(),
+                reason: String::new(),
+            };
+            graph.add_host(Arc::new(Host::direct(Instance::stand_in(plugin))))
+        };
+        let (main, unclear) = (node(&[0, clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN])?, node(&[0, 0])?);
+        graph.connect_nodes(main, GRAPH_OUTPUT).map_err(|e| e.0)?;
+        assert!(graph.audio_routes().iter().all(|c| c.from.1 == 2) && graph.audio_routes().len() == 2);
+        assert_eq!(graph.connect_nodes(unclear, GRAPH_OUTPUT), Err(Refused("No unambiguous main audio bus; specify port/channel routes")));
+        graph.disconnect_nodes(main, GRAPH_OUTPUT);
+        assert!(graph.audio_routes().is_empty());
         Ok(())
     }
 }

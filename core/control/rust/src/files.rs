@@ -44,6 +44,36 @@ pub fn data_home() -> Result<PathBuf, String> {
     Ok(PathBuf::from(user).join(".local/share/oscairn"))
 }
 
+/// A Windows path without the extended-length prefix `std::fs::canonicalize` gives it (`\\?\C:\...`, `\\?\UNC\server\...`),
+/// its separators backslashes (build_paths.h's plainPath): as std::filesystem::canonical gives it.
+pub(crate) fn plain_path(path: &str) -> String {
+    let path = path.replace('/', r"\");
+    match (path.strip_prefix(r"\\?\UNC\"), path.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}"),
+        (_, Some(plain)) => plain.to_owned(),
+        _ => path,
+    }
+}
+
+/// How a path is written, to compare it: plain on Windows (build_paths.h's written).
+pub(crate) fn written(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(plain_path(&path.to_string_lossy()))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Where a folder really is, to hold a loaded build's path against (build_paths.h's realFolder).
+pub(crate) fn real_folder(folder: &Path) -> PathBuf {
+    written(&std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf()))
+}
+
+/// Whether the build a host names is strictly inside `folder` (a `real_folder`).
+pub(crate) fn build_inside(build: &str, folder: &Path) -> bool {
+    written(Path::new(build)).strip_prefix(folder).is_ok_and(|rest| rest.components().next().is_some())
+}
+
 /// `text` as `file`, whole or not at all: written beside it, flushed, moved over it, and the folder flushed.
 pub fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
     write_atomically_bytes(file, text.as_bytes())
@@ -70,4 +100,36 @@ pub fn write_atomically_bytes(file: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::File::open(folder).and_then(|d| d.sync_all());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The text alone, so every host checks it.
+    #[test]
+    fn a_windows_path_is_plain_without_its_prefix_and_with_either_separator() {
+        let drive = r"C:\Oscairn\Plugins\a.clap";
+        assert_eq!(plain_path(r"\\?\C:\Oscairn\Plugins\a.clap"), drive);
+        assert_eq!(plain_path("C:/Oscairn/Plugins/a.clap"), drive);
+        assert_eq!(plain_path(r"//?/C:/Oscairn\Plugins/a.clap"), drive);
+        assert_eq!(plain_path(drive), drive);
+        assert_eq!(plain_path(r"\\?\UNC\server\share\a.clap"), r"\\server\share\a.clap");
+        assert_eq!(plain_path(r"\\server\share\a.clap"), r"\\server\share\a.clap");
+    }
+
+    #[test]
+    fn a_build_is_placed_in_its_real_folder_only() {
+        let folder = PathBuf::from("a").join("Plugins");
+        let build = |parts: &[&str]| parts.iter().collect::<PathBuf>().to_string_lossy().into_owned();
+        assert!(build_inside(&build(&["a", "Plugins", "x.clap"]), &folder));
+        assert!(!build_inside(&build(&["a", "Plugins"]), &folder), "not the folder itself");
+        assert!(!build_inside(&build(&["a", "Plugins-old", "x.clap"]), &folder), "nor one whose name starts the same");
+        #[cfg(windows)]
+        {
+            let folder = Path::new(r"C:\Oscairn\Plugins");
+            assert!(build_inside(r"\\?\C:\Oscairn\Plugins\x.clap", folder));
+            assert!(build_inside("C:/Oscairn/Plugins/x.clap", folder));
+        }
+    }
 }

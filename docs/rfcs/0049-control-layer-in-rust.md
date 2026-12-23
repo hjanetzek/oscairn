@@ -23,8 +23,8 @@ Checked when built and tested; the sections below say how.
     `disconnect`, `mix`, `zones` and `meters`; `instruments.share`. All but `parts.useVersion`, `wires.connect`
     and `instruments.share` are sent by the UI.
   - Answered in part: `notes.controller` with `input`, `transport.set` with `clockOutputs` (-32601); `engine.timing`
-    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of parts with splits,
-    buses, sends, MIDI out, a Sound, LV2 plugins, shared engines or audio inputs (refused); exports of waveform
+    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of shared
+    engines or sound assets (refused); exports of waveform
     content; `properties.*` (none: CLAP has no properties).
   - Answered without a transcript: `apps.*` and `engine.attach`/`release` (need a socket with descriptors),
     `memory.reserve` for a running app, and the successful `budget.estimate` and `record.storage` (machine numbers).
@@ -32,11 +32,20 @@ Checked when built and tested; the sections below say how.
   - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
   - `process()` and `service()`: no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger. (Audio
     inputs, external events, MIDI clock in and out, MIDI outputs and the held-key ledger came with slice 2.)
-  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests (the Rust `Session` gives
-    plugins no asset resolver yet), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
+  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests where no host lends the
+    C++ store or asks for the Rust one (`Session::use_own_assets`, the DAW plugin alone so far), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
     last open's times, and an instance kept warm's idle time.
   - The engine host on rust (slice 2): no session setup from a device profile (budget, memory classes, repositories,
     capture policy), no preinstalled packages, no Mackie surfaces.
+  - The DAW plugin in Rust (#23, `hosts/plugin-core/rust`, `hosts/plugin-clap/rust`): every check of the C++ one's tests
+    passes on it, and `OSCAIRN_CONTROL=rust` ships it as `Oscairn.clap`. Its sound assets come from the data folder's store in
+    Rust (`core/control/rust/src/asset_store.rs`), for plugins in process and in workers, on macOS and Linux. Before
+    `plugin_core.cpp` and `clap_plugin.cpp` can go: Performances the Rust `Session` still refuses (shared engines), LV2
+    plugins, which its build leaves out so far, and a sample pack torn by a stopped append, which the C++ store repairs and the Rust one refuses.
+  - The engine host itself in Rust (#23, `hosts/engine/rust`): the shell (command line, lease, socket, main loop) and the
+    null device call the Rust `Session` directly, tested as `engine-shell-*` beside the C++ one. Before it can replace
+    `hosts/engine/main.cpp` and `hosts/process`: its joining to the Rust `AudioEngine` (`hosts/audio/rust`'s
+    `audio_host`: devices and MIDI) and device profiles (`hosts/common/rust`), the panel and keyboard, the sound asset store lent to plugins (`core/plugin-host/src/assets.cpp`), web repositories, and Windows.
   - Tests: about 140 ctest entries still drive only the C++ `Session`.
 
   Slices left, one PR each, each with its transcripts 0-diff:
@@ -129,7 +138,7 @@ LV2 host and `PreparedInstrument` (#23 stage 9).
   lease the engine's socket.
 - **The DAW plugin**: `hosts/plugin-core` (474 lines) owns a `Session` in process (RFC 0047). It is
   C++ only because `Session` is (learning "DAW plugin core: C++ over Session").
-- **Tools**: `tools/graph-bench` (`tools/oscairn-sign`, signing, was one: now Rust, `core/package/rust`).
+- **Tools**: none left. `tools/oscairn-sign` (signing) is `core/package/rust`, `oscairn-graph-bench` is on the Rust `Session` (#23).
 - **Tests elsewhere**: six `core/engine/tests`, `core/lv2-host/tests`, the FANTOM-0 panel tests,
   `hosts/plugin-core/tests`, `hosts/plugin-clap/tests`, `hosts/engine/tests`.
 - **`RemoteControl`** (1,858 lines with its header), a `Control` over the socket, was the JUCE

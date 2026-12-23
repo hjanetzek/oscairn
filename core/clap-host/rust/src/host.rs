@@ -950,6 +950,15 @@ fn model_asset(
 /// assets::Store::resolve for the host's own callers (a Performance's assets checked before it loads): the file's path, or
 /// why it does not resolve. A reference too long for the plugin interface's fields does not resolve.
 pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, library: &str, path: &str, sha256: &str) -> Result<String, String> {
+    resolve_store_asset_hashed(assets, library, path, sha256).map(|r| r.0)
+}
+/// As resolve_store_asset, with the file's SHA-256: the one given, or for an empty one what the store filled in.
+pub fn resolve_store_asset_hashed(
+    assets: &crate::bindings::oscairn_clap_assets,
+    library: &str,
+    path: &str,
+    sha256: &str,
+) -> Result<(String, String), String> {
     // SAFETY: plain C chars; all zero is every field empty.
     let mut r: oscairn_asset_ref_t = unsafe { std::mem::zeroed() };
     let fill = |to: &mut [c_char], from: &str| {
@@ -968,7 +977,7 @@ pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, librar
         return Err(format!("{path}: asset reference too long"));
     }
     if let Some(result) = model_asset(assets, library, path, sha256) {
-        return result;
+        return result.map(|file| (file, sha256.to_owned()));
     }
     let Some(resolve) = assets.resolve else { return Err("this host has no sound asset store".into()) };
     let (mut out, mut message) = (vec![0 as c_char; 4096], vec![0 as c_char; 1024]);
@@ -978,7 +987,7 @@ pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, librar
         // SAFETY: NUL-terminated by the store, or still all zero.
         unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned()
     };
-    if ok { Ok(text(&out)) } else { Err(text(&message)) }
+    if ok { Ok((text(&out), field(&r.sha256).to_string_lossy().into_owned())) } else { Err(text(&message)) }
 }
 
 // oscairn.assets: the thread and the plugin's arguments checked here, the rest the resolver's (clap_host.h's table).

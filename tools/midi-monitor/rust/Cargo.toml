@@ -9,7 +9,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
-oscairn-audio-host = { path = "../../../hosts/audio/rust" }
+oscairn-audio-host = { path = "../../../hosts/audio/rust", default-features = false }
 midir = "0.11"
 
 [target.'cfg(unix)'.dependencies]
