@@ -252,6 +252,7 @@ namespace oscairn::host
         template <typename F> static size_t answered( F work, char* reply, size_t size ) noexcept
         {
             try { return answer( work(), reply, size ); }
+            catch( const std::invalid_argument& e ) { return answer( "{\"invalid\":true,\"error\":" + quote( e.what() ) + '}', reply, size ); }
             catch( const std::exception& e ) { return answer( "{\"error\":" + quote( e.what() ) + '}', reply, size ); }
         }
         static bool lamps( void* self, const OscairnLamp* lamps, size_t count, uint8_t* unknown, uint32_t* sent )

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The control layer's Session as `ControllerSurfaces` plays it, its types in the surfaces' own.
 
-use oscairn_audio_host::control_surface::{Assignment, AssignmentKind, GraphState, LiveFader, LiveValues, Macro, Part, SurfaceView};
-use oscairn_audio_host::controller_surfaces::{self as host, Bank, ParamInfo, ResolvedControl, SessionError};
-use oscairn_audio_host::profile::{ControlGroup, Encoding, GroupMidi, MidiMessage};
+use crate::control_surface::{Assignment, AssignmentKind, GraphState, LiveFader, LiveValues, Macro, Part, SurfaceView};
+use crate::controller_surfaces::{self as host, Bank, ParamInfo, ResolvedControl, SessionError};
+use crate::profile::{ControlGroup, Encoding, GroupMidi, MidiMessage};
 use oscairn_control::session as control;
 
 pub struct OnSession<'a>(pub &'a mut control::Session);

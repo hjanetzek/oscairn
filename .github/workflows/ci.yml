@@ -721,6 +721,11 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_CONTROL=${{ matrix.control }} -DOSCAIRN_ENGINE=ON
           cmake --build build
+      - name: Clippy (the Rust engine shell and its audio host, with the devices the core workspace's step leaves out)
+        if: matrix.control == 'rust'
+        run: |
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path core/Cargo.toml -p oscairn-engine-host --features roland-fantom0 -- -D warnings
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0 -- -D warnings
       - name: Test
         # engine-midi and engine-midi-rust open ports through the ALSA sequencer, which a hosted runner lacks (no snd-seq
         # module for its kernel); they run on macOS (CoreMIDI) and on the device.

@@ -6,7 +6,7 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, role_name, valid_scene_select, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
+    functions_from, pedals_from, pedals_json, role_name, valid_scene_select, Change, ChangeKind, DeviceRule, HostError, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
     PartInput, PartMidiOut, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
@@ -455,6 +455,13 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
 
 const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
+fn host_failure(e: HostError) -> Failure {
+    match e {
+        HostError::Invalid(m) => Failure::new(-32602, m),
+        HostError::Failed(m) => Failure::new(-32005, m),
+    }
+}
+
 fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
@@ -541,7 +548,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
                 fields(p, &[])?;
             }
             let d = (if method == "audio.set" { session.set_audio(&setting) } else { session.audio_devices() })
-                .map_err(|e| Failure::new(-32005, e))?;
+                .map_err(host_failure)?;
             let list = |devices: &[crate::session::AudioDevice]| {
                 let out: Vec<String> = devices
                     .iter()
@@ -2763,6 +2770,11 @@ pub(crate) fn midi_ports_from(v: &Value) -> std::result::Result<Vec<crate::sessi
 
 fn session_status_json(session: &Session) -> String {
     let s = session.session_status();
+    let channels = |list: &[crate::session::DeviceChannel]| {
+        let items: Vec<String> =
+            list.iter().map(|c| format!(r#"{{"deviceChannel":{},"name":{},"available":{}}}"#, c.device_channel, json::quote(&c.name), c.available)).collect();
+        format!("[{}]", items.join(","))
+    };
     let endpoints = |list: &[crate::session::MidiEndpoint]| {
         let items: Vec<String> = list
             .iter()
@@ -2805,8 +2817,10 @@ fn session_status_json(session: &Session) -> String {
         .map(|(source, keys)| format!(r#"{{"source":{source},"keys":[{}]}}"#, keys.iter().map(u8::to_string).collect::<Vec<_>>().join(",")))
         .collect();
     format!(
-        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
+        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
         s.audio_ready,
+        channels(&s.audio_inputs),
+        channels(&s.audio_outputs),
         json::quote(&s.audio_device),
         endpoints(&s.midi_inputs),
         endpoints(&s.midi_outputs),

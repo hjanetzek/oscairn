@@ -4,7 +4,7 @@
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use oscairn_control::session::{
-    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort, PlacementMode, PlacementPolicy,
+    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, HostError, Lamp, LampHost, Lamps, MidiPort, PlacementMode, PlacementPolicy,
 };
 use oscairn_control::{repository, JsonRpc, Session};
 use std::path::PathBuf;
@@ -21,13 +21,16 @@ struct StubAudio {
 }
 
 impl AudioHost for StubAudio {
-    fn devices(&mut self) -> Result<AudioDevices, String> {
+    fn devices(&mut self) -> Result<AudioDevices, HostError> {
         Ok(self.state.clone())
     }
-    fn set(&mut self, setting: &AudioSetting) -> Result<AudioDevices, String> {
+    fn set(&mut self, setting: &AudioSetting) -> Result<AudioDevices, HostError> {
         if let Some(out) = &setting.output {
             if out == "missing" {
                 return Err("no such output device".into());
+            }
+            if out == "unknown" {
+                return Err(HostError::Invalid("No audio output is named unknown".into()));
             }
             self.state.output = out.clone();
         }
@@ -50,10 +53,10 @@ struct StubControllers {
 }
 
 impl ControllerHost for StubControllers {
-    fn list(&mut self) -> Result<Vec<MidiPort>, String> {
+    fn list(&mut self) -> Result<Vec<MidiPort>, HostError> {
         Ok(self.ports.clone())
     }
-    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
+    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, HostError> {
         if let Some(port) = self.ports.iter_mut().find(|p| p.name == input) {
             match profiles {
                 Some(ids) => {
@@ -69,7 +72,7 @@ impl ControllerHost for StubControllers {
         }
         Ok(self.ports.clone())
     }
-    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
+    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, HostError> {
         if let Some(port) = self.ports.iter_mut().find(|p| p.name == input) {
             port.ignored = ignored;
         }
@@ -134,6 +137,8 @@ fn audio_host_unblocks_rpc_and_clears_back_to_32005() {
     let failed = call(&mut rpc, &mut session, "audio.set", r#"{"output":"missing"}"#);
     assert!(failed.contains("-32005"), "got {failed}");
     assert!(failed.contains("no such output device"), "got {failed}");
+    let refused = call(&mut rpc, &mut session, "audio.set", r#"{"output":"unknown"}"#);
+    assert!(refused.contains("-32602") && refused.contains("No audio output is named unknown"), "got {refused}");
 
     session.set_audio_host(None);
     let cleared = call(&mut rpc, &mut session, "audio.devices", "{}");

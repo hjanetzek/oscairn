@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `AudioEngine.{h,cpp}` on the Rust Session (RFC 0049): the audio device, its callback, the MIDI ports and the external
-//! controllers, Rust calling Rust. The C++ engine ships until this one does all it does.
+//! controllers, Rust calling Rust.
 //!
 //! The threads: the control thread owns the `AudioEngine` and the Session; the device's callback (`callback`) the Session's
 //! audio half; the system's MIDI threads hand messages to both; one thread sends MIDI out.
 //!
-//! shortcut: no panel, keyboard or input-key readers (devices/roland-fantom0's), preinstalled packages, web repositories or plugin
-//! sound assets, no Mackie surfaces (hosts/engine/rust's `surfaces` has them on the Session), and of a device's profile only
-//! its control groups; port each before this engine replaces the C++ one.
+//! The Session `make` gives has what is the shell's (hosts/engine/rust): a device profile's budget and capture, plugin sound
+//! assets, web repositories and preinstalled packages. Of the profile this takes its control groups.
 
 mod callback;
 mod devices;
 mod midi;
+mod readers;
 
 pub use devices::Backend;
 
 use crate::channel_map::{AudioConfiguration, AudioLayout, ChannelMap, ChannelMapError};
 use crate::control_loop::ControlLoop;
 use crate::controller_ports::{self as ports, ControllerPorts};
+use crate::controller_surfaces::{ControllerSurfaces, Key};
+use crate::session_surfaces::OnSession;
 use crate::{device_selection as selection, profile};
 use callback::Player;
 use devices::Devices;
 use midi::Midi;
-use oscairn_control::session as control;
+use oscairn_control::session::{self as control, HostError};
 use oscairn_control::Session;
 use oscairn_engine_core::device_thread::set_worker_service_interval;
+use readers::{Moves, Readers};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -46,6 +50,10 @@ pub struct AudioEngine {
     midi: Midi,
     midi_ports: bool, // none with --audio null, so a test neither hears nor plays a real port
     midi_generation: u64,
+    moves: Moves,
+    readers: Option<Readers>, // none until the rest is made
+    surfaces: ControllerSurfaces,
+    surface_outputs: BTreeMap<Key, Vec<usize>>, // each Mackie port's MIDI outputs, by their place in `midi`
     controller_changes: Option<u64>, // those the Session has
     control_loop: Arc<ControlLoop>,
     failure: String, // the last one said
@@ -53,36 +61,34 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     /// The device `config` asks for opened (from `backend`; none: the system's, or `--audio null`'s), and the Session `make`
-    /// gives for its rate, the longest block and the channel layout, playing on it.
-    pub fn new(config: AudioConfiguration, backend: Option<Backend>, make: impl FnOnce(f64, u32, &AudioLayout) -> Result<Session, String>) -> Result<Self, String> {
-        // Before a device opens: a bad profile file, and what this build does not read.
+    /// gives for its rate, the longest block and the channel layout, playing on it. `profile` is the device's, read by the shell
+    /// whole (hosts/common): this crate's reader takes only a controller's controls.
+    pub fn new(config: AudioConfiguration, profile: Option<&profile::Profile>, backend: Option<Backend>, make: impl FnOnce(f64, u32, &AudioLayout) -> Result<Session, String>) -> Result<Self, String> {
+        // Before a device opens: a bad controller's file, and what this build does not read.
         let files: Vec<String> = config.controllers.iter().map(|file| file.to_string_lossy().into_owned()).collect();
         let controllers = Arc::new(ControllerPorts::new(&files).map_err(|e| e.0)?);
-        let profile = if config.profile.is_empty() { None } else { Some(profile::read_profile(&config.profile)?) };
-        for (asked, what) in [(&config.panel_device, "panel"), (&config.input_keys, "input keys"), (&config.keyboard_device, "keyboard")] {
-            if !asked.is_empty() {
-                return Err(format!("this build reads no {what}"));
-            }
-        }
         let map = ChannelMap::new(config.clone(), MAX_FRAMES).map_err(|e| match e {
             ChannelMapError::Configuration(e) => e.message(),
             ChannelMapError::ZeroMaxFrames | ChannelMapError::TooLarge => "Invalid audio channel map",
         })?;
+        readers::check(&config)?;
         let layout = map.layout();
         let player = Arc::new(Player::new(map));
         let midi_ports = !config.null_device;
-        let mut devices = Devices::open(config, backend, player.clone())?;
+        let mut devices = Devices::open(config.clone(), backend, player.clone())?;
 
         let mut session = make(devices.rate(), MAX_FRAMES, &layout)?;
         let audio = session.take_audio().ok_or("the Session has no audio half")?;
         if !player.set_session(Some(audio)) {
             return Err("the audio device plays before it was started".into());
         }
-        if let Some(profile) = &profile {
+        if let Some(profile) = profile {
             session.set_controllers(profile::control_groups(profile).into_iter().map(group).collect(), Vec::new())?;
-            eprintln!("oscairn: control groups from the profile {}, until an app sends its own; its budget, capture and compute settings are not applied", profile.id);
+            eprintln!("oscairn: control groups from the profile {}, until an app sends its own", config.profile);
         }
-        let midi = Midi::new(player.shared.clone(), session.controller_midi_input())?;
+        let surfaces = ControllerSurfaces::default();
+        let raw = matches!(devices.backend, Backend::System(_)) && midi_ports;
+        let midi = Midi::new(player.shared.clone(), session.controller_midi_input(), surfaces.input(), readers::keyboard_inputs(&config), raw)?;
         devices.start().map_err(|e| format!("the audio device did not start: {e}"))?;
         devices.settle(&mut session);
         let midi_generation = if midi_ports { devices.backend.midi_generation() } else { 0 };
@@ -97,9 +103,24 @@ impl AudioEngine {
         if std::env::var_os("OSCAIRN_RELIABILITY").is_some_and(|level| level == "instrument" || level == "pass-through") {
             set_worker_service_interval(20);
         }
-        let failure = String::new();
-        let mut engine = AudioEngine { session, player, devices, controllers, midi, midi_ports, midi_generation, controller_changes: None, control_loop, failure };
+        let mut engine = AudioEngine {
+            session,
+            player,
+            devices,
+            controllers,
+            midi,
+            midi_ports,
+            midi_generation,
+            moves: Moves::new(control_loop.clone()),
+            readers: None,
+            surfaces,
+            surface_outputs: BTreeMap::new(),
+            controller_changes: None,
+            control_loop,
+            failure: String::new(),
+        };
         engine.open_midi();
+        engine.readers = Some(Readers::open(&config, &engine.moves, &mut engine.session, engine.midi.keyboard())?);
         engine.service();
         Ok(engine)
     }
@@ -126,7 +147,12 @@ impl AudioEngine {
             work(engine);
             each(engine);
         };
-        control_loop.run(done, Duration::from_millis(5), || turn(|engine| engine.session.take_controller_midi()), || turn(Self::service));
+        control_loop.run(done, Duration::from_millis(5), || turn(Self::play_controls), || turn(Self::service));
+    }
+
+    fn play_controls(&mut self) {
+        self.moves.play(&mut self.session);
+        self.session.take_controller_midi();
     }
 
     /// `AudioEngine::service`, each tick: the device, the Session's own work, the MIDI ports, the status and the controllers.
@@ -136,13 +162,14 @@ impl AudioEngine {
             devices.service();
             devices.settle(&mut self.session);
         }
+        self.moves.play(&mut self.session);
         let worked = self.session.service();
         self.contained(worked);
         if self.midi_ports {
             let generation = lock(&self.devices).backend.midi_generation();
-            if generation != self.midi_generation {
-                self.midi_generation = generation;
+            if std::mem::replace(&mut self.midi_generation, generation) != generation || self.midi.raw_changed() {
                 self.open_midi();
+                self.bind_surfaces();
             }
         }
         let changes = self.controllers.changes();
@@ -157,7 +184,27 @@ impl AudioEngine {
             let port = |p: ports::ControllerPort| control::ControllerPort { input: p.input, device: p.device, port: p.port };
             let set = self.session.set_host_controllers(applied.groups.into_iter().map(group).collect(), applied.ports.into_iter().map(port).collect());
             self.contained(set);
+            self.bind_surfaces();
         }
+        let (midi, outputs) = (&self.midi, &self.surface_outputs);
+        self.surfaces.service(&mut OnSession(&mut self.session), |port, bytes| outputs.get(port).into_iter().flatten().for_each(|&output| midi.send_to(output, bytes)));
+    }
+
+    /// The Mackie ports among the inputs and outputs open, their feedback begun again.
+    fn bind_surfaces(&mut self) {
+        let (mut sources, mut displays) = (BTreeMap::new(), BTreeMap::new());
+        for surface in self.controllers.surfaces() {
+            let key = Key::new(surface.device, surface.port);
+            if let Some(&source) = self.midi.sources.get(surface.input) {
+                sources.insert(source, key.clone());
+            }
+            displays.insert(key, surface.display);
+        }
+        self.surface_outputs.clear();
+        for o in self.controllers.outputs(&self.midi.output_names) {
+            self.surface_outputs.entry(Key::new(o.device, o.port)).or_default().push(o.output);
+        }
+        self.surfaces.bind(sources, displays, !self.surface_outputs.is_empty());
     }
 
     /// A tick's work that failed is said, once while it goes on failing alike; the next tick starts again.
@@ -171,11 +218,10 @@ impl AudioEngine {
     }
 
     fn open_midi(&mut self) {
-        let (inputs, outputs) = if self.midi_ports {
+        let (inputs, outputs) = {
             let devices = lock(&self.devices);
-            (self.midi.open_inputs(&devices.backend), self.midi.open_outputs(&devices.backend))
-        } else {
-            Default::default()
+            let backend = self.midi_ports.then_some(&devices.backend);
+            (self.midi.open_inputs(backend), self.midi.open_outputs(backend))
         };
         self.controllers.set_inputs(inputs.iter().map(|input| input.name.clone()).collect());
         self.session.set_midi_inputs(inputs);
@@ -185,6 +231,9 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        if let Some(mut readers) = self.readers.take() {
+            readers.close(&mut self.session);
+        }
         self.session.clear_controller_wake();
         self.session.set_audio_host(None);
         self.session.set_controller_host(None);
@@ -214,10 +263,10 @@ fn listed(d: selection::AudioDevices) -> control::AudioDevices {
 }
 
 impl control::AudioHost for DeviceHost {
-    fn devices(&mut self) -> Result<control::AudioDevices, String> {
+    fn devices(&mut self) -> Result<control::AudioDevices, HostError> {
         Ok(listed(lock(&self.0).list()))
     }
-    fn set(&mut self, s: &control::AudioSetting) -> Result<control::AudioDevices, String> {
+    fn set(&mut self, s: &control::AudioSetting) -> Result<control::AudioDevices, HostError> {
         let asked = selection::AudioSetting { output: s.output.clone(), input: s.input.clone(), sample_rate: s.sample_rate, buffer_size: s.buffer_size };
         lock(&self.0).set(&asked).map(listed)
     }
@@ -239,15 +288,19 @@ fn midi_ports(ports: Vec<ports::MidiPort>) -> Vec<control::MidiPort> {
     ports.into_iter().map(port).collect()
 }
 
+fn refused(e: ports::ControllerPortsError) -> HostError {
+    if e.1 { HostError::Invalid(e.0) } else { HostError::Failed(e.0) }
+}
+
 impl control::ControllerHost for PortHost {
-    fn list(&mut self) -> Result<Vec<control::MidiPort>, String> {
+    fn list(&mut self) -> Result<Vec<control::MidiPort>, HostError> {
         Ok(midi_ports(self.0.list()))
     }
-    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<control::MidiPort>, String> {
-        self.0.choose(input, profiles.map(<[String]>::to_vec)).map(midi_ports).map_err(|e| e.0)
+    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<control::MidiPort>, HostError> {
+        self.0.choose(input, profiles.map(<[String]>::to_vec)).map(midi_ports).map_err(refused)
     }
-    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<control::MidiPort>, String> {
-        self.0.ignore(input, ignored).map(midi_ports).map_err(|e| e.0)
+    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<control::MidiPort>, HostError> {
+        self.0.ignore(input, ignored).map(midi_ports).map_err(refused)
     }
 }
 
@@ -329,8 +382,13 @@ mod tests {
     #[test]
     fn a_profiles_groups_convert_whole() {
         let mut groups = 0;
-        for id in ["fantom-07", "modx-m", "modx-m-usb", "smk37-elite", "ignite"] {
-            let read = profile::control_groups(&profile::read_profile(id).expect(id));
+        for (id, text) in profile::BUILT_INS {
+            // Each control by itself: read_profile takes only a controller's.
+            let (root, mut whole) = profile::parse_header(text).expect(id);
+            for control in root.get("controls").and_then(|c| c.as_array()).into_iter().flatten() {
+                whole.controls.push(profile::parse_control(control).expect(id));
+            }
+            let read = profile::control_groups(&whole);
             // And with every flag the other way, as some no built-in profile sets.
             let other = read.iter().cloned().map(|mut g| {
                 for flag in [&mut g.jump, &mut g.scenes, &mut g.paged, &mut g.switches, &mut g.panic, &mut g.midi.latch, &mut g.midi.feedback] {
@@ -349,7 +407,7 @@ mod tests {
                 groups += 1;
             }
         }
-        assert!(groups > 10, "{groups}");
+        assert!(groups > 60, "{groups}");
         for (name, value) in control::ENCODINGS {
             assert_eq!(format!("{value:?}").to_lowercase(), name.to_lowercase());
         }

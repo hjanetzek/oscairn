@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `hosts/audio/RawMidi.h`: the pure part of the raw MIDI input, snd-seq-midi's port name derivation.
-//!
-//! The Linux device enumeration and the reader thread (`rawMidiPorts`, `openRawMidi`, `RawMidiReader`) live in
-//! `RawMidi_linux.cpp` and are outside this slice.
+//! `hosts/audio/RawMidi.h`: ALSA raw MIDI inputs, for a Linux kernel without the ALSA sequencer (a FANTOM-0's), where
+//! midir, which reads only the sequencer, finds nothing: snd-seq-midi's port names, the devices (Linux), and the thread
+//! that reads them.
+
+#[cfg(all(feature = "host", target_os = "linux"))]
+mod alsa;
+#[cfg(all(feature = "host", unix))]
+mod reader;
+#[cfg(all(feature = "host", target_os = "linux"))]
+pub use alsa::{alsa_sequencer, open_raw_midi, raw_midi_ports};
+#[cfg(all(feature = "host", unix))]
+pub use reader::{RawMidiReader, RawMidiSource};
 
 /// A raw MIDI input's address and name (`RawMidi.h`'s `RawMidiPort`).
 #[derive(Clone, Debug, PartialEq, Eq)]
