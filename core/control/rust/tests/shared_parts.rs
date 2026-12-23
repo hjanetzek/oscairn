@@ -539,6 +539,61 @@ fn a_shared_instance_is_saved_and_opens_again() -> Res {
     Ok(())
 }
 
+/// The engine's saved state damaged (#331): its parts open failed and silent, the part beside them plays, and a save keeps
+/// the state as it was; shared and split alike.
+#[test]
+fn a_damaged_engine_state_fails_its_parts_alone() -> Res {
+    let Some([synth, bare]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_MEMORY"]) else { return Ok(()) };
+    let home = begin("shared-damaged")?;
+    for (mode, worker, hosts) in placements() {
+        eprintln!("in {mode}");
+        place(&worker, hosts);
+        std::env::set_var("OSCAIRN_SHARING", "memory");
+        let mixed = home.path(&format!("mixed-{hosts}-{}", worker.is_empty()));
+        let mut s = session(FRAMES)?;
+        build(&mut s, &synth, false)?;
+        let node = s.add("bare", &bare, "org.kick.test.no-state")?;
+        part_with(&mut s, "Bare", PartInput::default(), node)?;
+        s.save_performance(&mixed)?;
+        drop(s);
+        let engine = Path::new(&mixed).join("nodes/node-1/engine");
+        let read = |at: &Path| std::fs::read(at).map_err(|e| format!("{}: {e}", at.display()));
+        let state = read(&engine.join("state/state.clap"))?;
+        let half = state.get(..state.len() / 2).ok_or("an engine state")?;
+        for sharing in [true, false] {
+            std::env::set_var("OSCAIRN_SHARING", if sharing { "memory" } else { "cpu" });
+            for (file, bytes) in [
+                ("snapshot", &b""[..]),
+                ("snapshot", b"sta"),
+                ("state/plugin.id", b"org.other"),
+                ("state/state.clap", b""),
+                ("state/state.clap", half),
+                ("state/state.clap", b"\xff\xfe junk"),
+            ] {
+                let what = format!("sharing {sharing}, {file} of {} bytes", bytes.len());
+                let was = read(&engine.join(file))?;
+                std::fs::write(engine.join(file), bytes).map_err(|e| e.to_string())?;
+                let mut s = open(&mixed).map_err(|e| format!("{what}: opens: {e}"))?;
+                let status = s.session_status();
+                let failed: std::collections::BTreeSet<_> = status.failures.iter().map(|f| f.name.as_str()).collect();
+                assert!(failed.into_iter().eq(["synth 0", "synth 1", "synth 2"]), "{what}: its three parts failed, no other: {}", failures(&s));
+                assert_eq!(s.parts().len(), 4, "{what}: every part is there");
+                assert!(status.notices.iter().any(|n| n.starts_with("synth 0 (org.oscairn.basic-synth) ") && n.contains("silent")), "{what}: the notice says so: {:?}", status.notices);
+                play(&mut s)?;
+                let kept = home.path("kept");
+                let _ = std::fs::remove_dir_all(&kept);
+                s.save_performance(&kept)?;
+                for f in ["snapshot", "state/plugin.id", "state/state.clap"] {
+                    assert!(read(&Path::new(&kept).join("nodes/node-1/engine").join(f))? == read(&engine.join(f))?, "{what}: a save keeps {f}");
+                }
+                std::fs::write(engine.join(file), was).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    std::env::set_var("OSCAIRN_SHARING", "memory");
+    Ok(())
+}
+
 #[test]
 fn an_opened_instance_plays_each_part_through_its_own() -> Res {
     let Some([synth, fixture]) = fixtures(["OSCAIRN_TEST_PLUGIN", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
