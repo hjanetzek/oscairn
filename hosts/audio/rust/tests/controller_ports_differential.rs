@@ -10,6 +10,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/controller_ports.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), PathBuf::from);
@@ -235,6 +240,10 @@ fn rust_script(root: &TempDir, files: &[PathBuf], ops: &[Op]) -> String {
     out
 }
 fn cpp_script(root: &TempDir, files: &[PathBuf], ops: &[Op]) -> String {
+    let profiles = files.iter().map(|file| std::fs::read_to_string(file).unwrap());
+    CPP.text(profiles.chain([script(ops)]).collect::<Vec<_>>().join("\n"), || ask_cpp(root, files, ops))
+}
+fn ask_cpp(root: &TempDir, files: &[PathBuf], ops: &[Op]) -> String {
     let output = Command::new(&*ORACLE)
         .args(files)
         .env("OSCAIRN_DATA_HOME", root.path().join("cpp-data"))

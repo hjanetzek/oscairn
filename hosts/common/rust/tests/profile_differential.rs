@@ -17,6 +17,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/profile.txt"));
+
+/// What applyDeviceProfile answered: which readers a build has is told in it (OSCAIRN_ROLAND_FANTOM0, the input keys on Linux alone).
+static APPLIED: recorded::Recorded = recorded::Recorded::new(if !cfg!(feature = "roland-fantom0") {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/apply.txt")
+} else if cfg!(target_os = "linux") {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/apply-fantom0-linux.txt")
+} else {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/apply-fantom0-other.txt")
+});
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // A folder of its own beside the tests, for the Apps folder the C++ finds beside the program.
@@ -76,10 +90,36 @@ fn answer(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// What the C++ answers to `arguments`, which it reads `files` for (one may be missing, or no file at all).
+fn cpp(arguments: &[&str], files: &[&Path]) -> String {
+    let own = if arguments[1..].iter().any(|name| ["", "desktop"].contains(name)) { this_computer() } else { Vec::new() };
+    recorded::unmarked(&CPP.text(question(arguments, files), || recorded::marked(&answer(&mut oracle(arguments)), &own)), &own)
+}
+
+/// What the C++ answers for the desktop profile that is this computer's own (desktop_differential.rs compares it), and the
+/// budgets that follow from its memory: 80 % for a Performance, a margin of 5 %.
+fn this_computer() -> Vec<(String, &'static str)> {
+    let profile = load_profile("desktop").unwrap();
+    let (os, cpu) = (hex(profile.platform.os.as_bytes()), hex(profile.platform.cpu.as_bytes()));
+    let bytes = u64::try_from(profile.compute.memory).unwrap() << 20;
+    let (budget, margin) = (bytes * 4 / 5, bytes / 20);
+    vec![
+        (format!("platform {os} {cpu} "), "platform PLATFORM "),
+        (format!("compute {} 0 {} ", profile.compute.cores, profile.compute.memory), "compute COMPUTE "),
+        (format!(" {budget} 0 {margin}\n"), " BUDGET 0 MARGIN\n"),
+        (format!("budget 0.90000000000000002220 {budget} "), "budget 0.90000000000000002220 BUDGET "),
+    ]
+}
+
+fn question(arguments: &[&str], files: &[&Path]) -> Vec<u8> {
+    let files: Vec<Vec<u8>> = files.iter().map(|file| std::fs::read(file).unwrap_or_default()).collect();
+    [arguments.join("\n").as_bytes(), b"\n", &files.join(&b'\n')].concat()
+}
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("oscairn-profile-differential-{name}-{}", std::process::id()));
+        let path = recorded::folder(&format!("profile-{name}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -467,14 +507,16 @@ fn mistakes(document: &str) -> Vec<String> {
 }
 
 fn compare(documents: &[String]) -> (usize, usize) {
-    let mut child = oracle(&["parse"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
     let input: String = documents.iter().map(|d| hex(d.as_bytes())[1..].to_string() + "\n").collect();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).unwrap());
-    let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    assert!(output.status.success());
-    let expected = String::from_utf8(output.stdout).unwrap();
+    let expected = CPP.text(input.clone(), || {
+        let mut child = oracle(&["parse"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).unwrap());
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    });
     let expected: Vec<_> = expected.split_inclusive("end\n").collect();
     assert_eq!(expected.len(), documents.len());
     let (mut refused, mut different) = (0, Vec::new());
@@ -590,8 +632,8 @@ fn profiles_load_as_in_cpp() {
         file("broken.json", b"{"),
     ];
     for name in &names {
-        assert_eq!(answered(load_profile(name).map(|p| dump(&p))), answer(&mut oracle(&["load", name])), "load {name}");
-        assert_eq!(answered(read_profile(name).map(|p| dump(&p))), answer(&mut oracle(&["read", name])), "read {name}");
+        assert_eq!(answered(load_profile(name).map(|p| dump(&p))), cpp(&["load", name], &[Path::new(name)]), "load {name}");
+        assert_eq!(answered(read_profile(name).map(|p| dump(&p))), cpp(&["read", name], &[Path::new(name)]), "read {name}");
     }
     // Text is UTF-8 here; the C++ passed other bytes on.
     let latin = file("latin.json", &FULL.replace("Full \\u00e9", "Full @").bytes().map(|b| if b == b'@' { 0xe9 } else { b }).collect::<Vec<_>>());
@@ -639,7 +681,10 @@ fn the_session_is_set_up_as_in_cpp() {
     }
     // An app that is a process, beside each program: its manifest's reservation counts, not the placeholder.
     let beside = |program: &Path| program.parent().unwrap().join("Apps");
-    let apps = [beside(&std::env::current_exe().unwrap()), beside(&ORACLE)];
+    let mut apps = vec![beside(&std::env::current_exe().unwrap())];
+    if recorded::live() {
+        apps.push(beside(&ORACLE));
+    }
     for apps in &apps {
         std::fs::create_dir_all(apps.join("setlist")).unwrap();
         let app = r#"{ "format": "oscairn.app", "version": 1, "id": "oscairn.setlist", "name": "Setlist", "memory": { "reserve": 77 } }"#;
@@ -649,7 +694,7 @@ fn the_session_is_set_up_as_in_cpp() {
         for profile in variants(&folder.0) {
             for shell in [0, 50 << 20, 5_000_000_000_000] {
                 let mut session = Session::new(48000.0, 64).unwrap();
-                let expected = answer(&mut oracle(&["session", &profile, &shell.to_string()]));
+                let expected = cpp(&["session", &profile, &shell.to_string()], &[Path::new(&profile)]);
                 set_up_session(&mut session, &load_profile(&profile).unwrap(), shell).unwrap_or_else(|e| panic!("{profile} {shell}: {e}"));
                 assert_eq!(told(&session), expected, "{profile} {shell}");
             }
@@ -714,7 +759,8 @@ fn the_engine_is_given_what_cpp_gives_it() {
         ] {
             for set in [false, true] {
                 let arguments = [&["apply", &profile, "/opt/oscairn/bin/oscairn-engine"], options].concat();
-                let mut cpp = oracle(&arguments);
+                let mine = [("OSCAIRN_WORKERS", "mine"), ("OSCAIRN_OWN_HOST", ""), ("OSCAIRN_WORKER_DEADLINE", "0")];
+                let mine = if set { &mine[..] } else { &[] };
                 // Its environment is a process's own: this test again, in one that prints its answer to a file.
                 let answer_file = folder.0.join("answer");
                 let mut rust = Command::new(std::env::current_exe().unwrap());
@@ -722,13 +768,10 @@ fn the_engine_is_given_what_cpp_gives_it() {
                     .env("OSCAIRN_TEST_APPLY", arguments.join("\n"))
                     .env("OSCAIRN_TEST_ANSWER", &answer_file);
                 clear_environment(&mut rust);
-                if set {
-                    for command in [&mut cpp, &mut rust] {
-                        command.env("OSCAIRN_WORKERS", "mine").env("OSCAIRN_OWN_HOST", "").env("OSCAIRN_WORKER_DEADLINE", "0");
-                    }
-                }
-                answer(&mut rust);
-                assert_eq!(std::fs::read_to_string(&answer_file).unwrap(), answer(&mut cpp), "{arguments:?} {set}");
+                answer(rust.envs(mine.iter().copied()));
+                let question = [question(&arguments, &[Path::new(&profile)]), format!("{mine:?}").into_bytes()].concat();
+                let expected = APPLIED.text(question, || answer(oracle(&arguments).envs(mine.iter().copied())));
+                assert_eq!(std::fs::read_to_string(&answer_file).unwrap(), expected, "{arguments:?} {set}");
                 std::fs::remove_file(&answer_file).unwrap();
             }
         }
@@ -763,7 +806,7 @@ fn the_capture_length_is_kept_as_in_cpp() {
     let at = configuration.to_str().unwrap();
     let same = |what: &str| {
         for profile in &profiles {
-            let expected = answer(&mut oracle(&["capture", at, profile]));
+            let expected = cpp(&["capture", at, profile], &[Path::new(profile), &configuration.join("capture")]);
             assert_eq!(format!("{}\n", read_capture_seconds(&configuration, &load_profile(profile).unwrap())), expected, "{what} {profile}");
         }
     };
@@ -771,8 +814,12 @@ fn the_capture_length_is_kept_as_in_cpp() {
     for seconds in [0.0, 10.0, 12.5, 13.5, 60.0, 119.6, 1e9] {
         write_capture_seconds(&configuration, seconds).unwrap();
         let ours = std::fs::read(configuration.join("capture")).unwrap();
-        answer(&mut oracle(&["keep", at, &seconds.to_string()]));
-        assert_eq!(ours, std::fs::read(configuration.join("capture")).unwrap(), "{seconds}");
+        let keep = ["keep", at, &seconds.to_string()];
+        let theirs = CPP.answer(keep.join("\n"), || {
+            answer(&mut oracle(&keep));
+            std::fs::read(configuration.join("capture")).unwrap()
+        });
+        assert_eq!(ours, theirs, "{seconds}");
         same(&seconds.to_string());
     }
     for text in [

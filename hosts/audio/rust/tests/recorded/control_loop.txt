@@ -1,0 +1,7 @@
+# What the C++ answered (core/test-support/recorded.rs): `> HASH LENGTH` of a question, then the answer's bytes.
+> cbf29ce484222325 41
+idle ttt
+coalesced wtt
+positive tt
+done 
+

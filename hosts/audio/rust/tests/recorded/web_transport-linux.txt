@@ -1,0 +1,63 @@
+# What the C++ answered (core/test-support/recorded.rs): `> HASH LENGTH` of a question, then the answer's bytes.
+> 0844147f9af708ed 64
+404 seen 404 body 6e6f7468696e67
+/missing range None cookie None
+> 0cd32459804d5c6f 48
+200 seen 200 body 
+/large range None cookie None
+> 191d59085a9ab56b 26
+error cannot reach http://
+> 1a34df26cf4936fd 302
+200 seen 200 body of 200000 61a983c3ceb3809a
+/hop/5 range Some("bytes=10-") cookie None
+/hop/4 range Some("bytes=10-") cookie None
+/hop/3 range Some("bytes=10-") cookie None
+/hop/2 range Some("bytes=10-") cookie None
+/hop/1 range Some("bytes=10-") cookie None
+/hop/0 range Some("bytes=10-") cookie None
+> 1d697756d3088dda 224
+200 seen 200 body of 200000 61a983c3ceb3809a
+/hop/5 range None cookie None
+/hop/4 range None cookie None
+/hop/3 range None cookie None
+/hop/2 range None cookie None
+/hop/1 range None cookie None
+/hop/0 range None cookie None
+> 1dcc5dc8fa37c10c 90
+200 seen 200 body of 200000 61a983c3ceb3809a
+/whole range Some("bytes=60000-") cookie None
+> 20f0a885e90e23eb 73
+200 seen 200 body of 200000 61a983c3ceb3809a
+/file range None cookie None
+> 23882b6de10d3f4b 43
+error cannot reach https://127.0.0.1:PORT/x
+> 3ee649ccc162152b 209
+error cannot reach BASE/hop/6
+/hop/6 range None cookie None
+/hop/5 range None cookie None
+/hop/4 range None cookie None
+/hop/3 range None cookie None
+/hop/2 range None cookie None
+/hop/1 range None cookie None
+> 579176f1e02104c4 47
+200 seen -1 body 
+/empty range None cookie None
+> 5d8d133aefb3f315 88
+206 seen 206 body of 80000 8443a962011af7f9
+/file range Some("bytes=60000-") cookie None
+> 792ee267a13fc3f0 47
+200 seen 200 body 
+/file range None cookie None
+> a50d1c1ca4fc3a50 48
+503 seen -1 body 
+/broken range None cookie None
+> c490dc50d3de5a27 40
+error cannot reach https://no such host/
+> c4d119f8d67d97ca 42
+error cannot reach http://127.0.0.1:PORT/x
+> f16a0f1e885e2d1a 50
+404 seen 404 body 
+/missing range None cookie None
+> f9f5e29b11d3f012 76
+200 seen 200 body of 18874368 999cc92b1c622325
+/large range None cookie None

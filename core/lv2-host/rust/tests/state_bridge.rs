@@ -21,6 +21,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/state_bridge.txt"));
+
 /// The oracle, built once: the C++ StateBridge as a program reading a script from stdin.
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -55,6 +60,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn run_oracle(script: &str) -> String {
+    CPP.text(script, || ask_cpp(script))
+}
+
+fn ask_cpp(script: &str) -> String {
     let mut child = Command::new(&*ORACLE).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
     let mut stdin = child.stdin.take().expect("the oracle's stdin");
     let script = script.to_string();
@@ -899,9 +908,7 @@ fn compare(script: &str) -> String {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir =
-        std::env::temp_dir().join(format!("oscairn-state-bridge-{}-{}-{}", std::process::id(), name, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let dir = recorded::folder(&format!("state-bridge-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the temp directory");
     dir

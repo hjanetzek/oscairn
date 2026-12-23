@@ -76,9 +76,13 @@ JSON read as sheredom and `jsonPreflight` read it, requests, batches, IDs echoed
 grants, `session.hello` and the recorder; every other method answers -32601 there. It also has the
 local transport (`local_transport.rs`, `local_socket.rs`): private endpoints, framing, the client
 and per-tick limits, backpressure, the watcher and `LocalClient`, but not yet the apps relay or the
-load window. In every build `control-replay-rust` replays the transcripts it covers through the C++
-and the Rust, `control-replay-socket` does the same with each client on a connection of its own to
-each layer's server (`--socket`), and `control-envelope-fuzz` sends both random messages;
+load window. In every build `control-replay-rust` replays the transcripts it covers through the
+Rust, `control-replay-socket` does the same with each client on a connection of its own to its
+server (`--socket`), and `control-envelope-fuzz` sends it 20,000 random messages. All three hold it to
+what the C++ answered: the transcripts, and in `tests/vectors/` `answers.txt` (the error messages and
+hashes a transcript leaves out; `replay.py record`, then `record --merge` on each other system) and
+`envelope_fuzz.txt.xz` (`envelope_fuzz.py --record`). A new transcript needs its answers recorded. The
+same names with `-cpp` ask the C++ now, and go with it; Windows has only those two replays so far.
 `control-replay` replays the Rust over those transcripts, the control layer the engine and the DAW plugin have by default;
 `-DOSCAIRN_CONTROL=cpp` makes all three the C++ one's (the default in a sanitizer build).
 

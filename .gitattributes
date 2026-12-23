@@ -4,5 +4,6 @@
 core/control/tests/transcripts/** -text
 # Recorded vectors are compared byte for byte too.
 core/control/tests/vectors/** -text
+**/tests/recorded/** -text
 # Signed test fixtures (catalog, archives) are verified byte for byte: no line ending conversion.
 core/control/tests/fixtures/** -text
