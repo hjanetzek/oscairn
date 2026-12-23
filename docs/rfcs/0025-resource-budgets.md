@@ -120,6 +120,11 @@ voices. Now:
   priced at the plugin's word alone came in up to 3.5 MB low over 8 parts. Never more than an
   instance of its own as measured, never less than the declaration (`control-multi-sampler-load`,
   with a fixture that under-declares).
+- **A saved shared instance split as it opens** (#12): each further part counts its own instance
+  and, beside it, what its sound adds to the first one, which holds every sound until the others
+  have theirs (`control-multi-sampler-load`). It is counted for the whole Performance, though the
+  second copy goes once it is open. Where that does not fit, it opens shared, as for any
+  Performance too large apart.
 - **An instance whose parts only ever loaded together** (2026-11-16) is measured as it held them: a
   shared instance's memory is kept with the fewest sounds it was seen holding (`sounds` in
   `measurements.json`; 1 for a plugin playing alone, which it replaces), so a Performance whose
