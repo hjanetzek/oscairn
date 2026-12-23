@@ -105,7 +105,7 @@ pub use parts::{
 };
 pub(crate) use library::asset_items_of;
 pub use library::{AssetItems, LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
+pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, Loading, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
@@ -143,6 +143,8 @@ pub struct SessionStatus {
     pub refused_loads: u64,
     pub ring_out: performance::RingOut,
     pub refusal: String,
+    /// The Performance being opened (issue #20), if one is.
+    pub loading: Option<Loading>,
     pub graph_event_drops: u64,
     pub midi_event_drops: u64,
     pub notices: Vec<String>,
@@ -223,6 +225,7 @@ impl Session {
             refused_loads: self.performance.refused_loads,
             ring_out: self.performance.ring_out,
             refusal: self.performance.refusal.clone(),
+            loading: self.loading().cloned(),
             graph_event_drops: self.graph.event_drops(),
             midi_event_drops: h.midi_drops + self.midi_event_drops(),
             notices,

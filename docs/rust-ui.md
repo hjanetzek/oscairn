@@ -277,7 +277,7 @@ normal wait (a fraction of a second to a few seconds; 4 to 20 s for a big one on
 "Long requests"), so it never reads as a fault.
 
 - **The indicator** is `slint/loading.slint`, one component with a text and an optional progress (0..1; negative: none,
-  and the bar sweeps; a progress fed in later needs no change of layout), its thickness and sweep period the theme's
+  and the bar sweeps), its thickness and sweep period the theme's
   (`Theme.loading-bar`, `loading-segment`, `loading-period`; a test reads the file for a literal). As the top bar's chip
   (`filled`) it is a yellow pill: `Theme.loading-background` (the theme's `warning` unless a theme restyles it) with
   `loading-text` (`on-warning`, black or white, whichever reads better: a test holds 4.5 to 1 in every theme) in the bar's
@@ -291,8 +291,11 @@ normal wait (a fraction of a second to a few seconds; 4 to 20 s for a big one on
 - **What names it** (`shell/wait_glue.rs`): the name the UI itself asked for (the Setlist's slot, the Library's row: not while
   the question about unsaved changes is open, as nothing has been asked of the engine); "Loading the last Performance" for
   `performance.reopen`; "Loading a Performance" when the engine's busy answer names a load another client asked for
-  (`data.busy`, then `engine.busy` ends it: the engine tells no name); "Working" for another long request. The engine reports
-  no progress, so the bar sweeps. A protocol addition that tells the name and progress is wanted (see ui/PROGRESS.md).
+  (`data.busy`, then `engine.busy` ends it); "Working" for another long request. The engine's `performance.loading`
+  (docs/control-protocol.md, "Long requests") gives the last two loads their name.
+- **How far it is:** the same notification counts the plugins loaded, and the chip's bar fills with them. It sweeps while none
+  is in yet, while the player's own choice waits behind another client's load (the chip names the player's, the count is the
+  other's), and with an engine that tells no count (the C++ Session). The Setlist slot's and the Library row's bars sweep.
 - **Busy answers** during a load are never errors: reads and steps are asked again as before (after `client::BUSY_RETRY`,
   100 ms, the Library's and the Setlist's alike: the Setlist's refused load stays "opening" meanwhile), and a screen that shows a refusal
   says "Still opening a Performance. Try again in a moment." (`client::refusal`), not the engine's text. An edit refused during a

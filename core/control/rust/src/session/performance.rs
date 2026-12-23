@@ -76,12 +76,14 @@ struct Digest {
 
 mod import;
 mod load;
+mod loading;
 mod pool;
 mod prepare;
 mod sounds;
 pub(super) use load::in_room;
 
 pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
+pub use loading::Loading;
 
 /// How each switch's outgoing notes went, counted since the engine started (`SessionStatus::RingOut`, control.h).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +124,8 @@ pub(super) struct State {
     fade_chokes: bool,
     end_now: std::collections::BTreeSet<u32>,
     pub(in crate::session) ring_out: RingOut,
+    /// The Performance being opened, told as it loads (issue #20).
+    loading: Option<Loading>,
     /// A fresh load: every plugin read afresh (fresh_).
     fresh: bool,
     pub(super) info: PerformanceInfo,
