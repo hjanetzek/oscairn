@@ -1660,7 +1660,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   The Rust control layer adds `programs`, each `{kind,id,version,name}` with `kind` `plugin` or
   `app`: the plugins and apps the archive holds for this device, each ID once, that may be chosen
   beside its items. It is there only when items and programs come to two or more, and its presence
-  says that `library.install` takes `programs`.
+  says that `library.install` takes `programs`. An item in an optional part carries that part's ID
+  as `part`.
   A plugin's `id` or `version` that is empty or holds whitespace or a control character is refused
   ([the index builder's rule](rfcs/0031-package-repository-and-distribution.md), #505).
 - `library.install` takes `{file}` and optional `asLibrary`, `items` (IDs; absent or empty

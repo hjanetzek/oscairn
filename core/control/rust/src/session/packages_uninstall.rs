@@ -42,6 +42,8 @@ pub struct ArchiveItem {
     pub kind: String,
     pub id: String,
     pub name: String,
+    /// The optional part that holds it; empty in a required one.
+    pub part: String,
 }
 
 /// A plugin or an app in an archive listing (`library.contents`).
@@ -279,7 +281,12 @@ impl Session {
                 });
                 if here {
                     for i in &part.items {
-                        out.items.push(ArchiveItem { kind: i.kind.clone(), id: i.id.clone(), name: i.name.clone() });
+                        out.items.push(ArchiveItem {
+                            kind: i.kind.clone(),
+                            id: i.id.clone(),
+                            name: i.name.clone(),
+                            part: if part.optional { part.id.clone() } else { String::new() },
+                        });
                     }
                 }
                 if here && part.platform == this_platform {

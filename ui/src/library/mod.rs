@@ -332,6 +332,8 @@ pub struct Screen {
     next_ask: u64,
     /// The modes this one was entered from (libraries.rs `enter`, `leave`).
     stack: Vec<Mode>,
+    /// Another screen opened the page shown: closing it goes back there, not to the list.
+    asker: bool,
     /// The folder the file chooser last chose in.
     files_dir: Option<std::path::PathBuf>,
     /// The archive whose contents were asked for.
@@ -410,6 +412,7 @@ impl Screen {
             asked_apps: Default::default(),
             next_ask: 0,
             stack: vec![],
+            asker: false,
             files_dir: None,
             install_file: None,
             made_key: None,
@@ -633,6 +636,7 @@ impl Screen {
         self.menu_for = None;
         self.asking = None;
         self.stack.clear();
+        self.asker = false;
         self.waiting_menu = None;
         if self.pick.take().is_some() {
             self.b.turns = false;
@@ -1273,13 +1277,24 @@ impl Screen {
             Nav::Back => self.back_one(),
             Nav::Dial(..) | Nav::None => Outcome::Stay,
         };
+        let outcome = self.for_asker(outcome);
         self.show();
+        outcome
+    }
+
+    /// The last page of what another screen opened is closed: back to that screen.
+    fn for_asker(&mut self, outcome: Outcome) -> Outcome {
+        if self.asker && self.mode == Mode::List && outcome == Outcome::Stay {
+            self.asker = false;
+            return Outcome::Back;
+        }
         outcome
     }
 
     /// Back from anywhere on the screen: up a level, else out of it.
     pub fn back(&mut self) -> Outcome {
         let outcome = self.back_one();
+        let outcome = self.for_asker(outcome);
         self.show();
         outcome
     }
