@@ -535,7 +535,8 @@ The rule now (`Session::sharing` in `core/control/src/budget.cpp`, `Session::rea
   implements: the same as a part saved as a Sound), and last the first node's instance keeps its
   own sound alone. Each part's sound and values are the ones it played (`control-shared-parts`:
   sample for sample the same as shared). While it opens the first instance holds every sound of
-  the engine, so the open briefly needs the engine's samples twice; not counted by the estimate.
+  the engine, so the open briefly needs the engine's samples twice, which the estimate counts
+  (#12, [RFC 0025](0025-resource-budgets.md)).
 - Memory first: when the Performance apart would not fit the memory allowance and shared it would,
   it opens shared as before (saved sharing kept, nodes formed into instances) with the notice
   "Opened with its parts of one plugin share an instance: each in an instance of its own it needs

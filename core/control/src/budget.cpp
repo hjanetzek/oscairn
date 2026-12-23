@@ -1272,6 +1272,8 @@ namespace oscairn
             }
             // A further part (furtherPart).
             if(shares && seen) if(const auto x = furtherPart(seen, ++further[instance], seen->declared)) coming.back().memory = *x;
+            // Split as it opens: the engine's first instance holds this sound too until this node's own has it (performance.cpp).
+            if(!share && engine != key && sound && sound->type != json_type_null && seen) if(const auto x = furtherPart(seen, ++further[engine], seen->declared)) coming.back().memory += *x;
             if(!noRoot && engine == key && engines[engine] == 1 && (!sound || sound->type == json_type_null))
                 if(const auto n = holding(root, key, id, text(detail::member(plugin, "version")), kept))
                     if(!share || offMain.count(key) || kinds[kindOf(plugin)] < 2 || SoundContext::busParameter(graph_.host(n)) == CLAP_INVALID_ID) kept.insert(n); // else it forms a group of its kind (read's)

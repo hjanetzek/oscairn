@@ -2320,6 +2320,13 @@ impl Session {
                         cost.memory = x;
                     }
                 }
+            } else if !share && engine != key && !sound_null {
+                // Split as it opens: the engine's first instance holds this sound too until this node's own has it.
+                if let Some(ref s) = seen {
+                    let entry = further.entry(engine.to_owned()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    cost.memory = cost.memory.saturating_add(further_part(Some(s), *entry, s.declared).unwrap_or(0));
+                }
             }
             coming.push(cost);
             if let Some(n) = root.as_ref().filter(|_| alone(e)).and_then(|root| self.holding(root, key, id, version, &kept)) {
@@ -2472,6 +2479,36 @@ mod tests {
         assert_eq!(digest.len(), 64);
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    /// A Performance saved with parts sharing an instance is split as it opens, its engine's sounds held twice meanwhile.
+    #[test]
+    fn a_saved_shared_engine_counts_its_sounds_twice_where_it_is_split() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.set_budget(Budget { cpu: 0.9, ..Budget::default() })?;
+        let m = Measurement { cpu: 0.01, samples: CERTAIN_BLOCKS, memory: 100 * MIB, sounds: 1, per_context: 30 * MIB, declared: 20 * MIB, ..Measurement::default() };
+        s.budget.measured.insert("org.test.sampler@1.0.0".into(), m);
+        let dir = std::env::temp_dir().join(format!("oscairn-split-estimate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut memory = |engines: [&str; 3], sound: &str, share: bool| -> Result<u64, String> {
+            let nodes: Vec<String> = (1..=3)
+                .zip(engines)
+                .map(|(i, engine)| {
+                    format!(
+                        r#"{{"key":"node-{i}","name":"s{i}","engine":"{engine}","sound":{sound},"plugin":{{"format":"clap","id":"org.test.sampler","version":"1.0.0","pathHint":""}}}}"#
+                    )
+                })
+                .collect();
+            std::fs::write(dir.join("performance.json"), format!(r#"{{"nodes":[{}],"parts":[]}}"#, nodes.join(","))).map_err(|e| e.to_string())?;
+            Ok(s.estimate_with(&dir.to_string_lossy(), share)?.memory)
+        };
+        let (apart, shared, sound) = (["node-1", "node-2", "node-3"], ["node-1"; 3], r#"{"channel":0,"bus":0}"#);
+        assert_eq!(memory(apart, "null", false)?, 300 * MIB, "an instance each");
+        assert_eq!(memory(shared, sound, true)?, 160 * MIB, "one instance and two further sounds");
+        assert_eq!(memory(shared, sound, false)?, 360 * MIB, "split: an instance each, and the two sounds in the first until they have theirs");
+        assert_eq!(memory(shared, "null", false)?, 300 * MIB, "effect contexts are not split");
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
