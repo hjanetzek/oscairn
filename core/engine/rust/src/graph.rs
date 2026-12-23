@@ -257,14 +257,25 @@ impl Drop for Plan {
     }
 }
 
+const LIVE_TAKEN: u32 = u32::MAX; // a live gain request's code: none pending
+const LIVE_JUMP: u32 = u32::MAX - 1; // the next block starts at the target
+fn live_word(target: f32, code: u32) -> u64 {
+    u64::from(code) << 32 | u64::from(target.to_bits())
+}
+fn live_target(word: u64) -> f32 {
+    f32::from_bits(word as u32)
+}
+
 /// What the two threads share: the plan handed over, the plans handed back, and the live gains.
 struct Exchange {
     pending: AtomicPtr<Plan>,
     retired: [AtomicPtr<Plan>; RETIRED],
     head: AtomicUsize, // the audio thread's pushes
     tail: AtomicUsize, // the control thread's pops
-    live_target: [AtomicU32; LIVE_GAINS],
-    live_jump: [AtomicBool; LIVE_GAINS],
+    // Each live gain slot's request (Graph::live_): the target's float bits low, the code high (LIVE_TAKEN: taken; 0: a
+    // one-block ramp; LIVE_JUMP; else a ramp over that many frames from live_ramp_from).
+    live: [AtomicU64; LIVE_GAINS],
+    live_ramp_from: [AtomicU32; LIVE_GAINS], // see Graph::ramp_live_gain
     // Graph::queued_: parameter values and modulation for the next block, one producer (the control thread), one consumer.
     queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param (bit 32: a modulation), the value's or amount's bits
     queue_head: AtomicUsize,
@@ -366,6 +377,7 @@ pub struct GraphAudio {
     output_channels: u32,
     live_from: [f32; LIVE_GAINS],
     live_to: [f32; LIVE_GAINS],
+    live_remaining: [u32; LIVE_GAINS], // frames left in a ramp over several blocks
     free_beats: f64,
     watch: TransportWatch,
     next_note_id: u32,
@@ -427,8 +439,8 @@ impl Graph {
             retired: std::array::from_fn(|_| AtomicPtr::new(null_mut())),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            live_target: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
-            live_jump: std::array::from_fn(|_| AtomicBool::new(false)),
+            live: std::array::from_fn(|_| AtomicU64::new(live_word(1.0, LIVE_TAKEN))),
+            live_ramp_from: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             queued: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             queue_head: AtomicUsize::new(0),
             queue_tail: AtomicUsize::new(0),
@@ -451,6 +463,7 @@ impl Graph {
             output_channels,
             live_from: [1.0; LIVE_GAINS],
             live_to: [1.0; LIVE_GAINS],
+            live_remaining: [0; LIVE_GAINS],
             free_beats: 0.0,
             watch: TransportWatch::default(),
             next_note_id: 0,
@@ -1142,13 +1155,27 @@ impl Graph {
         if slot == 0 || slot as usize >= LIVE_GAINS {
             return;
         }
-        if let Some(t) = self.exchange.live_target.get(slot as usize) {
-            t.store(gain.to_bits(), Relaxed);
+        // A jump not yet taken stays one: a part given a fresh slot then moved before the audio thread saw it.
+        self.publish_live(slot, gain, if ramp { 0 } else { LIVE_JUMP }, true);
+    }
+
+    /// Graph::rampLiveGain: `slot` ramped linearly from `from` to `to` over `frames` samples on the audio thread, in whole
+    /// blocks: it lands on `to` at the end of the block its last sample falls in. 0 frames is a one-block ramp from where the
+    /// slot stands. Target, length and kind are one word, so the audio thread sees the old request or the whole new one.
+    pub fn ramp_live_gain(&self, slot: u32, from: f32, to: f32, frames: u32) {
+        if slot == 0 || slot as usize >= LIVE_GAINS {
+            return;
         }
-        if !ramp {
-            if let Some(j) = self.exchange.live_jump.get(slot as usize) {
-                j.store(true, Release);
-            }
+        if let Some(f) = self.exchange.live_ramp_from.get(slot as usize) {
+            f.store(from.to_bits(), Relaxed); // published by the word's release
+        }
+        self.publish_live(slot, to, frames.min(LIVE_JUMP - 1), false);
+    }
+
+    fn publish_live(&self, slot: u32, target: f32, code: u32, keep_jump: bool) {
+        if let Some(w) = self.exchange.live.get(slot as usize) {
+            let next = |was: u64| Some(live_word(target, if keep_jump && (was >> 32) as u32 == LIVE_JUMP { LIVE_JUMP } else { code }));
+            let _ = w.fetch_update(Release, Relaxed, next); // always Some: never refused
         }
     }
 
@@ -1198,7 +1225,7 @@ impl Graph {
 
     /// The live gains' targets (Graph::liveGain for each slot), as the route edits freeze them.
     fn live_gains(&self) -> [f32; LIVE_GAINS] {
-        std::array::from_fn(|i| f32::from_bits(self.exchange.live_target.get(i).map_or(1f32.to_bits(), |t| t.load(Relaxed))))
+        std::array::from_fn(|i| self.exchange.live.get(i).map_or(1.0, |w| live_target(w.load(Relaxed))))
     }
 
     /// Graph::carryOver: each of `ids` taken from `current` as it is (its plugin, counters and meters), retiring, with
@@ -2257,13 +2284,36 @@ impl GraphAudio {
         }
         x.frames.store(x.frames.load(Relaxed) + u64::from(frames), Relaxed); // this thread's alone
         let (panic_input, panic_notes) = (std::mem::take(&mut self.panic_input), std::mem::take(&mut self.panic_notes));
+        // Live gains for this block: each slot ramps from where the last block left it.
         for i in 1..LIVE_GAINS {
             let x = &*self.exchange;
-            let jump = x.live_jump.get(i).is_some_and(|j| j.load(Relaxed) && j.swap(false, Acquire));
-            let to = x.live_target.get(i).map_or(1.0, |t| f32::from_bits(t.load(Relaxed)));
-            if let (Some(from), Some(was)) = (self.live_from.get_mut(i), self.live_to.get_mut(i)) {
-                *from = if jump { to } else { *was };
-                *was = to;
+            let (Some(word), Some(start)) = (x.live.get(i), x.live_ramp_from.get(i)) else { continue };
+            let (Some(from), Some(at), Some(left)) = (self.live_from.get_mut(i), self.live_to.get_mut(i), self.live_remaining.get_mut(i)) else { continue };
+            // A pending request is taken whole (ramp_live_gain): its target, kind and length are one word.
+            let mut w = word.load(Relaxed);
+            while (w >> 32) as u32 != LIVE_TAKEN {
+                match word.compare_exchange_weak(w, live_word(live_target(w), LIVE_TAKEN), Acquire, Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => w = now,
+                }
+            }
+            let (ramp, to) = ((w >> 32) as u32, live_target(w));
+            if ramp == LIVE_JUMP {
+                (*from, *at, *left) = (to, to, 0);
+                continue;
+            }
+            if ramp != LIVE_TAKEN {
+                *left = ramp;
+                if ramp > 0 {
+                    *at = f32::from_bits(start.load(Relaxed));
+                }
+            }
+            *from = *at;
+            if *left > frames {
+                *at = *from + (to - *from) * (frames as f32 / *left as f32);
+                *left -= frames;
+            } else {
+                (*at, *left) = (to, 0);
             }
         }
         // Parameter values and modulation queued since the last block (queueParameter, queueModulation), for their nodes'
@@ -2463,6 +2513,86 @@ mod tests {
         let b = graph.add_host(Arc::new(Host::Context(SoundContext::new(engine, 1, 1, Some(2), true)?)))?;
         assert_eq!(graph.effect_source(b, &[]), a, "a context added is in its engine's group");
         assert_eq!(graph.effect_source(a, &[a]), b, "so is a node shared in place");
+        Ok(())
+    }
+
+    // live_gain_ramp.cpp: a slot's gain at each block's start and end, which routes ramp between (audio.rs's mix).
+    struct Rig {
+        graph: Graph,
+        audio: GraphAudio,
+        out: [Vec<f32>; 2],
+    }
+    impl Rig {
+        fn new() -> Result<Rig, String> {
+            let (graph, audio) = Graph::new(48000.0, 128).map_err(|e| e.0)?;
+            Ok(Rig { graph, audio, out: [vec![0.0; 128], vec![0.0; 128]] })
+        }
+        /// One block of 128, allocating nothing: slot 1's gain at its start and end.
+        fn run(&mut self) -> (f32, f32) {
+            use crate::tests::{ALLOCATIONS, COUNTING};
+            let [l, r] = &mut self.out;
+            let outputs = [l.as_mut_ptr(), r.as_mut_ptr()];
+            let before = ALLOCATIONS.load(Relaxed);
+            COUNTING.with(|c| c.set(true));
+            let ok = self.audio.process(&outputs, 128, None, &[], None);
+            COUNTING.with(|c| c.set(false));
+            assert!(ok);
+            assert_eq!(ALLOCATIONS.load(Relaxed), before, "a block allocates nothing");
+            (self.audio.live_gain_from(1), self.audio.live_gain_to(1))
+        }
+    }
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-6
+    }
+
+    #[test]
+    fn a_live_gain_ramps_over_blocks() -> Result<(), String> {
+        // 1 to 0 over 600 samples: four whole blocks and the fifth its last samples fall in, each from where the last ended.
+        let mut r = Rig::new()?;
+        assert_eq!(r.run(), (1.0, 1.0));
+        r.graph.ramp_live_gain(1, 1.0, 0.0, 600);
+        let mut last = 1.0;
+        for k in 1..=6u16 {
+            let (from, to) = r.run();
+            assert_eq!(from, last, "no step into block {k}");
+            assert!(near(to, (1.0 - f32::from(k) * 128.0 / 600.0).max(0.0)), "block {k} ends at {to}");
+            last = to;
+        }
+        assert_eq!(r.graph.live_gains()[1], 0.0, "the slot's gain is the ramp's target");
+        // One asked for while another runs takes over from its own start, over its own length.
+        let mut r = Rig::new()?;
+        r.graph.ramp_live_gain(1, 1.0, 0.0, 1000);
+        r.run();
+        let (_, at) = r.run();
+        assert!(near(at, 1.0 - 256.0 / 1000.0));
+        r.graph.ramp_live_gain(1, at, 0.5, 256);
+        let (from, half) = r.run();
+        assert!(from == at && near(half, at + (0.5 - at) * 0.5));
+        assert!(near(r.run().1, 0.5));
+        assert_eq!(r.run(), (0.5, 0.5), "and stays");
+        // No length: a one-block ramp from where the slot stands, never a jump.
+        let mut r = Rig::new()?;
+        r.run();
+        r.graph.ramp_live_gain(1, 1.0, 0.0, 0);
+        assert_eq!(r.run(), (1.0, 0.0));
+        // set_live_gain ends a ramp with a one-block ramp; a jump starts there, and stays a jump if moved before it is heard.
+        let mut r = Rig::new()?;
+        r.graph.ramp_live_gain(1, 1.0, 0.0, 1024);
+        let (_, at) = r.run();
+        r.graph.set_live_gain(1, 0.9, true);
+        assert_eq!(r.run(), (at, 0.9));
+        assert_eq!(r.run(), (0.9, 0.9), "the old ramp does not come back");
+        r.graph.set_live_gain(1, 0.2, false);
+        r.graph.set_live_gain(1, 0.3, true);
+        assert_eq!(r.run(), (0.3, 0.3));
+        // A writer stopped before the word that publishes a ramp: the slot stays as it was, then the whole ramp is heard.
+        let mut r = Rig::new()?;
+        r.graph.exchange.live_ramp_from[1].store(0.25f32.to_bits(), Relaxed);
+        for _ in 0..3 {
+            assert_eq!(r.run(), (1.0, 1.0));
+        }
+        r.graph.ramp_live_gain(1, 1.0, 0.0, 512);
+        assert_eq!(r.run().0, 1.0);
         Ok(())
     }
 }
