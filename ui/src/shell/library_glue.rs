@@ -104,19 +104,23 @@ impl App {
                 self.go_picker_return();
                 self.on_params(|p| p.choose_item(&picker, &id, &sha256));
             }
+            library::Outcome::Reload => {
+                self.go(self.library_from.unwrap_or(Screen::Home));
+                self.send(super::Request::ReloadCheck, "performance.info", serde_json::json!({}));
+            }
             library::Outcome::Back => self.go(self.library_from.unwrap_or(Screen::Home)),
             library::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Library, &title, &text),
             library::Outcome::Stay => {}
         }
     }
 
-    /// The Library's import flow, opened from `from` and closed back onto it.
-    pub(super) fn import_from(&mut self, from: Screen) {
+    /// One of the Library's flows (`open`: importing, the missing plugins), opened from `from` and closed back onto it.
+    pub(super) fn library_for(&mut self, from: Screen, open: impl FnOnce(&mut library::Screen)) {
         self.go(Screen::Library);
-        // shortcut: in separate windows the Library's own window comes forward on its list; pass the request on if that is missed.
+        // shortcut: in separate windows the Library's own window comes forward on its list; pass the flow on if that is missed.
         if self.screen == Screen::Library {
             self.library_from = Some(from);
-            self.on_library(library::Screen::import_for);
+            self.on_library(open);
         }
     }
 
