@@ -194,8 +194,3 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
         WORKING_DIRECTORY "${basic_synth_rust_dir}")
     set_tests_properties(basic-synth-rust-cargo PROPERTIES TIMEOUT 300)
 endif()
-
-# Modular instrument (plugins/modular): downloads JUCE, so only when asked for.
-if(OSCAIRN_MODULAR)
-    add_subdirectory(modular)
-endif()

@@ -107,8 +107,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: core/ stays free of JUCE
-        run: tools/check-core-no-juce.sh
+      - name: The build stays free of JUCE
+        run: tools/check-no-juce.sh
 
       - name: Install Ninja (Linux)
         if: runner.os == 'Linux'
@@ -378,7 +378,7 @@ jobs:
           build-dir: build-standalone
 
       - name: Configure
-        run: cmake -S . -B build-standalone -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_MODULAR=ON -DOSCAIRN_UI=ON
+        run: cmake -S . -B build-standalone -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_UI=ON
       - name: Build
         run: cmake --build build-standalone
 

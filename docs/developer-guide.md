@@ -71,9 +71,7 @@ The tests' sampler and delay, small plugins built from [core/engine/tests/test_s
 The renderer writes an offline WAV; it does not open an audio device. Socket tests need
 permission to bind local sockets. For live output build the [desktop/helper](../hosts/README.md).
 For LV2 add `-DOSCAIRN_LV2=ON` and install Lilv/LV2 development packages as described in
-the [LV2 guide](../core/lv2-host/README.md). No build needs JUCE but one: it requires Rust (see below), and
-`-DOSCAIRN_MODULAR=ON` also builds the
-[Modular instrument](../plugins/modular/README.md), which downloads and links JUCE (the release builds pass it).
+the [LV2 guide](../core/lv2-host/README.md). No build needs JUCE.
 
 Every configuration needs Rust 1.95.0 through rustup (`tools/install-rust.sh`): the sample pack
 library and the engine core are built with cargo. The engine core, which holds the engine thread's
@@ -113,7 +111,6 @@ group by area:
 | `engine-process-*` | Starting and reconnecting to an engine process | default, on Unix |
 | `desktop-*`, `midi-monitor` | The desktop app's models and screens, the MIDI monitor | `OSCAIRN_STANDALONE` (`midi-monitor` also with `OSCAIRN_ENGINE`) |
 | `lv2-*`, `*-lv2`, `plugin-state` | LV2 hosting | `OSCAIRN_LV2` |
-| `modular` | The Modular instrument | `OSCAIRN_MODULAR` |
 
 #### Timing tests
 

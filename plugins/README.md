@@ -12,11 +12,13 @@ for build commands and the contracts for a new plugin.
 | Motion Sequencer | [lib.rs](motion-sequencer/src/lib.rs) | One lane of a motion sequence, in Rust on the [SDK](../sdk/rust/README.md): a SET param-target lane to parameters and controls, at the tempo or free, starting with the notes |
 | Test Sampler | [test_sampler.cpp](../core/engine/tests/test_sampler.cpp), built for the tests, not installed or bundled | A stand-in for the Oscairn Sampler (its own repository): one WAV per sound named by an SFZ-shaped patch, resolved through the asset store, held in memory and played from its start, with the library, folder and file saved in its state |
 | Test Delay | [test_delay.cpp](../core/engine/tests/test_delay.cpp), built for the tests, not installed or bundled | A stand-in for Oscairn Delay (`org.oscairn.delay`, shipped from oscairn/effects): independent native effect contexts, parameter/state APIs, tails and tempo glide, a `mix` role |
-| Modular | [modular.cpp](modular/src/modular.cpp), [README](modular/README.md) | chillbeast's patchable grid synth (imported engine) wrapped as a CLAP instrument; links JUCE, built with `OSCAIRN_MODULAR` or the desktop |
 | Split / Join | [splitters.cpp](splitters/splitters.cpp) | The nodes at either end of a part's left/right, mid/side and band lanes (RFC 0011 step 3): two plugins in one bundle, fixed ports, the mode a parameter; Linkwitz-Riley crossovers whose bands sum flat |
 | Transpose / MIDI Delay | [midi_effect.cpp](midi-effects/midi_effect.cpp), [behavior](midi-effects/README.md) | Held-note mapping, pressure/sustain, bounded sample-timed event queues and portable state |
 
 Split / Join 0.1.1 fuses the crossover biquad's multiply-adds (`std::fma`) so every compiler and CPU matches the Rust build, and computes the mode index before indexing the names so GCC 13.3's Join mode texts are right.
+
+[Modular](modular/README.md), chillbeast's patchable grid synth, is no longer built or bundled here: it is moving to a repository
+of its own (#441), and its source stays in `modular/` until then.
 
 There is no arpeggiator in the current tree. Automatic Sound/effect-chain management is
 not implemented; explicit routing supports independent chains and preserved tails. These small plugins are executable references, not a complete production

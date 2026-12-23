@@ -628,7 +628,7 @@ not contain its code, and apps and services that use it handle its absence grace
 ### Where things stand
 
 The image already works this way for two things: CMake options (`OSCAIRN_STANDALONE`,
-`OSCAIRN_ENGINE`, `OSCAIRN_MODULAR`, `OSCAIRN_LV2`) and the Buildroot options that set them
+`OSCAIRN_ENGINE`, `OSCAIRN_LV2`) and the Buildroot options that set them
 (`BR2_PACKAGE_OSCAIRN_STANDALONE` brings JUCE and X11 only when chosen, `BR2_PACKAGE_OSCAIRN_LV2`
 brings Lilv). Profiles describe hardware (`screens`, `network.wifi`, `power.battery`,
 `midi.usbDevice`, RFC 0024). `session.hello` returns protocol capabilities, not hardware ones.

@@ -553,8 +553,7 @@ add_executable(oscairn-libraries-test tests/libraries.cpp)
 target_link_libraries(oscairn-libraries-test PRIVATE oscairn_control)
 add_test(NAME control-libraries COMMAND oscairn-libraries-test "${package_sign}"
     $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn_step_sequencer>
-    $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:kick-clap-fixture-normal>
-    "$<$<TARGET_EXISTS:oscairn_modular>:$<TARGET_FILE:oscairn_modular>>")
+    $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-libraries PROPERTIES TIMEOUT 120)
 if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (step 7)
 add_executable(oscairn-archives-test tests/archives.cpp)
