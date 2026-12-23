@@ -69,9 +69,11 @@ jobs:
           fi
 
   choose-macos-runner:
-    # Where this run's macOS jobs go: the self-hosted Mac mini when one of its runners is online, else GitHub's macos-15
-    # (also when the API does not answer). Never the mini for a pull request from another repository: its code is
-    # untrusted. The matrices keep saying macos-15, which names the jobs and the artifacts.
+    # Where this run's macOS jobs go: the self-hosted Mac mini when one of its runners is online and has the label
+    # oscairn-macos-15, else GitHub's macos-15 (also when the API does not answer). Give a runner that label once its
+    # machine has macOS 15 or later with a current Xcode, and ccache, ninja, lilv and lv2 installed: on macOS 14 Homebrew
+    # has no bottles, and Xcode 15.2's SDK lacks os_sync_wait_on_address. Never the mini for a pull request from another
+    # repository: its code is untrusted. The matrices keep saying macos-15, which names the jobs and the artifacts.
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -87,9 +89,9 @@ jobs:
         run: |
           runner='["macos-15"]'
           if [ "$UNTRUSTED" = false ] && [ -n "$GH_TOKEN" ] &&
-            online=$(timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '[.runners[] | select(.status == "online" and any(.labels[]; .name == "oscairn-mini"))] | length') &&
+            online=$(timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '[.runners[] | select(.status == "online" and ([.labels[].name] | contains(["oscairn-mini", "oscairn-macos-15"])))] | length') &&
             [ "$online" -gt 0 ]; then
-            runner='["self-hosted","macOS","ARM64","oscairn-mini"]'
+            runner='["self-hosted","macOS","ARM64","oscairn-mini","oscairn-macos-15"]'
           fi
           echo "runner=$runner" | tee -a "$GITHUB_OUTPUT"
 
