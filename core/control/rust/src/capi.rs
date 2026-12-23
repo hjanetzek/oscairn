@@ -203,13 +203,11 @@ pub unsafe extern "C" fn oscairn_server_listen(server: *mut LocalServer, path: *
 }
 
 /// A connection made elsewhere (one end of a socket pair), the server's from now on, closed by it; false (and closed) if refused.
-#[cfg(unix)]
 #[no_mangle]
-pub unsafe extern "C" fn oscairn_server_adopt(server: *mut LocalServer, socket: i32) -> bool {
+pub unsafe extern "C" fn oscairn_server_adopt(server: *mut LocalServer, socket: crate::local_transport::Raw) -> bool {
     guard(false, None, || {
-        use std::os::fd::FromRawFd;
         // SAFETY: the caller hands over an open socket it no longer uses.
-        let stream = unsafe { crate::local_transport::UnixStream::from_raw_fd(socket) };
+        let stream = unsafe { crate::sys::from_raw(socket) };
         // SAFETY: a live server, on the control thread.
         unsafe { server.as_mut() }.is_some_and(|s| s.adopt(stream))
     })
@@ -823,6 +821,51 @@ mod tests {
         assert!(!played, "the block failed");
         assert!(left.iter().chain(&right).all(|&x| x == 0.0), "and its outputs are silent");
         assert!(audio.midi_output().is_empty(), "with no MIDI out");
+        Ok(())
+    }
+
+    /// A socket pair's end handed over as the engine host does for performance.reopen, as the platform's raw socket: a request
+    /// written before a half-close is answered; past the client limit the end is refused and closed.
+    #[test]
+    fn a_socket_handed_over_is_served() -> Result<(), String> {
+        use crate::local_transport::{socket_pair, wait_for, Stream, UnixStream, POLLIN};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let mut session = Session::new(48000.0, 256)?;
+        let server = oscairn_server_new();
+        let hand_over = || -> (bool, UnixStream) {
+            let (theirs, ours) = socket_pair().unwrap();
+            ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); // macOS takes it only while the other end is open
+            let socket = crate::sys::raw(&theirs);
+            std::mem::forget(theirs); // the server's to close
+            // SAFETY: a live server; an open socket nothing else uses.
+            (unsafe { oscairn_server_adopt(server, socket) }, ours)
+        };
+        let (taken, mut ours) = hand_over();
+        assert!(taken);
+        ours.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.hello\",\"params\":{}}\n").unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut stream = Stream::new(ours).unwrap();
+        let (mut lines, until) = (Vec::new(), Instant::now() + Duration::from_secs(5));
+        while !stream.eof {
+            assert!(Instant::now() < until, "the server neither answered nor closed");
+            // SAFETY: both live, on this thread.
+            unsafe { oscairn_server_poll(server, &mut session, 0) };
+            let _ = wait_for(stream.raw().unwrap(), POLLIN, Instant::now() + Duration::from_millis(5));
+            stream.read(1 << 20).unwrap();
+            lines.extend(std::iter::from_fn(|| stream.line()));
+        }
+        let answers: Vec<_> = lines.iter().map(|l| String::from_utf8_lossy(l)).collect();
+        assert!(matches!(answers.as_slice(), [one] if one.contains(r#""id":1,"result""#)), "one answer, then closed: {answers:?}");
+
+        let kept: Vec<_> = (0..crate::local_socket::MAX_CLIENTS).map(|_| hand_over()).collect();
+        assert!(kept.iter().all(|(taken, _)| *taken), "up to the limit");
+        let (taken, mut ours) = hand_over();
+        assert!(!taken, "past it, refused");
+        let end = ours.read(&mut [0; 1]);
+        assert!(matches!(&end, Ok(0)) || matches!(&end, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset), "and closed: {end:?}");
+        // SAFETY: made above, freed once.
+        unsafe { oscairn_server_free(server) };
         Ok(())
     }
 }

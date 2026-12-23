@@ -15,19 +15,17 @@ target_compile_definitions(oscairn_engine_host PRIVATE
 # symbol of the engine core's staticlib, which the C++ libraries bring after it: the linker resolves them all from it and
 # pulls no object of the other, so the binary has one engine core whatever the linker (GNU ld stops on a duplicate).
 if(OSCAIRN_CONTROL STREQUAL "rust")
-    if(WIN32)
-        message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
-    endif()
+    set(host_lib_name ${CMAKE_STATIC_LIBRARY_PREFIX}oscairn_engine_host${CMAKE_STATIC_LIBRARY_SUFFIX})
     set(host_lib_cmds)
     set(host_libs)
     foreach(triple IN LISTS _sp_triples)
         list(APPEND host_lib_cmds COMMAND ${CMAKE_COMMAND} -E env ${OSCAIRN_CORE_CARGO_ENV} OSCAIRN_VERSION=${PROJECT_VERSION} ${SAMPLEPACK_CARGO} build --lib --release --locked ${OSCAIRN_CORE_CARGO_SOURCE}
             --target ${triple} --target-dir "${CMAKE_BINARY_DIR}/control-cargo" ${OSCAIRN_CORE_CARGO_FEATURES})
-        list(APPEND host_libs "${CMAKE_BINARY_DIR}/control-cargo/${triple}/release/liboscairn_engine_host.a")
+        list(APPEND host_libs "${CMAKE_BINARY_DIR}/control-cargo/${triple}/release/${host_lib_name}")
     endforeach()
     list(GET host_libs 0 host_lib)
     if(NOT host_libs STREQUAL host_lib) # several macOS architectures: one universal library
-        set(host_lib "${CMAKE_BINARY_DIR}/control-cargo/liboscairn_engine_host.a")
+        set(host_lib "${CMAKE_BINARY_DIR}/control-cargo/${host_lib_name}")
         list(APPEND host_lib_cmds COMMAND lipo -create ${host_libs} -output "${host_lib}")
         list(APPEND host_libs "${host_lib}")
     endif()
@@ -42,22 +40,24 @@ if(OSCAIRN_CONTROL STREQUAL "rust")
         OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_engine_host_rust)
 
-    # The C++ engine beside it, so the profile budget test starts the same profile on both control layers.
-    add_executable(oscairn_engine_cpp_host main.cpp)
-    set_target_properties(oscairn_engine_cpp_host PROPERTIES OUTPUT_NAME "oscairn-engine-cpp")
-    target_compile_definitions(oscairn_engine_cpp_host PRIVATE
-        OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
-        OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
-        OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
-    target_link_libraries(oscairn_engine_cpp_host PRIVATE oscairn_audio_host oscairn_host_process)
-    add_dependencies(oscairn_engine_cpp_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    if(OSCAIRN_POSIX_HOST)
+        # The C++ engine beside it, so the profile budget test starts the same profile on both control layers.
+        add_executable(oscairn_engine_cpp_host main.cpp)
+        set_target_properties(oscairn_engine_cpp_host PROPERTIES OUTPUT_NAME "oscairn-engine-cpp")
+        target_compile_definitions(oscairn_engine_cpp_host PRIVATE
+            OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
+            OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
+            OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
+        target_link_libraries(oscairn_engine_cpp_host PRIVATE oscairn_audio_host oscairn_host_process oscairn_local_transport)
+        add_dependencies(oscairn_engine_cpp_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    endif()
 endif()
 if(WIN32)
     # The lease (hosts/process) is flock's; the stop event and the socket pair are the transport's and the system's.
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_control_socket oscairn_local_transport)
     target_link_options(oscairn_engine_host PRIVATE /STACK:8388608) # Linux's 8 MiB main stack, as core's executables
 else()
-    target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_host_process)
+    target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_host_process oscairn_local_transport)
 endif()
 add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
 install(TARGETS oscairn_engine_host RUNTIME DESTINATION bin)

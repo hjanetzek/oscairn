@@ -161,8 +161,7 @@ target_compile_options(oscairn-replay PRIVATE "${oscairn_warnings}")
 # the default, or cpp, until step 5 deletes the C++. In every build control-replay-rust replays the transcripts through
 # both, the Rust against the transcript and against the C++, and envelope-fuzz sends both random messages.
 set(control_default rust)
-if(WIN32 OR CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-    # Windows: the engine cannot adopt a socket for the Rust yet (hosts/engine). A sanitizer: the Rust is not built with it, so it cannot load the fixtures.
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize") # the Rust is not built with a sanitizer, so it cannot load the fixtures
     set(control_default cpp)
 endif()
 set(OSCAIRN_CONTROL ${control_default} CACHE STRING "The control layer of the engine, the DAW plugin and control-replay: rust or cpp (RFC 0049 step 4)")

@@ -80,7 +80,7 @@ load window. In every build `control-replay-rust` replays the transcripts it cov
 and the Rust, `control-replay-socket` does the same with each client on a connection of its own to
 each layer's server (`--socket`), and `control-envelope-fuzz` sends both random messages;
 `control-replay` replays the Rust over those transcripts, the control layer the engine and the DAW plugin have by default;
-`-DOSCAIRN_CONTROL=cpp` makes all three the C++ one's (the default on Windows and in a sanitizer build).
+`-DOSCAIRN_CONTROL=cpp` makes all three the C++ one's (the default in a sanitizer build).
 
 `control-flow` checks coalescing under plugin-queue pressure, final-value/gesture ordering,
 held-note continuity, independent subscribers, history-gap reporting and staged graph edits.
