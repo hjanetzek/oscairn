@@ -231,6 +231,10 @@ endfunction()
 function(oscairn_rust_worker name entry)
     add_executable(${name} plugin-host/src/rust_worker_main.c)
     target_compile_definitions(${name} PRIVATE OSCAIRN_WORKER_ENTRY=${entry})
+    # A sanitizer build passes its flag to the C++ compiler alone, and links its runtime here all the same (#816).
+    if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+        target_compile_definitions(${name} PRIVATE OSCAIRN_SANITIZED=1)
+    endif()
     target_link_libraries(${name} PRIVATE oscairn_engine_core Threads::Threads ${CMAKE_DL_LIBS})
     # Linked as every other program with the Rust static library is: libm and the unwinder come with the C++ runtime.
     set_target_properties(${name} PROPERTIES LINKER_LANGUAGE CXX)
