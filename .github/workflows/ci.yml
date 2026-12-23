@@ -630,13 +630,13 @@ jobs:
     # and worker-vectors-record makes new vectors from them, kept as the artifact worker-vectors-<os> (for a reviewed change
     # of behavior). Windows builds what the windows job does of the plugin host (OSCAIRN_POSIX_HOST off).
     name: worker vectors (${{ matrix.os }})
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }} # macOS always hosted, where the worker host's vectors were recorded: they do not hold on newer Macs (#834)
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja (Linux)
