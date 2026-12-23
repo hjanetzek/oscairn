@@ -914,7 +914,8 @@ the todo list, including window structure"); none of this is built:
 6. **Menus**: the JUCE menu bar (removed, #285) had: Performance (Save, Save As New,
    Export, Color, Save to Folder, Open Folder), Edit (Undo, Redo), View
    (layouts, input mode), Plugins, Appearance (themes, Manage themes), Apps (Recordings). The Part menu (Update from
-   Library, Save Sound, Save Sound As New) went with the JUCE views (#285). The Rust UI has no menu bar.
+   Library, Save Sound, Save Sound As New) went with the JUCE views (#285). On macOS the Rust UI has
+   Settings... in the app menu, Edit (Undo, Redo) and Window (Close, Minimize and the windows); the other menus are not built.
 7. **File dialogs** for import and export: the JUCE app's `juce::FileChooser`s (Save to Folder, Open
    Folder, Export) are removed (#285).
 8. **Drag and drop**: neither UI takes dropped files yet (no `FileDragAndDropTarget` in the JUCE
@@ -923,9 +924,8 @@ the todo list, including window structure"); none of this is built:
 10. **The Mac's audio and MIDI device choice**: the Rust Settings app's Audio and MIDI controllers
     pages (settings_audio.rs, settings_controllers.rs; AudioPage.cpp the reference) are not yet
     tried on a computer with the Rust UI as the interface.
-11. **Multiple monitors**: the JUCE app places its windows by the displays (DesktopProfile.cpp,
-    DeviceScreen.cpp); the Rust window opens where winit puts it, its place
-    and size not kept.
+11. **Multiple monitors**: each window's place and size are kept in `windows.json` in the configuration folder
+    (`places.rs`), and a window no display shows is brought back when it takes the focus. Not yet tried with two displays.
 12. **Screens still JUCE**: Recordings and the Plugins window (above), handed over. (The JUCE Groovebox was removed, #358.)
 13. **Quitting**: the Rust UI has no question about unsaved changes of its own; the JUCE window
     asks it when the Rust window closes.
