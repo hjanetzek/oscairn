@@ -155,6 +155,10 @@ export global GridState {
     // The tiles' area, set by the screen: what grid.rs lays out for and scrolls within.
     in-out property <length> view-width: 600px;
     in-out property <length> view-height: 400px;
+    // The height for the tiles, their strips of tabs and the message line together, and a docked strip's own: a layout file's
+    // `min` is held against it less the layout's own strips, whatever the page shown now has (#825).
+    in-out property <length> room-height: 400px;
+    in-out property <length> strip-height;
     in-out property <int> list-per-view: 6;
     in-out property <int> list-view: 1000; // the dropdown's view height, in thousandths of a value
     callback grab(int, int); // a tile and its part (a range's end): a drag begins
@@ -931,6 +935,13 @@ export component Grid inherits Rectangle {
         GridState.view-height = area-height;
         GridState.resized();
     }
+    property <length> room-height: max(0px, root.height - 2 * Theme.margin);
+    changed room-height => {
+        GridState.room-height = root.room-height;
+        GridState.resized();
+    }
+    property <length> strip-height: tabs.strip-h;
+    changed strip-height => { GridState.strip-height = root.strip-height; }
     property <length> rail: tabs.rail;
     changed rail => { GridState.rail = root.rail; }
     property <float> pages-fit: tabs.pages-fit;
@@ -945,6 +956,8 @@ export component Grid inherits Rectangle {
         GridState.tab-fit = root.tabs-fit;
         GridState.view-width = area-width;
         GridState.view-height = area-height;
+        GridState.room-height = root.room-height;
+        GridState.strip-height = root.strip-height;
     }
 
     // The whole of the screen below the bar: the rails of the side placement run its full height.

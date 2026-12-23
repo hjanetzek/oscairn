@@ -433,7 +433,7 @@ fn the_part_layout_file_reads_against_the_page_parameters() {
         assert_eq!(params.len(), values.len(), "part {id}: every parameter has its value");
         let layout = crate::plugin_layout::parse(crate::part::PAGE_LAYOUT, &params).unwrap_or_else(|e| panic!("part {id}: {e}"));
         assert_eq!(layout.pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Main", "Input", "Output", "Voices", "Key"]);
-        assert_eq!(crate::plugin_layout::pick(&[layout], 826., 380.), Some(0), "it is the page at the FANTOM's pane");
+        assert_eq!(crate::plugin_layout::pick(&[layout], 826., |_| 380.), Some(0), "it is the page at the FANTOM's pane");
     }
 }
 

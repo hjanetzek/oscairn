@@ -96,7 +96,8 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
 ```
 
 `screen.mode` is `full` or `compact`, the two modes RFC 0048 defines for a plugin's own screen;
-`screen.min` is the smallest surface the file lays out; `screen.grid` divides the screen into the
+`screen.min` is the smallest surface the file lays out (the screen's area for the controls: what the
+file's own tabs leave, with no message line counted); `screen.grid` divides the screen into the
 cells an element's `place` counts in (1 to 64 each way).
 
 The format is **strict**: a field this document does not define, at any level, is refused (a

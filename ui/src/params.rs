@@ -285,6 +285,8 @@ pub struct Screen {
     /// The page last published to the screen knobs.
     published: Value,
     height: f32,
+    /// The height for the tiles, the strips of tabs and the message line together (`GridState.room-height`).
+    room: f32,
     /// The page is taller than the view: the shared scroll bar shows, in the lane the tiles were laid out
     /// narrower by (issue #269).
     long: bool,
@@ -471,6 +473,7 @@ impl Screen {
             message: String::new(),
             published: Value::Null,
             height: 0.,
+            room: 0.,
             long: false,
             waiting: vec![],
             out: vec![],
@@ -858,9 +861,33 @@ impl Screen {
         self.show();
     }
 
+    /// The height layout `l` would have: the room less its own strips of tabs, not those of the page shown now nor the message
+    /// line, which are the generated editor's while it is drawn and would keep a layout that fits out (#825).
+    fn layout_height(&self, l: &plugin_layout::Layout) -> f32 {
+        let Some(ui) = self.ui.upgrade().filter(|_| self.room > 0.) else { return 405. };
+        let (g, t) = (ui.global::<GridState>(), ui.global::<crate::Theme>());
+        let levels = [
+            l.pages.len() > 1,
+            l.pages.iter().any(|p| if p.groups.is_empty() { p.tabs.len() > 1 } else { p.groups.len() > 1 }),
+            l.pages.iter().any(|p| p.groups.iter().any(|g| g.1.len() > 1)),
+        ];
+        // A level's side is its own, else the one of the level over it, else the host's (TabPages).
+        let mut side = g.get_layout();
+        let mut height = self.room;
+        for (has, place) in levels.into_iter().zip(l.places) {
+            side = if place >= 0 { place } else { side };
+            height -= match side {
+                0 if has => t.get_touch() + t.get_gap(),
+                2 if has => g.get_strip_height(),
+                _ => 0.,
+            };
+        }
+        height
+    }
+
     /// The layout for the screen's size, or the generated editor: the pages built again when the choice changes.
     fn pick_layout(&mut self) {
-        let pick = plugin_layout::pick(&self.layouts, self.width, if self.height > 0. { self.height } else { 405. }).filter(|_| !self.generated);
+        let pick = plugin_layout::pick(&self.layouts, self.width, |l| self.layout_height(l)).filter(|_| !self.generated);
         if pick == self.picked && !self.model.pages.is_empty() {
             return;
         }
@@ -1721,9 +1748,11 @@ impl Screen {
         // whose sections join has none).
         let gap = crate::theme::section_gap(&ui, grid::SECTION_GAP);
         let height = g.get_view_height();
-        if (width - self.width).abs() > 0.5 || (height - self.height).abs() > 0.5 || gap != self.gap {
+        let room = g.get_room_height();
+        if (width - self.width).abs() > 0.5 || (height - self.height).abs() > 0.5 || (room - self.room).abs() > 0.5 || gap != self.gap {
             self.width = width;
             self.height = height;
+            self.room = room;
             self.gap = gap;
             self.relayout();
         }

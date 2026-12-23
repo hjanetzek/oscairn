@@ -175,10 +175,10 @@ pub struct Place {
     pub h: u32,
 }
 
-/// The layout a screen of `width` by `height` shows: the first mode whose `min` fits, full before compact (RFC 0048
-/// "The pick"); None (the generated editor) when none fits.
-pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
-    ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height))
+/// The layout a screen of `width` by `height` (what each layout's own tabs leave it) shows: the first mode whose `min` fits,
+/// full before compact (RFC 0048 "The pick"); None (the generated editor) when none fits.
+pub fn pick(layouts: &[Layout], width: f32, height: impl Fn(&Layout) -> f32) -> Option<usize> {
+    ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height(l)))
 }
 
 /// The folder inside a layout folder that holds its layouts' widget files (RFC 0051): reserved, never a plugin id's.
