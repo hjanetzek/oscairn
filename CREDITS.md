@@ -20,8 +20,9 @@ authoritative.
   MIT). With `OSCAIRN_DAW_FORMATS`, it carries the DAW plugin's CLAP shell into Oscairn.vst3 and Oscairn.component;
   fetched at the commit `hosts/plugin-clap/CMakeLists.txt` pins, not vendored.
 - **VST 3 SDK:** Steinberg Media Technologies ([steinbergmedia/vst3sdk](https://github.com/steinbergmedia/vst3sdk),
-  MIT since 3.8). The parts clap-wrapper builds into Oscairn.vst3, and its validator for the plugin-vst3 test; fetched
-  at a pinned commit with `OSCAIRN_DAW_FORMATS`, not vendored. VST is a trademark of Steinberg Media Technologies GmbH.
+  MIT since 3.8). The parts clap-wrapper builds into Oscairn.vst3, its validator for the plugin-vst3 tests
+  and its hosting classes in the plugin-vst3-host ones; fetched at a pinned commit with `OSCAIRN_DAW_FORMATS`, not
+  vendored. VST is a trademark of Steinberg Media Technologies GmbH.
 - **AudioUnitSDK:** Apple ([apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK), Apache-2.0). The AU base
   classes in Oscairn.component (macOS); fetched at a pinned commit with `OSCAIRN_DAW_FORMATS`, not vendored.
 

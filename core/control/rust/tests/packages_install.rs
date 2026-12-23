@@ -557,6 +557,67 @@ fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, p
     Ok(())
 }
 
+/// #585: two plugin IDs with byte-identical builds have one listing hash, and installing one never stands for the other.
+#[test]
+fn identical_builds_under_two_plugin_ids_both_install() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("repo-twins")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+    let root_key = Key::from_seed(&[20u8; 32]);
+    let index_key = Key::from_seed(&[21u8; 32]);
+    let pkg_key = Key::from_seed(&[22u8; 32]);
+
+    let build = home.path.join("src-build");
+    write_file(&build.join("synth.clap"), b"the same bytes")?;
+    let digest = bundle_digest(&build.join("synth.clap")).map_err(|e| e.to_string())?;
+    let repo = home.path.join("repo");
+    let mut published = Vec::new();
+    for id in ["org.example.one", "org.example.two"] {
+        let sig = pkg_key.sign(&build_message("clap", id, "1.0.0", &plat, &digest));
+        let manifest = Manifest::parse(
+            format!(
+                concat!(
+                    r#"{{"format":"oscairn.package","version":4,"id":"{id}","name":"Twin","release":"1.0.0","license":"MIT","dependencies":{{"packages":[]}},"#,
+                    r#""plugins":[{{"format":"clap","id":"{id}","version":"1.0.0","name":"Twin"}}],"#,
+                    r#""parts":[{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z}","size":1}},"installed":1,"builds":[{{"format":"clap","id":"{id}","version":"1.0.0","path":"synth.clap","sha256":"{digest}","signatures":[{{"key":"{key}","signature":"{sig}"}}]}}]}}]}}"#,
+                ),
+                id = id,
+                plat = plat,
+                z = "1".repeat(64),
+                digest = digest,
+                key = sig.key,
+                sig = sig.signature,
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        let olib = home.path.join(format!("{id}.olib"));
+        let _ = oscairn_package::write::write(&olib, &manifest, std::slice::from_ref(&build), Some(&pkg_key)).map_err(|e| e.to_string())?;
+        published.push(publish_olib_to_repo(&repo, &olib, &pkg_key)?);
+    }
+    write_repo_index(&repo, &root_key, &index_key, 1, &published)?;
+    for (key, scope) in [(&root_key, "repositories"), (&pkg_key, "plugins")] {
+        let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"T","scope":["{scope}"],"revoked":false}}"#, key.public_key()))?;
+    }
+
+    // The second again, with the first's record of that listing before its own: its own is the one found.
+    for id in ["org.example.one", "org.example.two", "org.example.two"] {
+        let params = format!(r#"{{"source":{},"id":"{id}"}}"#, json::quote(&repo.to_string_lossy()));
+        let job = as_u64(call(&mut rpc, &mut session, "packages.install", &params)?.member("result").and_then(|r| r.member("job")))?;
+        let done = poll_job(&mut rpc, &mut session, job)?;
+        assert_eq!(as_str(done.member("state"))?, "done", "{id}: {done:?}");
+        assert!(home.path.join("Plugins/clap").join(plugin_folder_name(id, "1.0.0")).join(&plat).join("synth.clap").is_file(), "{id} is in the store");
+    }
+    let held = session.held_listings()?;
+    let [one, two] = held.as_slice() else { return Err(format!("two held builds, not {held:?}")) };
+    assert_eq!(one.listing, two.listing, "one listing hash");
+    assert_eq!((one.builds.len(), two.builds.len()), (1, 1));
+    assert_ne!(one.builds, two.builds, "each record holds its own plugin");
+    Ok(())
+}
+
 #[test]
 fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -993,5 +1054,60 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
             assert!(resp.member("error").is_some(), "expected refusal for {name}, got {resp:?}");
         }
     }
+    Ok(())
+}
+
+/// An update that fails later puts the asset library back whole: its folder, its registry entry and its files' hashes; a
+/// first install that fails leaves none.
+#[test]
+fn a_failed_install_puts_the_asset_library_back() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("assets-undo")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let mut install = |version: &str, bytes: &[u8]| -> Result<Value, String> {
+        let source = home.path.join(format!("src-{version}"));
+        write_file(&source.join("Voicings/a.json"), bytes)?;
+        let manifest = Manifest::parse(
+            format!(
+                concat!(
+                    r#"{{"format":"oscairn.package","version":4,"id":"org.example.voicings","name":"Voicings","release":"{v}","license":"MIT","dependencies":{{"packages":[]}},"#,
+                    r#""plugins":[],"parts":[{{"kind":"assets","role":"required","id":"org.example.voicings","version":"{v}","name":"Voicings","license":"MIT","listing":{{"sha256":"{z}","size":1}},"installed":1}}]}}"#,
+                ),
+                v = version,
+                z = "1".repeat(64),
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        let olib = home.path.join(format!("{version}.olib"));
+        let _ = fs::remove_file(&olib);
+        let _ = oscairn_package::write::write(&olib, &manifest, &[source], None).map_err(|e| e.to_string())?;
+        call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))
+    };
+    let registry = || {
+        let read = |p: &str| fs::read_to_string(home.path.join("assets").join(p)).unwrap_or_default();
+        // A file's size, hash and path: the time between them is the copy's on Linux.
+        let files: Vec<String> = read("index/org.example.voicings.tsv").lines().map(|l| l.split('\t').enumerate().filter(|(i, _)| *i != 1).map(|(_, f)| f).collect()).collect();
+        (read("libraries.tsv"), files)
+    };
+
+    std::env::set_var("OSCAIRN_INSTALL_FAULT", "assets");
+    let first = install("1.0.0", b"{}");
+    std::env::remove_var("OSCAIRN_INSTALL_FAULT");
+    assert!(first?.member("error").is_some(), "the first install fails");
+    assert!(!registry().0.contains("org.example.voicings"), "and registers nothing: {:?}", registry());
+
+    let done = install("1.0.0", b"{}")?;
+    assert!(done.member("result").is_some(), "{done:?}");
+    let before = registry();
+    assert!(before.0.contains("1.0.0") && !before.1.is_empty(), "registered: {before:?}");
+
+    std::env::set_var("OSCAIRN_INSTALL_FAULT", "assets");
+    let update = install("2.0.0", b"[]"); // as long as the first, so only its hash tells
+    std::env::remove_var("OSCAIRN_INSTALL_FAULT");
+    assert!(update?.member("error").is_some(), "the update fails");
+    assert_eq!(registry(), before, "the library is registered as it was");
+    assert!(home.path.join("AssetLibraries/org.example.voicings/1.0.0/Voicings/a.json").is_file());
     Ok(())
 }

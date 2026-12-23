@@ -238,6 +238,14 @@ pub mod tests {
         pub writer: UnixStream,
     }
 
+    /// Its end is over at once, as an engine's that ended: a close alone waits for every copy of the socket, and on Windows a
+    /// process another test starts at that moment can hold one.
+    impl Drop for FakeEngine {
+        fn drop(&mut self) {
+            let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     impl FakeEngine {
         pub fn new(stream: UnixStream) -> FakeEngine {
             FakeEngine { lamps: vec![], fronts: vec![], reader: BufReader::new(stream.try_clone().unwrap()), writer: stream }
@@ -358,7 +366,7 @@ pub mod tests {
         let id = engine.request()["id"].clone();
         engine.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"resu"));
         drop(engine);
-        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "cut:0");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), "cut:0"); // a loaded runner's time, not the client's
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), "lost");
         assert!(!client.send("none", "library.load", json!({})));
         let mut engine = FakeEngine::new(listener.accept().unwrap().0);

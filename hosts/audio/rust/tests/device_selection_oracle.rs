@@ -3,6 +3,7 @@
 // DeviceSelection.h, and NullBackend.h. No real device is opened.
 // Fixture values come from device_selection_test.cpp:44-55 and
 // device_channels_test.cpp:44-67.
+#![cfg(feature = "host")]
 
 use oscairn_audio_host::cpal_backend::{parse_device_list, CpalCaps};
 use oscairn_audio_host::channel_map::AudioConfiguration;

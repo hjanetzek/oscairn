@@ -12,7 +12,7 @@
 // rest (the statuses, the q and e lines, and the drops and errors printed right after a quiesce) as
 // a third.
 
-use oscairn_lv2_urids::worker::{
+use oscairn_lv2_host::worker::{
     LV2_Worker_Interface, LV2_Worker_Respond_Function, LV2_Worker_Status, Worker,
 };
 use std::os::raw::c_void;

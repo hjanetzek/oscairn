@@ -110,7 +110,7 @@ buffer (in the engine) and when the plan is run as a single wave (both). The exi
 pass with parallel rendering on, the default (control-controller-input's latency check fails
 intermittently under load, here as on `main`).
 
-`oscairn-graph-bench` (tools/graph-bench) measures a block's time at the real block rate on a
+`oscairn-graph-bench` (`core/control/rust/src/bin/oscairn-graph-bench.rs`) measures a block's time at the real block rate on a
 real-time thread. Measured on an M-series Mac (16 cores) under heavy unrelated load, 128 frames
 at 48 kHz (a block is 2667 us), N parts each a Basic Synth holding a 6-note chord into its own
 Delay, every plugin in its own worker (2N workers, two waves); mean block time:

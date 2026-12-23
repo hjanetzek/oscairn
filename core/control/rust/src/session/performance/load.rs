@@ -10,7 +10,7 @@
 //! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
 //! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
 //! unlinked and momentary controls, and the input settings. A document using what the Rust Session cannot hold yet
-//! (shared engines, a part's MIDI out) is refused, never opened with it lost. Each comes with its section. Sound assets
+//! (shared engines) is refused, never opened with it lost. Each comes with its section. Sound assets
 //! are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a
 //! part keeps the Sound it came from.
 
@@ -20,6 +20,7 @@ use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartSource, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
+use super::super::sharing::same_path;
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::{bad, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
@@ -1267,7 +1268,7 @@ impl Session {
         let same = |w: &(String, String, String, PathBuf), h: &Host, l: &Loaded| {
             let (id, version, path) =
                 h.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-            id == w.0 && version == w.1 && l.build == w.2 && std::fs::canonicalize(&path).is_ok_and(|p| p == w.3)
+            id == w.0 && version == w.1 && l.build == w.2 && same_path(&path, &w.3.to_string_lossy())
         };
         let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
         let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();
@@ -1326,9 +1327,6 @@ impl Session {
                 let (format, id, path) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("pathHint"))?);
                 if (format != "clap" && format != "lv2") || id.is_empty() || path.is_empty() || lv2_path(path) != (format == "lv2") {
                     return Err(bad("invalid plugin identity or format"));
-                }
-                if format == "lv2" {
-                    return Err(unheld("an LV2 plugin"));
                 }
                 let name = text(node.member("name"))?.to_owned();
                 let snapshot = root.join("nodes").join(&key);
@@ -1553,10 +1551,8 @@ impl Session {
             if id == 0 || !part_ids.insert(id) {
                 return Err(bad("invalid or duplicate part"));
             }
-            if json::parse(br#"{"devices":[],"channel":0}"#).as_ref() != p.member("midiOut") {
-                return Err(unheld("a part's MIDI out"));
-            }
             let input = input_from(field(p, "input")?)?;
+            let midi_out = midi_out_from(field(p, "midiOut")?)?;
             let key = match field(p, "key")? {
                 Value::Null => None,
                 k => Some(key_from(k)?),
@@ -1657,7 +1653,7 @@ impl Session {
                 solo,
                 sends,
                 from,
-                midi_out: Default::default(),
+                midi_out,
                 key,
             });
             next_part = next_part.max(id + 1);
@@ -2376,7 +2372,7 @@ impl Session {
 
     /// Session::open: a read Performance published in place of the open one, seamless (RFC 0021).
     fn open(&mut self, p: &mut Prepared) -> Result<(), String> {
-        // A part's input wires hear what its input chooses (RFC 0012). shortcut: no MIDI inputs yet, so no devices resolve.
+        // A part's input wires hear the devices its selector chooses here (RFC 0012); files keep selectors, not sources.
         for w in &mut p.wires {
             if w.owner != WireOwner::Part || w.kind != WireKind::Notes || w.from != GRAPH_INPUT {
                 continue;
@@ -2389,7 +2385,7 @@ impl Session {
             if w.zones.is_empty() {
                 w.zones.push(Default::default());
             }
-            let mask = super::super::parts::resolve_devices(&i.devices, &[]);
+            let mask = super::super::parts::resolve_devices(&i.devices, &self.midi_inputs);
             for z in &mut w.zones {
                 (z.sources, z.max_notes, z.part, z.reserve, z.priority, z.pedals, z.functions) =
                     (mask, i.max_notes, part.id, i.reserve, i.priority, i.pedals, i.functions);
@@ -2418,7 +2414,8 @@ impl Session {
             std::mem::replace(&mut self.off_modes, p.off_modes.clone()),
         );
         let compiled = self.compile(false).and_then(|()| {
-            // without live gains, the master baked (compileWires on next); and the parts' harmonies with the read key
+            // without live gains, the master baked (compileWires on next); the parts' MIDI out, and their harmonies with the read key
+            self.graph.set_midi_taps(&self.midi_taps()).map_err(|r| r.0.to_owned())?;
             let harmonies = self.harmonies(&self.parts, p.key);
             self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())
         });

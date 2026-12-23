@@ -203,19 +203,35 @@ fn save_index(root: &Path, id: &str, entries: &BTreeMap<String, IndexEntry>) -> 
     write_asset_atomically(&root.join("index").join(format!("{id}.tsv")), &text)
 }
 
+/// The library index `hash_of` used last (its file, that file's stamp and size, its entries), so that a plugin resolving
+/// a library's files one by one does not read the index for each. Held while an index is read, changed and written:
+/// threads resolve at once (a worker's supervisor, a DAW's other instances).
+type LastIndex = Option<(PathBuf, Option<(i64, u64)>, BTreeMap<String, IndexEntry>)>;
+static LAST_INDEX: Mutex<LastIndex> = Mutex::new(None);
+
 fn hash_of(root: &Path, id: &str, base: &Path, relative: &str) -> Result<String, String> {
     let file = base.join(relative);
     let size = std::fs::metadata(&file).map_err(|_| format!("cannot read {}", file.display()))?.len();
     let time = library::stamp(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
-    let mut entries = load_index(root, id);
-    if let Some(found) = entries.get(relative) {
-        if found.size == size && found.modified == time {
-            return Ok(found.sha256.clone());
+    let index = root.join("index").join(format!("{id}.tsv"));
+    let stamp = || Some((library::stamp(&index)?, std::fs::metadata(&index).ok()?.len()));
+    let mut last = LAST_INDEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = stamp();
+    let mut entries = match last.take() {
+        Some((file, at, entries)) if file == index && at.is_some() && at == now => entries,
+        _ => load_index(root, id),
+    };
+    let known = entries.get(relative).filter(|e| e.size == size && e.modified == time).map(|e| e.sha256.clone());
+    let sha = match known {
+        Some(sha) => sha,
+        None => {
+            let sha = sha256_file(&file)?;
+            entries.insert(relative.to_owned(), IndexEntry { size, modified: time, sha256: sha.clone() });
+            save_index(root, id, &entries)?;
+            sha
         }
-    }
-    let sha = sha256_file(&file)?;
-    entries.insert(relative.to_owned(), IndexEntry { size, modified: time, sha256: sha.clone() });
-    save_index(root, id, &entries)?;
+    };
+    *last = Some((index.clone(), stamp(), entries));
     Ok(sha)
 }
 
@@ -227,11 +243,15 @@ fn resolve_here(library: &str, path: &str, sha256: &str) -> Result<String, Strin
 }
 
 pub(super) fn resolve_here_at(root: &Path, library: &str, path: &str, sha256: &str) -> Result<String, String> {
+    resolve_ref(root, library, path, sha256).map(|(file, _)| file)
+}
+/// The file and its hash (a content reference's is its id).
+fn resolve_ref(root: &Path, library: &str, path: &str, sha256: &str) -> Result<(String, String), String> {
     if let Some((handler, id)) = path.split_once(':').filter(|(h, id)| matches!(*h, "sample" | "waveform") && id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))) {
         if !sha256.is_empty() && sha256 != id {
             return Err(format!("{path}: its digest is not its id"));
         }
-        return super::samples::resolve(root, handler, id);
+        return Ok((super::samples::resolve(root, handler, id)?, id.to_owned()));
     }
     super::export::check_relative_asset_path(path)?;
     let libraries = load_libraries(root);
@@ -247,7 +267,7 @@ pub(super) fn resolve_here_at(root: &Path, library: &str, path: &str, sha256: &s
             }
             let hash = hash_of(root, library, &base, path)?;
             if sha256.is_empty() || sha256 == hash {
-                return Ok(file.to_string_lossy().into_owned());
+                return Ok((file.to_string_lossy().into_owned(), hash));
             }
         }
     }
@@ -257,7 +277,7 @@ pub(super) fn resolve_here_at(root: &Path, library: &str, path: &str, sha256: &s
             for (relative, e) in load_index(root, id) {
                 let file = Path::new(&l.path).join(&relative);
                 if e.sha256 == sha256 && file.is_file() && hash_of(root, id, Path::new(&l.path), &relative).is_ok_and(|h| h == sha256) {
-                    return Ok(file.to_string_lossy().into_owned());
+                    return Ok((file.to_string_lossy().into_owned(), sha256.to_owned()));
                 }
             }
         }
@@ -334,6 +354,65 @@ fn locate(root: &Path, directory: &Path) -> Option<AssetFolder> {
     None
 }
 
+/// Store::registerFolder with the library's own ID, and its name: an installed asset library's tree, its files' hashes known.
+pub(super) fn register_library(root: &Path, folder: &Path, id: &str, name: &str, files: &[(String, String)]) -> Result<(), String> {
+    register(root, folder, Some((id, name)), files).map(drop)
+}
+
+/// Store::registerFolder: every regular file's hash now, so later loads only check sizes and times. Its ID: the one given,
+/// else the one it has, else a new one. `known`: files' hashes that need no reading.
+fn register(root: &Path, folder: &Path, given: Option<(&str, &str)>, known: &[(String, String)]) -> Result<String, String> {
+    let _lock = registry_lock(root)?;
+    let mut libraries = load_libraries(root);
+    let path = std::fs::canonicalize(folder).map_err(|_| format!("folder not found: {}", folder.display()))?;
+    if !path.is_dir() {
+        return Err(format!("folder not found: {}", folder.display()));
+    }
+    let path_str = crate::files::written(&path).to_string_lossy().into_owned(); // as the C++ store writes it
+    if !plain(&path_str) {
+        return Err(format!("folder path contains tabs or line breaks: {path_str}"));
+    }
+    let id = match (given, libraries.iter().find(|(_, l)| l.path == path_str)) {
+        (Some((id, _)), _) => id.to_owned(),
+        (None, Some((existing, _))) => existing.clone(),
+        (None, None) => random_id()?,
+    };
+    // Held while the index is read and written, as in hash_of, which reads it again after this.
+    let mut last = LAST_INDEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *last = None;
+    let known: BTreeMap<&str, &str> = known.iter().map(|(f, sha)| (f.as_str(), sha.as_str())).collect();
+    let old_entries = load_index(root, &id);
+    let mut files = Vec::new();
+    walk_regular_files(&path, &path, &mut files)?;
+    let mut fresh = BTreeMap::new();
+    for file in files {
+        let Ok(rel) = file.strip_prefix(&path) else { continue };
+        let relative = rel.to_string_lossy().replace('\\', "/");
+        if !plain(&relative) {
+            continue;
+        }
+        let size = std::fs::metadata(&file).map_err(|_| format!("cannot read {}", file.display()))?.len();
+        let time = library::stamp(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
+        let entry = match (known.get(relative.as_str()), old_entries.get(&relative)) {
+            (Some(sha), _) => IndexEntry { size, modified: time, sha256: (*sha).to_owned() },
+            (None, Some(old)) if old.size == size && old.modified == time => old.clone(),
+            _ => IndexEntry { size, modified: time, sha256: sha256_file(&file)? },
+        };
+        fresh.insert(relative, entry);
+    }
+    save_index(root, &id, &fresh)?;
+    let mut hashes: Vec<&str> = fresh.values().map(|e| e.sha256.as_str()).collect();
+    hashes.sort_unstable();
+    let all: String = hashes.concat();
+    let name = match given {
+        Some((_, name)) if !name.is_empty() => name.to_owned(),
+        _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
+    libraries.insert(id.clone(), StoredLibrary { id: id.clone(), name, path: path_str, fingerprint: sha256_hex(all.as_bytes()) });
+    save_libraries(root, &libraries)?;
+    Ok(id)
+}
+
 fn walk_regular_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
     for entry in rd {
@@ -399,7 +478,12 @@ fn library_is_dependency(root: &Path, id: &str) -> bool {
     dependency
 }
 
-fn remove_library(root: &Path, id: &str) -> Result<(), String> {
+/// An installed asset library's name in the registry (empty: none).
+pub(super) fn library_name(root: &Path, id: &str) -> String {
+    load_libraries(root).remove(id).map(|l| l.name).unwrap_or_default()
+}
+
+pub(super) fn remove_library(root: &Path, id: &str) -> Result<(), String> {
     if !plain_library_id(id) || library_version(root, id).is_empty() {
         return Err(format!("no asset library {id} is installed"));
     }
@@ -788,6 +872,143 @@ fn package_dependents(data: &Path, root: &Path, id: &str, installed: &[Installed
     out
 }
 
+/// `Store::import`.
+fn import(root: &Path, file: &str) -> Result<ImportedAsset, String> {
+    let src = Path::new(file);
+    let Ok(meta) = std::fs::metadata(src) else {
+        return Err(format!("file not found: {file}"));
+    };
+    if !meta.is_file() {
+        return Err(format!("file not found: {file}"));
+    }
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !plain(&name) || name.len() > 255 {
+        return Err(format!("unsupported file name: {name}"));
+    }
+    let user = ensure_user_library(root)?;
+    let size = meta.len();
+    let room = sys::disk_space(Path::new(&user.path)).map_err(|_| format!("not enough room for {name}"))?.0;
+    if size > room || room - size < (256u64 << 20) {
+        return Err(format!("not enough room for {name}"));
+    }
+    let hash = sha256_file(src)?;
+    let prefix = hash.get(..16).unwrap_or(&hash);
+    let relative = format!("{prefix}/{name}");
+    let target = Path::new(&user.path).join(&relative);
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(src, &target).map_err(|e| format!("cannot copy {file}: {e}"))?;
+    }
+    if hash_of(root, "user", Path::new(&user.path), &relative)? != hash {
+        return Err(format!("imported copy does not match: {name}"));
+    }
+    Ok(ImportedAsset { library: "user".to_owned(), path: relative, sha256: hash })
+}
+
+/// `Store::maxCreatedBytes`: a plugin's file is hashed and copied on the control thread, so its size bounds how long that takes.
+#[cfg(unix)]
+const MAX_CREATED: u64 = 512 << 20;
+
+/// The store as plugins ask for it (oscairn.assets, src/asset_store.rs): `assets::Store`'s calls on the data folder.
+#[cfg(unix)]
+pub(crate) mod store {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    pub fn resolve(library: &str, path: &str, sha256: &str) -> Result<(String, String), String> {
+        resolve_ref(&assets_root()?, library, path, sha256)
+    }
+    pub fn resolve_sample(id: &str) -> Result<super::super::samples::Location, String> {
+        super::super::samples::locate(&assets_root()?, id)?.ok_or_else(|| format!("sample {id} is not installed"))
+    }
+    /// `Store::libraryRoot`: an installed library's folder; none when it is not here or older than asked.
+    pub fn library_root(id: &str, min_version: &str) -> Option<String> {
+        let root = assets_root().ok()?;
+        let version = library_version(&root, id);
+        if version.is_empty() || (!min_version.is_empty() && crate::files::repository::older(&version, min_version)) {
+            return None;
+        }
+        Some(asset_libraries_dir(&root).join(id).join(version).to_string_lossy().into_owned())
+    }
+    /// `Store::create`: a file a plugin in this process made, by its place in a library or copied into the user's.
+    pub fn create(file: &str) -> Result<ImportedAsset, String> {
+        create_at(&assets_root()?, file)
+    }
+    pub(super) fn create_at(root: &Path, file: &str) -> Result<ImportedAsset, String> {
+        let path = Path::new(file);
+        let size = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).ok_or_else(|| format!("file not found: {file}"))?.len();
+        if let (Some(at), Some(name)) = (path.parent().and_then(|p| locate(root, p)), path.file_name()) {
+            let name = name.to_string_lossy();
+            let relative = if at.directory.is_empty() { name.into_owned() } else { format!("{}/{name}", at.directory) };
+            // Its hash, and that it is inside the library (a link may lead out).
+            if let Ok((_, sha256)) = resolve_ref(root, &at.library, &relative, "") {
+                return Ok(ImportedAsset { library: at.library, path: relative, sha256 });
+            }
+        }
+        if size > MAX_CREATED {
+            return Err(format!("file too large for the user library (over 512 MiB): {file}"));
+        }
+        import(root, file)
+    }
+    /// `Store::createOpened`: a worker's file by its descriptor, hashed as it is copied, never past the size it had: a file
+    /// that changes while it is read is refused.
+    pub fn create_opened(file: &std::fs::File, name: &str) -> Result<ImportedAsset, String> {
+        create_opened_at(&assets_root()?, file, name)
+    }
+    pub(super) fn create_opened_at(root: &Path, file: &std::fs::File, name: &str) -> Result<ImportedAsset, String> {
+        if name.is_empty() || !plain(name) || name.len() > 255 || name.contains('/') {
+            return Err(format!("unsupported file name: {name}"));
+        }
+        let length = || file.metadata().ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
+        let size = length().ok_or_else(|| format!("not a regular file: {name}"))?;
+        if size > MAX_CREATED {
+            return Err(format!("file too large for the user library (over 512 MiB): {name}"));
+        }
+        let user = ensure_user_library(root)?;
+        let room = sys::disk_space(Path::new(&user.path)).map_err(|_| format!("not enough room for {name}"))?.0;
+        if room.checked_sub(size).is_none_or(|left| left < (256 << 20)) {
+            return Err(format!("not enough room for {name}"));
+        }
+        let partial = root.join("store").join(format!(".{}.partial", random_id()?)); // swept if left
+        std::fs::create_dir_all(root.join("store")).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+        let copied = (|| {
+            use std::io::Write;
+            let cannot = |e| format!("cannot write {}: {e}", partial.display());
+            let changed = || format!("the file changed while it was read: {name}");
+            let mut out = std::fs::File::create(&partial).map_err(cannot)?;
+            let (mut hash, mut buffer, mut at) = (Sha256::new(), vec![0u8; 1 << 20], 0);
+            while at < size {
+                let want = (size - at).min(buffer.len() as u64) as usize;
+                let chunk = buffer.get_mut(..want).unwrap_or_default();
+                file.read_exact_at(chunk, at).map_err(|_| changed())?;
+                if length() != Some(size) {
+                    return Err(changed());
+                }
+                hash.update(&*chunk);
+                out.write_all(chunk).map_err(cannot)?;
+                at += want as u64;
+            }
+            if file.read_at(&mut [0], size).ok() != Some(0) {
+                return Err(changed());
+            }
+            let sha: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let relative = format!("{}/{name}", sha.get(..16).unwrap_or(&sha));
+            let target = Path::new(&user.path).join(&relative);
+            if !target.exists() {
+                target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::rename(&partial, &target)).map_err(cannot)?;
+            }
+            if hash_of(root, "user", Path::new(&user.path), &relative)? != sha {
+                return Err(format!("imported copy does not match: {name}"));
+            }
+            Ok(ImportedAsset { library: "user".to_owned(), path: relative, sha256: sha })
+        })();
+        let _ = std::fs::remove_file(&partial);
+        copied
+    }
+}
+
 impl Session {
     /// Session's graph_.setAssets(&assets_): where its plugins resolve sound assets, in this process and in workers (the
     /// host's store, a C++ assets::Store while sample packs have no Rust reader; it outlives the Session); none: they cannot.
@@ -800,9 +1021,20 @@ impl Session {
         table.items = Some(crate::capi::list_items);
         self.graph.set_assets(Some(table));
     }
+    /// The data folder's store in Rust (src/asset_store.rs) for the session's plugins, in this process and in workers, where
+    /// no host lends a C++ one: a process that is Rust alone, as the DAW plugin.
+    #[cfg(unix)]
+    pub fn use_own_assets(&mut self) {
+        oscairn_engine_core::set_answer(crate::asset_store::answer);
+        self.set_assets(Some(crate::asset_store::TABLE.0));
+    }
     /// assets_.resolve: where a sound asset of a document is, or why it is not there; through the store the host lent
-    /// (set_assets), or with none (a Rust-only process, as the replay) the data folder's store read here.
+    /// (set_assets), or with none (a Rust-only process, as the replay) or its own the data folder's store read here.
     pub(super) fn resolve_asset(&self, library: &str, path: &str, sha256: &str) -> Result<String, String> {
+        #[cfg(unix)]
+        if self.graph.assets().is_some_and(|a| a.context == crate::asset_store::TABLE.0.context) {
+            return resolve_here(library, path, sha256);
+        }
         match self.graph.assets() {
             Some(assets) if assets.resolve.is_some() => oscairn_clap_host::resolve_store_asset(&assets, library, path, sha256),
             _ => resolve_here(library, path, sha256),
@@ -875,82 +1107,12 @@ impl Session {
         if let Some(found) = locate(&root, Path::new(folder)) {
             return Ok(found);
         }
-        let _lock = registry_lock(&root)?;
-        let mut libraries = load_libraries(&root);
-        let path = std::fs::canonicalize(folder).map_err(|_| format!("folder not found: {folder}"))?;
-        if !path.is_dir() {
-            return Err(format!("folder not found: {folder}"));
-        }
-        let path_str = path.to_string_lossy().into_owned();
-        if !plain(&path_str) {
-            return Err(format!("folder path contains tabs or line breaks: {path_str}"));
-        }
-        let id = match libraries.iter().find(|(_, l)| l.path == path_str) {
-            Some((existing, _)) => existing.clone(),
-            None => random_id()?,
-        };
-        let old_entries = load_index(&root, &id);
-        let mut files = Vec::new();
-        walk_regular_files(&path, &path, &mut files)?;
-        let mut fresh = BTreeMap::new();
-        for file in files {
-            let Ok(rel) = file.strip_prefix(&path) else { continue };
-            let relative = rel.to_string_lossy().replace('\\', "/");
-            if !plain(&relative) {
-                continue;
-            }
-            let size = std::fs::metadata(&file).map_err(|_| format!("cannot read {}", file.display()))?.len();
-            let time = library::stamp(&file).ok_or_else(|| format!("cannot read {}", file.display()))?;
-            let entry = match old_entries.get(&relative) {
-                Some(old) if old.size == size && old.modified == time => old.clone(),
-                _ => IndexEntry { size, modified: time, sha256: sha256_file(&file)? },
-            };
-            fresh.insert(relative, entry);
-        }
-        save_index(&root, &id, &fresh)?;
-        let mut hashes: Vec<&str> = fresh.values().map(|e| e.sha256.as_str()).collect();
-        hashes.sort_unstable();
-        let all: String = hashes.concat();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        libraries.insert(id.clone(), StoredLibrary { id: id.clone(), name, path: path_str, fingerprint: sha256_hex(all.as_bytes()) });
-        save_libraries(&root, &libraries)?;
-        Ok(AssetFolder { library: id, directory: String::new() })
+        Ok(AssetFolder { library: register(&root, Path::new(folder), None, &[])?, directory: String::new() })
     }
 
     /// `Session::importAsset`: copies a regular file into the user asset library and indexes it.
     pub fn import_asset(&self, file: &str) -> Result<ImportedAsset, String> {
-        let root = assets_root()?;
-        let src = Path::new(file);
-        let Ok(meta) = std::fs::metadata(src) else {
-            return Err(format!("file not found: {file}"));
-        };
-        if !meta.is_file() {
-            return Err(format!("file not found: {file}"));
-        }
-        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if !plain(&name) || name.len() > 255 {
-            return Err(format!("unsupported file name: {name}"));
-        }
-        let user = ensure_user_library(&root)?;
-        let size = meta.len();
-        let room = sys::disk_space(Path::new(&user.path)).map_err(|_| format!("not enough room for {name}"))?.0;
-        if size > room || room - size < (256u64 << 20) {
-            return Err(format!("not enough room for {name}"));
-        }
-        let hash = sha256_file(src)?;
-        let prefix = hash.get(..16).unwrap_or(&hash);
-        let relative = format!("{prefix}/{name}");
-        let target = Path::new(&user.path).join(&relative);
-        if !target.exists() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-            }
-            std::fs::copy(src, &target).map_err(|e| format!("cannot copy {file}: {e}"))?;
-        }
-        if hash_of(&root, "user", Path::new(&user.path), &relative)? != hash {
-            return Err(format!("imported copy does not match: {name}"));
-        }
-        Ok(ImportedAsset { library: "user".to_owned(), path: relative, sha256: hash })
+        import(&assets_root()?, file)
     }
 
     /// `Session::assetLibraries`: lists all registered asset libraries and their indexed file counts.
@@ -1029,5 +1191,48 @@ impl Session {
             forget_removed(&data, &root, &opened.installed())?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A plugin's file becomes the user library's by its bytes, once; a library's own file is named where it is; a file
+    /// too large is refused before it is read.
+    #[test]
+    fn a_plugins_file_becomes_an_asset() {
+        let home = std::env::temp_dir().join(format!("oscairn-assets-test-{}", std::process::id()));
+        let (root, library) = (home.join("assets"), home.join("tones"));
+        std::fs::create_dir_all(library.join("a")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(library.join("a/tone.txt"), "tone").unwrap();
+        std::fs::write(root.join("libraries.tsv"), format!("tones\t\t{}\tTones\n", library.display())).unwrap();
+        let made = home.join("made.wav");
+        std::fs::write(&made, "made").unwrap();
+        let sha = sha256_hex(b"made");
+
+        let opened = std::fs::File::open(&made).unwrap();
+        let first = store::create_opened_at(&root, &opened, "made.wav").unwrap();
+        assert_eq!(first, ImportedAsset { library: "user".into(), path: format!("{}/made.wav", &sha[..16]), sha256: sha.clone() });
+        assert_eq!(store::create_at(&root, &made.to_string_lossy()).unwrap(), first, "by its path the same");
+        let (file, hash) = resolve_ref(&root, "user", &first.path, "").unwrap();
+        assert_eq!((std::fs::read(file).unwrap(), hash), (b"made".to_vec(), sha));
+        assert_eq!(std::fs::read_dir(root.join("store")).unwrap().count(), 0, "no partial copy left");
+        assert!(store::create_opened_at(&root, &opened, "../made.wav").is_err());
+        assert!(store::create_opened_at(&root, &std::fs::File::open(&home).unwrap(), "folder").is_err());
+
+        let inside = store::create_at(&root, &library.join("a/tone.txt").to_string_lossy()).unwrap();
+        assert_eq!((inside.library.as_str(), inside.path.as_str()), ("tones", "a/tone.txt"));
+        // The index last used is not trusted once the file it names changed.
+        std::fs::write(library.join("a/tone.txt"), "another").unwrap();
+        assert_eq!(resolve_ref(&root, "tones", "a/tone.txt", "").unwrap().1, sha256_hex(b"another"));
+
+        let large = home.join("large.wav");
+        std::fs::File::create(&large).unwrap().set_len(MAX_CREATED + 1).unwrap();
+        assert!(store::create_at(&root, &large.to_string_lossy()).unwrap_err().contains("over 512 MiB"));
+        assert!(store::create_opened_at(&root, &std::fs::File::open(&large).unwrap(), "large.wav").unwrap_err().contains("over 512 MiB"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

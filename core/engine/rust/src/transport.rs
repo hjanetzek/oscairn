@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The platform clock (core/engine/src/transport.cpp): tempo, time signature and play position, from its own tempo or
+//! following an external MIDI clock (its tempo from the pulse intervals, its position from the pulse count), or a DAW's
+//! (HostTransport), over both. Every plugin in a graph gets the same transport for a block. Audio thread; nothing here
+//! allocates.
+
+use clap_sys::events::*;
+use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
+use crate::math;
+
+const PULSES_PER_BEAT: f64 = 24.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ClockSource {
+    #[default]
+    Internal,
+    MidiClock,
+}
+
+/// How a tempo ramp moves from the tempo now to its target: straight, exponential or an S-curve, in BPM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TempoCurve {
+    #[default]
+    Linear,
+    Exponential,
+    SCurve,
+}
+
+/// A ramp in progress: from `from` to `to` over `total` (seconds, or beats when `beats`), `done` of it past.
+#[derive(Clone, Copy, Default)]
+struct Ramp {
+    from: f64,
+    to: f64,
+    total: f64,
+    done: f64,
+    curve: TempoCurve,
+    beats: bool,
+}
+
+/// A DAW's transport at one sample, as the DAW plugin's formats give it (RFC 0047 step 13). None: the DAW did not say.
+/// Any value may come in: `Transport::follow_host` takes what is sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostTransport {
+    pub playing: bool,
+    pub tempo: Option<f64>,
+    /// The position in quarter notes, negative before the song's start.
+    pub beats: Option<f64>,
+    pub seconds: Option<f64>,
+    pub time_signature: Option<(u16, u16)>,
+    /// Where a bar starts, in quarter notes, and its number: the bar at the position, or any before it in this meter.
+    pub bar_start: f64,
+    pub bar_number: i32,
+}
+
+/// The farthest position taken from a host, in beats or seconds: months, and few enough that a plugin counting 64ths in
+/// an i32 holds it.
+const FARTHEST: f64 = 16_777_216.0;
+
+/// The host's transport as followed: sound values, moving on between what the host says.
+#[derive(Clone, Copy)]
+struct Followed {
+    playing: bool,
+    tempo: Option<f64>, // none said yet: the Performance's
+    beats: f64,
+    seconds: Option<f64>, // none said: the beats' at the tempo
+    meter: (u16, u16),
+    bar_start: f64,
+    bar_number: i32,
+}
+
+pub struct Transport {
+    rate: f64,
+    tempo: f64,
+    playing: bool,
+    now: i64,      // samples since the transport was made
+    position: i64, // the internal play position in samples
+    // The internal beat position is anchor_beats at anchor_sample (the last tempo change), on at `tempo` from there.
+    anchor_sample: i64,
+    anchor_beats: f64,
+    tsig_num: u16,
+    tsig_den: u16,
+    source: ClockSource,
+    ramping: bool,
+    ramp: Ramp,
+    clock_running: bool,
+    pulses: i64, // the last clock's pulse (24 a beat); -1 before the first
+    last_pulse: i64,
+    intervals: [i64; 24], // the last beat's pulse intervals
+    interval_count: usize,
+    interval_next: usize,
+    host: Option<Followed>, // over the source while there is one
+}
+
+impl Transport {
+    pub fn new(rate: f64, tempo: f64) -> Transport {
+        Transport {
+            rate,
+            tempo,
+            playing: true,
+            now: 0,
+            position: 0,
+            anchor_sample: 0,
+            anchor_beats: 0.0,
+            tsig_num: 4,
+            tsig_den: 4,
+            source: ClockSource::Internal,
+            ramping: false,
+            ramp: Ramp::default(),
+            clock_running: false,
+            pulses: -1,
+            last_pulse: 0,
+            intervals: [0; 24],
+            interval_count: 0,
+            interval_next: 0,
+            host: None,
+        }
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Transport::setSampleRate: scales sample positions to keep the beat position, resets clock intervals, and ends any ramp.
+    pub fn set_sample_rate(&mut self, rate: f64) {
+        if !rate.is_finite() || rate <= 0.0 || rate == self.rate {
+            return;
+        }
+        let scale = rate / self.rate;
+        self.position = (self.position as f64 * scale).round() as i64;
+        self.anchor_sample = (self.anchor_sample as f64 * scale).round() as i64;
+        self.rate = rate;
+        self.interval_count = 0;
+        self.interval_next = 0;
+        self.ramping = false;
+    }
+
+    fn beats_now(&self) -> f64 {
+        self.anchor_beats + (self.position - self.anchor_sample) as f64 / self.rate * self.tempo / 60.0
+    }
+
+    /// The internal tempo; a change keeps the beat position and applies from there, and ends any ramp.
+    pub fn set_tempo(&mut self, bpm: f64) {
+        self.ramping = false;
+        if bpm == self.tempo {
+            return;
+        }
+        self.anchor_beats = self.beats_now();
+        self.anchor_sample = self.position;
+        self.tempo = bpm;
+    }
+    /// A glide from the tempo now to `bpm` over `seconds`, along `curve`.
+    pub fn ramp_tempo(&mut self, bpm: f64, seconds: f64, curve: TempoCurve) {
+        self.start_ramp(Ramp { from: self.tempo, to: bpm, total: seconds, done: 0.0, curve, beats: false });
+    }
+    /// As ramp_tempo, over `beats` beats.
+    pub fn ramp_tempo_beats(&mut self, bpm: f64, beats: f64, curve: TempoCurve) {
+        self.start_ramp(Ramp { from: self.tempo, to: bpm, total: beats, done: 0.0, curve, beats: true });
+    }
+    fn start_ramp(&mut self, ramp: Ramp) {
+        // Anchored here, so the beats already played keep their place.
+        self.anchor_beats = self.beats_now();
+        self.anchor_sample = self.position;
+        self.ramp = ramp;
+        self.ramping = ramp.total > 0.0 && ramp.from != ramp.to;
+        if !self.ramping {
+            self.set_tempo(ramp.to);
+        }
+    }
+    /// A ramp cut short lands on its target.
+    fn end_ramp(&mut self) {
+        if self.ramping {
+            self.tempo = self.ramp.to;
+        }
+        self.ramping = false;
+    }
+    fn ramp_value(&self, u: f64) -> f64 {
+        let (from, to) = (self.ramp.from, self.ramp.to);
+        match self.ramp.curve {
+            TempoCurve::Exponential => from * math::pow(to / from, u),
+            TempoCurve::SCurve => from + (to - from) * u * u * (3.0 - 2.0 * u),
+            TempoCurve::Linear => from + (to - from) * u,
+        }
+    }
+    fn ramp_slope(&self, u: f64) -> f64 {
+        let d = self.ramp.to - self.ramp.from;
+        match self.ramp.curve {
+            TempoCurve::Exponential => self.ramp_value(u) * math::log(self.ramp.to / self.ramp.from),
+            TempoCurve::SCurve => d * 6.0 * u * (1.0 - u),
+            TempoCurve::Linear => d,
+        }
+    }
+    fn tempo_inc(&self) -> f64 {
+        if !self.ramping || self.source != ClockSource::Internal {
+            return 0.0;
+        }
+        let u = self.ramp.done / self.ramp.total;
+        let du = if self.ramp.beats { (self.tempo / 60.0 / self.rate) / self.ramp.total } else { (1.0 / self.rate) / self.ramp.total };
+        self.ramp_slope(u) * du
+    }
+    fn step_ramp(&mut self, frames: u32) {
+        if !self.ramping {
+            return;
+        }
+        self.ramp.done += if self.ramp.beats { f64::from(frames) / self.rate * self.tempo / 60.0 } else { f64::from(frames) / self.rate };
+        if self.ramp.done >= self.ramp.total {
+            self.tempo = self.ramp.to;
+            self.ramping = false;
+            return;
+        }
+        self.tempo = self.ramp_value(self.ramp.done / self.ramp.total);
+    }
+
+    /// A new Performance: from the start again.
+    pub fn rewind(&mut self) {
+        self.position = 0;
+        self.anchor_sample = 0;
+        self.anchor_beats = 0.0;
+        self.clock_running = false;
+        self.pulses = -1;
+        self.last_pulse = self.now;
+        self.interval_count = 0;
+        self.interval_next = 0;
+        self.end_ramp();
+    }
+    pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+    }
+    pub fn set_clock_source(&mut self, source: ClockSource) {
+        self.source = source;
+        self.clock_running = false;
+        self.pulses = -1;
+        self.interval_count = 0;
+        self.interval_next = 0;
+        self.end_ramp(); // a ramp only runs on the internal clock
+    }
+
+    pub fn tempo(&self) -> f64 {
+        if self.source == ClockSource::MidiClock && self.interval_count > 0 {
+            let sum: i64 = self.intervals.iter().take(self.interval_count).sum();
+            let samples_per_pulse = sum as f64 / self.interval_count as f64;
+            return 60.0 * self.rate / (samples_per_pulse * PULSES_PER_BEAT);
+        }
+        self.tempo
+    }
+    pub fn playing(&self) -> bool {
+        if self.source == ClockSource::MidiClock {
+            self.clock_running && self.pulses >= 0
+        } else {
+            self.playing
+        }
+    }
+
+    /// An external MIDI clock message (clock, start, continue, stop, song position in sixteenths), stamped with its
+    /// sample time on this timeline, fed in order once its time has passed.
+    pub fn midi_clock(&mut self, status: u8, sample_time: i64, song_position: u16) {
+        match status {
+            0xFA => {
+                self.clock_running = true;
+                self.pulses = -1;
+                self.interval_count = 0;
+                self.interval_next = 0;
+            }
+            0xFB => self.clock_running = true,
+            0xFC => self.clock_running = false,
+            0xF2 => self.pulses = i64::from(song_position) * 6 - 1,
+            0xF8 if self.clock_running => {
+                if self.pulses >= 0 {
+                    if sample_time <= self.last_pulse {
+                        return;
+                    }
+                    if let Some(slot) = self.intervals.get_mut(self.interval_next) {
+                        *slot = sample_time - self.last_pulse;
+                    }
+                    self.interval_next = (self.interval_next + 1) % self.intervals.len();
+                    self.interval_count = (self.interval_count + 1).min(self.intervals.len());
+                }
+                self.pulses += 1;
+                self.last_pulse = sample_time;
+            }
+            _ => {}
+        }
+    }
+
+    /// What the host says of its transport now, which is followed from here on (moving on by `advance` until it says more);
+    /// none: the host has no transport, and the clock source is followed again. A value that is no number, or out of
+    /// range where it cannot be clamped, counts as not said; what is not said stays as it was.
+    pub fn follow_host(&mut self, host: Option<HostTransport>) {
+        self.host = host.map(|h| {
+            let last = self.host;
+            let position = |p: Option<f64>| p.filter(|p| p.is_finite()).map(|p| p.clamp(-FARTHEST, FARTHEST));
+            // Session::set_tempo's range.
+            let tempo = h.tempo.filter(|t| t.is_finite() && *t > 0.0).map(|t| t.clamp(1.0, 1000.0)).or(last.and_then(|l| l.tempo));
+            let seconds = position(h.seconds);
+            let from_seconds = seconds.map(|s| s * tempo.unwrap_or(self.tempo) / 60.0);
+            // A Standard MIDI File's: a byte, over a power of two.
+            let meter = h.time_signature.filter(|&(n, d)| (1..=255).contains(&n) && d.is_power_of_two() && d <= 128);
+            Followed {
+                playing: h.playing,
+                tempo,
+                beats: position(h.beats).or(position(from_seconds)).or(last.map(|l| l.beats)).unwrap_or(0.0),
+                seconds,
+                meter: meter.or(last.map(|l| l.meter)).unwrap_or((self.tsig_num, self.tsig_den)),
+                bar_start: position(Some(h.bar_start)).unwrap_or(0.0),
+                bar_number: h.bar_number,
+            }
+        });
+    }
+    /// Whether a host is followed and plays.
+    pub fn host_playing(&self) -> bool {
+        self.host.is_some_and(|h| h.playing)
+    }
+
+    /// The CLAP transport for a block starting now.
+    pub fn current(&self) -> clap_event_transport {
+        let bpm = self.tempo();
+        let beats = if self.source == ClockSource::MidiClock {
+            // The last pulse's position, moved on at the estimated tempo but never past the next expected pulse.
+            let last = self.pulses.max(0) as f64 / PULSES_PER_BEAT;
+            let elapsed = if self.playing() { (self.now - self.last_pulse) as f64 / self.rate * bpm / 60.0 } else { 0.0 };
+            last + elapsed.clamp(0.0, 1.0 / PULSES_PER_BEAT)
+        } else {
+            self.anchor_beats + (self.position - self.anchor_sample) as f64 / self.rate * bpm / 60.0
+        };
+        let seconds = if self.source == ClockSource::Internal { self.position as f64 / self.rate } else { beats * 60.0 / bpm };
+        let bar = (beats / f64::from(self.tsig_num)).floor() as i32;
+        let own = clap_event_transport {
+            header: clap_event_header {
+                size: std::mem::size_of::<clap_event_transport>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_: CLAP_EVENT_TRANSPORT,
+                flags: 0,
+            },
+            flags: CLAP_TRANSPORT_HAS_TEMPO
+                | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+                | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+                | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+                | if self.playing() { CLAP_TRANSPORT_IS_PLAYING } else { 0 },
+            song_pos_beats: (beats * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+            song_pos_seconds: (seconds * CLAP_SECTIME_FACTOR as f64).round() as i64,
+            tempo: bpm,
+            tempo_inc: self.tempo_inc(),
+            loop_start_beats: 0,
+            loop_end_beats: 0,
+            loop_start_seconds: 0,
+            loop_end_seconds: 0,
+            bar_start: i64::from(bar) * i64::from(self.tsig_num) * CLAP_BEATTIME_FACTOR,
+            bar_number: bar,
+            tsig_num: self.tsig_num,
+            tsig_denom: self.tsig_den,
+        };
+        let Some(h) = self.host else { return own };
+        let tempo = h.tempo.unwrap_or(self.tempo);
+        let bar_beats = f64::from(h.meter.0) * 4.0 / f64::from(h.meter.1);
+        let bars = ((h.beats - h.bar_start) / bar_beats).floor(); // since the bar the host named
+        clap_event_transport {
+            flags: own.flags & !CLAP_TRANSPORT_IS_PLAYING | if h.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 },
+            song_pos_beats: (h.beats * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+            song_pos_seconds: (h.seconds.unwrap_or(h.beats * 60.0 / tempo) * CLAP_SECTIME_FACTOR as f64).round() as i64,
+            tempo,
+            tempo_inc: 0.0,
+            bar_start: ((h.bar_start + bars * bar_beats) * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+            bar_number: (f64::from(h.bar_number) + bars) as i32,
+            tsig_num: h.meter.0,
+            tsig_denom: h.meter.1,
+            ..own
+        }
+    }
+
+    /// Time moved on by one block.
+    pub fn advance(&mut self, frames: u32) {
+        self.now += i64::from(frames);
+        if let Some(h) = self.host.as_mut().filter(|h| h.playing) {
+            let seconds = f64::from(frames) / self.rate;
+            h.beats += seconds * h.tempo.unwrap_or(self.tempo) / 60.0;
+            h.seconds = h.seconds.map(|s| s + seconds);
+        }
+        if self.source != ClockSource::Internal {
+            return;
+        }
+        if self.playing {
+            if self.ramping {
+                // The beats the block adds at the tempo it starts at; the anchor moves to the block's end.
+                self.anchor_beats += f64::from(frames) / self.rate * self.tempo / 60.0;
+                self.position += i64::from(frames);
+                self.anchor_sample = self.position;
+            } else {
+                self.position += i64::from(frames);
+            }
+        }
+        self.step_ramp(frames);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beats_follow_tempo_and_ramps() {
+        let mut t = Transport::new(48000.0, 120.0);
+        t.advance(48000); // a second at 120: two beats
+        assert_eq!(t.current().song_pos_beats, 2 * CLAP_BEATTIME_FACTOR);
+        t.set_tempo(60.0);
+        t.advance(48000); // and one more at 60
+        assert_eq!(t.current().song_pos_beats, 3 * CLAP_BEATTIME_FACTOR);
+        t.ramp_tempo(120.0, 1.0, TempoCurve::Linear);
+        t.advance(24000);
+        assert_eq!(t.tempo(), 90.0);
+        t.set_clock_source(ClockSource::MidiClock); // a ramp cut short lands on its target
+        t.set_clock_source(ClockSource::Internal);
+        assert_eq!(t.tempo(), 120.0);
+    }
+
+    const BEAT: i64 = CLAP_BEATTIME_FACTOR;
+    fn playing(t: &Transport) -> bool {
+        t.current().flags & CLAP_TRANSPORT_IS_PLAYING != 0
+    }
+
+    #[test]
+    fn a_host_is_followed_and_let_go() {
+        let mut t = Transport::new(48000.0, 100.0);
+        t.set_playing(false);
+        t.follow_host(Some(HostTransport { playing: true, tempo: Some(60.0), beats: Some(10.0), seconds: Some(9.0), time_signature: Some((6, 8)), bar_start: 9.0, bar_number: 3 }));
+        let c = t.current();
+        assert_eq!((c.song_pos_beats, c.song_pos_seconds, c.tempo, playing(&t)), (10 * BEAT, 9 * CLAP_SECTIME_FACTOR, 60.0, true));
+        assert_eq!((c.tsig_num, c.tsig_denom, c.bar_start, c.bar_number), (6, 8, 9 * BEAT, 3));
+        t.advance(96000); // two seconds on with no word from the host: into the next bar of three beats
+        let c = t.current();
+        assert_eq!((c.song_pos_beats, c.song_pos_seconds, c.bar_start, c.bar_number), (12 * BEAT, 11 * CLAP_SECTIME_FACTOR, 12 * BEAT, 4));
+        // A new Performance does not move the host's position; a stop holds it.
+        t.rewind();
+        t.follow_host(Some(HostTransport { tempo: Some(60.0), beats: Some(-1.0), ..HostTransport::default() }));
+        t.advance(48000);
+        let c = t.current();
+        assert_eq!((c.song_pos_beats, c.bar_start, c.bar_number, playing(&t)), (-BEAT, -3 * BEAT, -1, false));
+        // Seconds alone give the beats too.
+        t.follow_host(Some(HostTransport { playing: true, tempo: Some(120.0), seconds: Some(4.0), ..HostTransport::default() }));
+        assert_eq!(t.current().song_pos_beats, 8 * BEAT);
+        t.follow_host(None);
+        let c = t.current();
+        assert_eq!((c.song_pos_beats, c.tempo, c.tsig_num, c.tsig_denom, playing(&t)), (0, 100.0, 4, 4, false));
+    }
+
+    #[test]
+    fn a_hosts_nonsense_is_not_followed() {
+        let mut t = Transport::new(48000.0, 100.0);
+        t.follow_host(Some(HostTransport { tempo: Some(f64::NAN), ..HostTransport::default() }));
+        assert_eq!(t.current().tempo, 100.0, "the Performance's until the host gives one");
+        let good = HostTransport { playing: true, tempo: Some(140.0), beats: Some(8.0), time_signature: Some((3, 4)), ..HostTransport::default() };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -120.0] {
+            t.follow_host(Some(good));
+            t.follow_host(Some(HostTransport { tempo: Some(bad), ..good }));
+            assert_eq!(t.current().tempo, 140.0, "{bad}");
+        }
+        for (tempo, taken) in [(1e300, 1000.0), (f64::MIN_POSITIVE, 1.0), (0.5, 1.0)] {
+            t.follow_host(Some(HostTransport { tempo: Some(tempo), ..good }));
+            assert_eq!(t.current().tempo, taken);
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            t.follow_host(Some(good));
+            t.follow_host(Some(HostTransport { beats: Some(bad), seconds: Some(bad), bar_start: bad, ..good }));
+            assert_eq!((t.current().song_pos_beats, t.current().bar_number), (8 * BEAT, 2));
+        }
+        for bad in [(0, 0), (0, 4), (4, 0), (4, 3), (u16::MAX, 4), (4, u16::MAX), (4, 32768)] {
+            t.follow_host(Some(HostTransport { time_signature: Some(bad), ..good }));
+            assert_eq!((t.current().tsig_num, t.current().tsig_denom), (3, 4), "{bad:?}");
+        }
+        // The farthest positions stay finite, in range and in order, played on from.
+        for (beats, number) in [(f64::MAX, i32::MAX), (f64::MIN, i32::MIN), (FARTHEST, i32::MIN), (-FARTHEST, i32::MAX)] {
+            t.follow_host(Some(HostTransport { beats: Some(beats), seconds: Some(beats), bar_start: -beats, bar_number: number, tempo: Some(1e9), ..good }));
+            for _ in 0..100 {
+                t.advance(u32::MAX);
+                let c = t.current();
+                assert!(c.song_pos_beats != i64::MAX && c.song_pos_beats != i64::MIN && c.bar_start <= c.song_pos_beats, "{beats}");
+            }
+        }
+    }
+}

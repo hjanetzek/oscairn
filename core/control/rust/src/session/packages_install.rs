@@ -7,14 +7,16 @@
 //! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
 //! `core/control/src/packages.cpp`.
 
+use super::assets::{library_name, register_library, remove_library};
+use super::export::{assets_of, content_ref, resolve_asset, with_build_names};
 use super::packages_read::{
     app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
     read_bounded, read_recorded, recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded,
     InstalledPackage, PackagePartInfo, PluginKey, Recorded, RECORDED_MUTEX,
 };
 use super::packages_uninstall::{format_package4_error, looks_like_zip, open_package4, refuse, OpenedPackage4, Signer};
-use super::performance::{missing_items_of, saved_item_dependencies, ItemDependency};
-use super::Session;
+use super::performance::{assets_root, missing_items_of, saved_item_dependencies, sha256_file, ItemDependency};
+use super::{samples, Session};
 use crate::files::info::{self, Origin};
 use crate::files::item_types::{self, ItemType};
 use crate::files::library::{remove_stale_staging, staging_folder};
@@ -650,7 +652,8 @@ fn stored_signed_by(format: &str, id: &str, version: &str, public_key: &str) -> 
 }
 
 /// `verifiedHeldBuilds` (`performance.cpp:3539`, `#745`): verified plugins belonging to a held
-/// build part matching `part`'s full 5-field identity and listing.
+/// build part matching `part`'s full identity, listing and builds: another plugin ID's identical
+/// build has the same listing, and is not this one (`#585`).
 pub(super) fn verified_held_builds(records: &[Recorded], part: &Part) -> Vec<PluginKey> {
     if part.kind != Kind::Build {
         return Vec::new();
@@ -665,7 +668,7 @@ pub(super) fn verified_held_builds(records: &[Recorded], part: &Part) -> Vec<Plu
                 continue;
             }
             let builds = r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins);
-            if !builds.is_empty() && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some()) {
+            if !builds.is_empty() && part.holds_builds(builds) && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some()) {
                 return builds.clone();
             }
         }
@@ -1201,13 +1204,24 @@ fn install_asset_library(id: &str, version: &str, files: &[(String, String)], sr
     let partial = folder.join(format!(".{version}.partial"));
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    for (rel, _sha) in files {
-        let from = src_assets.join(rel);
+    // Each file once in the store by its hash, read-only, and the tree links to it.
+    let store = assets_root()?.join("store");
+    fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
+    for (rel, sha) in files {
+        let kept = store.join(sha);
+        if !kept.exists() {
+            let incoming = store.join(format!(".{sha}.{}.partial", fresh_id()));
+            move_into(&src_assets.join(rel), &incoming)?;
+            set_path_writable(&incoming, false);
+            fs::rename(&incoming, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+        }
         let to = partial.join(rel);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        if fs::hard_link(&kept, &to).is_err() {
+            fs::copy(&kept, &to).map_err(|e| format!("{}: {e}", to.display()))?; // another file system: a copy, as read-only
+        }
     }
     let mut old = Vec::new();
     if let Ok(dir) = fs::read_dir(&folder) {
@@ -1483,6 +1497,7 @@ fn restore4(
                         version: q.version.clone(),
                         platform: q.platform.clone(),
                         listing: q.listing.clone(),
+                        builds: Vec::new(),
                     });
                 }
             }
@@ -1791,7 +1806,7 @@ impl Session {
     }
 
     /// `Session::heldListings` (`performance.cpp:3957`): parts currently installed on this device,
-    /// carrying their full 5-field `SkipPart` identity (`kind`, `id`, `version`, `platform`, `listing`).
+    /// carrying their full `SkipPart` identity (`kind`, `id`, `version`, `platform`, `listing`, `builds`).
     pub fn held_listings(&self) -> Result<Vec<SkipPart>, String> {
         let lib = open_library()?;
         let libraries = lib.installed();
@@ -1833,6 +1848,7 @@ impl Session {
                             version: q.version.clone(),
                             platform: q.platform.clone(),
                             listing: listing.clone(),
+                            builds: if kind == Kind::Build { r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins).clone() } else { Vec::new() },
                         });
                     }
                 }
@@ -2135,6 +2151,26 @@ impl Session {
             let bytes = read_bounded(&unit.root.join(&i.path).join(&t.document), 4 * 1024 * 1024)?;
             let doc = json::parse(&bytes).ok_or_else(|| bad(format!("invalid JSON in {}", i.path)))?;
             out.missing_items.extend(saved_item_dependencies(&doc)?);
+            // The samples it uses, into the user's samples by their hash, so they stay when a library goes.
+            for mut r in assets_of(&unit.root.join(&i.path).join(&t.document))? {
+                if r.library.is_empty() && r.path.split_once(':').is_some_and(|(t, _)| t.contains('.')) {
+                    continue; // a model item reference (RFC 0052): missing_items says what is not here
+                }
+                let here = |f: &Path| f.is_file() && sha256_file(f).is_ok_and(|h| h == r.sha256);
+                let carried = r.sha256.get(..16).filter(|p| p.bytes().all(|c| c.is_ascii_hexdigit()));
+                let file = carried.and_then(|p| fs::read_dir(unit.root.join("Assets").join(p)).ok()?.flatten().map(|e| e.path()).find(|f| here(f)));
+                let found = if let Some(f) = file {
+                    self.import_asset(&f.to_string_lossy())?;
+                    true
+                } else if let Some((handler, id)) = content_ref(&r.path) {
+                    samples::resolve(&assets_root()?, handler, id).is_ok()
+                } else {
+                    resolve_asset(&assets_root()?, &mut r).is_ok()
+                };
+                if !found {
+                    out.notes.push(format!("{} uses a sample that is not in the archive or on this device: {}", i.name, r.path));
+                }
+            }
         }
         if as_library {
             let root = lib.libraries().join(&part.id);
@@ -2308,7 +2344,11 @@ impl Session {
                     return false;
                 }
                 let there = Path::new(&x.path).join(&t.document);
-                info::content_hash_file(&there).ok().as_deref() == Some(hash.as_str())
+                let Ok(bytes) = read_bounded(&there, 4 * 1024 * 1024) else { return false };
+                // As written here, or as an export of it carries it (its plugins by their builds' names).
+                let exported = || with_build_names(String::from_utf8(bytes.clone()).ok()?).ok();
+                info::content_hash_of(&bytes, &there).is_ok_and(|h| h == hash)
+                    || exported().is_some_and(|text| info::content_hash_of(text.as_bytes(), &there).is_ok_and(|h| h == hash))
             }) {
                 ids.insert(i.id.clone(), here.id.clone());
                 out.skipped += 1;
@@ -2433,6 +2473,12 @@ impl Session {
             }
             let locked = as_library_own || part.id != p.manifest.id;
             if locked {
+                // Where a file system ignores case, an ID differing only in case names another library's folder: never two in one.
+                if let Some(there) = fs::canonicalize(libraries_dir.join(&part.id)).ok().and_then(|f| Some(f.file_name()?.to_string_lossy().into_owned())) {
+                    if there != part.id && there.eq_ignore_ascii_case(&part.id) {
+                        return Err(InstallError::Failed(bad(format!("another library is installed in that folder: {there}"))));
+                    }
+                }
                 let _ = library_owner("library", &part.id, &libraries_dir, &assets_dir)?;
             }
             let listing = recorded_listing(&records, "library", &part.id, &part.version);
@@ -2474,13 +2520,7 @@ impl Session {
             if part.kind != Kind::Build || part.platform != this_platform || !matches!(state, PartState::Absent) {
                 continue;
             }
-            let mut verified = verified_held_builds(&records, part);
-            let mut claimed: Vec<PluginKey> = part.builds.iter().map(|b| (b.format.clone(), b.id.clone(), b.version.clone())).collect();
-            verified.sort();
-            verified.dedup();
-            claimed.sort();
-            claimed.dedup();
-            if verified.is_empty() || verified != claimed {
+            if verified_held_builds(&records, part).is_empty() {
                 return Err(InstallError::Failed(refuse("a build part does not match the build installed here")));
             }
         }
@@ -2681,6 +2721,7 @@ impl Session {
         // Rollback snapshot (#220).
         let aside = staging_folder("install")?;
         let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut undo_assets: Vec<(String, String, String)> = Vec::new(); // each asset library's ID, version before (empty: none) and name
         let mut undo_paths: Vec<PathBuf> = Vec::new();
         let mut undo_apps: Vec<PathBuf> = Vec::new();
         let mut undo_files: Vec<PathBuf> = Vec::new();
@@ -2699,15 +2740,16 @@ impl Session {
                 let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
                 let before = asset_library_version(&assets_dir, &part.id);
                 let asset_lib_dir = data_home()?.join("AssetLibraries").join(&part.id);
+                undo_assets.push((part.id.clone(), before.clone(), library_name(&assets_dir, &part.id)));
                 if before.is_empty() {
-                    undo_paths.push(asset_lib_dir);
+                    undo_paths.push(asset_lib_dir.clone());
                 } else {
                     backup_folder(&asset_lib_dir, &aside, &mut kept)?;
                 }
                 let license = if part.license.is_empty() { &p.manifest.license } else { &part.license };
                 install_asset_library(&part.id, &part.version, &u.files, &u.root.join("Assets"), license, true, u.licenses.as_deref())?;
                 write_atomically(&signer_file(&part.id)?, &format!("{signer}\n"))?;
-                let _ = self.register_asset_folder(&data_home()?.join("AssetLibraries").join(&part.id).join(&part.version).to_string_lossy());
+                register_library(&assets_dir, &asset_lib_dir.join(&part.version), &part.id, &part.name, &u.files)?;
                 out.added = out.added.saturating_add(u32::try_from(u.files.len()).unwrap_or(u32::MAX));
             }
             inject_fault("assets")?;
@@ -2828,12 +2870,21 @@ impl Session {
             for a in undo_apps.into_iter().rev() {
                 remove_app(&a);
             }
+            // With its registry entry and file hashes, which are the new version's.
+            for (id, ..) in &undo_assets {
+                let _ = remove_library(&assets_dir, id);
+            }
             for d in undo_paths.into_iter().rev() {
                 let _ = fs::remove_dir_all(d);
             }
             for (folder, copy) in kept {
                 let _ = fs::remove_dir_all(&folder);
                 let _ = fs::rename(copy, folder);
+            }
+            for (id, before, name) in undo_assets.iter().filter(|(_, before, _)| !before.is_empty()) {
+                if let Ok(data) = data_home() {
+                    let _ = register_library(&assets_dir, &data.join("AssetLibraries").join(id).join(before), id, name, &[]);
+                }
             }
             {
                 let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

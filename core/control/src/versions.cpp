@@ -663,8 +663,8 @@ namespace oscairn
             for(const auto i : elements(detail::member(doc.get(), "undoing"))) j.undoing.push_back(text(i));
             for(const auto& i : j.items)
             {
-                const fs::path path = i.path;
-                if(i.id.empty() || i.id.find('/') != std::string::npos || i.id.front() == '.' || path.empty() || path.is_absolute() ||
+                const fs::path path = i.path; // rooted, it can leave the folder; on Windows /a and C:a are not absolute
+                if(i.id.empty() || i.id.find('/') != std::string::npos || i.id.front() == '.' || path.empty() || path.has_root_path() ||
                    std::any_of(path.begin(), path.end(), [](const auto& c) { return c == ".." || c == "."; }))
                     throw std::runtime_error("move " + move + " names an item it cannot keep");
             }

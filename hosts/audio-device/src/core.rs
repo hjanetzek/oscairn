@@ -4,7 +4,6 @@
 //! memory is made when the stream is opened; a callback allocates nothing and takes no lock.
 
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
@@ -107,56 +106,48 @@ pub struct Stats {
     pub reports_xruns: AtomicI64,
 }
 
-pub type Process = unsafe extern "C" fn(user: *mut c_void, inputs: *const *const f32, num_inputs: u32, outputs: *const *mut f32, num_outputs: u32, frames: u32);
+/// The engine's callback: each vector is one channel, exactly `frames` samples. It runs on the device's thread, so it must not
+/// allocate, lock or resize a vector.
+pub type Process = Box<dyn FnMut(&[Vec<f32>], &mut [Vec<f32>], u32) + Send>;
+
+/// The most channels a stream opens in a direction (AudioConfiguration.h's bound).
+pub const MAX_CHANNELS: usize = 256;
+
+/// The longest block the engine's callback is handed; a longer device block is cut.
+const MAX_BLOCK: usize = 1 << 16;
+
+/// The block the callbacks are cut into: a device's block is the one asked for, but a host may give more. Bounded, whatever a device reports.
+pub fn block_frames(frames: u32) -> usize {
+    (frames as usize).clamp(2048, MAX_BLOCK).next_power_of_two()
+}
 
 /// The output callback's work: the planar blocks the engine's callback is handed, made once.
 pub struct Core {
     out_channels: usize,
     in_channels: usize,
     max_frames: usize,
-    out_planar: Vec<f32>,
-    in_planar: Vec<f32>,
+    /// A vector per channel, each made `max_frames` long and only shortened to a block after.
+    outputs: Vec<Vec<f32>>,
+    inputs: Vec<Vec<f32>>,
     in_interleaved: Vec<f32>,
-    out_ptrs: Vec<*mut f32>,
-    in_ptrs: Vec<*const f32>,
     process: Process,
-    user: *mut c_void,
     ring: Option<Arc<Ring>>,
     stats: Arc<Stats>,
 }
 
-// SAFETY: the pointers point into this struct's own vectors (which do not move once made) and at the engine's
-// callback state, which is made to be called from the device's thread.
-unsafe impl Send for Core {}
-
 impl Core {
-    pub fn new(out_channels: usize, in_channels: usize, max_frames: usize, process: Process, user: *mut c_void, ring: Option<Arc<Ring>>, stats: Arc<Stats>) -> Self {
-        let mut core = Core {
+    pub fn new(out_channels: usize, in_channels: usize, max_frames: usize, process: Process, ring: Option<Arc<Ring>>, stats: Arc<Stats>) -> Self {
+        Core {
             out_channels,
             in_channels,
             max_frames,
-            out_planar: vec![0.0; out_channels * max_frames],
-            in_planar: vec![0.0; in_channels * max_frames],
+            outputs: (0..out_channels).map(|_| vec![0.0; max_frames]).collect(),
+            inputs: (0..in_channels).map(|_| vec![0.0; max_frames]).collect(),
             in_interleaved: vec![0.0; in_channels * max_frames],
-            out_ptrs: Vec::with_capacity(out_channels),
-            in_ptrs: Vec::with_capacity(in_channels),
             process,
-            user,
             ring,
             stats,
-        };
-        let out = core.out_planar.as_mut_ptr();
-        let inp = core.in_planar.as_ptr();
-        // SAFETY: each channel's block lies inside its vector.
-        unsafe {
-            for c in 0..out_channels {
-                core.out_ptrs.push(out.add(c * max_frames));
-            }
-            for c in 0..in_channels {
-                core.in_ptrs.push(inp.add(c * max_frames));
-            }
         }
-        core
     }
 
     pub fn max_frames(&self) -> usize {
@@ -182,22 +173,20 @@ impl Core {
                 if !whole {
                     self.stats.input_short.fetch_add(1, Relaxed);
                 }
-                for f in 0..n {
-                    for c in 0..self.in_channels {
-                        self.in_planar[c * self.max_frames + f] = self.in_interleaved[f * self.in_channels + c];
-                    }
+                for (c, input) in self.inputs.iter_mut().enumerate() {
+                    input.clear();
+                    input.extend(self.in_interleaved[..want].iter().skip(c).step_by(self.in_channels));
                 }
             }
-            for c in 0..self.out_channels {
-                self.out_planar[c * self.max_frames..c * self.max_frames + n].fill(0.0);
+            for output in &mut self.outputs {
+                output.clear();
+                output.resize(n, 0.0); // within the capacity made in `new`
             }
-            // SAFETY: the pointers are this core's own blocks, `n` samples of each fit them; the engine's callback is not
-            // re-entered (one device thread).
-            unsafe { (self.process)(self.user, self.in_ptrs.as_ptr(), self.in_channels as u32, self.out_ptrs.as_ptr(), self.out_channels as u32, n as u32) };
+            (self.process)(&self.inputs, &mut self.outputs, n as u32);
             let block = &mut data[done * self.out_channels..(done + n) * self.out_channels];
-            for f in 0..n {
-                for c in 0..self.out_channels {
-                    block[f * self.out_channels + c] = T::from_f32(self.out_planar[c * self.max_frames + f]);
+            for (c, output) in self.outputs.iter().enumerate() {
+                for (to, from) in block.iter_mut().skip(c).step_by(self.out_channels).zip(output) {
+                    *to = T::from_f32(*from);
                 }
             }
             done += n;

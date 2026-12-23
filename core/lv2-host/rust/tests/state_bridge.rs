@@ -9,7 +9,7 @@
 // Every value printed by the two sides is compared: save/restore statuses, bridge state, the keys,
 // types, flags and bytes stored and retrieved, feature lists, mapped paths and asset table entries.
 
-use oscairn_lv2_urids::state_bridge::{
+use oscairn_lv2_host::state_bridge::{
     AssetError, AssetReference, AssetResolver, LV2_Descriptor, LV2_Feature, LV2_State_Interface, LV2_State_Map_Path, LV2_State_Retrieve_Function,
     LV2_State_Status, LV2_State_Store_Function, LilvInstance, StateBridge, CALLBACKS, LV2_STATE_ERR_UNKNOWN,
 };
@@ -801,10 +801,10 @@ fn run_rust(script: &str) -> String {
                 let features_ptr = if null_features { std::ptr::null() } else { feature_pointers.as_ptr() };
                 let bridge_ptr = &mut bridge as *mut StateBridge as *mut c_void;
                 if command == "save" {
-                    let result = unsafe { oscairn_lv2_urids::state_bridge::save(bridge_ptr, host_store, host_ptr, flags, features_ptr) };
+                    let result = unsafe { oscairn_lv2_host::state_bridge::save(bridge_ptr, host_store, host_ptr, flags, features_ptr) };
                     emit(&format!("save result={result}"));
                 } else {
-                    let result = unsafe { oscairn_lv2_urids::state_bridge::restore(bridge_ptr, host_retrieve, host_ptr, flags, features_ptr) };
+                    let result = unsafe { oscairn_lv2_host::state_bridge::restore(bridge_ptr, host_retrieve, host_ptr, flags, features_ptr) };
                     emit(&format!("restore result={result}"));
                 }
             }
@@ -1381,17 +1381,17 @@ fn null_callbacks_do_not_panic() {
         std::ptr::null()
     }
     let bridge_ptr = &mut bridge as *mut StateBridge as *mut c_void;
-    let result = unsafe { oscairn_lv2_urids::state_bridge::abstract_path(bridge_ptr, std::ptr::null()) };
+    let result = unsafe { oscairn_lv2_host::state_bridge::abstract_path(bridge_ptr, std::ptr::null()) };
     assert!(result.is_null());
     assert_eq!(bridge.status, LV2_STATE_ERR_UNKNOWN, "a null original map sets the status");
-    let save_status = unsafe { oscairn_lv2_urids::state_bridge::save(bridge_ptr, store, std::ptr::null_mut(), 0, features.as_ptr()) };
-    let restore_status = unsafe { oscairn_lv2_urids::state_bridge::restore(bridge_ptr, retrieve, std::ptr::null_mut(), 0, features.as_ptr()) };
+    let save_status = unsafe { oscairn_lv2_host::state_bridge::save(bridge_ptr, store, std::ptr::null_mut(), 0, features.as_ptr()) };
+    let restore_status = unsafe { oscairn_lv2_host::state_bridge::restore(bridge_ptr, retrieve, std::ptr::null_mut(), 0, features.as_ptr()) };
     assert_eq!(save_status, LV2_STATE_ERR_UNKNOWN);
     assert_eq!(restore_status, LV2_STATE_ERR_UNKNOWN);
-    let result = unsafe { oscairn_lv2_urids::state_bridge::asset_path(bridge_ptr, std::ptr::null()) };
+    let result = unsafe { oscairn_lv2_host::state_bridge::asset_path(bridge_ptr, std::ptr::null()) };
     assert!(!result.is_null());
     unsafe { free(result as *mut c_void) };
-    let result = unsafe { oscairn_lv2_urids::state_bridge::absolute_path(bridge_ptr, std::ptr::null()) };
+    let result = unsafe { oscairn_lv2_host::state_bridge::absolute_path(bridge_ptr, std::ptr::null()) };
     assert!(result.is_null());
     let mut proxy = bridge.proxy();
     assert_eq!(proxy.lv2_handle, bridge_ptr);

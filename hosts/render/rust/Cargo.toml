@@ -1,0 +1,28 @@
+[package]
+name = "oscairn-render"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Plays a chain of CLAP and LV2 plugins offline and writes the result to a WAV file"
+publish = false
+# In the core's workspace: its lock, its profiles and the crates the device build vendors for it.
+workspace = "../../../core"
+
+[dependencies]
+oscairn-engine-core = { path = "../../../core/engine/rust" }
+clap-sys = { path = "../../../core/clap-host/rust/vendor/clap-sys-0.5.0" }
+
+# As core/CMakeLists.txt builds the engine core (engine_core_features).
+[features]
+lv2 = ["oscairn-engine-core/lv2"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"

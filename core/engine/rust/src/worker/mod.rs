@@ -16,7 +16,7 @@ pub(crate) mod sys;
 #[cfg(windows)]
 #[path = "sys_windows.rs"]
 pub(crate) mod sys;
-pub(crate) mod wire;
+pub mod wire;
 
 use crate::bindings::{oscairn_voice_budget_context_t, oscairn_worker_doorbell as Doorbell, oscairn_worker_fused as Fused, oscairn_worker_shared as Shared};
 use oscairn_clap_host::event::{Event, SysexPool, SYSEX_BLOCK};

@@ -56,14 +56,14 @@ pub struct Note {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Tap {
-    key: u32,
-    from: u32,
-    destination: u64,
-    ports: u64,
-    channel: u8,
-    zones: *const Zone,
-    zone_count: u32,
-    ledger: *mut NoteRoute,
+    pub(crate) key: u32,
+    pub(crate) from: u32,
+    pub(crate) destination: u64,
+    pub(crate) ports: u64,
+    pub(crate) channel: u8,
+    pub(crate) zones: *const Zone,
+    pub(crate) zone_count: u32,
+    pub(crate) ledger: *mut NoteRoute,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -252,7 +252,7 @@ pub(crate) unsafe extern "C" fn take_notes(n: *mut Notes, facts: *const Facts, c
     }
     n.listed();
 }
-unsafe extern "C" fn set_taps(n: *mut Notes, taps: *const Tap, count: u32, kept: *const i32) {
+pub(crate) unsafe extern "C" fn set_taps(n: *mut Notes, taps: *const Tap, count: u32, kept: *const i32) {
     // SAFETY: graph_edit.h's contract, each tap's zones included.
     let (n, taps, kept) = unsafe { (&mut *n, copied(taps, count), copied(kept, count)) };
     let taken = taps
@@ -296,7 +296,7 @@ pub(crate) unsafe extern "C" fn draining(n: *const Notes, pairs: *mut *const u32
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).draining_list }, pairs) / 2
 }
-unsafe extern "C" fn taps(n: *const Notes, data: *mut *const Tap) -> u32 {
+pub(crate) unsafe extern "C" fn taps(n: *const Notes, data: *mut *const Tap) -> u32 {
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).tap_list }, data)
 }

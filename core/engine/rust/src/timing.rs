@@ -30,6 +30,23 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         self.counts.iter().sum()
     }
+    /// Histogram::percentileMicroseconds: the value at or below which the fraction `q` of the values lie: the upper bound of
+    /// the bucket that holds it, no more than the largest value; 0 when empty.
+    pub fn percentile_microseconds(&self, q: f64) -> f64 {
+        let (n, most) = (self.count(), self.max_ns as f64 / 1e3);
+        if n == 0 {
+            return 0.0;
+        }
+        let rank = ((q * n as f64).ceil() as u64).max(1);
+        let mut seen = 0;
+        for (i, &c) in self.counts.iter().enumerate().take(BUCKETS - 1) {
+            seen += c;
+            if seen >= rank {
+                return most.min(Histogram::upper_microseconds(i) as f64);
+            }
+        }
+        most
+    }
 }
 
 /// What a window holds: steady and startup, and the seconds from its first block to its last.
@@ -198,6 +215,18 @@ mod tests {
         assert_eq!(Histogram::bucket(65_536_000), 13);
         assert_eq!(Histogram::bucket(i64::MAX), 13);
         assert_eq!(Histogram::upper_microseconds(12), 65_536);
+    }
+
+    /// session.cpp's histogram() values.
+    #[test]
+    fn percentiles_are_their_buckets_upper_bounds() {
+        let mut h = Histogram::default();
+        assert_eq!(h.percentile_microseconds(0.5), 0.0);
+        (h.counts[1], h.counts[5], h.counts[13], h.max_ns) = (98, 1, 1, 100_000_000);
+        assert_eq!([0.5, 0.98, 0.99, 0.999, 1.0].map(|q| h.percentile_microseconds(q)), [32.0, 32.0, 512.0, 100_000.0, 100_000.0]);
+        h = Histogram { max_ns: 3_000_000, ..Default::default() };
+        h.counts[8] = 1;
+        assert_eq!(h.percentile_microseconds(0.5), 3000.0, "never more than the maximum");
     }
 
     #[test]

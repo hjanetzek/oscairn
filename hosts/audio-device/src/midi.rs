@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! MIDI ports on midir (CoreMIDI on macOS, the ALSA sequencer on Linux): listed by identifier and name, opened as a
+//! MIDI ports on midir (CoreMIDI on macOS, the ALSA sequencer on Linux), a Rust API with the C table's calls over it: listed by identifier and name, opened as a
 //! receiving callback or a sending connection. A Linux kernel without the sequencer (the FANTOM-0's) lists none: the
 //! engine reads raw MIDI devices itself there.
 
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-pub type Receive = unsafe extern "C" fn(user: *mut c_void, bytes: *const u8, size: u32, micros: u64);
+pub(crate) type Receive = unsafe extern "C" fn(user: *mut c_void, bytes: *const u8, size: u32, micros: u64);
 
 struct Callback {
     receive: Receive,
@@ -26,10 +26,23 @@ impl Callback {
     }
 }
 
-pub enum Port {
+pub(crate) enum Port {
     #[allow(dead_code)] // held: dropping it closes the port
-    Input(MidiInputConnection<()>),
-    Output(Mutex<MidiOutputConnection>),
+    Input(Input),
+    Output(Mutex<Output>),
+}
+
+/// An open input; dropping it closes the port, once a message being received is done.
+pub struct Input(#[allow(dead_code)] MidiInputConnection<()>);
+
+/// An open output.
+pub struct Output(MidiOutputConnection);
+
+impl Output {
+    /// False: the system refused the message.
+    pub fn send(&mut self, bytes: &[u8]) -> bool {
+        self.0.send(bytes).is_ok()
+    }
 }
 
 /// Every port of a direction as (identifier, name).
@@ -43,23 +56,32 @@ pub fn ports(input: bool) -> Vec<(String, String)> {
     }
 }
 
-pub fn open(input: bool, identifier: &str, receive: Receive, user: *mut c_void) -> Result<Port, String> {
+/// `receive` gets each message, on the system's MIDI thread, with its time in microseconds since some start.
+pub fn open_input(identifier: &str, mut receive: impl FnMut(u64, &[u8]) + Send + 'static) -> Result<Input, String> {
+    let mut midi = MidiInput::new("oscairn").map_err(|e| e.to_string())?;
+    midi.ignore(Ignore::None); // the clock and transport messages are the engine's to use
+    let port = midi.find_port_by_id(identifier).ok_or("no such MIDI input")?;
+    midi.connect(&port, "oscairn input", move |micros, bytes, _| receive(micros, bytes), ()).map(Input).map_err(|e| e.to_string())
+}
+
+pub fn open_output(identifier: &str) -> Result<Output, String> {
+    let midi = MidiOutput::new("oscairn").map_err(|e| e.to_string())?;
+    let port = midi.find_port_by_id(identifier).ok_or("no such MIDI output")?;
+    midi.connect(&port, "oscairn output").map(Output).map_err(|e| e.to_string())
+}
+
+pub(crate) fn open(input: bool, identifier: &str, receive: Receive, user: *mut c_void) -> Result<Port, String> {
     if input {
-        let mut midi = MidiInput::new("oscairn").map_err(|e| e.to_string())?;
-        midi.ignore(Ignore::None); // the clock and transport messages are the engine's to use
-        let port = midi.find_port_by_id(identifier).ok_or("no such MIDI input")?;
         let callback = Callback { receive, user };
-        midi.connect(&port, "oscairn input", move |micros, bytes, _| callback.call(micros, bytes), ()).map(Port::Input).map_err(|e| e.to_string())
+        open_input(identifier, move |micros, bytes| callback.call(micros, bytes)).map(Port::Input)
     } else {
-        let midi = MidiOutput::new("oscairn").map_err(|e| e.to_string())?;
-        let port = midi.find_port_by_id(identifier).ok_or("no such MIDI output")?;
-        midi.connect(&port, "oscairn output").map(|c| Port::Output(Mutex::new(c))).map_err(|e| e.to_string())
+        open_output(identifier).map(|output| Port::Output(Mutex::new(output)))
     }
 }
 
-pub fn send(port: &Port, bytes: &[u8]) -> bool {
+pub(crate) fn send(port: &Port, bytes: &[u8]) -> bool {
     match port {
-        Port::Output(connection) => connection.lock().is_ok_and(|mut c| c.send(bytes).is_ok()),
+        Port::Output(output) => output.lock().is_ok_and(|mut o| o.send(bytes)),
         Port::Input(_) => false,
     }
 }

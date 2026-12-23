@@ -446,21 +446,25 @@ namespace
             own.adopt(flood.takeDescriptor()); // its second connection shares the budget
             host.call("apps.connect", R"({"app":"com.example.calm","permissions":["library"]})");
             calm.adopt(host.takeDescriptor());
-            std::string seen; size_t sent = 0, refused = 0, saves = 0, refusedSaves = 0, refusedCheap = 0, rounds = 0, calmAsked = 0; std::set<uint64_t> saving; double slowest = 0; bool closed = false, retry = false;
+            std::string seen; size_t sent = 0, answered = 0, refused = 0, saves = 0, refusedSaves = 0, refusedCheap = 0, rounds = 0, calmAsked = 0; std::set<uint64_t> saving; double slowest = 0; bool closed = false, retry = false;
             const auto began = std::chrono::steady_clock::now();
+            // The end the server puts to it is waited for: a slow machine leaves a full socket unread for more than the default second.
+            const unsigned patience = 10000;
             while(!closed && std::chrono::steady_clock::now() - began < std::chrono::seconds(12))
             {
                 try
                 {
                     // 125 cheap requests a round: even at ~5 rounds a second (under TSan), they overrun 500 a second well inside appFlood
-                    for(int i = 0; i < 130; ++i, ++sent)
+                    // Short replies, and no more sent while 2000 are owed: the server's queue to a slow reader fills otherwise (1 MB), which ends this connection alone.
+                    for(int i = 0; i < 130 && sent - answered < 2000; ++i, ++sent)
                     {
-                        if(i < 5) { saving.insert(flood.send("library.save", "{\"name\":\"flood " + std::to_string(sent) + "\",\"new\":true}")); ++saves; }
-                        else flood.send("session.status");
+                        if(i < 5) { saving.insert(flood.send("library.save", "{\"name\":\"flood " + std::to_string(sent) + "\",\"new\":true}", patience)); ++saves; }
+                        else flood.send("transport.get", "{}", patience);
                     }
                     flood.poll();
                     for(const auto& n : flood.takeNotifications())
                     {
+                        answered += has(n, "\"id\":");
                         if(has(n, "-32010"))
                         {
                             ++refused; retry = retry || has(n, "\"retryMs\":");

@@ -410,6 +410,7 @@ fn every_manifest_rule_refuses() {
                 m["parts"][0]["license"] = json!("AGPL-3.0-or-later");
             }),
         ),
+        ("the user's own sample library", change(|m| m["parts"][2]["id"] = json!("User"))),
         ("field the format does not have: assets", change(|m| m["dependencies"] = json!({"assets": []}))),
         ("the package itself", change(|m| m["dependencies"] = json!({"packages": [{"id": "org.example.test", "version": "1"}]}))),
         ("named twice", change(|m| m["dependencies"] = json!({"packages": [{"id": "a.b", "version": "1"}, {"id": "a.b", "version": "2"}]}))),
@@ -1160,17 +1161,40 @@ fn an_app_part_reads_with_its_digest_and_signature() {
     // M1 (#745): skip matches full part identity (kind, ID, version, platform, listing), never listing alone.
     let listing = app.listing.clone();
     for wrong in [
-        crate::SkipPart { kind: Kind::Assets, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone() },
-        crate::SkipPart { kind: Kind::App, id: "com.example.other".into(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone() },
-        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: "2.0.0".into(), platform: app.platform.clone(), listing: listing.clone() },
-        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: LINUX.into(), listing: listing.clone() },
+        crate::SkipPart { kind: Kind::Assets, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone(), builds: Vec::new() },
+        crate::SkipPart { kind: Kind::App, id: "com.example.other".into(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone(), builds: Vec::new() },
+        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: "2.0.0".into(), platform: app.platform.clone(), listing: listing.clone(), builds: Vec::new() },
+        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: LINUX.into(), listing: listing.clone(), builds: Vec::new() },
     ] {
         let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), skip: vec![wrong], ..Selection::default() }).unwrap();
         assert!(matches!(p.parts[0], PartState::Read { .. }), "mismatched identity must not skip app part");
     }
-    let exact = crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing };
+    let exact = crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing, builds: Vec::new() };
     let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), skip: vec![exact], ..Selection::default() }).unwrap();
     assert!(matches!(p.parts[0], PartState::Absent), "exact identity skips held app part");
+}
+
+/// #585: a build part has no ID of its own, so a held one is told from another plugin ID's identical build (one listing
+/// hash) by the plugins it holds.
+#[test]
+fn a_held_build_skips_only_the_plugins_it_holds() {
+    let t = Temp::new();
+    let olib = valid(&t.0, false, true);
+    let read = |id: &str| {
+        let mac = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), ..Selection::default() }).unwrap().manifest.parts[1].clone();
+        let held = crate::SkipPart {
+            kind: Kind::Build,
+            id: mac.id,
+            version: mac.version,
+            platform: mac.platform,
+            listing: mac.listing,
+            builds: vec![("clap".into(), id.into(), "1.2.0".into())],
+        };
+        let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), skip: vec![held], ..Selection::default() }).unwrap();
+        matches!(p.parts[1], PartState::Read { .. })
+    };
+    assert!(read("org.example.twin"), "another plugin's identical build must not stand for this one");
+    assert!(!read("org.example.test"), "its own held build is skipped");
 }
 
 #[test]

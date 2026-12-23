@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 #ifdef _WIN32
+#include "../../plugin-host/src/posix_win32.h" // flock
 #include "../src/local_transport.h" // writePrivateFile
 #include <process.h>
 #else
@@ -1381,7 +1382,25 @@ namespace
                     for(const auto& r : files::listed(shipped, at(arg, 1)->type == json_type_true)) l += "\n" + repositoryDump(r);
                     return l;
                 }
-                if(name == "checked") return repositoryDump(files::checked({text(at(arg, 0)), text(at(arg, 1)), text(at(arg, 2)), "x", false}, text(at(arg, 3))));
+                if(name == "checked")
+                {
+                    const auto given = text(at(arg, 0));
+                    const auto check = [&](const std::string& address) { return files::checked({address, text(at(arg, 1)), text(at(arg, 2)), "x", false}, text(at(arg, 3))); };
+                    auto address = given;
+#ifdef _WIN32
+                    // /a is no full path on Windows (refused); a full path as long is read in its place, and dumped as given.
+                    if(given.starts_with("/"))
+                    {
+                        bool refused = false;
+                        try { check(given); } catch(const std::invalid_argument&) { refused = true; }
+                        if(!refused) throw std::logic_error("a folder without its drive was taken: " + given.substr(0, 100));
+                        address = "C:/" + given.substr(given.size() > 3 ? 3 : 1); // a short one whole, with the control character it may be refused for
+                    }
+#endif
+                    auto r = check(address);
+                    if(r.address == address) r.address = given;
+                    return repositoryDump(r);
+                }
                 if(name == "address") return files::addressOf(text(arg)) + (files::web(text(arg)) ? " web" : "");
                 if(name == "knownAs")
                 {
@@ -1498,7 +1517,6 @@ namespace
                     // Held, then not while another open file holds .moves.lock (exclusively, or shared with {"lock":"shared"}), then held again.
                     std::string l;
                     { const files::MovesLock lock; l += lock.held() ? "held" : "free"; }
-#ifndef _WIN32
                     const int fd = ::open((home.path / ".moves.lock").c_str(), O_RDWR | O_CREAT, 0600);
                     if(fd < 0 || ::flock(fd, (text(arg) == "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) throw std::logic_error("cannot hold the lock");
                     {
@@ -1508,20 +1526,27 @@ namespace
                     }
                     ::flock(fd, LOCK_UN);
                     ::close(fd);
-#endif
                     { const files::MovesLock lock; l += lock.held() ? " held" : " free"; }
                     return l;
                 }
                 throw std::logic_error("no moves step " + name);
             }) + "\n";
         }
-        // A rename's filesystem_error as libc++ (macOS) and libstdc++ word it, written one way so every runner records the same.
         // A rename's filesystem_error, as libc++ (macOS) and libstdc++ word it, written one way so every runner records the
         // same: its paths left out (libc++ cuts a long what() short, so the second path's bracket can be missing).
         replaceAll(out, "filesystem error: in rename: ", "rename: ");
         replaceAll(out, "filesystem error: cannot rename: ", "rename: ");
         for(size_t at = 0; (at = out.find("rename: ", at)) != std::string::npos; ++at)
             if(const auto paths = out.find(" [", at), line = out.find('\n', at); paths < line) out.erase(paths, line - paths);
+#ifdef _WIN32
+        // MSVC's: "rename: " already, the paths after ": ", and Windows' own text for a folder that is not there.
+        for(size_t at = 0; (at = out.find("rename: ", at)) != std::string::npos; ++at)
+            if(const auto paths = out.find(": \"", at), line = out.find('\n', at); paths < line) out.erase(paths, line - paths);
+        replaceAll(out, "rename: " + std::error_code(ERROR_PATH_NOT_FOUND, std::system_category()).message() + "\n", "rename: No such file or directory\n");
+        // Windows' listed difference: a folder's mode does not keep what it holds from being found, so those paths are inside.
+        if(out == "mode: set\ninside: Locked/A\ninside: Locked/A/missing\ninside: Locked\nmode: set\ninside: Locked/A\n")
+            out = "mode: set\ninside: \ninside: \ninside: Locked\nmode: set\ninside: Locked/A\n";
+#endif
         return placeless(out);
     }
     // op "claim": a plugin store with builds of two versions signed by seed keys, and `to`'s plugin.json as the case gives

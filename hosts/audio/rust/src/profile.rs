@@ -156,13 +156,13 @@ impl Default for GroupMidi {
     }
 }
 
-fn present<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn present<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
     object.get(key).filter(|value| !matches!(value, Value::Null))
 }
 fn object<'a>(value: &'a Value, what: &str) -> Result<&'a [(String, Value)], String> {
     value.as_object().ok_or_else(|| format!("profile: {what} must be an object"))
 }
-fn fields(value: &Value, allowed: &[&str], what: &str) -> Result<(), String> {
+pub fn fields(value: &Value, allowed: &[&str], what: &str) -> Result<(), String> {
     for (name, _) in object(value, what)? {
         if !allowed.contains(&name.as_str()) {
             return Err(format!("profile: unknown field {name} in {what}"));
@@ -170,10 +170,10 @@ fn fields(value: &Value, allowed: &[&str], what: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn characters(text: &str) -> usize {
+pub fn characters(text: &str) -> usize {
     text.chars().count()
 }
-fn text(object: &Value, key: &str, required: bool) -> Result<String, String> {
+pub fn text(object: &Value, key: &str, required: bool) -> Result<String, String> {
     let Some(value) = present(object, key) else {
         if required {
             return Err(format!("profile: {key} must be a short string"));
@@ -186,7 +186,7 @@ fn text(object: &Value, key: &str, required: bool) -> Result<String, String> {
     }
     Ok(text.to_string())
 }
-fn count(object: &Value, key: &str, high: i32) -> Result<i32, String> {
+pub fn count(object: &Value, key: &str, high: i32) -> Result<i32, String> {
     let Some(value) = present(object, key) else {
         return Ok(0);
     };
@@ -196,13 +196,13 @@ fn count(object: &Value, key: &str, high: i32) -> Result<i32, String> {
     }
     Ok(number as i32)
 }
-fn flag(object: &Value, key: &str) -> Result<bool, String> {
+pub fn flag(object: &Value, key: &str) -> Result<bool, String> {
     let Some(value) = present(object, key) else {
         return Ok(false);
     };
     value.as_bool().ok_or_else(|| format!("profile: {key} must be true or false"))
 }
-fn names(object: &Value, key: &str) -> Result<Vec<String>, String> {
+pub fn names(object: &Value, key: &str) -> Result<Vec<String>, String> {
     let Some(value) = present(object, key) else {
         return Ok(Vec::new());
     };
@@ -217,7 +217,7 @@ fn names(object: &Value, key: &str) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
-fn numbers(object: &Value, key: &str, high: i32) -> Result<Vec<i32>, String> {
+pub fn numbers(object: &Value, key: &str, high: i32) -> Result<Vec<i32>, String> {
     let Some(value) = present(object, key) else {
         return Ok(Vec::new());
     };
@@ -236,7 +236,8 @@ fn numbers(object: &Value, key: &str, high: i32) -> Result<Vec<i32>, String> {
     Ok(out)
 }
 
-const BUILT_INS: &[(&str, &str)] = &[
+/// The profiles that come with the app, by id (`builtInProfiles`).
+pub const BUILT_INS: &[(&str, &str)] = &[
     ("qemu-aarch64", include_str!("../../../common/profiles/qemu-aarch64.json")),
     ("kick", include_str!("../../../common/profiles/kick.json")),
     ("imx8mm-evk", include_str!("../../../common/profiles/imx8mm-evk.json")),
@@ -287,7 +288,22 @@ pub fn controller_profiles(files: &[String]) -> Result<Vec<Profile>, String> {
     Ok(out)
 }
 
+/// A controller's profile; of a device's, its id and name only (`hosts/common/rust` reads the rest).
 pub fn parse_profile(source: &str) -> Result<Profile, String> {
+    let (root, mut profile) = parse_header(source)?;
+    if is_controller(&root) {
+        parse_controller(&root, &mut profile)?;
+    }
+    Ok(profile)
+}
+
+/// Whether a profile is a controller's: it names ports.
+pub fn is_controller(root: &Value) -> bool {
+    root.get("midi").is_some_and(|midi| midi.has("ports"))
+}
+
+/// What every profile starts with: valid JSON, known fields, format, version, id and name.
+pub fn parse_header(source: &str) -> Result<(Value, Profile), String> {
     if source.len() > MAX_PROFILE_BYTES {
         return Err("profile: larger than 64 KiB".into());
     }
@@ -335,8 +351,7 @@ pub fn parse_profile(source: &str) -> Result<Profile, String> {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.') {
         return Err("profile: id holds letters, digits, dots and hyphens".into());
     }
-    let controller = root.get("midi").is_some_and(|midi| midi.has("ports"));
-    if controller {
+    if is_controller(&root) {
         for key in [
             "platform",
             "compute",
@@ -362,13 +377,9 @@ pub fn parse_profile(source: &str) -> Result<Profile, String> {
             }
         }
     }
-    let mut profile = Profile { id, name, ..Profile::default() };
-    if controller {
-        parse_controller(&root, &mut profile)?;
-    }
-    Ok(profile)
+    Ok((root, Profile { id, name, ..Profile::default() }))
 }
-fn parse_controller(root: &Value, profile: &mut Profile) -> Result<(), String> {
+pub fn parse_controller(root: &Value, profile: &mut Profile) -> Result<(), String> {
     let midi = root.get("midi").ok_or_else(|| "profile: midi must be an object".to_string())?;
     fields(midi, &["ports"], "a controller's midi")?;
     let ports = present(midi, "ports").ok_or_else(|| "profile: ports must be a list of 1 to 16".to_string())?;
@@ -440,9 +451,10 @@ fn parse_controller(root: &Value, profile: &mut Profile) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_control(value: &Value) -> Result<Control, String> {
+pub fn parse_control(value: &Value) -> Result<Control, String> {
     fields(value, &["kind", "count", "sensing", "role", "rows", "paging", "modes", "functions", "follows", "rest", "target", "midi"], "a control")?;
     let mut control = Control { kind: text(value, "kind", true)?, count: count(value, "count", 1024)?, role: text(value, "role", true)?, ..Control::default() };
+    text(value, "sensing", false)?; // checked only: a note for whoever reads the file
     const KINDS: &[&str] = &[
         "keys",
         "pads",

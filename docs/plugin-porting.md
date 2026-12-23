@@ -14,7 +14,7 @@ with the same behavior), `core/plugin-host/` and `core/control/` unless it says 
 
 ## Start here
 
-Planned: an SDK, plugin UIs that show on every device and export to VST3, AU and standalone are proposed in [RFC 0048](rfcs/0048-plugin-sdk.md). Its Rust crate's first slice exists: [The Rust SDK](#the-rust-sdk).
+Planned: an SDK, plugin UIs that show on every device and export to VST3, AU and standalone are proposed in [RFC 0048](rfcs/0048-plugin-sdk.md). Its Rust crate exists: [The Rust SDK](#the-rust-sdk).
 
 1. **Build for each platform you support:** `macos-arm64` for the desktop app on a current
    Mac, `linux-arm64` for the device. Keep the plugin ID and version the same on every
@@ -385,7 +385,10 @@ An `oscairn.ui` extension without `param_hint` is ignored, not refused.
   the next key latches again). Do not choke there: CC 120 (All Sound Off), a `NOTE_CHOKE` with
   key or channel −1 and `reset()` (the player's Panic) are the cuts. The host's other policy
   (`Session::StopNoteEffects::Cut`) sends that all-notes choke at a stop instead. A note effect
-  also sees the transport's playing flag fall when it was playing; treat both the same.
+  also sees the transport's playing flag fall when it was playing; treat both the same. In the
+  DAW plugin the DAW's stop is the press ([RFC 0047](rfcs/0047-daw-plugin.md#inside-the-daws-process)),
+  and the transport is the DAW's: its position jumps at a loop, can be negative before the
+  song's start, and its time signature can be any.
 - **Hardware MIDI output:** a part can send its MIDI to hardware outputs too ([RFC 0012](rfcs/0012-sync-external-midi-and-multi-device.md#step-1-status)).
   A sequencer's or MIDI effect's note output reaches them as MIDI: notes, pressure (as
   aftertouch) and its MIDI events' channel messages; parameter events and other CLAP events
@@ -1677,7 +1680,7 @@ page:
   not take a changed default in place yet (oscairn/oscairn#511).
 - **Processing** is split at every event: `event` at its own sample (even out of order), `render` for each run of
   samples between two events, with the input copied into the output port of the same index first, so an effect
-  works in place. Events in another event space are ignored without splitting the render; `render` is called once
+  works in place. Events in an event space the plugin did not ask for are ignored without splitting the render; `render` is called once
   at the end of every block for the remaining run, possibly with zero frames. MIDI notes arrive as CLAP note
   events. `block.note_end` sends NOTE_END at `start + at`, capped at the block's frames; `status` returning
   `Status::Sleep` is [asleep means not called](#behaving-well). Nothing the crate does on the audio thread
@@ -1689,19 +1692,27 @@ page:
   [claim](#packages-and-signing) (`--opens-state-from`) promises; check it with `oscairn-plugin-check --state-from`.
 - **Oscairn extensions** by a constant each: `oscairn.memory` (`DECLARES_MEMORY`), `oscairn.asset-dependencies`
   draft 2 (`LISTS_ASSETS`, and `Host::resolve` for `oscairn.assets`), and `oscairn.voice-budget` draft 1
-  (`VOICE_BUDGET`, `HONORS_VOLUME`) or draft 2 (`VOICE_IMPORTANCE`), and `oscairn.effect-contexts`
-  (`EFFECT_CONTEXTS`). CLAP's latency, tail and render mode are there too. A [layout file](layout-file.md) ships in
+  (`VOICE_BUDGET`, `HONORS_VOLUME`) or draft 2 (`VOICE_IMPORTANCE`), whose order over the plugin's own voices is the
+  crate's `voices` module; `oscairn.effect-contexts` (`EFFECT_CONTEXTS`), `oscairn.item-choice` (`ITEM_CHOICE`), the
+  output lanes of `oscairn.param-target` (`LANES`), `oscairn.beat` and `oscairn.harmony` events (`BEAT_EVENTS`,
+  `HARMONY_EVENTS`), and `oscairn.ui`'s tabs, icons, seconds and algorithms. A [layout file](layout-file.md) ships in
   `Layouts/` beside the build and binds the table's module paths, fields and indexes.
+- **Sound contexts and snapshots** (`SOUND_CONTEXTS`, `SOUND_SNAPSHOTS`) are the crate's `contexts` module: the slots,
+  the queued selections, and the pins that keep a sound while a voice of it sounds. The plugin says how a sound is
+  built and read (`Sounds`) and keeps its own voices, calling `voice_started` and `voice_ended`.
+- **CLAP's own**: latency, tail, render mode, port activation, preset discovery and loading, sysex, and notes,
+  parameter changes and gestures sent out of a block.
+- **What a host asks while a block runs** (the item choice, instance-dependent value texts, preparing a sound) goes to
+  objects the plugin gives out once, `main_thread()` and `sound_contexts()`, never to `&mut self`: that would cost the
+  block its audio. They share with the audio side by atomics or a queue.
 - **Two examples** are built and checked with every build: `sdk/rust/examples/gain` (an effect with a layout file)
   and `sdk/rust/examples/sine` (an instrument with chokes, the volume expression and the voice budget). ctest's
   `control-plugin-check-rust-effect` and `control-plugin-check-rust-instrument` run `oscairn-plugin-check` on them,
   and `rust-sdk-cargo` the crate's own tests, which load plugins through their `clap_entry` with the crate's test
   host (`oscairn_plugin::testing::Harness`).
 
-Not in the crate yet: native sound contexts and snapshots, the voice-importance order helper, preset discovery,
-`oscairn.ui` tabs and icons, parameter-target lanes, beat, harmony, and helpers for listing and choosing model items
-(`oscairn.assets/draft-5`'s list, `oscairn.item-choice`). A plugin needing one now writes that extension against `oscairn_plugin::sys` itself, or
-stays on the C++ helpers for the moment.
+Not in the crate yet (issue 403): the parameter table as a derive macro, a template repository, and the C++ Engine's
+ready-made note handling. A host extension without a method is reached through `Host::as_ptr` and `oscairn_plugin::sys`.
 
 ## Testing
 
