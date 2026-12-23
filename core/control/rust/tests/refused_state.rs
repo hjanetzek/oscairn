@@ -151,6 +151,19 @@ fn sound(fixture: &str, saved: &Saved) -> Res {
     assert!(why.contains(REJECTED), "a Sound whose plugin refuses its state is not loaded: {why}");
     assert!(s.node_id("keep").is_some() && s.node_id("synth").is_none(), "and the part keeps its plugin");
     refuse(&saved.refuse, None)?;
+    // Damaged where the plugin never sees it: not loaded either, though a Performance would open with it failed.
+    // (Every Sound here: a library query would scan the folder of the fixtures, one of which crashes.)
+    let data = std::env::var("OSCAIRN_DATA_HOME").map_err(|e| e.to_string())?;
+    let snapshots: Vec<_> = files(Path::new(&data))?.into_iter().filter(|(path, _)| path.ends_with("snapshot")).collect();
+    assert!(!snapshots.is_empty(), "the Sound's state is saved");
+    for (path, _) in &snapshots {
+        refuse(&Path::new(&data).join(path).to_string_lossy(), Some("sta"))?;
+    }
+    assert!(s.load_sound(p, &saved.sound).is_err(), "a Sound whose snapshot is damaged is not loaded");
+    assert!(s.node_id("keep").is_some() && s.node_id("synth").is_none(), "and the part still keeps its plugin");
+    for (path, was) in snapshots {
+        std::fs::write(Path::new(&data).join(path), was).map_err(|e| e.to_string())?;
+    }
     s.load_sound(p, &saved.sound)?;
     node(&s, "synth")?;
     refuse(&saved.refuse, Some("x"))
