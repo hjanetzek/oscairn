@@ -1266,7 +1266,7 @@ export component TabPages inherits Rectangle {
     // The host's placement: 0 strips on top, 1 rails at the left, 2 strips along the bottom (the sides' numbers).
     out property <int> mode: root.placed == TabPlacement.bottom ? 2 : root.placed == TabPlacement.top ? 0 : root.placed == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
     // Along the bottom, docked flush (the Pane rule): each strip shorter than a row on top and sharing the whole width.
-    property <length> strip-h: Theme.touch * 0.77;
+    out property <length> strip-h: Theme.touch * 0.77;
     pure function rail-side(side: int) -> bool {
         return side == 1 || side == 3;
     }
