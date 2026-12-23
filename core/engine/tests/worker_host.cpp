@@ -4,6 +4,7 @@
 // engine, with the same metadata, parameters, output events and state; a parameter info rescan
 // in the worker reaches the engine.
 //   oscairn-worker-host-test WORKER PLUGIN.clap [PLUGIN.clap...]
+//   oscairn-worker-host-test WORKER PLUGIN.clap editing
 #include <oscairn/plugin_host.h>
 #include <oscairn/assets.h>
 #include <oscairn-clap/ui.h>
@@ -21,6 +22,9 @@
 #include <tuple>
 #include <vector>
 #include <unistd.h>
+#ifdef _WIN32
+#include "../../plugin-host/src/posix_win32.h" // kill
+#endif
 
 namespace
 {
@@ -277,9 +281,7 @@ void editing(const std::string& worker, const std::string& fixture)
     effect->showWindow(true, "KICK effect");
     check(silent == 0, "no block was silent while its window opened, edited and closed: " + std::to_string(silent) + " of " + std::to_string(blocks));
     restarting = true;
-    FILE* list = popen(("pgrep -P " + std::to_string(getpid()) + " -f oscairn-plugin-worker").c_str(), "r");
-    char line[32]; while(list && std::fgets(line, sizeof line, list)) ::kill(std::atoi(line), SIGKILL);
-    if(list) pclose(list);
+    check(::kill(pid_t(effect->workerPid()), SIGKILL) == 0, "its worker killed");
     check(until([&] { return effect->statistics().restarts == 1 && level > 0; }), "its worker restarted: " + effect->failure());
     std::this_thread::sleep_for(std::chrono::milliseconds(50)); // past the fade-in
     restarting = false;
@@ -375,7 +377,11 @@ void hostileSizes(const std::string& worker, const std::string& fixture)
 int main(int argc, char** argv)
 {
     if(argc < 4) { std::fprintf(stderr, "usage: %s WORKER PLUGIN... SIZE-HOSTILE-WORKER\n", argv[0]); return 2; }
-    try { libraryRoot(argv[1], argv[2]); renderMode(argv[1], argv[2]); sleeping(argv[1], argv[2]); roundTrips(argv[1], argv[2]); allowance(argv[1], argv[2]); rescan(argv[1], argv[2]); window(argv[1], argv[2]); editing(argv[1], argv[2]); for(int i = 2; i < argc - 1; ++i) compare(argv[1], argv[i]); hostileSizes(argv[argc - 1], argv[2]); }
+    try
+    {
+        if(std::string(argv[3]) == "editing") { editing(argv[1], argv[2]); return failures ? 1 : 0; } // apart: worker-host's transcripts are held to recorded ones
+        libraryRoot(argv[1], argv[2]); renderMode(argv[1], argv[2]); sleeping(argv[1], argv[2]); roundTrips(argv[1], argv[2]); allowance(argv[1], argv[2]); rescan(argv[1], argv[2]); window(argv[1], argv[2]); for(int i = 2; i < argc - 1; ++i) compare(argv[1], argv[i]); hostileSizes(argv[argc - 1], argv[2]);
+    }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     return failures ? 1 : 0;
 }
