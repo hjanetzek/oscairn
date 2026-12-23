@@ -39,6 +39,8 @@ const MAX_LEAST: u32 = oscairn_clap_sys::OSCAIRN_VOICE_BUDGET_LEAST;
 const MAX_NODES: usize = 256;
 /// plugin_host.h's threadStack (512 KiB): a thread of the engine's or the worker's off the audio path, as Rust sets its own size.
 pub(crate) const THREAD_STACK: usize = 512 << 10;
+/// RFC 0025: a worker's oom_score_adj, that of one with a committed plugin (worker_host's order_memory raises the others').
+pub(crate) const OOM_SCORE: i32 = 300;
 const NONE: u32 = u32::MAX;
 const _: () = assert!(size_of::<crate::event::Event>() == size_of::<Event>() && align_of::<crate::event::Event>() == align_of::<Event>());
 const _: () = assert!(size_of::<crate::notes::VoiceNote>() == size_of::<oscairn_clap_sys::oscairn_voice_budget_note_t>());
@@ -1637,7 +1639,7 @@ unsafe fn main<const H: u8>(argc: c_int, argv: *const *const c_char, sanitized: 
     let _ = sanitized;
     sys::disable_transparent_huge_pages("oscairn-plugin-worker"); // before the memory is locked or allocated
                                                                   // RFC 0025: locked at instrument and above; a committed plugin's worker after the apps in the out-of-memory order.
-    let missed = sys::apply_memory_policy(300);
+    let missed = sys::apply_memory_policy(OOM_SCORE);
     if !missed.is_empty() && std::env::var_os("OSCAIRN_RELIABILITY").is_some() {
         eprintln!("oscairn-plugin-worker: {missed}");
     }

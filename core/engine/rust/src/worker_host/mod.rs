@@ -33,6 +33,8 @@ use oscairn_clap_sys::oscairn_memory_t;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use crate::worker::tsan;
@@ -386,6 +388,8 @@ pub(crate) struct Process {
     pub control: Mutex<()>,
     c: UnsafeCell<Ctl>, // under control
     pub pid: AtomicI32,
+    #[cfg(target_os = "linux")]
+    first_out: AtomicI32, // the pid whose out-of-memory score is an opportunistic worker's (order_memory); 0: none
     pub reaped: AtomicBool,         // fail() sets it from the supervisor without control, which a hung request may hold
     pub nodes: Mutex<Vec<NodePtr>>, // changed under control and this lock
     pub assets: AtomicPtr<c_void>,  // the face's AssetResolver, answered through Calls::answer
@@ -483,6 +487,8 @@ impl Process {
                 cgroup: PathBuf::new(),
             }),
             pid: AtomicI32::new(0),
+            #[cfg(target_os = "linux")]
+            first_out: AtomicI32::new(0),
             reaped: AtomicBool::new(true),
             nodes: Mutex::new(Vec::new()),
             assets: AtomicPtr::new(std::ptr::null_mut()),
@@ -1096,6 +1102,21 @@ impl Process {
         }
     }
 
+    /// RFC 0025's out-of-memory order, at the reliability levels that set one (apply_memory_policy, which starts a worker at
+    /// OOM_SCORE): a worker holding only opportunistic plugins is the kernel's first to end. A restarted worker has a new
+    /// pid, so it is scored again.
+    #[cfg(target_os = "linux")]
+    fn score(&self, opportunistic: bool) {
+        let pid = self.pid.load(SeqCst);
+        if pid <= 0 || self.reaped.load(SeqCst) || self.failed.load(SeqCst) || opportunistic == (self.first_out.load(Relaxed) == pid) {
+            return;
+        }
+        let score = if opportunistic { 1000 } else { crate::worker::OOM_SCORE };
+        if os::put(Path::new(&format!("/proc/{pid}/oom_score_adj")), &score.to_string()) {
+            self.first_out.store(if opportunistic { pid } else { 0 }, Relaxed);
+        }
+    }
+
     // ---- Supervision and restart ----
 
     /// Watches the worker: a crash, a block left unanswered past the hang limit, too many missed blocks in a row, or memory
@@ -1475,8 +1496,37 @@ static WORKER_CGROUPS: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         eprintln!("oscairn: OSCAIRN_CGROUP {root} is not a delegated cgroup v2 subtree; workers have no cgroups");
         return None;
     }
+    os::put(&r.join("engine").join("memory.swap.max"), "0"); // absent without swap accounting
     Some(r.join("workers"))
 });
+/// The engine in its cgroup now, not at its first worker: memory stays charged to the cgroup it was first touched in.
+pub(crate) fn join_engine_cgroup() {
+    #[cfg(target_os = "linux")]
+    LazyLock::force(&WORKER_CGROUPS);
+}
+/// RFC 0025, Linux: what the kernel is told as what is held changes. Every worker's place in the out-of-memory order
+/// (`opportunistic`: the lanes of those that hold only opportunistic plugins), and the engine's cgroup's memory.min at what
+/// its process holds (its base and the committed memory in it), so its pages are not reclaimed and the files it read stay so.
+pub(crate) fn order_memory(opportunistic: &[*const c_void]) {
+    #[cfg(target_os = "linux")]
+    {
+        static SCORED: LazyLock<bool> = LazyLock::new(|| matches!(std::env::var("OSCAIRN_RELIABILITY").as_deref(), Ok("instrument" | "pass-through")));
+        if *SCORED {
+            for p in pool::all() {
+                p.score(opportunistic.contains(&Arc::as_ptr(&p).cast()));
+            }
+        }
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        if let Some(root) = WORKER_CGROUPS.as_ref().and_then(|w| w.parent()) {
+            let held = os::own_bytes(&os::proc_text(os::pid(), "statm"), 0, sys::page_size() as u64);
+            if held.abs_diff(HELD.load(Relaxed)) >= 1 << 20 && os::put(&root.join("engine").join("memory.min"), &held.to_string()) {
+                HELD.store(held, Relaxed);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = opportunistic;
+}
 
 /// RFC 0045's plugin hosts and every worker listed (pluginHosts, checkWorkers): the pool.
 pub(crate) mod pool {

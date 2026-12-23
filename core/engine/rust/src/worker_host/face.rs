@@ -191,6 +191,10 @@ pub fn worker_failures() -> u64 {
 pub fn check_workers() -> usize {
     super::check_workers()
 }
+/// orderMemory: the kernel told which workers (Host::lane) hold only opportunistic plugins, and what the engine holds.
+pub fn order_memory(opportunistic: &[*const c_void]) {
+    super::order_memory(opportunistic);
+}
 /// prestartWorkers: up to `count` worker processes for an open's loads, started at once; none with no workers or with the
 /// pool's resident hosts.
 pub fn prestart_workers(rate: f64, frames: u32, count: usize) {

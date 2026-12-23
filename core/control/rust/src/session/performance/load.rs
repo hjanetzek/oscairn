@@ -176,6 +176,14 @@ pub(in crate::session) struct Prepared {
     stats: super::super::timing::Open, // engine.timing's open: its counts and the read's times
 }
 
+impl Prepared {
+    /// The workers its plugins play in (Host::lane; null for the engine's process).
+    pub(in crate::session) fn lanes(&self) -> impl Iterator<Item = *const std::ffi::c_void> + '_ {
+        self.next.nodes().map(|(_, n)| n.host.lane())
+    }
+}
+
+
 /// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
 #[derive(Default)]
 pub(super) struct Sections {
@@ -3611,6 +3619,7 @@ impl Session {
         self.parts = std::mem::take(&mut p.parts);
         self.wires = std::mem::take(&mut p.wires);
         self.performance.leaving = leaving;
+        self.budget.memory_ordered = None;
         (self.next_part, self.next_wire, self.pads) = (p.next_part, p.next_wire, p.pads);
         self.held_pads = [super::super::HeldPad::default(); super::super::PADS];
         self.performance.edited.clear();

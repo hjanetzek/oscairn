@@ -30,6 +30,7 @@
 //!   address space grown without end: address space is not memory used (Node 22 maps about 480 MB to use 40, a
 //!   WebAssembly runtime reserves gigabytes per memory, V8's sandbox a terabyte), so any limit near `memory.max` stops
 //!   apps that are well within it. macOS has no kernel limit to set.
+//!   When the machine runs out of memory the kernel ends an app before a plugin's worker or this shell (OOM_SCORE).
 //! - **Output:** its stdout and stderr go to a pipe this host reads: into `Logs/apps/<id>.log`, moved to `<id>.log.1`
 //!   at 1 MB while it runs (2 MB at most on disk), the last 64 KiB kept for the report.
 //! - **Updates:** an update installed beside its earlier version (`Manifest::trial`) has started cleanly once it has run
@@ -91,6 +92,10 @@ const TICK: Duration = Duration::from_millis(100);
 const CLEAN_START: Duration = Duration::from_secs(5);
 /// RLIMIT_AS where an app has no cgroup (Linux): 4 TiB, above any runtime's reservation (see the module's Memory).
 const ADDRESS_SPACE: u64 = 4 << 40;
+/// An app's oom_score_adj (RFC 0025): after workers of opportunistic plugins (1000), before a committed plugin's (300), the
+/// shell (0) and the engine (-999). shortcut: every app's is a background app's; the one in front goes lower once one is shown.
+#[cfg(target_os = "linux")]
+const OOM_SCORE: &str = "800";
 /// Apps' requests passed on to one app at a time, unanswered: past this one is canceled. What an app answers is relayed
 /// on this host's connection, so one app asked many times at once cannot crowd it (the engine refuses past each app's
 /// share of it too).
@@ -528,7 +533,7 @@ impl Worker {
         // Its cgroup, made before it starts: with one, the kernel holds its memory and no RLIMIT_AS is set.
         let cgroup = self.cgroups.as_deref().and_then(|root| cgroup(root, &app.id, app.reserve << 20, app.maximum << 20));
         let address_space: u64 = if cfg!(target_os = "linux") && cgroup.is_none() { ADDRESS_SPACE } else { 0 };
-        // SAFETY: between fork and exec only async-signal-safe calls: dup2, fcntl and setrlimit on this process.
+        // SAFETY: between fork and exec only async-signal-safe calls: dup2, fcntl, open, write, close and setrlimit on this process.
         unsafe {
             command.pre_exec(move || {
                 if raw == 3 {
@@ -538,6 +543,15 @@ impl Worker {
                     }
                 } else if libc::dup2(raw, 3) < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // RFC 0025's out-of-memory order, which what it starts inherits. Raising it needs no privilege.
+                #[cfg(target_os = "linux")]
+                {
+                    let file = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if file >= 0 {
+                        libc::write(file, OOM_SCORE.as_ptr().cast(), OOM_SCORE.len());
+                        libc::close(file);
+                    }
                 }
                 if address_space != 0 {
                     let cap = libc::rlimit { rlim_cur: address_space as _, rlim_max: address_space as _ };
@@ -793,6 +807,32 @@ fn group_footprint(pgid: u32) -> u64 {
     }
 }
 
+/// RFC 0025, Linux: this process into `shell/` of the delegated subtree (OSCAIRN_CGROUP), before it allocates much or
+/// starts an app: a cgroup v2 whose children have limits holds no process itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn join_shell_cgroup() {
+    let Some(shell) = shell_cgroup() else { return };
+    let _ = std::fs::create_dir_all(&shell);
+    if let Err(e) = std::fs::write(shell.join("cgroup.procs"), std::process::id().to_string()) {
+        eprintln!("oscairn-ui: not in its cgroup {}: {e}", shell.display());
+    } else if let Some(root) = shell.parent() {
+        let _ = std::fs::write(root.join("cgroup.subtree_control"), "+memory"); // its memory.low, before any app's cgroup
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_cgroup() -> Option<PathBuf> {
+    std::env::var_os("OSCAIRN_CGROUP").filter(|c| !c.is_empty()).map(|c| PathBuf::from(c).join("shell"))
+}
+
+/// The shell's `memory.low`: its share, as `memory.shell` tells the engine.
+#[cfg(target_os = "linux")]
+pub(crate) fn protect_shell(bytes: u64) {
+    if let Some(shell) = shell_cgroup() {
+        let _ = std::fs::write(shell.join("memory.low"), bytes.to_string());
+    }
+}
+
 /// RFC 0025, Linux: the app's cgroup `apps/<app>` under the delegated subtree `root`, holding `memory.min` at its
 /// reservation and `memory.max` at its maximum (bytes; 0: none), no swap, made before the app starts (join_cgroup puts
 /// it in). None where it cannot be made.
@@ -805,6 +845,7 @@ fn cgroup(root: &Path, app: &str, reserve: u64, maximum: u64) -> Option<PathBuf>
         eprintln!("oscairn-ui: OSCAIRN_CGROUP {} is not a delegated cgroup v2 subtree; apps have no cgroups", root.display());
         return None;
     }
+    put(apps.join("memory.min"), "max"); // an app's own counts only as far as its parents' (the subtree's is its maker's)
     put(cgroup.join("memory.min"), &reserve.to_string());
     put(cgroup.join("memory.max"), &if maximum != 0 { maximum.to_string() } else { "max".into() });
     put(cgroup.join("memory.swap.max"), "0"); // absent without swap accounting
@@ -962,6 +1003,7 @@ mod tests {
         assert_eq!(read("memory.swap.max"), "0");
         assert_eq!(read("cgroup.procs"), "4321");
         assert_eq!(std::fs::read_to_string(root.join("apps/cgroup.subtree_control")).unwrap(), "+memory");
+        assert_eq!(std::fs::read_to_string(root.join("apps/memory.min")).unwrap(), "max", "or the kernel protects no app's");
         // No maximum declared: none set.
         assert_eq!(std::fs::read_to_string(cgroup(&root, "com.example.free", 0, 0).unwrap().join("memory.max")).unwrap(), "max");
         let _ = std::fs::remove_dir_all(&root);

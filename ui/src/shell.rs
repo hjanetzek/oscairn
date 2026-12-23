@@ -1046,6 +1046,8 @@ impl App {
                 // The session's setup is the engine's, from the profile (docs/rust-ui.md, "Session
                 // setup"); only this UI's own memory is the UI's to send.
                 if let Some(bytes) = self.memory_override.or_else(resident_bytes) {
+                    #[cfg(target_os = "linux")]
+                    crate::apps::host::protect_shell(bytes);
                     self.send(Request::Shell, "memory.shell", json!({ "bytes": bytes }));
                 }
                 // The Settings window opens no Performance: the main window's is the one.
