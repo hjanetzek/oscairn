@@ -86,7 +86,7 @@ are used here only to describe compatibility or what the documents compare with.
 >   offline, following its own tempo or an external MIDI clock, with CLAP plugins isolated
 >   in worker processes in the desktop app;
 > - **instruments and effects** to install from the Library's Catalog: Oscairn FM, VA, the Sampler, effects and an
->   arpeggiator, besides those that come with the app (the Basic Synth, Modular, an
+>   arpeggiator, besides those that come with the app (the Basic Synth, an
 >   LFO, a step sequencer, and MIDI transpose, delay and splitters);
 > - **Performances** of parts and buses (splits, layers, sends, scenes with transitions,
 >   controls such as Super Knobs, undo), saved as [folders](docs/performance-format.md) and
@@ -329,7 +329,7 @@ has run on a KICK ([running on a KICK](docs/kick.md)).
 ## Where plugins and packages live
 
 - **In this repository** ([`plugins/`](plugins/README.md)): the reference plugins (Basic Synth, Step
-  Sequencer, LFO, Split and Join, MIDI effects) and the Modular wrapper.
+  Sequencer, LFO, Split and Join, MIDI effects).
 - **[oscairn/packages](https://github.com/oscairn/packages):** the package repository's submissions,
   publishers and signed index, served at packages.oscairn.org ([the package repository](#the-package-repository)).
 - **[oscairn/oscairn-clap](https://github.com/oscairn/oscairn-clap):** Oscairn's CLAP extension
@@ -380,7 +380,7 @@ The design the code is built towards; parts of it are not built yet. In full:
 | `core/` | Graph, transport and clock, event routing, plugin hosting, the control API and the Sounds and Performances library. A library. |
 | `hosts/` | Programs built on the core: headless (render to file, for CI), desktop, later device and plugin builds. |
 | `devices/` | Code for one device family's own hardware, outside the core: `roland-fantom0/` reads the Roland FANTOM-06, -07 and -08's panel and keys, built in only with `OSCAIRN_ROLAND_FANTOM0` ([running on a FANTOM-0](docs/fantom-0.md)). |
-| `plugins/` | First-party plugins: step sequencer, basic synth, split and join, MIDI effects, the Modular wrapper; Oscairn's arpeggiator is a package built in its own repository (see [where plugins and packages live](#where-plugins-and-packages-live)). |
+| `plugins/` | First-party plugins: step sequencer, basic synth, split and join, MIDI effects; Oscairn's arpeggiator is a package built in its own repository (see [where plugins and packages live](#where-plugins-and-packages-live)). |
 | `tools/` | Developer tools: `oscairn-sign` (signing keys and plugin builds), the MIDI monitor and the worker hand-off bench ([developer guide](docs/developer-guide.md#tools)). |
 | `docs/` | [Architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and design decisions in [`rfcs/`](docs/rfcs/README.md). |
 

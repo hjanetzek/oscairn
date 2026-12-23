@@ -1872,4 +1872,4 @@ The bundled plugins are working references ([plugins](../plugins/README.md)):
 
 Keep a reused engine's license and notices with it and credit its authors in
 [CREDITS](../CREDITS.md). Chillbeast's Modular shows the pattern: imported unchanged with its
-history, wrapped as a CLAP plugin beside it ([plugins/modular](../plugins/modular/README.md)).
+history, wrapped as a CLAP plugin beside it.
