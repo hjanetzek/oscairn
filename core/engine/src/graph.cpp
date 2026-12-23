@@ -70,7 +70,7 @@ namespace oscairn
                 "invalid harmony: zones, root or scale" };
             if( code ) throw std::invalid_argument( code > 0 && size_t( code ) < std::size( messages ) ? messages[code] : "graph edit failed" );
         }
-        std::array<float, Graph::liveGains> liveGainsOf( const Graph& g ) { std::array<float, Graph::liveGains> live; for( uint32_t i = 0; i < live.size(); ++i ) live[i] = g.liveGain( i ); return live; }
+        std::array<float, Graph::liveGains> liveGainsOf( const Graph& g ) { std::array<float, Graph::liveGains> live; for( uint32_t i = 0; i < live.size(); ++i ) live[i] = g.liveGainPlaying( i ); return live; }
         std::vector<oscairn_graph_port> layoutPorts( const std::vector<kick::clap::Port>& ports ) { std::vector<oscairn_graph_port> out; for( const auto& p : ports ) out.push_back( { p.id, p.channels } ); return out; }
     }
 
@@ -235,7 +235,7 @@ namespace oscairn
         inputChannels_=countChannels(audioLayout_.inputs);outputChannels_=countChannels(audioLayout_.outputs);
         for(auto& w:live_)w.store(liveWord(1.f,liveRampUnchanged),std::memory_order_relaxed);
         for(auto& f:liveRampFrom_)f.store(1.f,std::memory_order_relaxed);
-        liveFrom_.fill(1.f);liveTo_.fill(1.f);
+        liveFrom_.fill(1.f);liveTo_.fill(1.f);liveSet_.fill(1.f);
         if(const char* serial=std::getenv("OSCAIRN_GRAPH_SERIAL");serial && *serial && *serial!='0')parallel_.store(false); // RFC 0034, for measuring
         deadlines_=worker::deadlineAllowance();
         if(const char* us=std::getenv("OSCAIRN_DEADLINE_SLACK_US");us && *us)lowSlack_=std::clamp(float(std::atof(us)),0.f,1e6f); // the profile's compute.deadlineSlack
@@ -614,9 +614,14 @@ namespace oscairn
         // Only what can be compiled: a source and targets in the graph, and no lane driving its own node.
         for( auto it = targets.begin(); it != targets.end(); )
         {
-            std::erase_if( it->second, [&]( const ControlTarget& t ) { return !hosts_.count( t.target ) || t.target == it->first.first || t.path.empty(); } );
+            std::erase_if( it->second, [&]( const ControlTarget& t ) { return ( !hosts_.count( t.target ) && t.target != graphOutput ) || t.target == it->first.first || t.path.empty(); } );
             it = !hosts_.count( it->first.first ) || it->second.empty() ? targets.erase( it ) : std::next( it );
         }
+        std::set<uint8_t> slots;
+        for( const auto& [from, list] : targets ) for( const auto& t : list ) if( t.target == graphOutput ) slots.insert( uint8_t( t.param ) );
+        // A gain a lane starts to move is where it is until its first block.
+        for( const auto slot : slots ) if( !laneSlots_.count( slot ) ) livePlaying_[slot].store( liveGain( slot ), std::memory_order_relaxed );
+        laneSlots_ = std::move( slots );
         controlTargets_ = std::move( targets );
     }
 
@@ -1049,7 +1054,7 @@ namespace oscairn
             // A pending request is taken whole (rampLiveGain): its target, kind and length are one word.
             uint64_t w=live_[i].load(std::memory_order_relaxed);
             while(uint32_t(w>>32)!=liveRampUnchanged && !live_[i].compare_exchange_weak(w,liveWord(liveTargetOf(w),liveRampUnchanged),std::memory_order_acquire,std::memory_order_relaxed)){}
-            const uint32_t ramp=uint32_t(w>>32);const float to=liveTargetOf(w);
+            const uint32_t ramp=uint32_t(w>>32);liveSet_[i]=liveTargetOf(w);const float to=std::signbit(liveSet_[i])?0.f:liveSet_[i];
             if(ramp==liveRampJump){liveRemaining_[i]=0;liveFrom_[i]=to;liveTo_[i]=to;continue;}
             if(ramp!=liveRampUnchanged){liveRemaining_[i]=ramp;if(ramp>0)liveTo_[i]=liveRampFrom_[i].load(std::memory_order_relaxed);}
             liveFrom_[i]=liveTo_[i];
@@ -1158,10 +1163,16 @@ namespace oscairn
             reinterpret_cast<const oscairn_param*>(blockParameters_.data()),blockParameterCount_,coreEvents(&beatEvent),panicInput,panicNotes,listener!=nullptr,
             parallel_.load(std::memory_order_relaxed),deadlines_,transport_.changed(transport,frames,sampleRate_),
             {voiceBudget_.load(std::memory_order_relaxed),period,deadline,deadlines_?deadline:workerBudgetUs_>0?workerBudgetUs_:period/2,audioCores_,uint64_t(noteEndQuiet*sampleRate_),lowSlack_},
-            int64_t(callbackEnds.time_since_epoch().count()),helpers_->worth(),liveFrom_.data(),liveTo_.data(),&nextNoteId_,reinterpret_cast<uint64_t*>(&eventDrops_),
+            int64_t(callbackEnds.time_since_epoch().count()),helpers_->worth(),liveFrom_.data(),liveTo_.data(),liveSet_.data(),&nextNoteId_,reinterpret_cast<uint64_t*>(&eventDrops_),
             reinterpret_cast<oscairn_midi*>(midiOut_.data()),&midiOutCount_};
-        return rust_core_run_block(plan->run.get(),&run,&plugins);
+        const bool ok=rust_core_run_block(plan->run.get(),&run,&plugins);
+        // Each gain a lane moves, where it left it: the next block starts there, and a route edit freezes it.
+        float gain=0;
+        for(uint32_t i=0;const auto slot=rust_core_audio_lane_gain(plan->audio.get(),i,&gain);++i){liveTo_[slot]=gain;livePlaying_[slot].store(gain,std::memory_order_relaxed);}
+        return ok;
     }
+
+    const float* Graph::liveGainCurve(uint32_t slot) const noexcept { return current_?rust_core_audio_lane_curve(current_->audio.get(),slot):nullptr; }
 
     const float* Graph::audioOutput(NodeId node,uint32_t channel) const noexcept
     {

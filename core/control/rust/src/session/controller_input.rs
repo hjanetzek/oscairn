@@ -1071,7 +1071,7 @@ impl ControllerInput {
         if let Some(&slot) = self.slots.get(&part) {
             let muted = *self.values.entry(m).or_insert(0.0) >= 0.5;
             let level = *self.values.entry(l).or_insert(0.0);
-            self.write(graph, slot, if muted { 0.0 } else { level });
+            self.write(graph, slot, if muted { -level } else { level }); // as write_live_gains
         }
     }
     fn write(&mut self, graph: &Graph, slot: u8, gain: f64) {

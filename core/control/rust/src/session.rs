@@ -657,6 +657,7 @@ pub struct Session {
     fresh_slots: BTreeSet<u8>,
     // Faders, pans and sends whose routes had to bake their gains instead of using a slot.
     static_faders: BTreeSet<u32>,
+    lane_faders: BTreeSet<(u32, u32)>, // controls::lane_faders as the wires were last compiled
     static_pans: BTreeSet<u32>,
     static_sends: BTreeSet<(u32, u32)>,
     active_outputs: BTreeMap<usize, u64>,
@@ -983,6 +984,7 @@ impl Session {
             send_slots: BTreeMap::new(),
             fresh_slots: BTreeSet::new(),
             static_faders: BTreeSet::new(),
+            lane_faders: BTreeSet::new(),
             static_pans: BTreeSet::new(),
             static_sends: BTreeSet::new(),
             active_outputs: BTreeMap::new(),
@@ -1655,6 +1657,7 @@ impl Session {
     /// Only levels and mutes changed since the last commit: their live gains have them already.
     /// A control driven by a lane follows the tree as it is now (RFC 0011's flattening).
     pub fn commit(&mut self) -> Result<(), String> {
+        self.compile_lane_faders()?;
         let controls = self.stage_controls();
         let live = std::mem::take(&mut self.live_edit) && !self.staged && !controls;
         let mute = std::mem::take(&mut self.live_mute);

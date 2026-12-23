@@ -324,7 +324,7 @@ void run(uint32_t seed,uint32_t blocks,vectors::Tape& tape)
             float* outs[2]{s->out[0].data(),s->out[1].data()};
             // The callback's deadline a second away: its slack never runs low (the Rust core alone acts on that).
             const oscairn_run_block run{nullptr,0,outs,2,frames,48,events.data(),uint32_t(events.size()),tags.data(),params.data(),paramCount,&beat,panicInput,panicNotes,listening,parallel,deadlines,transportWake,
-                                        timing,hasDeadline?s->clock+1'000'000'000:0,worth,live.data(),live.data(),&s->nextId,&s->drops,s->midi.data(),&s->midiCount};
+                                        timing,hasDeadline?s->clock+1'000'000'000:0,worth,live.data(),live.data(),live.data(),&s->nextId,&s->drops,s->midi.data(),&s->midiCount};
             oscairn_plugins calls=plugins;calls.context=s.get();
             s->log.push_back(rust_core_run_block(s->now.run,&run,&calls));
         }

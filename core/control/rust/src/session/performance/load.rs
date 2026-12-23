@@ -3574,7 +3574,7 @@ impl Session {
             }
         }
         // The lanes' controls (RFC 0011).
-        p.next.set_control_targets(super::super::controls::deliver(&p.next, &mut p.sections.macros, p.sections.mapping_scene));
+        p.next.set_control_targets(super::super::controls::deliver(&p.next, &mut p.sections.macros, p.sections.mapping_scene, &Default::default()));
         let claimed_engines: BTreeSet<usize> = p.claimed.contexts.iter().map(|context| Arc::as_ptr(&context.engine) as usize).collect();
         let outgoing_shared: Vec<Arc<SharedSoundContext>> = self
             .outgoing()
@@ -3729,6 +3729,10 @@ impl Session {
         self.note_bases();
         let arriving = self.controls.list.clone();
         self.settle_lanes(&arriving);
+        // The faders lanes move, which have their live gains only now.
+        if rebuilt.is_ok() && self.stage_controls() {
+            self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        }
         self.performance.notices = std::mem::take(&mut p.notices); // this Performance's notices in place of the last one's
         // engine.timing: the change's first blocks count as startup, the callback's and each worker's.
         self.warm_up_timing();

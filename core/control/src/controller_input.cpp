@@ -279,7 +279,7 @@ namespace oscairn
         if(level) { values_[l] = *level; unapplied_.insert(l); }
         if(mute) { values_[m] = *mute ? 1 : 0; unapplied_.insert(m); }
         // A live fader is heard at the next block; any other waits for the control thread.
-        if(const auto slot = slots_.find(part); slot != slots_.end()) write(slot->second, values_[m] >= .5 ? 0 : values_[l]);
+        if(const auto slot = slots_.find(part); slot != slots_.end()) write(slot->second, values_[m] >= .5 ? -values_[l] : values_[l]); // as writeLiveGains
     }
 
     void ControllerInput::write(uint8_t slot, double gain)

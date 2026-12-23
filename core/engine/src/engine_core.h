@@ -84,7 +84,8 @@ typedef struct { int16_t channel; oscairn_activity* activity; uint32_t id; } osc
 /* Where one of a step's parameter-target lanes goes (Graph::mapParamTarget, setControlTargets): the
  * target step and parameter and its range; the target's note connection from this step that per-note
  * lane events address (-1: none); a shared engine's context's channel (-1: none); a control (an index
- * into the run's controls, -1: a plain mapping). */
+ * into the run's controls, -1: a plain mapping). A target of -1 is a live gain a lane moves: param its slot, stepped
+ * its mute rather than its level. */
 typedef struct
 {
     uint32_t lane;
@@ -264,6 +265,7 @@ typedef struct
     float worth;
     const float* live_from;
     const float* live_to;
+    const float* live_set; /* the live gains as Graph::setLiveGain gave them, a muted one negative (or -0) */
     uint32_t* next_id;
     uint64_t* drops;
     oscairn_midi* midi;
@@ -278,6 +280,8 @@ void rust_core_audio_carry(oscairn_audio* next, const oscairn_audio* current, ui
 void rust_core_audio_begin(oscairn_audio* audio, const float* const* inputs, uint32_t ni, float* const* outputs, uint32_t no, uint32_t frames);
 void rust_core_audio_mix(oscairn_audio* audio, uint32_t step, float* const* outputs, uint32_t frames, const float* live_from, const float* live_to);
 void rust_core_audio_finish(oscairn_audio* audio, uint32_t step, uint32_t frames, bool processed, bool asleep, uint32_t fade);
+uint32_t rust_core_audio_lane_gain(const oscairn_audio* audio, uint32_t index, float* gain);
+const float* rust_core_audio_lane_curve(const oscairn_audio* audio, uint32_t slot);
 oscairn_run* rust_core_run_new(oscairn_notes* notes, oscairn_audio* audio, const oscairn_step* steps, const bool* budgeted, uint32_t count,
                                const uint32_t* waves, uint32_t wave_count,
                                const oscairn_harmony_source* harmonies, uint32_t harmony_count, const oscairn_tap* taps, uint32_t tap_count,
@@ -341,6 +345,8 @@ void rust_core_notes_end(oscairn_notes* notes, float slack);
  * audio_finish: after the step's plugin rendered: the output guard, when it rendered (a sample not
  *   finite or past Graph::outputBound fades the block from the last good samples over `fade` frames,
  *   counted as bad output); its meters; and its and its contexts' quiet, asleep and age.
+ * audio_lane_gain: after a block, the index-th live gain a lane moves: its slot (0: no more) and its value at the
+ *   block's end. audio_lane_curve: such a slot's value at each sample of the block; null for one no lane moves.
  * run_new: a plan's block over its notes and audio (which outlive it), every array copied; budgeted:
  *   notes_new's answer for each step; waves: where each wave of steps ends.
  * run_adopt: `next` replaces `current` (Graph::beginBlock): the connections leaving the plan retired
