@@ -30,6 +30,8 @@ namespace
     {
         std::ifstream in(file, std::ios::binary); std::stringstream all; all << in.rdbuf(); return all.str();
     }
+    // A ring's lines, the oldest first: it is two files, and a flood soon moves what came first to the older one.
+    std::string lines(const std::filesystem::path& file) { return text(file.string() + ".1") + text(file); }
     uintmax_t ring(const std::filesystem::path& file)
     {
         std::error_code ec; uintmax_t all = 0;
@@ -82,7 +84,7 @@ int main(int argc, char** argv)
         const auto missed = play(argv[2], argv[3], 3, same);
         if(timing) check(missed == 0, "noisy: the other instrument missed " + std::to_string(missed) + " blocks");
         if(timing || !missed) check(same, "noisy: the other instrument sounds exactly as alone");
-        const auto noise = text(worker);
+        const auto noise = lines(worker);
         check(noise.find("noise noise") != std::string::npos, "noisy: its prints are in its plugin's ring");
         check(std::regex_search(noise, std::regex("[0-9]+ more lines in a second were dropped")), "noisy: how many lines were dropped is said");
         check(ring(worker) <= 64 << 10, "noisy: its ring keeps its size: " + std::to_string(ring(worker)));
@@ -91,7 +93,7 @@ int main(int argc, char** argv)
         // Asked for by its ID, even what it says as it loads is in its ring, not in the unnamed worker's.
         std::filesystem::remove_all(dir / "log");
         { oscairn::Graph graph(48000, 128); graph.add(argv[3], "org.kick.test.synth"); }
-        check(text(worker).find("noisy loads") != std::string::npos, "load: what it says as it loads is in its plugin's ring");
+        check(lines(worker).find("noisy loads") != std::string::npos, "load: what it says as it loads is in its plugin's ring");
 
         play(argv[2], argv[4], 2, same);
         const auto slow = text(said);
