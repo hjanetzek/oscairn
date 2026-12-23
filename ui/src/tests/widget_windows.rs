@@ -75,7 +75,8 @@ fn the_example_widget_is_the_same_picture_in_every_window() {
         // Inside the corners' radius: outside it the page shows through.
         let edge = px(s.ui.global::<crate::Theme>().get_radius()) + 2;
         // A page places a widget at a fraction of a pixel, so its edges are blended otherwise: each pixel is one the
-        // alone picture has there, or lies between those beside it.
+        // alone picture has there, or lies between those beside it (16 of 255 more or less: the tip of a stroke is drawn on
+        // one side of the fraction only).
         let mut far = 0;
         for j in edge..h - edge {
             for i in edge..w - edge {
@@ -83,7 +84,7 @@ fn the_example_widget_is_the_same_picture_in_every_window() {
                 let a = s.pixels[(y + j) * s.w + x + i];
                 far += usize::from([|p: Rgb8Pixel| p.r, |p: Rgb8Pixel| p.g, |p: Rgb8Pixel| p.b].iter().any(|c| {
                     let (low, high) = near.clone().map(c).fold((255u8, 0u8), |(l, m), v| (l.min(v), m.max(v)));
-                    !(low.saturating_sub(8)..=high.saturating_add(8)).contains(&c(a))
+                    !(low.saturating_sub(16)..=high.saturating_add(16)).contains(&c(a))
                 }));
             }
         }
@@ -120,7 +121,10 @@ fn every_window_gets_the_widgets_it_waits_for() {
         pb.borrow_mut().set_layouts(vec![layout(second, component, 1)]);
         assert!(stops(&a.ui).is_empty() && stops(&b.ui).is_empty(), "nothing is compiled when a page opens");
         pb.borrow_mut().shown();
-        while widgets::idle() {}
+        // As the event loop does: a page told of the first compile asks again for what it still waits for.
+        while widgets::idle() {
+            slint::platform::update_timers_and_animations();
+        }
         a.frame();
         b.frame();
         assert!(!stops(&a.ui).is_empty(), "{second}: the first window's page has its widget");
