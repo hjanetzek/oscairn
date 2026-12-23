@@ -64,6 +64,11 @@ impl Drop for Home {
     }
 }
 
+/// A path as a JSON document holds it: Windows' separators escaped.
+pub fn in_json(path: &str) -> String {
+    path.replace('\\', "\\\\")
+}
+
 /// Plugins in the engine (an empty worker), in workers of their own, or in `hosts` plugin hosts.
 pub fn place(worker: &str, hosts: u32) {
     let mut policy = oscairn_engine_core::placement_policy();
