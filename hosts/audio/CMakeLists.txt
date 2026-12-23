@@ -95,6 +95,7 @@ add_dependencies(oscairn_audio_devices_test oscairn_step_sequencer oscairn_basic
 add_test(NAME engine-audio-devices COMMAND oscairn_audio_devices_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
 add_test(NAME engine-audio-devices-worker COMMAND oscairn_audio_devices_test $<TARGET_FILE_DIR:oscairn_step_sequencer> $<TARGET_FILE:oscairn-plugin-worker>)
 set_tests_properties(engine-audio-devices engine-audio-devices-worker PROPERTIES TIMEOUT 60)
+set_tests_properties(engine-audio-devices-worker PROPERTIES RUN_SERIAL TRUE) # no deadline may be missed: beside audio-rust it missed some on CI
 # The engine's MIDI through a backend, on null devices: input, clock out, ports coming and going.
 add_executable(oscairn_midi_engine_test midi_engine_test.cpp)
 set_target_properties(oscairn_midi_engine_test PROPERTIES OUTPUT_NAME "oscairn-midi-engine-test")
