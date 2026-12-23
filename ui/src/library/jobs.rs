@@ -125,6 +125,7 @@ impl Screen {
         self.query();
         self.push(Request::Libraries, "library.libraries", json!({}));
         self.push(Request::Plugins, "packages.installed", json!({}));
+        self.look_inactive();
     }
 }
 
