@@ -5,7 +5,8 @@
 #   case     its layout in a folder that is its id but for case, and a Widgets/ folder
 #   link     its id's folder a link to a folder outside the bundle
 #   widget   its layout, version 2, with a widget that runs a timer (RFC 0051: the widget check refuses it)
-#   memory   the same, the widget a string doubled 28 times (4 GiB): the check's child is stopped at its memory limit
+#   memory   the same, the widget 32 images of 2048 by 2048 pixels (blank.png, 590 bytes; 12 MiB or more each when decoded):
+#            the check's child is stopped at its memory limit
 # cmake -DBUILD=<gain .clap> -DLAYOUT=<gain.json> -DOUT=<folder> -DKIND=<kind> -P layout_bundle.cmake
 file(REMOVE_RECURSE "${OUT}")
 file(COPY "${BUILD}" DESTINATION "${OUT}")
@@ -28,12 +29,13 @@ elseif(KIND STREQUAL "widget")
 elseif(KIND STREQUAL "memory")
     file(WRITE "${OUT}/Layouts/gain.json" "{\"format\":\"oscairn.layout\",\"version\":2,\"screen\":{\"mode\":\"compact\",\"min\":{\"width\":320,\"height\":240}},\"pages\":[{\"id\":\"main\",\"elements\":[{\"element\":\"widget\",\"source\":\"widgets/big.slint\",\"component\":\"Big\",\"api\":1,\"parameters\":[{\"module\":\"Output\",\"field\":\"\",\"index\":0}],\"fallback\":{\"element\":\"knob\",\"parameter\":{\"module\":\"Output\",\"field\":\"\",\"index\":0}},\"place\":{\"x\":0,\"y\":0,\"w\":12,\"h\":4}}]}]}")
     file(REMOVE "${OUT}/Layouts/other.json")
-    set(doubled "    property <string> p0: \"0123456789abcdef\" + root.values[0];\n")
-    foreach(i RANGE 1 28)
-        math(EXPR j "${i} - 1")
-        string(APPEND doubled "    property <string> p${i}: root.p${j} + root.p${j};\n")
+    set(images "")
+    file(MAKE_DIRECTORY "${OUT}/Layouts/widgets")
+    foreach(i RANGE 1 32)
+        file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/blank.png" "${OUT}/Layouts/widgets/i${i}.png")
+        string(APPEND images "    Image { source: @image-url(\"i${i}.png\"); }\n")
     endforeach()
-    file(WRITE "${OUT}/Layouts/widgets/big.slint" "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\nexport component Big inherits OscairnWidget {\n    in property <[float]> values;\n${doubled}    Text { text: root.p28; }\n}\n")
+    file(WRITE "${OUT}/Layouts/widgets/big.slint" "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\nexport component Big inherits OscairnWidget {\n    in property <[float]> values;\n${images}}\n")
 elseif(KIND STREQUAL "link")
     file(MAKE_DIRECTORY "${OUT}-outside")
     file(COPY "${LAYOUT}" DESTINATION "${OUT}-outside")
