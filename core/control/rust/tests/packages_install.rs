@@ -452,6 +452,10 @@ struct PublishedPkg {
     sig_sha: String,
     sig_size: u64,
     parts_json: String,
+    /// The index's `plugins`, `yanked` and `requires.oscairn`.
+    plugins_json: String,
+    yanked: String,
+    needs: String,
 }
 
 fn publish_olib_to_repo(repo: &Path, olib: &Path, pkg_key: &Key) -> Result<PublishedPkg, String> {
@@ -482,7 +486,12 @@ fn publish_olib_to_repo(repo: &Path, olib: &Path, pkg_key: &Key) -> Result<Publi
             )
         })
         .collect();
+    let here = platform();
+    let plugins: Vec<String> = manifest.plugins.iter().map(|p| offer(&p.format, &p.id, &p.version, &here)).collect();
     Ok(PublishedPkg {
+        plugins_json: plugins.join(","),
+        yanked: String::new(),
+        needs: String::new(),
         id: manifest.id,
         name: manifest.name,
         version: manifest.release,
@@ -495,6 +504,12 @@ fn publish_olib_to_repo(repo: &Path, olib: &Path, pkg_key: &Key) -> Result<Publi
     })
 }
 
+/// A plugin version as a repository's index lists it.
+fn offer(format: &str, id: &str, version: &str, platform: &str) -> String {
+    format!(r#"{{"format":"{format}","id":"{id}","version":"{version}","platforms":["{platform}"]}}"#)
+}
+
+/// Its index and signed root; packages of one ID that follow each other are its versions.
 fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, pkgs: &[PublishedPkg]) -> Result<(), String> {
     write_repo(repo, root_key, index_key, serial, pkgs, "", &revocation_list("", ""))
 }
@@ -509,27 +524,36 @@ fn write_repo(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, pkgs: &
     let rev_sha = oscairn_package::sha256(rev_bytes);
     write_file(&repo.join("revocations").join(format!("{rev_sha}.json")), rev_bytes)?;
 
+    let version_entry = |p: &PublishedPkg| {
+        format!(
+            concat!(
+                r#"{{"version":{ver},"channel":"stable","yanked":{yanked},"requires":{{"oscairn":{needs}}},"plugins":[{plugins}],"#,
+                r#""manifest":{{"sha256":{msha},"size":{msz}}},"#,
+                r#""signature":{{"sha256":{ssha},"size":{ssz}}},"#,
+                r#""parts":{parts},"types":{{}},"platforms":{{}},"common":{{"size":0,"installed":0}},"noExport":true}}"#,
+            ),
+            yanked = json::quote(&p.yanked),
+            needs = json::quote(&p.needs),
+            plugins = p.plugins_json,
+            ver = json::quote(&p.version),
+            msha = json::quote(&p.manifest_sha),
+            msz = p.manifest_size,
+            ssha = json::quote(&p.sig_sha),
+            ssz = p.sig_size,
+            parts = p.parts_json,
+        )
+    };
     let pkg_entries: Vec<String> = pkgs
-        .iter()
-        .map(|p| {
+        .chunk_by(|a, b| a.id == b.id)
+        .filter_map(|of| of.first().map(|p| (p, of)))
+        .map(|(p, of)| {
+            let versions: Vec<String> = of.iter().map(version_entry).collect();
             format!(
-                concat!(
-                    r#"{{"id":{id},"name":{name},"summary":"Test","license":"MIT","tags":[],"#,
-                    r#""publisher":{{"id":"org.example","name":"Example","key":{pk}}},"#,
-                    r#""versions":[{{"version":{ver},"channel":"stable","yanked":"","requires":{{}},"#,
-                    r#""manifest":{{"sha256":{msha},"size":{msz}}},"#,
-                    r#""signature":{{"sha256":{ssha},"size":{ssz}}},"#,
-                    r#""parts":{parts},"types":{{}},"platforms":{{}},"common":{{"size":0,"installed":0}},"noExport":true}}]}}"#,
-                ),
-                id = json::quote(&p.id),
-                name = json::quote(&p.name),
-                pk = json::quote(&p.publisher_key_id),
-                ver = json::quote(&p.version),
-                msha = json::quote(&p.manifest_sha),
-                msz = p.manifest_size,
-                ssha = json::quote(&p.sig_sha),
-                ssz = p.sig_size,
-                parts = p.parts_json,
+                r#"{{"id":{},"name":{},"summary":"Test","license":"MIT","tags":[],"publisher":{{"id":"org.example","name":"Example","key":{}}},"versions":[{}]}}"#,
+                json::quote(&p.id),
+                json::quote(&p.name),
+                json::quote(&p.publisher_key_id),
+                versions.join(",")
             )
         })
         .collect();
@@ -1725,5 +1749,403 @@ fn a_chosen_plugin_or_app_adds_no_items() -> Result<(), String> {
     let r = install(&format!(r#""items":["s2"],"programs":["com.example.demo"],{grant}"#))?;
     assert!(r.member("result").is_some(), "{r:?}");
     assert_eq!(installed_there(&home.path), ["other", "app", "pad", "one"]);
+    Ok(())
+}
+
+/// The last release of a repository: nothing behind it to fetch, its index entry as given.
+fn listed(id: &str, version: &str, publisher: &Key, plugins: &[String]) -> PublishedPkg {
+    PublishedPkg {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        version: version.to_owned(),
+        publisher_key_id: key_id(&publisher.public_key()),
+        manifest_sha: "a".repeat(64),
+        manifest_size: 1,
+        sig_sha: "b".repeat(64),
+        sig_size: 1,
+        parts_json: "[]".to_owned(),
+        plugins_json: plugins.join(","),
+        yanked: String::new(),
+        needs: String::new(),
+    }
+}
+
+/// A device that knows one repository, a folder, its root key trusted for repositories; the official one is off.
+struct Shelf {
+    home: TempHome,
+    session: Session,
+    rpc: JsonRpc,
+    repo: PathBuf,
+    root: Key,
+    index: Key,
+}
+
+impl Shelf {
+    fn new(label: &str) -> Result<Self, String> {
+        let home = TempHome::new(label)?;
+        let repo = home.path.join("repo");
+        let mut s = Shelf { session: Session::new(48000.0, 256)?, rpc: JsonRpc::new(), repo, root: Key::from_seed(&[30u8; 32]), index: Key::from_seed(&[31u8; 32]), home };
+        let (at, key) = (json::quote(&s.repo.to_string_lossy()), s.root.public_key());
+        for (method, params) in [
+            ("packages.addRepository", format!(r#"{{"address":{at},"key":"{key}","name":"Shelf"}}"#)),
+            ("packages.enableRepository", r#"{"address":"https://packages.oscairn.org","enabled":false}"#.to_owned()),
+        ] {
+            let r = s.call(method, &params)?;
+            assert!(r.member("result").is_some(), "{r:?}");
+        }
+        Ok(s)
+    }
+
+    fn publish(&self, serial: u64, pkgs: &[PublishedPkg]) -> Result<(), String> {
+        write_repo_index(&self.repo, &self.root, &self.index, serial, pkgs)
+    }
+
+    fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
+        call(&mut self.rpc, &mut self.session, method, params)
+    }
+
+    /// A job run to its end.
+    fn job(&mut self, method: &str, params: &str) -> Result<Value, String> {
+        let r = self.call(method, params)?;
+        let id = as_u64(r.member("result").and_then(|r| r.member("job"))).map_err(|e| format!("{e}: {r:?}"))?;
+        poll_job(&mut self.rpc, &mut self.session, id)
+    }
+
+    /// What a lookup says of each plugin, "status reason detail package@version:checked ...", with the reply.
+    fn lookup(&mut self, params: &str) -> Result<(Vec<String>, Value), String> {
+        let done = self.job("packages.lookup", params)?;
+        assert_eq!(as_str(done.member("state"))?, "done", "{done:?}");
+        let l = done.member("lookup").ok_or("no lookup")?.clone();
+        let mut out = Vec::new();
+        for p in as_array(l.member("plugins"))? {
+            let mut words: Vec<String> = Vec::new();
+            for k in ["status", "reason", "detail"] {
+                words.push(as_str(p.member(k))?.to_owned());
+            }
+            for c in as_array(p.member("candidates"))? {
+                words.push(format!("{}@{}:{}", as_str(c.member("package"))?, as_str(c.member("version"))?, as_str(c.member("checked"))?));
+            }
+            words.retain(|w| !w.is_empty());
+            out.push(words.join(" "));
+        }
+        Ok((out, l))
+    }
+}
+
+/// `packages.lookup`'s plugins, each (id, version, locked).
+fn wanted(list: &[(&str, &str, &str)], rest: &str) -> String {
+    let one = |(id, version, sha): &(&str, &str, &str)| {
+        let sha = if sha.is_empty() { String::new() } else { format!(r#","sha256":"{sha}""#) };
+        format!(r#"{{"format":"clap","id":"{id}","version":"{version}"{sha}}}"#)
+    };
+    format!(r#"{{"plugins":[{}]{rest}}}"#, list.iter().map(one).collect::<Vec<_>>().join(","))
+}
+
+#[test]
+fn a_missing_plugin_is_found_by_its_exact_id_and_offered_only_when_it_can_be_shown() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Shelf::new("lookup-rules")?;
+    let (publisher, here, sha) = (Key::from_seed(&[32u8; 32]), platform(), "c".repeat(64));
+    let elsewhere = if here == "linux-arm64" { "macos-arm64" } else { "linux-arm64" };
+    let of = |ids: &[&str], platform: &str| -> Vec<String> { ids.iter().map(|id| offer("clap", id, "1.0.0", platform)).collect() };
+    let mut yanked = listed("org.example.duo", "2.1.0", &publisher, &of(&["org.example.a", "org.example.b"], &here));
+    yanked.yanked = "clicks".to_owned();
+    let mut again = listed("org.example.duo", "2.2.0", &publisher, &of(&["org.example.a", "org.example.b"], &here));
+    again.yanked = "clicks still".to_owned();
+    let mut old = listed("org.example.old", "1.0.0", &publisher, &of(&["org.example.old"], &here));
+    old.yanked = "loses its patch".to_owned();
+    let mut system = listed("org.example.system", "1.0.0", &publisher, &of(&["org.example.system"], &here));
+    system.needs = "999.0".to_owned();
+    s.publish(
+        1,
+        &[
+            yanked,
+            listed("org.example.duo", "1.0.0", &publisher, &of(&["org.example.a", "org.example.b"], &here)),
+            listed("org.example.duo", "2.0.0", &publisher, &of(&["org.example.a", "org.example.b"], &here)),
+            again,
+            old,
+            system,
+            listed("org.example.far", "1.0.0", &publisher, &of(&["org.example.far"], elsewhere)),
+            listed("org.example.next", "1.0.0", &publisher, &[offer("clap", "org.example.next", "3.0.0", &here), offer("clap", "org.example.next", "0.9.0", &here)]),
+        ],
+    )?;
+
+    // Never read: said so, not "not found"; and nothing was read to say it.
+    let ask = [("org.example.b", "1.0.0", sha.as_str())];
+    let (said, l) = s.lookup(&wanted(&ask, ""))?;
+    assert_eq!(said, ["notRead"], "{l:?}");
+    assert!(!s.home.path.join("Repositories").exists());
+
+    // Read once; then found with the repository gone: a lookup itself reads no network.
+    let (said, _) = s.lookup(&wanted(&ask, r#","refresh":true"#))?;
+    assert_eq!(said, ["available org.example.duo@2.0.0:digest"], "a two-plugin package by its second plugin's ID, its newest release not yanked");
+    let gone = s.home.path.join("gone");
+    fs::rename(&s.repo, &gone).map_err(|e| e.to_string())?;
+    let (said, l) = s.lookup(&wanted(
+        &[
+            ("org.example.b", "1.0.0", &sha),
+            ("org.example.b", "1.0.0", ""),
+            ("ORG.example.b", "1.0.0", &sha),
+            ("org.example.b", "1.0", &sha),
+            ("org.example", "1.0.0", &sha),
+            ("org.example.old", "1.0.0", &sha),
+            ("org.example.system", "1.0.0", &sha),
+            ("org.example.far", "1.0.0", &sha),
+            ("org.example.next", "1.0.0", &sha),
+            ("org.example.next", "4.0.0", &sha),
+        ],
+        "",
+    ))?;
+    assert_eq!(
+        said,
+        [
+            "available org.example.duo@2.0.0:digest",
+            "unavailable publisher Shelf", // no locked build and no installed copy: nothing shows it is the same plugin
+            "notFound",
+            "notFound", // the same number written another way is another version
+            "notFound",
+            "available org.example.old@1.0.0:digest",
+            "unavailable system 999.0",
+            "unavailable platform",
+            "newer 3.0.0",
+            "notFound",
+        ],
+        "{l:?}"
+    );
+    let old = as_array(l.member("plugins"))?.get(5).and_then(|p| as_array(p.member("candidates")).ok()?.first().cloned()).ok_or("no candidate")?;
+    assert_eq!(as_str(old.member("yanked"))?, "loses its patch");
+    assert_eq!(as_str(old.member("repositoryName"))?, "Shelf");
+
+    // A refresh that fails says why and looks in what was read before.
+    let (said, l) = s.lookup(&wanted(&ask, r#","refresh":true"#))?;
+    assert_eq!(said, ["available org.example.duo@2.0.0:digest"]);
+    let looked = as_array(l.member("repositories"))?.first().ok_or("no repository")?;
+    assert!(!as_str(looked.member("error"))?.is_empty() && looked.member("read") == Some(&Value::Bool(true)), "{looked:?}");
+
+    // Off, or its key no longer trusted: not looked in.
+    let at = json::quote(&s.repo.to_string_lossy());
+    let _ = s.call("packages.enableRepository", &format!(r#"{{"address":{at},"enabled":false}}"#))?;
+    assert_eq!(s.lookup(&wanted(&ask, ""))?.0, ["notFound"]);
+    let _ = s.call("packages.enableRepository", &format!(r#"{{"address":{at},"enabled":true}}"#))?;
+    let revoke = format!(r#"{{"key":"{}","name":"T","scope":["repositories"],"revoked":true}}"#, s.root.public_key());
+    let _ = s.call("trust.set", &revoke)?;
+    assert_eq!(s.lookup(&wanted(&ask, ""))?.0, ["notRead"]);
+    Ok(())
+}
+
+#[test]
+fn a_withdrawn_release_is_never_offered() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Shelf::new("lookup-withdrawn")?;
+    let (publisher, sha) = (Key::from_seed(&[32u8; 32]), "c".repeat(64));
+    s.publish(1, &[listed("org.example.a", "1.0.0", &publisher, &[offer("clap", "org.example.a", "1.0.0", &platform())])])?;
+    let ask = wanted(&[("org.example.a", "1.0.0", &sha)], "");
+    let _ = s.lookup(&ask.replace("]}", r#"],"refresh":true}"#))?;
+    assert_eq!(s.lookup(&ask)?.0, ["available org.example.a@1.0.0:digest"]);
+    let kept = s.home.path.join("Repositories").join(s.root.public_key()).join("org.example.repo.revocations.json");
+    let list = |versions: &str, builds: &str| format!(r#"{{"format":"oscairn.repository-revocations","version":1,"keys":[],"versions":[{versions}],"builds":[{builds}]}}"#);
+    write_file(&kept, list(r#"{"id":"org.example.a","version":"1.0.0","reason":"malware","date":"2026-01-01"}"#, "").as_bytes())?;
+    assert_eq!(s.lookup(&ask)?.0, ["unavailable withdrawn malware"]);
+    write_file(&kept, list("", &format!(r#"{{"sha256":"{sha}","reason":"bad build","date":"2026-01-01"}}"#)).as_bytes())?;
+    assert_eq!(s.lookup(&ask)?.0, ["unavailable withdrawn bad build"], "its locked build is the withdrawn one");
+    write_file(&kept, list("", "").as_bytes())?;
+    let revoke = format!(r#"{{"key":"{}","name":"T","scope":["plugins"],"revoked":true}}"#, publisher.public_key());
+    let _ = s.call("trust.set", &revoke)?;
+    assert_eq!(s.lookup(&ask)?.0, ["unavailable withdrawn its publisher's key is revoked on this device"]);
+    Ok(())
+}
+
+#[test]
+fn a_hostile_lookup_or_index_is_refused_or_left_out() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Shelf::new("lookup-hostile")?;
+    let sha = "c".repeat(64);
+    for bad in [
+        r#"{"plugins":7}"#.to_owned(),
+        r#"{"plugins":[7]}"#.to_owned(),
+        r#"{"plugins":[{"format":"clap","id":"a"}]}"#.to_owned(),
+        r#"{"plugins":[{"format":"vst3","id":"a","version":"1"}]}"#.to_owned(),
+        r#"{"plugins":[],"look":true}"#.to_owned(),
+        r#"{"plugins":[],"refresh":1}"#.to_owned(),
+        wanted(&[("", "1", "")], ""),
+        wanted(&[("a b", "1", "")], ""),
+        wanted(&[("a", "", "")], ""),
+        wanted(&[(&"a".repeat(257), "1", "")], ""),
+        wanted(&[("a", "1", "abc")], ""),
+        wanted(&[("a", "1", &"C".repeat(64))], ""),
+        format!(r#"{{"plugins":[{}]}}"#, vec!["{}"; 4097].join(",")),
+    ] {
+        assert_eq!(err_code(&s.call("packages.lookup", &bad)?)?, "-32602", "{}", bad.get(..80).unwrap_or(&bad));
+    }
+    // `locked` always names a build.
+    let at = json::quote(&s.repo.to_string_lossy());
+    for locked in [r#"[{"format":"clap","id":"a","version":"1"}]"#, r#"[{"format":"clap","id":"a","version":"1","sha256":""}]"#, "7"] {
+        assert_eq!(err_code(&s.call("packages.install", &format!(r#"{{"source":{at},"id":"p","locked":{locked}}}"#))?)?, "-32602", "{locked}");
+    }
+
+    // Entries that are no plugin are left out; the ones beside them are found, and the Catalog still reads.
+    let good = offer("clap", "org.example.a", "1.0.0", &platform());
+    let odd = [
+        "7".to_owned(),
+        "null".to_owned(),
+        r#"{"format":"clap","id":7,"version":"1.0.0","platforms":[]}"#.to_owned(),
+        r#"{"format":"vst3","id":"org.example.v","version":"1.0.0","platforms":[]}"#.to_owned(),
+        r#"{"format":"clap","id":"org.example.s p","version":"1.0.0","platforms":7}"#.to_owned(),
+        good,
+        r#"{"format":"clap","id":"org.example.n","version":"1.0.0","platforms":{"a":1}}"#.to_owned(),
+    ];
+    s.publish(5, &[listed("org.example.odd", "1.0.0", &Key::from_seed(&[32u8; 32]), &odd)])?;
+    let ask = wanted(&[("org.example.a", "1.0.0", &sha), ("org.example.n", "1.0.0", &sha)], "");
+    let found = ["available org.example.odd@1.0.0:digest", "unavailable platform"];
+    assert_eq!(s.lookup(&ask.replace("]}", r#"],"refresh":true}"#))?.0, found);
+    let listing = s.job("packages.list", &format!(r#"{{"source":{at}}}"#))?;
+    assert_eq!(as_str(listing.member("state"))?, "done", "{listing:?}");
+    assert!(listing.member("lookup").is_none(), "only a lookup's job answers with one");
+
+    // A kept index that is damaged, older than one seen, or one of two under the key is not looked in.
+    let folder = s.home.path.join("Repositories").join(s.root.public_key());
+    let kept = folder.join("org.example.repo.index.json");
+    let whole = fs::read_to_string(&kept).map_err(|e| e.to_string())?;
+    write_file(&kept, whole.replace(r#""serial":5"#, r#""serial":4"#).as_bytes())?;
+    assert_eq!(s.lookup(&ask)?.0, ["notRead", "notRead"]);
+    write_file(&kept, whole.get(..whole.len() / 2).unwrap_or_default().as_bytes())?;
+    let (said, l) = s.lookup(&ask)?;
+    assert_eq!(said, ["notRead", "notRead"]);
+    assert!(!as_str(as_array(l.member("repositories"))?.first().and_then(|r| r.member("error")))?.is_empty());
+    write_file(&kept, whole.as_bytes())?;
+    assert_eq!(s.lookup(&ask)?.0, found);
+    write_file(&folder.join("org.example.second.index.json"), whole.as_bytes())?;
+    assert_eq!(s.lookup(&ask)?.0, ["notRead", "notRead"]);
+    Ok(())
+}
+
+/// One package whose build of a plugin is `bytes`, published by `key`.
+fn one_plugin(s: &Shelf, package: &str, plugin: &str, version: &str, bytes: &[u8], key: &Key) -> Result<(PublishedPkg, String), String> {
+    let build = s.home.path.join(format!("src-{package}-{version}"));
+    write_file(&build.join("synth.clap"), bytes)?;
+    let digest = bundle_digest(&build.join("synth.clap")).map_err(|e| e.to_string())?;
+    let sig = key.sign(&build_message("clap", plugin, version, &platform(), &digest));
+    let manifest = Manifest::parse(
+        format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"{package}","name":"Synth","release":"{version}","license":"MIT","dependencies":{{"packages":[]}},"#,
+                r#""plugins":[{{"format":"clap","id":"{plugin}","version":"{version}","name":"Synth"}}],"#,
+                r#""parts":[{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z}","size":1}},"installed":1,"builds":[{{"format":"clap","id":"{plugin}","version":"{version}","path":"synth.clap","sha256":"{digest}","signatures":[{{"key":"{k}","signature":"{sig}"}}]}}]}}]}}"#,
+            ),
+            package = package,
+            plugin = plugin,
+            version = version,
+            plat = platform(),
+            z = "1".repeat(64),
+            digest = digest,
+            k = sig.key,
+            sig = sig.signature,
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let olib = s.home.path.join(format!("{package}-{version}.olib"));
+    let _ = oscairn_package::write::write(&olib, &manifest, std::slice::from_ref(&build), Some(key)).map_err(|e| e.to_string())?;
+    Ok((publish_olib_to_repo(&s.repo, &olib, key)?, digest))
+}
+
+#[test]
+fn a_locked_install_takes_only_the_build_it_was_saved_with() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Shelf::new("lookup-locked")?;
+    let (publisher, other) = (Key::from_seed(&[32u8; 32]), Key::from_seed(&[33u8; 32]));
+    let plugin = "org.example.synth";
+    let (first, digest) = one_plugin(&s, "org.example.pack", plugin, "1.0.0", b"saved with this", &publisher)?;
+    let (second, _) = one_plugin(&s, "org.example.pack", plugin, "2.0.0", b"the next one", &publisher)?;
+    let (twin, _) = one_plugin(&s, "org.example.twin", plugin, "2.0.0", b"somebody else's", &other)?;
+    s.publish(1, &[first, second, twin])?;
+    for key in [&publisher, &other] {
+        let _ = s.call("trust.set", &format!(r#"{{"key":"{}","name":"T","scope":["plugins"],"revoked":false}}"#, key.public_key()))?;
+    }
+    let at = json::quote(&s.repo.to_string_lossy());
+    let install = |s: &mut Shelf, locked: &str| s.job("packages.install", &format!(r#"{{"source":{at},"id":"org.example.pack","version":"1.0.0","locked":[{locked}]}}"#));
+    let lock = |id: &str, sha: &str| format!(r#"{{"format":"clap","id":"{id}","version":"1.0.0","sha256":"{sha}"}}"#);
+    let store = s.home.path.join("Plugins/clap");
+
+    let r = install(&mut s, &format!("{},{}", lock(plugin, &"d".repeat(64)), lock("org.example.absent", &digest)))?;
+    assert_eq!((as_str(r.member("state"))?, as_str(r.member("reason"))?), ("failed", "other-build"), "{r:?}");
+    assert_eq!(as_str(r.member("error"))?, "refused: not the build this was saved with: org.example.synth 1.0.0, org.example.absent 1.0.0");
+    assert!(!store.join(plugin_folder_name(plugin, "1.0.0")).exists(), "nothing was installed");
+    let r = install(&mut s, &lock(plugin, &digest))?;
+    assert_eq!(as_str(r.member("state"))?, "done", "{r:?}");
+    assert!(store.join(plugin_folder_name(plugin, "1.0.0")).join(platform()).join("synth.clap").is_file());
+
+    // With a copy here, its publisher's other version needs no locked build; another publisher's of the same ID still does.
+    let (said, _) = s.lookup(&wanted(&[(plugin, "1.0.0", ""), (plugin, "2.0.0", "")], ""))?;
+    assert_eq!(said, ["installed", "available org.example.pack@2.0.0:publisher"]);
+
+    // A second repository with the same package: the one the installed copy came from is offered first, whatever the order.
+    let (mirror, root) = (s.home.path.join("mirror"), Key::from_seed(&[34u8; 32]));
+    let ids = [offer("clap", plugin, "2.0.0", &platform())];
+    write_repo_index(&mirror, &root, &s.index, 1, &[listed("org.example.pack", "2.0.0", &publisher, &ids)])?;
+    let (mirror, recorded) = (mirror.to_string_lossy().into_owned(), s.home.path.join("packages.json"));
+    let _ = s.call("packages.addRepository", &format!(r#"{{"address":{},"key":"{}","name":"Mirror"}}"#, json::quote(&mirror), root.public_key()))?;
+    let ask = wanted(&[(plugin, "2.0.0", "")], r#","refresh":true"#);
+    let names = |l: &Value| -> Result<Vec<String>, String> {
+        let first = as_array(l.member("plugins"))?.first().ok_or("no plugin")?;
+        as_array(first.member("candidates"))?.iter().map(|c| as_str(c.member("repositoryName")).map(str::to_owned)).collect()
+    };
+    assert_eq!(names(&s.lookup(&ask)?.1)?, ["Shelf", "Mirror"]);
+    let record = fs::read_to_string(&recorded).map_err(|e| e.to_string())?;
+    let from = json::quote(&s.repo.to_string_lossy());
+    assert!(record.contains(&from), "{record}");
+    write_file(&recorded, record.replace(&from, &json::quote(&mirror)).as_bytes())?;
+    assert_eq!(names(&s.lookup(&ask)?.1)?, ["Mirror", "Shelf"]);
+
+    // A record of another build than the one here vouches for no publisher.
+    let other_build = record.replacen(r#""signers":"#, r#""otherBuild":true,"signers":"#, 1).replacen(r#""otherBuild":false,"#, "", 1);
+    write_file(&recorded, other_build.as_bytes())?;
+    assert_eq!(s.lookup(&wanted(&[(plugin, "2.0.0", "")], ""))?.0, ["unavailable publisher Shelf"]);
+    Ok(())
+}
+
+#[test]
+fn with_no_plugins_named_the_open_performances_missing_ones_are_looked_up() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = Shelf::new("lookup-open")?;
+    let (plugin, here, sha) = ("org.example.gone", platform(), "c".repeat(64));
+    s.publish(1, &[listed("org.example.pack", "1.0.0", &Key::from_seed(&[32u8; 32]), &[offer("clap", plugin, "1.0.0", &here)])])?;
+    assert_eq!(s.lookup(r#"{"refresh":true}"#)?.0, Vec::<String>::new(), "an empty Performance misses nothing");
+
+    let node = |n: u32| {
+        format!(
+            r#"{{"key":"node-00000{n}","name":"Synth {n}","plugin":{{"format":"clap","id":"{plugin}","version":"1.0.0","pathHint":"/nonexistent/gone.clap"}},"engine":"node-00000{n}","inputs":[],"outputs":[{{"id":0,"channels":2,"flags":0}}],"noteInputs":0,"noteOutputs":0,"assets":[],"enabled":true,"sound":null}}"#
+        )
+    };
+    let lock = |platform: &str, sha: &str| format!(r#"{{"format":"clap","id":"{plugin}","version":"1.0.0","platform":"{platform}","sha256":"{sha}"}}"#);
+    let elsewhere = if here == "linux-arm64" { "macos-arm64" } else { "linux-arm64" };
+    let bank = format!("[{}]", vec![r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#; 16].join(","));
+    let banks = format!("[{}]", vec![bank; 8].join(","));
+    let doc = format!(
+        concat!(
+            r#"{{"format":"oscairn.performance","version":14,"info":{{"id":"0123456789abcdef","name":"Gone","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null}},"#,
+            r#""libraries":[],"dependencies":{{"items":[]}},"transport":{{"tempo":120,"clockSource":"internal"}},"audioInputs":[],"audioOutputs":[{{"id":0,"channels":2,"flags":0}}],"#,
+            r#""nodes":[{},{}],"wires":[],"parts":[],"mappings":[],"pads":{{"bank":0,"banks":{banks}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{{"level":1,"pan":0}},"#,
+            r#""scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{{"plugins":[{},{}]}}}}"#,
+        ),
+        node(1),
+        node(2),
+        lock(elsewhere, &"d".repeat(64)),
+        lock(&here, &sha),
+        banks = banks,
+    );
+    let dir = s.home.path.join("Gone.oscairn");
+    write_file(&dir.join("performance.json"), doc.as_bytes())?;
+    for n in 1..=2 {
+        write_file(&dir.join(format!("nodes/node-00000{n}/snapshot")), b"")?;
+    }
+    let loaded = s.call("performance.load", &format!(r#"{{"directory":{}}}"#, json::quote(&dir.to_string_lossy())))?;
+    assert!(loaded.member("result").is_some(), "{loaded:?}");
+    assert_eq!(s.session.session_status().failures.len(), 2, "both stand in");
+
+    let (said, l) = s.lookup("{}")?;
+    assert_eq!(said, ["available org.example.pack@1.0.0:digest"], "once, by this platform's locked build");
+    assert_eq!(as_str(as_array(l.member("plugins"))?.first().and_then(|p| p.member("sha256")))?, sha);
+    assert!(!s.home.path.join("Plugins").exists(), "a lookup installs nothing");
     Ok(())
 }

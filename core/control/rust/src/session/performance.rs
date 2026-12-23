@@ -640,7 +640,7 @@ fn newest(path: &Path) -> Option<SystemTime> {
 }
 
 /// performance.cpp's lv2Path.
-fn lv2_path(path: &str) -> bool {
+pub(super) fn lv2_path(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|e| e == "lv2")
 }
 

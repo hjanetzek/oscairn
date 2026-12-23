@@ -1849,6 +1849,26 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `packages.install`. Exact hash matches come first, then, when `id` is given, same-ID entries with
   another hash (`exact: false`); newest stable, non-yanked releases come first in each group. The
   index builder computes each library part's `typed` entries from the item documents and files.
+- `packages.lookup` takes optional `plugins` and `refresh`, with the `system` permission, and returns
+  `{job}` like `packages.list` ([RFC 0031](rfcs/0031-package-repository-and-distribution.md#finding-missing-plugins)):
+  a job that finds which package brings a plugin, and installs nothing. The Rust engine has it; the C++ one
+  answers "Method not found", so it is not in `hello`'s capabilities. `plugins` holds at most 4096, each
+  `{format,id,version}` and optional `sha256`, its build's digest for this platform; without it, the
+  open Performance's plugins that are not here, with the digests its lock holds. The enabled repositories
+  are looked in as last read, with no network; `refresh` `true` reads each again first (one that fails
+  is looked in as it was last read). `packages.job` then has `lookup`, `{plugins,repositories}`. Each of
+  `plugins` is `{format,id,version,sha256,status,reason,detail,candidates}`, matched by the exact bytes of
+  format, ID and version. `status` is `installed`; `available`, with `candidates`; `newer`, only a newer
+  version (`detail`) being published, which is not offered; `unavailable`, its `reason` being `publisher`
+  (nothing shows that the one in the repository `detail` names is the same plugin), `withdrawn` (`detail`
+  says why), `platform` or `system` (it needs Oscairn `detail`); `notFound`; or `notRead`, when it was not
+  found and an enabled repository has not been read here. A candidate, at most 4 and best first, is
+  `{repository,repositoryName,package,version,yanked,publisher,publisherKey,size,installed,checked}`, for
+  `packages.install`'s `source`, `id` and `version`; a yanked one is offered with its publisher's reason in
+  `yanked`. `checked` says why it may be offered: `publisher`, the publisher of a copy of the plugin
+  installed here; or `digest`, when only the locked build can show it: install it with `locked`. Each of
+  `repositories` is `{address,name,read,serial,error}`: whether there was an index to look in, and why
+  reading it failed.
 - `packages.list` takes `{source}` and `packages.install` takes `{source,id}` and optional
   `version`, `acceptUnsignedCode` and `replace`; each returns `{job}` at once and goes on in the engine,
   off its control thread ([RFC 0031](rfcs/0031-package-repository-and-distribution.md)).
@@ -1908,10 +1928,13 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   is kept and noted, unless `replace` is true: the user chose to install the repository's build
   over it, which nothing does on its own. That is refused while the open Performance plays the
   build, as `plugins.remove` is. One job runs at a time; another is refused with reason `busy`.
+  `packages.install` also takes `locked` (the Rust engine only), a list of `{format,id,version,sha256}`: a
+  package whose build of one of them for this platform is another one, or that brings none, fails the job
+  with reason `other-build`, naming each, before any of its parts is fetched.
 - `packages.job` takes `{job}` and returns `{job,state,error,reason,repository,name,claimedName,rootKey,serial,
   packages,package,version,installed}`, and `progress` while an install runs. `state` is `running`, `done` or `failed`, `error`
   saying why; `reason` is `unknown-source` or `permissions` when `state` is `failed` for its code, `canceled` when
-  `packages.cancel` ended it, empty otherwise. `progress` is `{downloaded,total}` in bytes: those of the blobs here so far
+  `packages.cancel` ended it, `other-build` when it is not the build asked for (`locked`), empty otherwise. `progress` is `{downloaded,total}` in bytes: those of the blobs here so far
   (a resumed blob's earlier bytes counted) and of all to download as far as known yet. `total` is 0 until the first
   listings are read and grows as they, and each package it needs, name more; both stay 0 for a version 3 release. `rootKey` is the repository's root key once read. `name` is this device's name for
   the repository read, as `packages.repositories` gives it: the one at `source`'s address, or for

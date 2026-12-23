@@ -29,7 +29,7 @@ use crate::files::signing::{self, read_signatures, write_signatures};
 use crate::files::{data_home, write_atomically, write_atomically_bytes};
 use crate::json::{self, quote, Value};
 use oscairn_package::container::Container;
-use oscairn_package::manifest::{Item, Kind, Part};
+use oscairn_package::manifest::{Item, Kind, Manifest, Part};
 use oscairn_package::read::{self as pkg_read, Package as Package4, PartState, Selection, SkipPart};
 use oscairn_package::rules::{plain_id, platform};
 use oscairn_package::signing::{item_message, key_id, verify, Signature};
@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const OSCAIRN_VERSION: &str = match option_env!("OSCAIRN_VERSION") {
+pub(super) const OSCAIRN_VERSION: &str = match option_env!("OSCAIRN_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
@@ -179,6 +179,8 @@ pub struct PackageJob {
     pub installed: Installed,
     /// While an install runs: the bytes downloaded, and those to download in all as far as is known yet.
     pub progress: Option<(u64, u64)>,
+    /// What `packages.lookup` found, for its jobs only.
+    pub lookup: Option<super::Lookup>,
 }
 
 /// Failure starting a package job (`packages.list`, and in slice 7b `packages.install` / `addPart`).
@@ -187,6 +189,13 @@ pub enum PackageJobError {
     Invalid(String),
     Busy(String),
     Failed(String),
+}
+
+/// What every job reads first (`Session::job_start`).
+pub(super) struct JobStart {
+    pub(super) trusted: Vec<String>,
+    pub(super) revoked: Vec<String>,
+    pub(super) known: Vec<packages::Repository>,
 }
 
 struct Staged4 {
@@ -1481,6 +1490,7 @@ fn restore4(
     asset_versions: &BTreeMap<String, String>,
     lists: &Lists,
     download: &Download,
+    locked: &[super::WantedPlugin],
 ) -> Result<Package4, String> {
     let what = format!("{} {}", package.id, pick.version);
     if pick.manifest_size > MAX_MANIFEST_BYTES || pick.signature_size > 4096 {
@@ -1520,6 +1530,7 @@ fn restore4(
     if !w.reason.is_empty() {
         return Err(refuse(packages::withdrawn_saying(&package.id, &pick.version, &w)));
     }
+    check_locked(&manifest, locked, &platform())?; // before any part is fetched
     let mut container = Container::open(&box_dir).map_err(format_package4_error)?.with_store(cache.clone());
     let local_manifest = from.local(&repository::blob_path(&pick.manifest_sha256))?;
     if !local_manifest.as_os_str().is_empty() {
@@ -1637,6 +1648,25 @@ struct Fetched4 {
     optional: Vec<String>,
 }
 
+/// The start of the refusal of a package that does not hold the locked builds (reason `other-build`).
+const OTHER_BUILD: &str = "refused: not the build this was saved with: ";
+
+/// Refuses a package whose build of a locked plugin for this platform is another one, or that brings none of it.
+fn check_locked(manifest: &Manifest, locked: &[super::WantedPlugin], this_platform: &str) -> Result<(), String> {
+    let other: Vec<String> = locked
+        .iter()
+        .filter(|w| {
+            !manifest.parts.iter().any(|q| q.platform == this_platform && q.builds.iter().any(|b| b.format == w.format && b.id == w.id && b.version == w.version && b.sha256 == w.sha256))
+        })
+        .map(|w| format!("{} {}", w.id, w.version))
+        .collect();
+    if other.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{OTHER_BUILD}{}", other.join(", ")))
+    }
+}
+
 struct ResolveCtx<'a> {
     from: &'a mut dyn repository::Source,
     index: &'a repository::Index,
@@ -1647,6 +1677,8 @@ struct ResolveCtx<'a> {
     held: &'a [SkipPart],
     asset_versions: &'a BTreeMap<String, String>,
     download: &'a Download,
+    /// The builds the package asked for must hold.
+    locked: &'a [super::WantedPlugin],
     fetched: Vec<Option<Fetched4>>,
     staging_dirs: Vec<PathBuf>,
     order: Vec<usize>,
@@ -1669,7 +1701,8 @@ impl ResolveCtx<'_> {
         };
         let into = staging_folder("install")?;
         self.staging_dirs.push(into.clone());
-        let got = restore4(self.from, p, v, &into, &picked, self.held, self.asset_versions, self.lists, self.download)?;
+        let locked = if self.fetched.is_empty() { self.locked } else { &[] };
+        let got = restore4(self.from, p, v, &into, &picked, self.held, self.asset_versions, self.lists, self.download, locked)?;
         if got.manifest_sha256 != v.manifest_sha256 || got.manifest.id != p.id || got.manifest.release != v.version {
             return Err(format!("refused: the package file for {} {} is not the release the index names", p.id, v.version));
         }
@@ -1794,17 +1827,17 @@ fn open_source(source: &str, cancel: Arc<AtomicBool>) -> Result<Box<dyn reposito
 }
 
 /// The keys a repository is read with: those trusted for repositories, those revoked, and the only ones its source may have.
-struct RootKeys {
-    trusted: Vec<String>,
-    revoked: Vec<String>,
-    expected: Vec<String>,
+pub(super) struct RootKeys {
+    pub(super) trusted: Vec<String>,
+    pub(super) revoked: Vec<String>,
+    pub(super) expected: Vec<String>,
 }
 
 /// `readRepository` (`packages.cpp`): a repository's root and index read and checked from `source`, its serial taken, and
 /// its revocation list and mirrors kept. When a known repository's web address fails, each mirror its last root named is
 /// read in its place: held to the root key recorded for that address and to the serials seen, so a mirror can serve this
 /// repository, not older than seen, or nothing. Returns the place that answered, and its index.
-fn read_repository(source: &str, cancel: &Arc<AtomicBool>, keys: &RootKeys, known: &[Repository], seen: &mut Seen) -> Result<(Box<dyn repository::Source>, Index), String> {
+pub(super) fn read_repository(source: &str, cancel: &Arc<AtomicBool>, keys: &RootKeys, known: &[Repository], seen: &mut Seen) -> Result<(Box<dyn repository::Source>, Index), String> {
     let kept_dir = data_home()?.join("Repositories");
     let read = |place: &str, seen: &mut Seen| {
         let mut from = open_source(place, Arc::clone(cancel))?;
@@ -3250,6 +3283,149 @@ impl Session {
 
     /// `Session::listRepository` (`packages.cpp:457`).
     pub fn list_repository(&mut self, source: &str) -> Result<u64, PackageJobError> {
+        let JobStart { trusted, revoked, known } = self.job_start()?;
+        let have = self.installed_packages().map_err(PackageJobError::Failed)?;
+        let ships = self.shipped_repositories();
+        let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
+        let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
+        let keys = RootKeys { trusted, revoked, expected };
+
+        let source_owned = source.to_owned();
+        Ok(self.start_job(move |out, cancel| {
+            let mut seen = Seen::default();
+            let read = read_repository(&source_owned, &cancel, &keys, &known, &mut seen);
+            out.root_key = seen.root_key;
+            out.claimed_name = seen.name;
+            let (_, index) = read?;
+            if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {
+                out.name = r.name.clone();
+            }
+            out.repository = index.repository.clone();
+            out.serial = index.serial;
+            let official_key = packages::official().key;
+            let lists = Lists {
+                own: vec![index.revoked],
+                official: if index.root_key == official_key {
+                    Vec::new()
+                } else {
+                    packages::kept_revocations(&official_key)?
+                },
+                own_name: if out.name.is_empty() { packages::address_of(&source_owned) } else { out.name.clone() },
+                official_name,
+            };
+            let r = packages::known_as(&known, &source_owned, &index.root_key);
+            let address = if packages::web(&source_owned) {
+                packages::address_of(&source_owned)
+            } else if let Some(found) = r.filter(|x| packages::web(&x.address)) {
+                found.address.clone()
+            } else {
+                String::new()
+            };
+            let this_platform = platform();
+            let all_packages = index.packages;
+            for p in &all_packages {
+                let mut listed = RepositoryPackage {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    summary: p.summary.clone(),
+                    license: p.license.clone(),
+                    publisher: p.publisher_name.clone(),
+                    publisher_key: p.publisher_key.clone(),
+                    tags: p.tags.clone(),
+                    versions: Vec::new(),
+                };
+                let pub_keys = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
+                for v in &p.versions {
+                    let incompatible = repository::incompatible(v, OSCAIRN_VERSION, &this_platform);
+                    let withdrawn = packages::withdrawal(&lists, &p.id, &v.version, &pub_keys, &[]);
+                    let parts: Vec<PackagePartInfo> = v
+                        .parts
+                        .iter()
+                        .map(|q| PackagePartInfo {
+                            kind: q.kind.clone(),
+                            role: q.role.clone(),
+                            id: q.id.clone(),
+                            version: q.version.clone(),
+                            name: String::new(),
+                            platform: String::new(),
+                            items: u32::try_from(q.items).unwrap_or(u32::MAX),
+                            size: q.size,
+                            installed: q.installed,
+                            here: true,
+                            status: String::new(),
+                        })
+                        .collect();
+                    let exports: Vec<(String, String)> = if address.is_empty() {
+                        Vec::new()
+                    } else {
+                        v.exports
+                            .iter()
+                            .map(|e| {
+                                let suffix = if e.is_empty() { String::new() } else { format!("-{e}") };
+                                let url = format!("{address}/exports/{}/{}/{}-{}{suffix}.olib", p.id, v.version, p.id, v.version);
+                                (e.clone(), url)
+                            })
+                            .collect()
+                    };
+                    let models_for = v.models_for.as_ref().map(|(mid, mver)| {
+                        let inst = have.iter().any(|h| h.id == *mid && (mver.is_empty() || h.version.is_empty() || !repository::older(&h.version, mver)));
+                        if inst {
+                            return ModelsFor { id: mid.clone(), version: mver.clone(), installed: true, ..ModelsFor::default() };
+                        }
+                        let in_this = all_packages.iter().any(|q| {
+                            q.id == *mid
+                                && q.versions.iter().any(|cv| {
+                                    let qk = if q.publisher_key.is_empty() { Vec::new() } else { vec![q.publisher_key.clone()] };
+                                    cv.yanked.is_empty()
+                                        && (cv.channel.is_empty() || cv.channel == "stable")
+                                        && packages::withdrawal(&lists, &q.id, &cv.version, &qk, &[]).reason.is_empty()
+                                        && (mver.is_empty() || !repository::older(&cv.version, mver))
+                                })
+                        });
+                        let (repo, repo_name) = if in_this {
+                            (if address.is_empty() { packages::address_of(&source_owned) } else { address.clone() }, out.name.clone())
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        let what = if mver.is_empty() { mid.clone() } else { format!("{mid} {mver} or later") };
+                        let tail = if repo.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (available from {})", if repo_name.is_empty() { &repo } else { &repo_name })
+                        };
+                        ModelsFor {
+                            id: mid.clone(),
+                            version: mver.clone(),
+                            installed: false,
+                            warning: format!("These models are for {what}, which is not installed{tail}"),
+                            repository: repo,
+                            repository_name: repo_name,
+                        }
+                    });
+                    listed.versions.push(PackageVersion {
+                        version: v.version.clone(),
+                        channel: v.channel.clone(),
+                        yanked: v.yanked.clone(),
+                        incompatible,
+                        sha256: v.manifest_sha256.clone(),
+                        size: v.size,
+                        installed: v.installed,
+                        types: v.types.iter().cloned().collect(),
+                        dependencies: v.dependencies.clone(),
+                        withdrawn,
+                        parts,
+                        exports,
+                        models_for,
+                    });
+                }
+                out.packages.push(listed);
+            }
+            Ok(())
+        }))
+    }
+
+    /// The keys and repositories a job works with; Busy while another runs.
+    pub(super) fn job_start(&mut self) -> Result<JobStart, PackageJobError> {
         if let Some(id) = self.packages_install.package_work.as_ref().map(|w| w.id) {
             if self.package_job(id).is_ok_and(|j| j.state == "running") {
                 return Err(PackageJobError::Busy("a package job is running; wait for it to finish".to_owned()));
@@ -3261,12 +3437,11 @@ impl Session {
         })?;
         let (trusted, revoked) = extract_trust_keys(&all_keys);
         let known = self.repositories().map_err(|e| PackageJobError::Failed(e.to_string()))?;
-        let have = self.installed_packages().map_err(PackageJobError::Failed)?;
-        let ships = self.shipped_repositories();
-        let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
-        let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
-        let keys = RootKeys { trusted, revoked, expected };
+        Ok(JobStart { trusted, revoked, known })
+    }
 
+    /// Runs a job that installs nothing on its own thread, filling in what `packages.job` answers when it ends.
+    pub(super) fn start_job(&mut self, run: impl FnOnce(&mut PackageJob, Arc<AtomicBool>) -> Result<(), String> + Send + 'static) -> u64 {
         self.packages_install.package_jobs += 1;
         let id = self.packages_install.package_jobs;
         let download = Arc::new(Download::default());
@@ -3278,153 +3453,18 @@ impl Session {
             models_for_in_repo: false,
             canceled: false,
         }));
-        let source_owned = source.to_owned();
-        let download_bg = Arc::clone(&download);
-        let shared_bg = Arc::clone(&shared);
-
+        let (download_bg, shared_bg) = (Arc::clone(&download), Arc::clone(&shared));
         // Drop the previous completed job (joins its thread) before starting the next.
         self.packages_install.package_work = None;
         let handle = thread::spawn(move || {
             let mut out = PackageJob { id, ..PackageJob::default() };
-            let run = (|| -> Result<(), String> {
-                let mut seen = Seen::default();
-                let read = read_repository(&source_owned, &download_bg.cancel, &keys, &known, &mut seen);
-                out.root_key = seen.root_key;
-                out.claimed_name = seen.name;
-                let (_, index) = read?;
-                if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {
-                    out.name = r.name.clone();
-                }
-                out.repository = index.repository.clone();
-                out.serial = index.serial;
-                let official_key = packages::official().key;
-                let lists = Lists {
-                    own: vec![index.revoked],
-                    official: if index.root_key == official_key {
-                        Vec::new()
-                    } else {
-                        packages::kept_revocations(&official_key)?
-                    },
-                    own_name: if out.name.is_empty() { packages::address_of(&source_owned) } else { out.name.clone() },
-                    official_name,
-                };
-                let r = packages::known_as(&known, &source_owned, &index.root_key);
-                let address = if packages::web(&source_owned) {
-                    packages::address_of(&source_owned)
-                } else if let Some(found) = r.filter(|x| packages::web(&x.address)) {
-                    found.address.clone()
-                } else {
-                    String::new()
-                };
-                let this_platform = platform();
-                let all_packages = index.packages;
-                for p in &all_packages {
-                    let mut listed = RepositoryPackage {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                        summary: p.summary.clone(),
-                        license: p.license.clone(),
-                        publisher: p.publisher_name.clone(),
-                        publisher_key: p.publisher_key.clone(),
-                        tags: p.tags.clone(),
-                        versions: Vec::new(),
-                    };
-                    let pub_keys = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
-                    for v in &p.versions {
-                        let incompatible = repository::incompatible(v, OSCAIRN_VERSION, &this_platform);
-                        let withdrawn = packages::withdrawal(&lists, &p.id, &v.version, &pub_keys, &[]);
-                        let parts: Vec<PackagePartInfo> = v
-                            .parts
-                            .iter()
-                            .map(|q| PackagePartInfo {
-                                kind: q.kind.clone(),
-                                role: q.role.clone(),
-                                id: q.id.clone(),
-                                version: q.version.clone(),
-                                name: String::new(),
-                                platform: String::new(),
-                                items: u32::try_from(q.items).unwrap_or(u32::MAX),
-                                size: q.size,
-                                installed: q.installed,
-                                here: true,
-                                status: String::new(),
-                            })
-                            .collect();
-                        let exports: Vec<(String, String)> = if address.is_empty() {
-                            Vec::new()
-                        } else {
-                            v.exports
-                                .iter()
-                                .map(|e| {
-                                    let suffix = if e.is_empty() { String::new() } else { format!("-{e}") };
-                                    let url = format!("{address}/exports/{}/{}/{}-{}{suffix}.olib", p.id, v.version, p.id, v.version);
-                                    (e.clone(), url)
-                                })
-                                .collect()
-                        };
-                        let models_for = v.models_for.as_ref().map(|(mid, mver)| {
-                            let inst = have.iter().any(|h| h.id == *mid && (mver.is_empty() || h.version.is_empty() || !repository::older(&h.version, mver)));
-                            if inst {
-                                return ModelsFor { id: mid.clone(), version: mver.clone(), installed: true, ..ModelsFor::default() };
-                            }
-                            let in_this = all_packages.iter().any(|q| {
-                                q.id == *mid
-                                    && q.versions.iter().any(|cv| {
-                                        let qk = if q.publisher_key.is_empty() { Vec::new() } else { vec![q.publisher_key.clone()] };
-                                        cv.yanked.is_empty()
-                                            && (cv.channel.is_empty() || cv.channel == "stable")
-                                            && packages::withdrawal(&lists, &q.id, &cv.version, &qk, &[]).reason.is_empty()
-                                            && (mver.is_empty() || !repository::older(&cv.version, mver))
-                                    })
-                            });
-                            let (repo, repo_name) = if in_this {
-                                (if address.is_empty() { packages::address_of(&source_owned) } else { address.clone() }, out.name.clone())
-                            } else {
-                                (String::new(), String::new())
-                            };
-                            let what = if mver.is_empty() { mid.clone() } else { format!("{mid} {mver} or later") };
-                            let tail = if repo.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" (available from {})", if repo_name.is_empty() { &repo } else { &repo_name })
-                            };
-                            ModelsFor {
-                                id: mid.clone(),
-                                version: mver.clone(),
-                                installed: false,
-                                warning: format!("These models are for {what}, which is not installed{tail}"),
-                                repository: repo,
-                                repository_name: repo_name,
-                            }
-                        });
-                        listed.versions.push(PackageVersion {
-                            version: v.version.clone(),
-                            channel: v.channel.clone(),
-                            yanked: v.yanked.clone(),
-                            incompatible,
-                            sha256: v.manifest_sha256.clone(),
-                            size: v.size,
-                            installed: v.installed,
-                            types: v.types.iter().cloned().collect(),
-                            dependencies: v.dependencies.clone(),
-                            withdrawn,
-                            parts,
-                            exports,
-                            models_for,
-                        });
-                    }
-                    out.packages.push(listed);
-                }
-                Ok(())
-            })();
-            match run {
+            match run(&mut out, Arc::clone(&download_bg.cancel)) {
                 Ok(()) => out.state = "done".to_owned(),
                 Err(e) => {
                     out.state = "failed".to_owned();
                     out.error = e;
                 }
             }
-            out.id = id;
             if let Ok(mut guard) = shared_bg.lock() {
                 guard.job = out;
             }
@@ -3439,10 +3479,11 @@ impl Session {
             replace: false,
             thread: Some(handle),
         });
-        Ok(id)
+        id
     }
 
-    /// `Session::installFromRepository` (`packages.cpp:498`).
+    /// `Session::installFromRepository` (`packages.cpp:498`); with `locked`, only a release holding those builds.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_from_repository(
         &mut self,
         source: &str,
@@ -3451,6 +3492,7 @@ impl Session {
         accept_unsigned: bool,
         replace: bool,
         optional: Option<&[String]>,
+        locked: &[super::WantedPlugin],
     ) -> Result<u64, PackageJobError> {
         if let Some(prev_id) = self.packages_install.package_work.as_ref().map(|w| w.id) {
             if self.package_job(prev_id).is_ok_and(|j| j.state == "running") {
@@ -3499,6 +3541,7 @@ impl Session {
         let id_owned = id.to_owned();
         let version_owned = version.to_owned();
         let optional_owned = optional.map(<[String]>::to_vec);
+        let locked_owned = locked.to_vec();
         let download_bg = Arc::clone(&download);
         let shared_bg = Arc::clone(&shared);
 
@@ -3582,6 +3625,7 @@ impl Session {
                     held: &held,
                     asset_versions: &asset_versions,
                     download: &download_bg,
+                    locked: &locked_owned,
                     fetched: Vec::new(),
                     staging_dirs: Vec::new(),
                     order: Vec::new(),
@@ -3643,6 +3687,9 @@ impl Session {
                 }
                 Err(error) => {
                     guard.job.state = "failed".to_owned();
+                    if error.starts_with(OTHER_BUILD) {
+                        guard.job.reason = "other-build".to_owned();
+                    }
                     guard.job.error = error;
                 }
             }
@@ -3680,7 +3727,7 @@ impl Session {
                 optional.push(q.id.clone());
             }
         }
-        self.install_from_repository(&p.repository, id, &p.version, false, false, Some(&optional))
+        self.install_from_repository(&p.repository, id, &p.version, false, false, Some(&optional), &[])
     }
 
     /// `Session::packageJob` (`packages.cpp:750`).
