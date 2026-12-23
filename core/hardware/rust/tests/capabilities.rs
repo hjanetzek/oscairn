@@ -11,6 +11,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/capabilities.txt"));
+
 /// The oracle, built once: the C++ reader as a program reading a profile from stdin.
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -47,6 +52,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// The oracle's output for `profile` on stdin.
 fn oracle(profile: &[u8]) -> String {
+    CPP.text(profile, || ask_cpp(profile))
+}
+
+fn ask_cpp(profile: &[u8]) -> String {
     let mut child = Command::new(&*ORACLE).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
     let mut stdin = child.stdin.take().expect("the oracle's stdin");
     let profile = profile.to_vec();

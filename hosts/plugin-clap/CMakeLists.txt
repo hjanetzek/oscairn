@@ -1,7 +1,7 @@
 # The DAW plugin as CLAP (RFC 0047 step 2): Oscairn.clap, a shell over the plugin core. In the build tree only;
 # nothing installs it into a plugin folder.
 #
-# Until RFC 0049's flip there are two shells, C++ (clap_plugin.cpp) and Rust (rust/). OSCAIRN_CONTROL picks the one in
+# Until RFC 0049's step 5 there are two shells, Rust (rust/) and C++ (clap_plugin.cpp). OSCAIRN_CONTROL picks the one in
 # every format here, as it does the engine host's control layer; with cpp the Rust one is built too, in rust/, and tested.
 set(oscairn_shell cpp)
 if(OSCAIRN_CONTROL STREQUAL "rust" AND TARGET oscairn_plugin_rust)

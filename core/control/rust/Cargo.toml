@@ -6,9 +6,6 @@ license = "AGPL-3.0-or-later"
 description = "The control layer in Rust (RFC 0049 step 4): the Session and its JSON-RPC protocol, grown section by section beside the C++"
 publish = false
 
-[lib]
-crate-type = ["rlib", "staticlib"]
-
 # Plays plugins at the real block rate: run by hand, nothing for cargo test.
 [[bin]]
 name = "oscairn-graph-bench"
@@ -16,7 +13,7 @@ test = false
 
 [dependencies]
 # The Session plays the graph of the engine core (RFC 0049: Rust components call each other directly, not through C seams).
-# With the package reader's C call (engine/rust/src/package.rs): the engine host links this staticlib in place of the engine core's (hosts/engine).
+# With the package reader's C call (engine/rust/src/package.rs): the engine host's staticlib has it in place of the engine core's (hosts/engine/rust).
 oscairn-engine-core = { path = "../../engine/rust", features = ["package"] }
 oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
@@ -38,9 +35,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 # Sample packs and waveforms (src/session/samples.rs): the crate the C++ links through its C interface (vendor/README.md).
 samplepack = { path = "vendor/samplepack" }
 
-# The engine core's features, as core/CMakeLists.txt builds its staticlib (engine_core_features): with OSCAIRN_CONTROL=rust the
-# engine host links this staticlib first and the engine core's after it, so this one must hold every engine core symbol the
-# other does; the linker then takes the engine core from here alone, and never an object of the other's (hosts/engine).
+# The engine core's features, which the engine host's staticlib passes on (hosts/engine/rust).
 [features]
 package = []
 sanitized = ["oscairn-engine-core/sanitized"]

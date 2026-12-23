@@ -6,7 +6,7 @@
 use oscairn_audio_host::audio_host::{AudioEngine, Backend};
 use oscairn_audio_host::channel_map::AudioConfiguration;
 use oscairn_audio_host::null_backend::{Device, MidiPortInfo, NullBackend, PlayingStream};
-use oscairn_control::session::{AudioDevices, AudioSetting, SessionStatus};
+use oscairn_control::session::{AudioDevices, AudioSetting, HostError, SessionStatus};
 use oscairn_control::{JsonRpc, Session};
 use oscairn_engine_core::graph::Port;
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ fn config(options: &[(&str, &str)]) -> AudioConfiguration {
     config
 }
 fn engine(config: AudioConfiguration, backend: Option<&NullBackend>) -> Result<AudioEngine, String> {
-    AudioEngine::new(config, backend.map(|b| Backend::Null(b.clone())), |rate, frames, layout| {
+    AudioEngine::new(config, None, backend.map(|b| Backend::Null(b.clone())), |rate, frames, layout| {
         let ports = |ports: &[oscairn_audio_host::channel_map::AudioPort]| ports.iter().map(|p| Port { id: p.id, channels: p.channels }).collect();
         Session::with_layout(rate, frames, ports(&layout.inputs), ports(&layout.outputs))
     })
@@ -87,7 +87,7 @@ fn devices(engine: &mut AudioEngine) -> AudioDevices {
     engine.with_session(|s| s.audio_devices()).expect("the Session has an audio host")
 }
 fn set(engine: &mut AudioEngine, setting: AudioSetting) -> Result<AudioDevices, String> {
-    engine.with_session(|s| s.set_audio(&setting))
+    engine.with_session(|s| s.set_audio(&setting)).map_err(|e| e.to_string())
 }
 fn output(name: &str) -> AudioSetting {
     AudioSetting { output: Some(name.into()), ..AudioSetting::default() }
@@ -131,6 +131,7 @@ fn a_device_is_listed_set_refused_and_restored() -> Result<(), String> {
 
     let refused = set(&mut e, rate(12345.0)).unwrap_err();
     assert_eq!(refused, "12345 Hz is not a sample rate Studio offers (48000, 44100, 96000)");
+    assert!(matches!(e.with_session(|s| s.set_audio(&rate(12345.0))), Err(HostError::Invalid(_))), "what was asked is at fault, not the device");
     assert_eq!(playing(&backend).info().rate, 96000.0, "a refusal changes nothing");
     assert!(set(&mut e, output("Nowhere")).is_err() && set(&mut e, AudioSetting { input: Some("Microphone".into()), ..AudioSetting::default() }).is_err());
 
@@ -285,11 +286,14 @@ fn what_this_build_does_not_read_is_refused_before_a_device_opens() {
     let _home = Home::new();
     let backend = fakes(&["Studio"]);
     let refused = |options: &[(&str, &str)]| engine(config(options), Some(&backend)).err().unwrap_or_default();
-    assert_eq!(refused(&[("--panel-device", "/dev/panel"), ("--panel-map", "map.json")]), "this build reads no panel");
-    assert_eq!(refused(&[("--keyboard-device", "/dev/keys")]), "this build reads no keyboard");
-    assert_eq!(refused(&[("--input-keys", "keys"), ("--input-key-map", "30=play")]), "this build reads no input keys");
+    if !cfg!(feature = "roland-fantom0") {
+        assert_eq!(refused(&[("--panel-device", "/dev/panel"), ("--panel-map", "map.json")]), "this build reads no panel (OSCAIRN_ROLAND_FANTOM0 is off)");
+        assert_eq!(refused(&[("--keyboard-device", "/dev/keys")]), "this build reads no keyboard (OSCAIRN_ROLAND_FANTOM0 is off)");
+    }
+    if !cfg!(all(feature = "roland-fantom0", target_os = "linux")) {
+        assert_eq!(refused(&[("--input-keys", "keys"), ("--input-key-map", "30=play")]), "this build reads no input keys (OSCAIRN_ROLAND_FANTOM0 on Linux)");
+    }
     assert_ne!(refused(&[("--controller", "/nowhere/controller.json")]), "");
-    assert_ne!(refused(&[("--device-profile", "/nowhere/device.json")]), "");
     assert!(backend.playing().is_none());
 }
 
@@ -310,7 +314,7 @@ fn midi_comes_in_goes_out_when_due_and_ports_keep_their_numbers() -> Result<(), 
     e.with_session(|s| s.add_part("Keys", Default::default(), None).and_then(|_| s.commit()))?;
     let source = inputs(&mut e)[0].0;
     assert_eq!((inputs(&mut e), status(&mut e).midi_outputs[0].name.as_str()), (vec![(source, "Keys".into())], "Module"));
-    let listed = e.with_session(|s| s.midi_ports())?;
+    let listed = e.with_session(|s| s.midi_ports()).map_err(|e| e.to_string())?;
     assert!(listed.len() == 1 && listed[0].name == "Keys", "the controller host lists the input");
 
     backend.feed("in-1", &[0x90, 60, 100]);
@@ -390,6 +394,29 @@ fn more_midi_than_a_block_takes_is_dropped_whole_and_counted() -> Result<(), Str
     render(&backend, 10);
     pump(&mut e, 20);
     assert_eq!(status(&mut e).held_notes, [(1, vec![60, 64])], "and the next one does");
+    Ok(())
+}
+
+#[test]
+fn a_mackie_port_plays_the_first_strip_and_is_shown_it() -> Result<(), String> {
+    let _home = Home::new();
+    let backend = NullBackend::new(vec![fake("Studio")], Vec::new(), false);
+    let mcp = "SMK-37 Elite -MCP"; // the smk37-elite profile's Mackie port
+    backend.set_midi(vec![port("in-1", mcp)], vec![port("out-1", mcp), port("out-2", "Module")]);
+    let mut e = engine(config(&[]), Some(&backend))?;
+    e.with_session(|s| s.add_part("Keys", Default::default(), None).and_then(|_| s.commit()))?;
+    let muted = |e: &mut AudioEngine| e.with_session(|s| s.parts().iter().map(|p| p.mute).collect::<Vec<_>>());
+    pump(&mut e, 50);
+    assert_eq!(muted(&mut e), [false]);
+    assert!(!backend.sent().is_empty() && backend.sent().iter().all(|m| m.identifier == "out-1"), "the strip is shown on its own output only");
+    let shown = backend.sent().len();
+    backend.feed("in-1", &[0x90, 0x10, 127]);
+    pump(&mut e, 50);
+    assert_eq!(muted(&mut e), [true], "Mute on the first strip");
+    assert!(backend.sent().iter().skip(shown).any(|m| m.bytes == [0x90, 0x10, 127]), "and its light goes on");
+    render(&backend, 10);
+    pump(&mut e, 20);
+    assert!(status(&mut e).held_notes.is_empty(), "a surface's button is not a note");
     Ok(())
 }
 

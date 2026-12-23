@@ -6,6 +6,7 @@
 use super::load::{self, Prepared};
 use super::{bad, numeric, SoundSaved};
 use crate::json::{self, Value};
+use crate::session::budget::Sharing;
 use crate::session::{ChangeKind, InputKind, Macro, Part, PartInput, PartSource, Session, TargetKind, Wire, WireOwner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -327,16 +328,26 @@ impl Session {
         let target = self.find_part(part_id)?.clone();
         let types = self.library()?.types.clone();
         let performance = self.sound_performance(&doc, &target, &bytes, &types)?;
-        let prepared = self.read_value(&root, &mut [], false, Self::shares_parts(), true, performance)?;
+        let prepared = self.read_value(&root, &mut [], false, &Sharing { share: Self::shares_parts(), ..Sharing::default() }, true, performance);
+        // A plugin it was to join is its engine's first node now, though the Sound was not read.
+        let prepared = prepared.inspect_err(|_| self.unstage())?;
         // A Performance opens with a silent stand-in where a saved state does not load (#331); a Sound does not load, and
         // the part keeps what it plays (performance.cpp's addNodes).
         for (id, node) in prepared.next.nodes() {
             let why = node.host.failure();
             if load::stands_in_for_its_state(&why) {
+                self.unstage();
                 return Err(bad(format!("cannot restore {}: {why}", prepared.names.get(&id).map_or("", String::as_str))));
             }
         }
         Ok(prepared)
+    }
+    /// The graph as it is played, no edit left waiting: only nodes of a Sound not loaded, or an engine's lead, were staged.
+    fn unstage(&mut self) {
+        if self.staged {
+            let _ = self.graph.commit(false);
+            self.staged = false;
+        }
     }
     fn merge_sound(&mut self, part_id: u32, mut p: Prepared) -> Result<Vec<String>, String> {
         self.performance.notices = std::mem::take(&mut p.notices); // this Sound's notices replace the last load's
@@ -380,14 +391,27 @@ impl Session {
             if p.disabled.contains(&id) {
                 self.disabled.insert(id);
             }
-            if let Some(origin) = p.origins.get(&id) {
-                self.performance.loaded.insert(id, origin.clone());
-            }
             if let Some(node) = self.graph.node(id) {
                 let values: Vec<_> = node
                     .host
                     .parameters(|ps| ps.iter().map(|q| ((id, q.id), node.host.parameter_value(q.id))).collect());
                 self.observed.extend(values);
+            }
+            if let Some(&bytes) = p.grown.get(&id) {
+                self.budget.loaded_bytes.insert(id, bytes);
+            }
+            // Each plugin it adds is held to the budget beside the part's old ones, as add_instance's; not a sound of an engine
+            // that plays here already, nor a stand-in.
+            if self.graph.node(id).is_some_and(|x| x.host.context().is_none() && x.host.failure().is_empty()) {
+                let name = self.nodes.get(&id).cloned().unwrap_or_default();
+                if let Err(e) = self.within_budget(id, &name) {
+                    for &node in &added {
+                        self.drop_node(node);
+                    }
+                    self.staged = true;
+                    self.unstage();
+                    return Err(e);
+                }
             }
         }
         for entry in p.lock {

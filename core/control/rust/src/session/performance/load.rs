@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Opening a Performance, and the switch from the one playing (performance.cpp's loadPerformance, reloadPerformance,
-//! openPerformance, readTaking, read, open, holding, unfed, busyNodes, freeInstances, keepWarm, letGo, retireSounds;
-//! parts.cpp's ringOut), ported function by function.
+//! openPerformance, readTaking, read, open, holding, unfed, busyNodes, freeInstances, keepWarm, letGo, retireSounds,
+//! fadeOut, unfade; parts.cpp's fade and ringOut), ported function by function.
 //!
-//! What the Rust Session holds so far is read: nodes with an instance of their own (and their off modes), wires, parts with plain chains, pads
-//! and the transport. Shared sound contexts, effect contexts, groups formed on their own, and worker-placement identity are also read.
-//! shortcut: the budget refuses an incoming Performance over the CPU or memory budget, and apps are let go for a memory switch
-//! (budget.cpp's `makeRoomFromApps`); the outgoing Performance's step and fade plan is not ported, so every change is seamless; prepared Performances and auditions are not ported. A plugin that is
-//! not here, or refuses its saved state, stands in its place silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key,
-//! the master, node roles, a part's key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls,
-//! assignments, unlinked and momentary controls, and the input settings. Sound assets are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a part
-//! keeps the Sound it came from.
+//! A budget refuses an incoming Performance over it (RFC 0025); one that fits alone and not beside the last gives the last up in
+//! steps, fades it out or cuts it (issue 330, budget.rs's give_up). A plugin that is not here, or refuses its saved state, stands
+//! in its place silent (RFC 0006, #331). Sound assets are checked before any plugin loads (a required one missing refuses the
+//! open, an optional one is a notice), and a part keeps the Sound it came from.
 
 use super::super::assignments::{press_control, valid_physical_control};
 use super::super::{functions_from, pedals_from, DeviceRule, InputKind, Lane, NoteZone, PartInput, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS};
@@ -18,7 +14,8 @@ use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartSource, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
-use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
+use super::super::budget::Sharing;
+use super::super::parts::{bus_ways, split_paths, BUS_VISITS, RELEASE_SLOT, RETIRING_SLOT, SPLIT_VISITS};
 use super::super::export::{bundle_name, lexically_normal};
 use super::{bad, weakly_canonical, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
@@ -33,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::{Acquire, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Instant, SystemTime};
 
@@ -41,6 +38,7 @@ const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_AUDIO_CONNECTIONS: usize = 4096; // Graph::maxAudioConnections
 pub(super) const MAX_AUDIO_CHANNELS: usize = 256; // Graph::maxAudioChannels
 const WARM_LIMIT: usize = 32; // Session::warmLimit, without memory classes
+const FADE_SECONDS: f64 = 0.15; // Session::fadeSeconds
 
 /// Where an instance's state came from (Session::Loaded): its build's digest and the saved state it opened from.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -166,6 +164,7 @@ pub(in crate::session) struct Prepared {
     beside: Vec<Beside>,
     claimed: Claimed,
     held: Vec<(u32, u32)>,
+    pub(super) grown: BTreeMap<u32, u64>, // a Sound's plugins loaded in this process: its growth as each did (Session::loadedBytes_)
     pub(super) off_modes: BTreeMap<u32, OffMode>,
     pub(super) disabled: BTreeSet<u32>,
     key: MusicalKey,
@@ -257,10 +256,6 @@ pub(super) fn integer(v: &Value, max: u32) -> Result<u32, String> {
         return Err(bad("invalid integer"));
     }
     Ok(n as u32)
-}
-/// A section the Rust Session does not hold yet: refused unless it is empty (or what the C++ writes for none).
-pub(super) fn unheld(what: &str) -> String {
-    bad(format!("{what}: not in the Rust control layer yet"))
 }
 /// zonesFrom: RFC 0011 note zones as the document writes them, every field there.
 pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
@@ -682,12 +677,12 @@ pub(super) fn check_note_ports(node: &Value, h: &Host) -> Result<bool, String> {
 }
 /// A saved node's channel and output bus in a shared engine (`soundOf`).
 #[derive(Clone, Copy)]
-struct SoundPlace {
+pub(super) struct SoundPlace {
     channel: u16,
     bus: u32,
 }
 
-fn sound_of(node: &Value) -> Result<Option<SoundPlace>, String> {
+pub(super) fn sound_of(node: &Value) -> Result<Option<SoundPlace>, String> {
     let saved = field(node, "sound")?;
     if matches!(saved, Value::Null) {
         return Ok(None);
@@ -765,9 +760,28 @@ fn join_engine(
     }
 }
 
+/// addNodes' offMain: an audio wire from another of the node's outputs than the main one.
+pub(super) fn off_main(d: &Value, node: &Value, key: &str) -> Result<bool, String> {
+    let mut main = BTreeSet::new();
+    for output in array(field(node, "outputs")?, MAX_AUDIO_CHANNELS)? {
+        if integer(field(output, "flags")?, u32::MAX)? & 1 != 0 {
+            main.insert(integer(field(output, "id")?, u32::MAX)?);
+        }
+    }
+    for wire in array(field(d, "wires")?, MAX_AUDIO_CONNECTIONS)? {
+        if text(Some(field(wire, "kind")?))? == "audio"
+            && text(Some(field(wire, "from")?))? == key
+            && !main.contains(&integer(field(wire, "fromPort")?, u32::MAX)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `savedSound`: restore the values of one context of a saved engine. With `first`, its engine is
 /// already loaded; otherwise the instance is given the engine's own snapshot first.
-fn saved_sound(
+pub(super) fn saved_sound(
     node: &Value,
     folder: &Path,
     instance: Option<&Arc<Host>>,
@@ -796,7 +810,7 @@ fn saved_sound(
 }
 
 /// The shared-sibling catch path: memory refusal propagates; every other error becomes a stand-in.
-fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &str, bundled: &[PathBuf]) -> Result<Arc<Host>, String> {
+pub(super) fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &str, bundled: &[PathBuf]) -> Result<Arc<Host>, String> {
     if memory_refusal(error) {
         return Err(error.to_owned());
     }
@@ -807,7 +821,7 @@ fn sibling_stand_in(node: &Value, folder: &Path, refs: &BTreeSet<u32>, error: &s
 /// Apart-mode sibling: use the root's engine when it is a sound context; otherwise C++ catches
 /// `savedSound`'s failure and stands the sibling in (performance.cpp:2126-2130). The Boolean says
 /// whether the saved engine context was restored, so the caller knows whether to restore the node.
-fn apart_sibling_host(
+pub(super) fn apart_sibling_host(
     node: &Value,
     folder: &Path,
     root: &Arc<Host>,
@@ -960,7 +974,7 @@ pub(super) fn stands_in_for_its_state(reason: &str) -> bool {
 }
 /// Why a node was not restored: its saved state did not load, whatever is wrong with it (StateFault, #331), or anything
 /// else (a damaged document). Told apart by where it failed, not by its words.
-enum Fault {
+pub(super) enum Fault {
     State(String),
     Other(String),
 }
@@ -970,7 +984,7 @@ impl From<String> for Fault {
     }
 }
 impl Fault {
-    fn text(self) -> String {
+    pub(super) fn text(self) -> String {
         match self {
             Fault::State(e) | Fault::Other(e) => e,
         }
@@ -1212,26 +1226,56 @@ impl Session {
         if !self.staged {
             self.record(); // an edit not yet a step (a control moved) is one before holding asks whether any was made
         }
-        let mut sharing = Self::shares_parts();
-        let mut uncertain = None;
+        let keep = self.performance.keep_instances;
+        let mut sharing = Sharing { share: Self::shares_parts(), ..Sharing::default() };
+        let (mut seamless, mut fades, mut uncertain, mut cut) = (true, false, None, None);
+        let mut faded = BTreeSet::new(); // of those let go for it, the ones sounding: faded out first
+        let heard = |s: &Session, n: u32| s.graph.contains(n) && !s.graph.silent(n, (s.rate / 10.0) as u64);
         if self.budget().cpu > 0.0 {
-            self.make_room_from_apps(&root.to_string_lossy())?;
-            let estimate = self.estimate(&root.to_string_lossy())?;
-            sharing = estimate.share;
-            if !estimate.fits {
-                return Err(bad(format!("this Performance {}", self.too_much(&estimate))));
+            let directory = root.to_string_lossy();
+            sharing = self.sharing(&directory, !keep)?;
+            self.make_room_from_apps(&directory, &mut sharing)?;
+            let (e, steps) = (&sharing.estimate, &mut sharing.steps);
+            if !e.fits {
+                return Err(bad(format!("this Performance {}", self.too_much(e))));
             }
+            // Issue 330: the new Performance loads; the last one's held notes ring on only as far as they let it. So when the
+            // two together do not fit, the last is given up in steps (Steps); all of it only when none fits.
+            seamless = e.seamless || e.fades || steps.fits;
+            // One change fading already: this one's tail rings out whole beside it, as a second fade on the one gain would step
+            // the newer tail down to where the older has faded.
+            fades = !e.seamless && !steps.fits && e.fades && self.performance.fading.is_none();
             // performance.cpp:1383,1446: an uncertain open is published only after it succeeds.
-            if estimate.uncertain {
+            if e.uncertain {
                 uncertain = Some(format!(
                     "opened though it may not fit: it {}, by figures from too few blocks to be sure, not yet measured, or above what its plugins cost at rest; notes give way under load",
-                    self.too_much(&estimate)
+                    self.too_much(e)
                 ));
             }
-            self.make_room_for(&estimate);
+            let outgoing = self.outgoing();
+            if !seamless {
+                eprintln!("oscairn: opened at once: with the last Performance ringing out it would not fit");
+                steps.released.extend(outgoing.difference(&steps.kept)); // a cut: all of it, but what is kept as it is
+            }
+            faded.extend(steps.released.iter().copied().filter(|&n| heard(self, n)));
+            // A cut, a tail faded out fast, or a part of it let go is never silent to the player: said when it ended a note held,
+            // pedaled or heard in the last tenth of a second.
+            let device = if e.fades { "the device's CPU" } else { "this device's memory" };
+            let ms = (FADE_SECONDS * 1000.0).round() as u32;
+            if !faded.is_empty() {
+                cut = Some(if seamless {
+                    let names: Vec<&str> = faded.iter().filter_map(|n| self.nodes.get(n)).map(String::as_str).filter(|n| !n.is_empty()).collect();
+                    let names = if names.is_empty() { "its earlier sound".to_owned() } else { names.join(", ") };
+                    format!("some of the last Performance's notes could not ring out: {names} faded out in {ms} ms, so that this one fits {device} beside the rest, which rings on")
+                } else {
+                    format!("the last Performance's notes could not ring out: the two Performances together would not fit {device}, so they faded out in {ms} ms and this one opened")
+                });
+            } else if fades && outgoing.iter().any(|&n| heard(self, n)) {
+                cut = Some(format!("the last Performance's notes could not ring out: with them ringing beside this Performance the device's CPU would not keep up, so they faded out in {ms} ms"));
+            }
+            self.make_room_for(&sharing.estimate, seamless, &sharing.steps.released);
         }
         let fresh = self.performance.fresh;
-        let keep = self.performance.keep_instances;
         let mut prepared = None;
         if let Some(p) = self.performance.prepared.take() {
             self.performance.prepared_opportunistic = false;
@@ -1247,23 +1291,67 @@ impl Session {
                 prepared = Some(self.performance.prepared_more.swap_remove(pos));
             }
         }
-        let mut prepared = match prepared {
-            Some(p) => p,
-            None => self.read_taking(&root, !fresh && !keep, !fresh && !keep, sharing)?,
-        };
-        let mut stats = std::mem::take(&mut prepared.stats);
-        let publish_began = Instant::now();
-        self.shared.timing.open_publishing();
-        self.open(&mut prepared)?;
-        if let Some(notice) = uncertain {
-            self.performance.notices.push(notice);
+        // One that keeps a playing instance as it is (issue 330) no longer may once something changed that instance since.
+        let changed = |n: &u32| self.unsaved() || self.performance.edited.contains(n) || !self.nodes.contains_key(n);
+        prepared = prepared.filter(|p| !p.held.iter().any(|(was, _)| changed(was)));
+        // What it lets go while it sounds fades out first, so its instances can be taken over with no more memory than a cut
+        // needs; a load that fails gives them their ways back.
+        if !faded.is_empty() {
+            self.fade_out(&sharing.steps.released);
         }
-        let app_notices = std::mem::take(&mut self.performance.app_notices);
-        self.performance.notices.extend(app_notices);
+        let opened = (|| -> Result<_, String> {
+            let mut prepared = match prepared {
+                Some(p) => p,
+                None => self.read_taking(&root, !fresh && !keep, !seamless, &sharing)?,
+            };
+            let kept_sounding = prepared.held.iter().filter(|(was, _)| heard(self, *was)).count() as u64;
+            let stats = std::mem::take(&mut prepared.stats);
+            let publish_began = Instant::now();
+            self.shared.timing.open_publishing();
+            self.open(&mut prepared, seamless, fades, &sharing.steps.released)?;
+            Ok((stats, publish_began, kept_sounding))
+        })();
+        if opened.is_err() && !faded.is_empty() {
+            self.unfade();
+        }
+        let (mut stats, publish_began, kept_sounding) = opened?;
+        if let Some(notice) = uncertain {
+            self.tail_notice(notice);
+        }
+        let count = &mut self.performance.ring_out;
+        if seamless {
+            count.released_silent += (sharing.steps.released.len() - faded.len()) as u64;
+            count.released_faded += faded.len() as u64;
+        }
+        count.kept += kept_sounding;
+        if let Some(cut) = cut {
+            if fades {
+                count.faded += 1;
+            } else if !seamless {
+                count.cut += 1;
+            }
+            self.tail_notice(cut);
+        }
+        for notice in std::mem::take(&mut self.performance.app_notices) {
+            self.tail_notice(notice);
+        }
         self.shared.timing.open_published();
         stats.publish = publish_began.elapsed().as_secs_f64() * 1000.0;
         self.shared.timing.callback.warm_up();
         self.shared.timing.lateness.warm_up();
+        // It cut, or let go, for want of memory (RFC 0025): instances kept warm go as far as the memory needs, the largest
+        // first. Without memory classes nothing measures that: none kept warm.
+        if !seamless || (sharing.steps.memory && !sharing.steps.released.is_empty()) {
+            if self.memory_classes() {
+                let used = self.reserved_memory(false).saturating_add(self.budget().margin).saturating_add(self.committed_memory());
+                let (room, bytes) = (self.budget().device.saturating_sub(used), self.warm_memory());
+                if bytes > room {
+                    self.let_go_residents(bytes - room, &BTreeSet::new());
+                }
+            } else {
+                self.let_go(|_| true);
+            }
+        }
         self.evict_opportunistic();
         if !keep {
             self.remember(&root);
@@ -1274,8 +1362,58 @@ impl Session {
         Ok(())
     }
 
-    /// Session::readTaking: read with the instances it may take over: those kept warm, and the playing ones free.
-    pub(super) fn read_taking(&mut self, root: &Path, take_warm: bool, take_playing: bool, sharing: bool) -> Result<Prepared, String> {
+    fn tail_notice(&mut self, notice: String) {
+        eprintln!("oscairn: {notice}");
+        self.performance.notices.push(notice);
+    }
+
+    /// Session::fadeOut (issue 330): the ways out of `nodes` into the rest of the playing graph fade to 0 on the release slot's
+    /// live gain, ramped on the audio thread, and this waits for it: those frames and two blocks. Audio that does not move for
+    /// the fade's length, or crawls for ten times that, gets a one-block ending instead, and is not waited for past 13 times.
+    fn fade_out(&mut self, nodes: &BTreeSet<u32>) {
+        let slot = u32::from(RELEASE_SLOT);
+        self.graph.fade_from(nodes, RELEASE_SLOT);
+        self.graph.set_live_gain(slot, 1.0, false);
+        let _ = self.graph.commit(false);
+        let frames = (FADE_SECONDS * self.rate) as u32;
+        self.graph.ramp_live_gain(slot, 1.0, 0.0, frames);
+        let blocks = 2 * u64::from(self.frames);
+        let frames_now = || self.shared.frames_processed.load(Relaxed);
+        let start = frames_now();
+        let mut end = start + u64::from(frames) + blocks;
+        let (began, mut shortened, mut last, mut moved) = (Instant::now(), false, start, Instant::now());
+        loop {
+            let now = frames_now();
+            let waited = began.elapsed().as_secs_f64();
+            if now >= end || waited >= 13.0 * FADE_SECONDS {
+                break;
+            }
+            if now != last {
+                (last, moved) = (now, Instant::now());
+            }
+            if !shortened && ((now == start && waited >= FADE_SECONDS) || waited >= 10.0 * FADE_SECONDS) {
+                self.graph.set_live_gain(slot, 0.0, true);
+                last = frames_now();
+                (end, shortened, moved) = (last + blocks, true, Instant::now());
+            }
+            if shortened && now == last && moved.elapsed().as_secs_f64() >= 3.0 * FADE_SECONDS {
+                break; // stopped, not slow
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.graph.set_live_gain(slot, 0.0, true); // a no-op after the whole fade; else a one-block ramp, never a jump
+    }
+
+    /// Session::unfade: what fade_out faded heard again, for a load that failed.
+    fn unfade(&mut self) {
+        self.graph.set_live_gain(u32::from(RELEASE_SLOT), 1.0, true);
+        self.graph.unfade(RELEASE_SLOT);
+        let _ = self.graph.commit(false);
+    }
+
+    /// Session::readTaking: read with the instances it may take over: those kept warm, and with `playing` the playing ones
+    /// free once `sharing`'s steps let go what they release (`all`, a cut: any of them).
+    pub(super) fn read_taking(&mut self, root: &Path, playing: bool, all: bool, sharing: &Sharing) -> Result<Prepared, String> {
         // A worker that died a moment ago, not yet seen by its supervisor, reads as failed now: no instance of it is taken
         // over (it is loaded afresh, as for one known to have failed), and its supervisor restarts it.
         oscairn_engine_core::check_workers();
@@ -1292,12 +1430,32 @@ impl Session {
             }
         };
         stopped_now(self, &mut stopped);
-        let mut free: Vec<Free> = warm_for_read(self.performance.fresh, take_warm, &mut self.performance.warm);
-        if take_playing {
-            let mut more = self.free_instances(&BTreeSet::new());
-            // The middle rule (RFC 0021): a playing instance is kept warm instead of taken over while that fits the warm limit.
-            for (count, f) in more.iter_mut().enumerate() {
-                f.keep = count < WARM_LIMIT;
+        let mut free: Vec<Free> = warm_for_read(self.performance.fresh, playing, &mut self.performance.warm);
+        if playing {
+            let released = &sharing.steps.released;
+            let mut more = self.free_instances(all, released);
+            // The middle rule (RFC 0021): unless it cuts, a playing instance is kept warm instead of taken over while keeping it
+            // fits the warm limit and, with memory classes, what admission leaves opportunistic data beside what still rings
+            // out. Those let go for want of memory are kept by none.
+            if !all && (!sharing.steps.memory || released.is_empty()) {
+                let classes = self.memory_classes();
+                let mut room = u64::MAX;
+                if classes {
+                    let offered: BTreeSet<u32> = more.iter().map(|f| f.node).collect();
+                    let b = self.budget();
+                    let used = self.reserved_memory(false).saturating_add(b.margin).saturating_add(self.recording.recorder.committed_bytes());
+                    let stays = self.outgoing().into_iter().filter(|n| !offered.contains(n) && self.graph.contains(*n)); // rings out, or no instance to keep
+                    room = b.device.saturating_sub(stays.map(|n| self.node_cost(n, "", 0).memory).fold(used, u64::saturating_add));
+                }
+                let mut count = 0;
+                for f in &mut more {
+                    let bytes = f.host.as_ref().map_or(0, |h| h.resident_bytes()); // as warm_memory counts it
+                    if !released.contains(&f.node) && (classes || count < WARM_LIMIT) && bytes <= room {
+                        f.keep = true;
+                        count += 1;
+                        room -= bytes;
+                    }
+                }
             }
             free.extend(more);
         }
@@ -1311,7 +1469,7 @@ impl Session {
         let mut result;
         loop {
             let failures = oscairn_engine_core::worker_failures();
-            result = self.read(root, &mut free, take_playing, sharing);
+            result = self.read(root, &mut free, playing, sharing);
             if result.is_ok() {
                 break;
             }
@@ -1348,7 +1506,7 @@ impl Session {
     }
 
     /// Session::busyNodes: what sounds, and everything it feeds.
-    fn busy_nodes(&self, except: &BTreeSet<u32>) -> BTreeSet<u32> {
+    pub(in crate::session) fn busy_nodes(&self, except: &BTreeSet<u32>) -> BTreeSet<u32> {
         let quiet = (self.rate * 3.0) as u64;
         let outgoing = self.outgoing();
         let mut busy: BTreeSet<u32> = outgoing.iter().copied().filter(|n| !except.contains(n) && !self.graph.silent(*n, quiet)).collect();
@@ -1371,15 +1529,16 @@ impl Session {
         }
     }
     /// The open Performance's nodes and those still ringing out of the last.
-    fn outgoing(&self) -> BTreeSet<u32> {
+    pub(in crate::session) fn outgoing(&self) -> BTreeSet<u32> {
         let mut out = self.performance.leaving.clone();
         out.extend(self.nodes.keys());
         out
     }
 
-    /// Session::freeInstances: the playing instances nothing sounds through, that a Performance opened from a file.
-    fn free_instances(&self, except: &BTreeSet<u32>) -> Vec<Free> {
-        let busy = self.busy_nodes(except);
+    /// Session::freeInstances: the playing instances nothing sounds through but `except` (`all`: any), that a Performance opened
+    /// from a file.
+    fn free_instances(&self, all: bool, except: &BTreeSet<u32>) -> Vec<Free> {
+        let busy = if all { BTreeSet::new() } else { self.busy_nodes(except) };
         let mut out = Vec::new();
         for n in self.outgoing() {
             let Some(loaded) = self.performance.loaded.get(&n) else { continue };
@@ -1394,7 +1553,7 @@ impl Session {
     }
 
     /// Session::holding (issue 330 (A)): an open node whose instance holds this node's saved state as it is, and sounds.
-    fn holding(&self, root: &Path, key: &str, id: &str, version: &str, skip: &BTreeSet<u32>) -> Option<u32> {
+    pub(in crate::session) fn holding(&self, root: &Path, key: &str, id: &str, version: &str, skip: &BTreeSet<u32>) -> Option<u32> {
         if self.performance.keep_instances || self.performance.fresh || self.unsaved() {
             return None; // an audition or fresh load keeps nothing
         }
@@ -1438,7 +1597,7 @@ impl Session {
     }
 
     /// Session::unfed: of the kept nodes, those no outgoing node that is not kept and sounds plays into.
-    fn unfed(&self, mut kept: BTreeSet<u32>) -> BTreeSet<u32> {
+    pub(in crate::session) fn unfed(&self, mut kept: BTreeSet<u32>) -> BTreeSet<u32> {
         let quiet = (self.rate * 3.0) as u64;
         let routes = self.graph.audio_routes();
         loop {
@@ -1456,7 +1615,7 @@ impl Session {
     }
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
-    fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool) -> Result<Prepared, String> {
+    fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: &Sharing) -> Result<Prepared, String> {
         let began = Instant::now();
         validate_tree(root)?;
         let doc = read_document(root)?;
@@ -1467,7 +1626,7 @@ impl Session {
 
     /// The same read over an already parsed document. A `sound` is read as its one part's Performance shape, and plays beside
     /// the open Performance's nodes: it may join an engine they share, but takes over or keeps none of their instances.
-    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: bool, sound: bool, doc: Value) -> Result<Prepared, String> {
+    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, sharing: &Sharing, sound: bool, doc: Value) -> Result<Prepared, String> {
         let stats = ReadStats::default();
         let d = &doc;
         fields(
@@ -1527,6 +1686,12 @@ impl Session {
             let lib = self.library()?;
             notices.extend(item_load_notices(d, &lib.types, lib.all_items(), None)?);
         }
+        if !sharing.notice.is_empty() {
+            let notice = format!("Opened with {}", sharing.notice);
+            eprintln!("oscairn: {notice}");
+            notices.push(notice);
+        }
+        let sharing = sharing.share;
         {
             let mut library_names: BTreeMap<String, String> = BTreeMap::new();
             if let Some(l) = d.member("libraries") {
@@ -1665,6 +1830,7 @@ impl Session {
             id == w.0 && version == w.1 && l.build == w.2 && h.in_worker() == w.4 && path_same
         };
         let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
+        let mut grown = BTreeMap::new();
         let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();
         let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
@@ -1801,7 +1967,10 @@ impl Session {
                 }
                 let mut joined = None;
                 let mut first = false;
-                if formable(node, &key)? {
+                if sound && formable(node, &key)? {
+                    joined = self.join_playing(node, &snapshot)?;
+                }
+                if joined.is_none() && formable(node, &key)? {
                     let plugin_kind = kind(plugin)?;
                     let rest = left.get(&plugin_kind).copied().unwrap_or(0);
                     left.insert(plugin_kind.clone(), rest.saturating_sub(1));
@@ -1816,7 +1985,7 @@ impl Session {
                             }
                         }
                     }
-                    if joined.is_none() && playing_engines_allowed(take_playing, fresh, self.performance.keep_instances) {
+                    if joined.is_none() && !sound && playing_engines_allowed(take_playing, fresh, self.performance.keep_instances) {
                         let mut seen = BTreeSet::new();
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
                         for n in candidates {
@@ -2151,6 +2320,7 @@ impl Session {
                         }
                         let at = candidate.to_string_lossy().into_owned();
                         let began = Instant::now();
+                        let before = if sound { crate::sys::resident_bytes(std::process::id()) } else { 0 };
                         let added = crate::local_socket::load_window(self, || {
                             stats.add_loaded();
                             next.add_with_memory(&at, id, room)
@@ -2158,6 +2328,10 @@ impl Session {
                         ReadStats::time(&stats.load, began);
                         match added {
                             Ok(n) => {
+                                if sound {
+                                    let after = crate::sys::resident_bytes(std::process::id());
+                                    grown.insert(n, after.saturating_sub(before)); // as add_instance's
+                                }
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
                                     let build = self.build_digest(&at, false);
@@ -2687,6 +2861,7 @@ impl Session {
             beside,
             claimed,
             held,
+            grown,
             off_modes,
             disabled,
             key,
@@ -3271,8 +3446,9 @@ impl Session {
         self.restore_without_window(next, runtime, node, root, room, stats)
     }
 
-    /// Session::open: a read Performance published in place of the open one, seamless (RFC 0021).
-    fn open(&mut self, p: &mut Prepared) -> Result<(), String> {
+    /// Session::open: a read Performance published in place of the open one: seamless (RFC 0021), what is `released` for it left
+    /// behind, or a cut (RFC 0025); `fades`: seamless, its tail fading out fast.
+    fn open(&mut self, p: &mut Prepared, seamless: bool, fades: bool, released: &BTreeSet<u32>) -> Result<(), String> {
         // A part's input wires hear the devices its selector chooses here (RFC 0012); files keep selectors, not sources.
         for w in &mut p.wires {
             if w.owner != WireOwner::Part || w.kind != WireKind::Notes || w.from != GRAPH_INPUT {
@@ -3293,10 +3469,8 @@ impl Session {
             }
         }
         // This Performance's plugins and any still ringing out from the one before come along retiring.
-        let mut leaving = self.outgoing();
-        for n in &p.taken {
-            leaving.remove(n);
-        }
+        let mut leaving = if seamless { self.outgoing() } else { BTreeSet::new() };
+        leaving.retain(|n| !p.taken.contains(n) && !released.contains(n));
         let mut loaded = self.performance.loaded.clone();
         loaded.extend(p.origins.clone());
         p.next.carry_over(&self.graph, &leaving).map_err(|r| r.0.to_owned())?;
@@ -3333,26 +3507,39 @@ impl Session {
             p.next.take_notes(&self.graph, was, now);
         }
         // An instance whose next sounds were prepared beside: its notes go on through the incoming node, and its outgoing
-        // sounds ring out through the outgoing chain.
+        // sounds ring out through the outgoing chain. A cut releases them.
         let quiet = (self.rate * 3.0) as u64;
-        for b in &mut p.beside {
+        for b in p.beside.iter_mut().filter(|_| seamless) {
             p.next.take_notes(&self.graph, b.was, b.now);
             let lost = p.next.ring_out(&self.graph, b.was, b.now).map_err(|r| r.0.to_owned())?;
             let named = || self.nodes.get(&b.was).cloned().unwrap_or_else(|| "a plugin".into());
             if lost != 0 && !self.graph.silent(b.was, quiet) {
-                eprintln!(
-                    "oscairn: the last Performance's notes ring out without part of their chain: {} also played into a plugin this Performance took over",
-                    named()
-                );
+                let notice = format!("the last Performance's notes ring out without part of their chain: {} also played into a plugin this Performance took over", named());
+                eprintln!("oscairn: {notice}");
+                p.notices.push(notice);
+                self.performance.ring_out.partial += 1;
             }
             b.chokes = self.graph.ring_out_routes(b.was) != 0;
             if b.chokes {
-                eprintln!(
-                    "oscairn: the notes still ringing from two Performances ago faded out at this change: {} rings out one change's notes at a time",
-                    named()
-                );
+                let notice = format!("the notes still ringing from two Performances ago faded out at this change: {} rings out one change's notes at a time", named());
+                eprintln!("oscairn: {notice}");
+                p.notices.push(notice);
+                self.performance.ring_out.choked_older += 1;
             }
         }
+        // Over the CPU budget with the memory there (Estimate::fades): what rings out reaches the outputs through the fade's live
+        // gain, at 1 from the first block, which fade() takes to 0. A change while one fades (never a fade itself): those keep
+        // fading (carry_over froze their routes again).
+        let mut fading = std::mem::take(&mut self.performance.fading_nodes);
+        if fades {
+            fading.clone_from(&leaving);
+            self.graph.set_live_gain(u32::from(RETIRING_SLOT), 1.0, false);
+            p.next.fade_routes(&fading, &p.beside.iter().map(|b| b.now).collect(), RETIRING_SLOT);
+        } else if self.performance.fading.is_some() {
+            fading.retain(|n| leaving.contains(n));
+            p.next.fade_routes(&fading, &BTreeSet::new(), RETIRING_SLOT);
+        }
+        self.performance.fading_nodes = fading;
         let mut observed = BTreeMap::new();
         for &id in p.names.keys() {
             if let Some(n) = p.next.node(id) {
@@ -3473,6 +3660,10 @@ impl Session {
                 self.performance.retiring.push(Retiring { host: Arc::downgrade(&b.host), ids: std::mem::take(&mut b.old), node: b.now, older: false });
             }
         }
+        if fades {
+            self.performance.fading = Some(self.shared.frames_processed.load(Relaxed));
+        }
+        self.performance.fade_chokes = fades;
         for context in outgoing_shared {
             self.retire_shared(&context);
         }
@@ -3572,6 +3763,29 @@ impl Session {
         }
     }
 
+    /// addNodes' `joined` (RFC 0045), for a Sound or an import, with sharing asked for: a node saved alone whose plugin plays
+    /// here on an instance that can share plays a sound of it; one playing alone becomes its engine's first node.
+    pub(super) fn join_playing(&mut self, node: &Value, snapshot: &Path) -> Result<Option<Arc<SharedSoundContext>>, String> {
+        if !Self::shares_parts() {
+            return Ok(None);
+        }
+        let plugin = field(node, "plugin")?;
+        let wanted = (text(plugin.member("id"))?, text(plugin.member("pathHint"))?, text(plugin.member("version"))?);
+        let nodes: Vec<u32> = self.nodes.keys().copied().collect();
+        for n in nodes {
+            let Some(host) = self.graph.node(n).map(|x| x.host.clone()) else { continue };
+            if host.descriptor(|d| (&*d.id.to_string_lossy(), &*d.path.to_string_lossy(), &*d.version.to_string_lossy()) != wanted) {
+                continue;
+            }
+            let shares = host.context().is_some() || SharedSoundContext::lead(&host).is_some_and(|e| e.room() != 0);
+            let Some(led) = (if shares { self.lead(n)? } else { None }) else { continue };
+            if let Some(joined) = join_engine(&led.engine, snapshot, false, self.open_memory_room())? {
+                return Ok(Some(joined));
+            }
+        }
+        Ok(None)
+    }
+
     /// Session::keepWarm: a node of the last Performance rung out, kept loaded out of the graph for a later change to take
     /// over (RFC 0021) when a Performance opened it; else removed.
     fn keep_warm(&mut self, n: u32) {
@@ -3583,7 +3797,8 @@ impl Session {
             self.graph.remove(n);
             return;
         };
-        if self.graph.node(n).is_none_or(|x| x.host.effect_resources().is_some()) {
+        // A worker that died meanwhile answers nothing: such a node is removed.
+        if self.graph.node(n).is_none_or(|x| !x.host.failure().is_empty() || x.host.effect_resources().is_some()) {
             self.graph.remove(n);
             return;
         }
@@ -3640,7 +3855,7 @@ impl Session {
     /// Before a Performance loads (openPerformance): instances kept warm whose plugins it does not use go, the largest first,
     /// as far as its new instances need their memory; those it may take over stay. By the memory classes (RFC 0045), and by
     /// the memory the system really has (the budget's `available` floor).
-    fn make_room_for(&mut self, e: &super::super::budget::Estimate) {
+    fn make_room_for(&mut self, e: &super::super::budget::Estimate, seamless: bool, released: &BTreeSet<u32>) {
         if self.performance.warm.is_empty() {
             return;
         }
@@ -3650,7 +3865,7 @@ impl Session {
             let n = need.entry(c.plugin.clone()).or_default();
             *n = n.saturating_add(c.memory);
         }
-        let busy = self.busy_nodes(&BTreeSet::new());
+        let busy = if seamless { self.busy_nodes(released) } else { BTreeSet::new() };
         let playing = self.outgoing().into_iter().filter(|n| !busy.contains(n) && self.performance.loaded.contains_key(n));
         let playing = playing.filter_map(|n| self.graph.node(n).map(|x| &x.host)).filter(|h| h.failure().is_empty());
         for h in self.performance.warm.iter().filter_map(|w| w.host.as_ref()).chain(playing) {
@@ -3694,15 +3909,46 @@ impl Session {
     /// The Performance's part of Session::service: what rang out of the last Performance gone (ringOut), and outgoing
     /// sounds retired (retireSounds).
     pub(in crate::session) fn tend_performance(&mut self) {
+        self.fade();
         self.ring_out();
         self.retire_sounds();
+    }
+
+    /// parts.cpp's Session::fade: a change over the CPU budget (open's `fades`): the last Performance's ways to the outputs fade
+    /// from 1 to 0, a step each tick ramped across each block; then what rings out goes at once and its retiring sounds are
+    /// choked, silent by then, so their CPU is free.
+    fn fade(&mut self) {
+        let Some(began) = self.performance.fading else { return };
+        let now = self.shared.frames_processed.load(Relaxed);
+        let done = now.saturating_sub(began) as f64 / (FADE_SECONDS * self.rate);
+        let slot = u32::from(RETIRING_SLOT);
+        if done < 1.0 {
+            self.graph.set_live_gain(slot, (1.0 - done) as f32, true);
+            return;
+        }
+        // 0 heard for two blocks before anything goes: a tick late (the control thread held up) must not end it unfaded.
+        let Some(silent) = self.performance.faded else {
+            self.graph.set_live_gain(slot, 0.0, true);
+            self.performance.faded = Some(now);
+            return;
+        };
+        if now.saturating_sub(silent) < 2 * u64::from(self.frames) {
+            return;
+        }
+        (self.performance.fading, self.performance.faded) = (None, None);
+        // A change since that did not fade has its own tail beside these, ringing: only a fade's tails are choked.
+        if self.performance.fade_chokes {
+            for host in self.performance.retiring.iter().filter_map(|r| r.host.upgrade()) {
+                let _ = host.choke_retiring();
+            }
+        }
+        self.performance.end_now = std::mem::take(&mut self.performance.fading_nodes);
     }
 
     /// parts.cpp's Session::ringOut: an off plugin stops sounding once it has rung out (no note sounding through it, and
     /// asleep or silent three seconds; 30 s after it was switched off with no note held; or two minutes after); the
     /// last Performance's nodes go the same way, kept warm when silent, and all at once on a panic (all_notes_off). One
     /// cut short while it still sounds is removed, not kept warm.
-    // shortcut: no fades or evictions yet.
     fn ring_out(&mut self) {
         // A panic is taken now, staged edits or not: kept for a later tick, it ended the tail of a change made since.
         let panic = self.shared.end_ringing.swap(false, Acquire);
@@ -3712,7 +3958,8 @@ impl Session {
         let (quiet, limit, held) = ((self.rate * 3.0) as u64, (self.rate * 30.0) as u64, (self.rate * 120.0) as u64);
         let rung: Vec<u32> = self.disabled.iter().copied().filter(|n| !self.rung_out.contains(n) && self.graph.idle(*n, quiet, limit, held)).collect();
         self.rung_out.extend(&rung);
-        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| panic || self.graph.idle(n, quiet, limit, held)).collect();
+        let ended = std::mem::take(&mut self.performance.end_now);
+        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| panic || ended.contains(&n) || self.graph.idle(n, quiet, limit, held)).collect();
         if gone.is_empty() && rung.is_empty() {
             // A played change's ramp over: its plan again, without the routes it faded out.
             if !self.graph.settled() {
@@ -3722,7 +3969,22 @@ impl Session {
         }
         let mut limited = false;
         for n in gone {
-            limited |= !panic && !self.graph.silent(n, (self.rate / 10.0) as u64);
+            // Each way a node still sounding goes, counted: a panic, a fade's end, or ring-out's limits.
+            if !self.graph.silent(n, (self.rate / 10.0) as u64) {
+                let count = &mut self.performance.ring_out;
+                if panic {
+                    count.panic_ended += 1;
+                } else if ended.contains(&n) {
+                    count.fade_ended += 1;
+                } else {
+                    count.limit_ended += 1;
+                    limited = true;
+                }
+            }
+            // A node of a shared engine: its sound goes, the instance plays on for the others (RFC 0021).
+            if let Some(context) = self.graph.node(n).and_then(|x| x.host.context()) {
+                self.retire_shared(&context);
+            }
             if self.graph.silent(n, quiet) {
                 self.keep_warm(n);
             } else {
@@ -3731,8 +3993,9 @@ impl Session {
             self.performance.leaving.remove(&n);
         }
         if limited {
-            eprintln!("oscairn: the last Performance's sound still going at ring-out's limit was let go: 30 seconds after the change with no note held, or 2 minutes with one");
+            self.tail_notice("the last Performance's sound still going at ring-out's limit was let go: 30 seconds after the change with no note held, or 2 minutes with one".into());
         }
+        self.evict_opportunistic();
         if self.compile_wires().is_ok() {
             let _ = self.graph.commit(false);
         }

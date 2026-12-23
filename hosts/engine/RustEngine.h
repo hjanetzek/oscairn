@@ -28,7 +28,7 @@ namespace oscairn::host
             if( !oscairn_server_listen( server_, path.c_str(), why, sizeof why ) ) throw std::runtime_error( why );
             if( !oscairn_server_watch( server_, []( void* self ) { static_cast<RustServer*>( self )->wake_(); }, this ) ) throw std::runtime_error( "the control socket is not watched" );
         }
-        bool adopt( int socket ) { return oscairn_server_adopt( server_, socket ); }
+        bool adopt( OscairnSocket socket ) { return oscairn_server_adopt( server_, socket ); }
         /// Pump::poll: the requests answered and what changed sent; a managed engine stops when its UIs released it.
         void poll()
         {

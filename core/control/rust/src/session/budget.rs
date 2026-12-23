@@ -4,6 +4,7 @@
 //! and the resident-memory helpers of `performance.cpp`.
 
 use super::Session;
+use oscairn_engine_core::context::SoundContext;
 use crate::files::{self, repository::older};
 use crate::json::{self, Value};
 use oscairn_engine_core::graph::Graph;
@@ -132,7 +133,6 @@ impl Default for Cost {
 pub struct Estimate {
     pub cpu: f64,
     pub memory: u64,
-    pub share: bool,
     pub plugins: Vec<Cost>,
     pub budget: Budget,
     pub fits: bool,
@@ -148,7 +148,6 @@ impl Default for Estimate {
         Self {
             cpu: 0.0,
             memory: 0,
-            share: false,
             plugins: Vec::new(),
             budget: Budget::default(),
             fits: true,
@@ -159,6 +158,29 @@ impl Default for Estimate {
             fades: false,
         }
     }
+}
+
+/// Issue 330: what a switch short of memory or CPU gives up of the outgoing Performance (`Session::Steps`): nodes kept as they
+/// are, and those let go so that the next fits beside the rest, the silent first, then the least missed of those sounding.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::session) struct Steps {
+    pub kept: BTreeSet<u32>,
+    pub released: BTreeSet<u32>,
+    /// It rings out beside what is left (`released` may be empty: short of CPU alone, the silent stay).
+    pub fits: bool,
+    /// Short of memory, not of CPU alone.
+    pub memory: bool,
+    /// It fits, if at all, only by giving up sounding nodes, not the silent ones alone.
+    pub sounding_cut: bool,
+}
+
+/// A Performance's estimate with its parts apart or on shared instances (`Session::Sharing`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::session) struct Sharing {
+    pub estimate: Estimate,
+    pub share: bool,
+    pub notice: String,
+    pub steps: Steps,
 }
 
 /// Per-plugin-build measurement (`Session::Measurement`, session.h).
@@ -250,6 +272,8 @@ pub(super) struct State {
     shell: u64,
     measured: BTreeMap<String, Measurement>,
     states: BTreeMap<String, String>,
+    /// This process's growth as an in-process plugin loaded (loadedBytes_), its memory where it has no process of its own.
+    pub(in crate::session) loaded_bytes: BTreeMap<u32, u64>,
     pub(in crate::session) state_of: BTreeMap<u32, String>,
     measurements_loaded: bool,
     measurements_changed: bool,
@@ -275,6 +299,19 @@ fn percent(share: f64) -> String {
 
 fn measurements_file() -> Option<PathBuf> {
     files::data_home().ok().map(|h| h.join("measurements.json"))
+}
+
+/// The worker binary's code, which every worker holds and shares: counted once, beside the plugins, since a worker's
+/// measurement leaves it out. Read once per worker program.
+fn worker_code() -> u64 {
+    static CODE: std::sync::Mutex<(String, u64)> = std::sync::Mutex::new((String::new(), 0));
+    let worker = oscairn_engine_core::placement_policy().worker;
+    let mut code = CODE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if worker != code.0 {
+        let bytes = if worker.is_empty() { 0 } else { crate::sys::worker_code_bytes(Path::new(&worker)) };
+        *code = (worker, bytes);
+    }
+    code.1
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -709,8 +746,7 @@ impl Session {
 
     /// `Session::reservedMemory`.
     pub(crate) fn reserved_memory(&self, closed_always_available: bool) -> u64 {
-        // shortcut: in-process Rust host has no shared worker binary (workerCode = 0).
-        let mut n = self.budget.budget.system.saturating_add(self.budget.shell);
+        let mut n = self.budget.budget.system.saturating_add(self.budget.shell).saturating_add(worker_code());
         for a in &self.budget.running {
             n = n.saturating_add(a.reserve);
         }
@@ -728,7 +764,7 @@ impl Session {
     pub(crate) fn memory_ceiling(&self) -> u64 {
         let b = self.budget.budget;
         if !self.memory_classes() {
-            return b.memory;
+            return if b.memory == 0 { 0 } else { b.memory.saturating_sub(worker_code()).max(1) };
         }
         let held = self.reserved_memory(true).saturating_add(b.margin);
         if held < b.device {
@@ -1244,6 +1280,9 @@ impl Session {
                 } else {
                     Measurement { memory: kept, declared: said, contexts: shares, per_context: added, sounds: holds, ..Measurement::default() }
                 };
+                if possible {
+                    oscairn_engine_core::set_plugin_cost(key.split('@').next().unwrap_or_default(), cpu); // RFC 0045, before its instances play: as last measured here
+                }
                 self.budget.measured.insert(key.clone(), entry);
             }
         }
@@ -1506,7 +1545,7 @@ impl Session {
         c
     }
 
-    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
+    pub(in crate::session) fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
         self.node_cost_in(&self.graph, node, name, limit)
     }
 
@@ -1606,6 +1645,7 @@ impl Session {
                 }
                 (m.rest, m.voice, m.voices, m.cpu)
             };
+            oscairn_engine_core::set_plugin_cost(&host.descriptor(|d| d.id.to_string_lossy().into_owned()), cpu); // RFC 0045: where its next instances go among the plugin hosts
             if voices != 0 {
                 self.graph.seed_note_cost(node, rest * block_us, voice * block_us);
             } else if host.note_input_ports() == 0 && cpu > 0.0 {
@@ -1646,8 +1686,10 @@ impl Session {
                 }
                 holds = held.max(1);
             }
-            // shortcut: a plugin in the engine's process reports 0, so its memory stays its declaration or the guess (loadedBytes_).
-            let bytes = host.resident_bytes();
+            let mut bytes = host.resident_bytes();
+            if bytes == 0 && host.context().is_none() {
+                bytes = self.budget.loaded_bytes.get(&node).copied().unwrap_or(0); // in the engine's process
+            }
             if bytes != 0 {
                 let again = !memory_read.insert(key.clone());
                 let m = self.budget.measured.entry(key).or_default();
@@ -1838,30 +1880,27 @@ impl Session {
         Self::memory_fits_with_recording(self.memory_ceiling(), e.memory, self.recording.recorder.committed_bytes())
     }
 
-    /// budget.cpp:694 also considers the outgoing Performance's Steps. Rust has no Steps
-    /// plan yet, so only a memory shortfall is safe to answer by evicting apps; a fits,
-    /// non-seamless, non-fades estimate must defer until that plan exists.
-    fn app_switch_tight(&self, e: &Estimate) -> bool {
-        !self.memory_fits(e)
+    /// Short of memory, and the outgoing Performance's silent plugins alone (the steps' first stage) do not make it fit: an
+    /// app goes before any sounding note is cut.
+    fn app_switch_tight(&self, s: &Sharing) -> bool {
+        let e = &s.estimate;
+        !self.memory_fits(e) || (e.fits && !e.seamless && !e.fades && (!s.steps.fits || s.steps.sounding_cut))
     }
 
     /// `Session::makeRoomFromApps`: plan app evictions before refusing a switch.
     /// The running list is restored until the whole plan is known to fit.
-    pub(crate) fn make_room_from_apps(&mut self, directory: &str) -> Result<(), String> {
-        if !self.memory_classes() {
+    pub(in crate::session) fn make_room_from_apps(&mut self, directory: &str, shares: &mut Sharing) -> Result<(), String> {
+        if !self.memory_classes() || !self.app_switch_tight(shares) {
             return Ok(());
         }
-        let mut planned = self.estimate(directory)?;
-        if !self.app_switch_tight(&planned) {
-            return Ok(());
-        }
+        let mut planned = shares.clone();
         let drop = self.evictable();
         let recording = self.recording.recorder.committed_bytes();
         let mut room = self.memory_ceiling();
         for app in &drop {
             room = room.saturating_add(app.reserve);
         }
-        if planned.memory.saturating_add(recording) > room {
+        if planned.estimate.memory.saturating_add(recording) > room {
             let mut kept = String::new();
             for app in &self.budget.running {
                 if app.locked || !app.reason.is_empty() {
@@ -1875,7 +1914,7 @@ impl Session {
             if !kept.is_empty() {
                 return Err(format!(
                     "Performance: this Performance was not opened and the last one stays: it needs {} MiB of memory, and {} hold what it would need, with the last Performance gone too",
-                    planned.memory.saturating_add(recording) >> 20,
+                    planned.estimate.memory.saturating_add(recording) >> 20,
                     kept
                 ));
             }
@@ -1891,13 +1930,13 @@ impl Session {
                 }
                 self.budget.running.retain(|a| a.app != app.app);
                 go.push(app.app.clone());
-                planned = self.estimate(directory)?;
+                planned = self.sharing(directory, !self.performance.keep_instances)?;
             }
             Ok(())
         })();
         self.budget.running = before;
         planning?;
-        if go.is_empty() || !planned.fits {
+        if go.is_empty() || !planned.estimate.fits {
             return Ok(());
         }
         let mut let_go = String::new();
@@ -1909,7 +1948,8 @@ impl Session {
             let_go.push_str(&app);
         }
         self.performance.app_notices.push(format!("{let_go} let go to make room for this Performance"));
-        self.wait_for_app_exit(planned.memory.saturating_add(recording));
+        *shares = planned;
+        self.wait_for_app_exit(shares.estimate.memory.saturating_add(recording));
         Ok(())
     }
 
@@ -1944,30 +1984,100 @@ impl Session {
 
     /// `Session::estimate` (via `sharing`).
     pub fn estimate(&mut self, directory: &str) -> Result<Estimate, String> {
-        let share = Self::shares_parts();
-        let mut est = self.estimate_with(directory, share)?;
-        est.share = share;
-        if share || directory.is_empty() || self.budget.budget.cpu <= 0.0 || self.memory_fits(&est) {
-            return Ok(est);
-        }
-        let mut shared = self.estimate_with(directory, true)?;
-        let apart_fits = self.memory_fits(&est);
-        let shared_fits = self.memory_fits(&shared);
-        if Self::keep_apart(share, apart_fits, shared_fits, self.budget.budget.cpu, directory.is_empty()) {
-            Ok(est)
-        } else {
-            shared.share = true;
-            Ok(shared)
-        }
+        Ok(self.sharing(directory, false)?.estimate)
     }
 
-    fn estimate_with(&mut self, directory: &str, share: bool) -> Result<Estimate, String> {
+    /// `Session::sharing`: the parts of one plugin apart (RFC 0045), or on shared instances where only so they fit the memory:
+    /// a Performance must load. With `steps`, what a switch to it gives up of the outgoing one.
+    pub(in crate::session) fn sharing(&mut self, directory: &str, steps: bool) -> Result<Sharing, String> {
+        let share = Self::shares_parts();
+        let (estimate, plan) = self.estimate_with(directory, share, steps)?;
+        let apart = Sharing { estimate, share, notice: String::new(), steps: plan };
+        if share || directory.is_empty() || self.budget.budget.cpu <= 0.0 || self.memory_fits(&apart.estimate) {
+            return Ok(apart);
+        }
+        let (estimate, steps) = self.estimate_with(directory, true, steps)?;
+        if Self::keep_apart(share, false, self.memory_fits(&estimate), self.budget.budget.cpu, directory.is_empty()) {
+            return Ok(apart);
+        }
+        let notice = format!(
+            "its parts of one plugin share an instance: each in an instance of its own it needs {} MiB of memory where this device allows {}, so stacked parts share one instance's voices",
+            apart.estimate.memory.saturating_add(self.recording.recorder.committed_bytes()) >> 20,
+            self.memory_ceiling() >> 20
+        );
+        Ok(Sharing { estimate, share: true, notice, steps })
+    }
+
+    /// Issue 330: it loads; the last one's held notes ring on only as far as they let it. First the nodes the last one plays
+    /// nothing through go, then those sounding, the least missed first (an earlier change's tail, then by the notes held or
+    /// pedaled through it, the larger in memory first among equals) with the nodes they alone keep busy, until it fits beside
+    /// what is left (`seamless` with those nodes gone); none fitting, a cut, or for CPU alone (`fades`) a fade.
+    fn give_up(&self, kept: BTreeSet<u32>, fades: bool, seamless: impl Fn(&BTreeSet<u32>) -> bool) -> Steps {
+        let mut outgoing = self.outgoing();
+        outgoing.retain(|n| self.graph.contains(*n) && !kept.contains(n));
+        let quiet = (self.rate * 3.0) as u64;
+        let sounding: BTreeSet<u32> = outgoing.iter().copied().filter(|&n| !self.graph.silent(n, quiet)).collect();
+        let routes = self.graph.audio_routes().into_iter().map(|r| (r.from.0, r.to.0)).chain(self.graph.note_connections());
+        let fed: BTreeSet<u32> = routes.filter(|(from, to)| from != to && sounding.contains(from) && sounding.contains(to)).map(|(_, to)| to).collect();
+        let instrument = |n: u32| self.graph.node(n).is_some_and(|x| x.host.note_input_ports() != 0);
+        // What may be given up on its own: an instrument, or a node no other sounding one plays into; the rest goes with what feeds it.
+        let (mut order, fed): (Vec<u32>, Vec<u32>) = sounding.iter().partition(|&n| !fed.contains(n) || instrument(*n));
+        let memory = |n: u32| std::cmp::Reverse(self.node_cost(n, "", 0).memory);
+        order.sort_by_cached_key(|&n| {
+            let voices = self.graph.sounding(n);
+            (!self.performance.leaving.contains(&n), if voices == u32::MAX { 0 } else { voices }, memory(n))
+        });
+        let others: BTreeSet<u32> = kept.iter().copied().chain(fed).collect();
+        // The silent ones, the largest first. Short of memory, they go only as many as it needs. Short of CPU alone, none goes:
+        // they cost their rest, and stay to be kept warm.
+        let playing = self.busy_nodes(&others);
+        let mut silent: Vec<u32> = outgoing.iter().copied().filter(|n| !playing.contains(n)).collect();
+        silent.sort_by_cached_key(|&n| memory(n));
+        let mut steps = Steps { kept, memory: !fades, ..Steps::default() };
+        let mut except = others;
+        for i in 0..=order.len() {
+            let busy = self.busy_nodes(&except);
+            let idle: Vec<u32> = outgoing.iter().copied().filter(|n| !busy.contains(n)).collect();
+            // Nothing left to ring out once some were given up: a cut. Nothing sounding at all: no cut, the silent go as memory needs.
+            if idle.len() == outgoing.len() && i != 0 {
+                break;
+            }
+            let lost: BTreeSet<u32> = idle.into_iter().filter(|n| !silent.contains(n)).collect();
+            let mut gone: BTreeSet<u32> = steps.kept.union(&lost).copied().collect();
+            let mut released = lost;
+            if fades {
+                gone.extend(&silent);
+                steps.fits = seamless(&gone);
+            } else {
+                steps.fits = seamless(&gone);
+                for &n in &silent {
+                    if steps.fits {
+                        break;
+                    }
+                    gone.insert(n);
+                    released.insert(n);
+                    steps.fits = seamless(&gone);
+                }
+            }
+            if steps.fits {
+                steps.released = released;
+                steps.sounding_cut = i != 0;
+                return steps;
+            }
+            except.extend(order.get(i));
+        }
+        steps.sounding_cut = true;
+        steps
+    }
+
+    fn estimate_with(&mut self, directory: &str, share: bool, steps: bool) -> Result<(Estimate, Steps), String> {
         if self.budget.budget.cpu > 0.0 {
             self.load_measurements();
         }
         let mut open = Vec::new();
         let mut ringing = Vec::new();
         let mut playing = Vec::new();
+        let mut playing_nodes = Vec::new(); // playing's, each its node
         for (&node, name) in &self.nodes {
             let mut oc = self.node_cost(node, name, self.note_limit(node));
             let mut pc = self.ringing_cost(node, name);
@@ -1985,12 +2095,14 @@ impl Session {
             }
             open.push(oc);
             playing.push(pc);
+            playing_nodes.push(node);
         }
         for &node in &self.performance.leaving {
             if self.graph.node(node).is_some() {
                 let rc = self.ringing_cost(node, "");
                 ringing.push(rc.clone());
                 playing.push(rc);
+                playing_nodes.push(node);
             }
         }
         let mut feeds: Feeds = BTreeMap::new();
@@ -2006,7 +2118,7 @@ impl Session {
             }
         }
         if directory.is_empty() {
-            return Ok(self.estimate_of(open, &ringing, &feeds, &Feeds::new()));
+            return Ok((self.estimate_of(open, &ringing, &feeds, &Feeds::new()), Steps::default()));
         }
         let dir = Path::new(directory);
         let file = dir.join(if dir.join("sound.json").exists() { "sound.json" } else { "performance.json" });
@@ -2085,6 +2197,21 @@ impl Session {
                 }
             }
         }
+        // Issue 330 (A): open nodes whose instance one of its nodes keeps as it is (holding, as read finds them): counted once,
+        // on its side.
+        let mut kept: BTreeSet<u32> = BTreeSet::new();
+        let root = fs::canonicalize(dir).ok();
+        let kind_of = |e: &Value| ["id", "version", "pathHint"].map(|k| json_str(e.member("plugin").and_then(|p| p.member(k))).to_owned());
+        let alone = |e: &Value| {
+            let key = json_str(e.member("key"));
+            json_str(e.member("engine")) == key && engines.get(key) == Some(&1) && matches!(e.member("sound"), None | Some(Value::Null))
+        };
+        let mut kinds: BTreeMap<[String; 3], u32> = BTreeMap::new(); // the nodes of each plugin that may form groups on their own (read's)
+        for (key, e) in &definitions {
+            if alone(e) && !off_main.contains(key) {
+                *kinds.entry(kind_of(e)).or_insert(0) += 1;
+            }
+        }
         let mut formed: BTreeMap<String, u32> = BTreeMap::new();
         let mut further: BTreeMap<String, u32> = BTreeMap::new();
         let mut coming = Vec::new();
@@ -2143,8 +2270,28 @@ impl Session {
                 }
             }
             coming.push(cost);
+            if let Some(n) = root.as_ref().filter(|_| alone(e)).and_then(|root| self.holding(root, key, id, version, &kept)) {
+                let forms = share && !off_main.contains(key) && kinds.get(&kind_of(e)).is_some_and(|&n| n > 1);
+                if !forms || self.graph.node(n).is_none_or(|x| SoundContext::bus_parameter(&x.host).is_none()) {
+                    kept.insert(n); // else it forms a group of its kind (read's)
+                }
+            }
         }
-        Ok(self.estimate_of(coming, &playing, &its, &feeds))
+        let kept = self.unfed(kept);
+        // Beside the open Performance but the nodes in `gone`.
+        let beside = |gone: &BTreeSet<u32>| {
+            let left: Vec<Cost> = playing.iter().zip(&playing_nodes).filter(|(_, n)| !gone.contains(n)).map(|(c, _)| c.clone()).collect();
+            self.estimate_of(coming.clone(), &left, &its, &feeds)
+        };
+        let e = beside(&kept);
+        let steps = if !steps || self.budget.budget.cpu <= 0.0 {
+            Steps::default()
+        } else if !e.fits || e.seamless {
+            Steps { kept, ..Steps::default() }
+        } else {
+            self.give_up(kept, e.fades, |gone| beside(gone).seamless)
+        };
+        Ok((e, steps))
     }
 }
 
@@ -2488,15 +2635,21 @@ mod tests {
     }
 
     #[test]
-    fn unknown_step_plan_defers_app_eviction() -> Result<(), String> {
+    fn an_app_goes_before_a_sounding_note_is_cut() -> Result<(), String> {
         let mut s = test_session()?;
         s.budget.budget = Budget { cpu: 0.5, memory: 100, ..Budget::default() };
-        // budget.cpp:694 does not evict when the outgoing steps can fit without a sounding cut.
-        // Rust has no Steps plan, so this fits/non-seamless/non-fades case must defer, not guess.
-        let e = Estimate { fits: true, seamless: false, fades: false, ..Estimate::default() };
-        assert!(!s.app_switch_tight(&e), "an unknown outgoing step plan was treated as tight");
-        let over = Estimate { memory: 101, ..e };
-        assert!(s.app_switch_tight(&over), "a real memory shortfall must remain tight");
+        let switch = |fits: bool, sounding_cut: bool| Sharing {
+            estimate: Estimate { fits: true, seamless: false, fades: false, ..Estimate::default() },
+            steps: Steps { fits, sounding_cut, ..Steps::default() },
+            ..Sharing::default()
+        };
+        // budget.cpp's makeRoomFromApps: the silent plugins alone make it fit, so no app goes; a sounding one would be cut, so one does.
+        assert!(!s.app_switch_tight(&switch(true, false)));
+        assert!(s.app_switch_tight(&switch(true, true)));
+        assert!(s.app_switch_tight(&switch(false, true)));
+        let mut over = switch(true, false);
+        over.estimate.memory = 101;
+        assert!(s.app_switch_tight(&over), "it does not fit the memory even alone");
         Ok(())
     }
 

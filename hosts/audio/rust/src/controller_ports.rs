@@ -64,8 +64,9 @@ pub struct Output {
     pub port: u32,
 }
 
+/// What went wrong, and whether what was asked is at fault (the C++'s `std::invalid_argument`), not keeping it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ControllerPortsError(pub String);
+pub struct ControllerPortsError(pub String, pub bool);
 impl fmt::Display for ControllerPortsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
@@ -73,7 +74,10 @@ impl fmt::Display for ControllerPortsError {
 }
 impl std::error::Error for ControllerPortsError {}
 fn error(message: impl Into<String>) -> ControllerPortsError {
-    ControllerPortsError(message.into())
+    ControllerPortsError(message.into(), false)
+}
+fn invalid(message: impl Into<String>) -> ControllerPortsError {
+    ControllerPortsError(message.into(), true)
 }
 
 #[derive(Default)]
@@ -202,7 +206,7 @@ impl ControllerPorts {
             if let Some(ids) = &profiles {
                 for id in ids {
                     if !self.profiles.iter().any(|profile| profile.id == *id) {
-                        return Err(error(format!("No controller profile is named {id}")));
+                        return Err(invalid(format!("No controller profile is named {id}")));
                     }
                 }
             }
@@ -242,7 +246,7 @@ impl ControllerPorts {
 
 fn validate_input(input: &str) -> Result<(), ControllerPortsError> {
     if input.is_empty() || input.len() > 256 {
-        Err(error("A MIDI input is named by up to 256 bytes"))
+        Err(invalid("A MIDI input is named by up to 256 bytes"))
     } else {
         Ok(())
     }

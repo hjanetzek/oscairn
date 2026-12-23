@@ -745,6 +745,20 @@ impl Session {
         resolve_controls(&source, &self.controller.groups, part, &self.controller.positions)
     }
 
+    /// Session::controllerSurface: the device's groups, the part their banks play and each group's position.
+    pub fn controller_surface(&self) -> (&[ControlGroup], u32, &[u32]) {
+        (&self.controller.groups, self.controller.part, &self.controller.positions)
+    }
+    /// What each control plays for `part` now: its group, its place in it and its target (a control surface's feedback).
+    pub fn resolved_controls(&self, part: u32) -> Vec<(usize, u32, Assignment)> {
+        self.resolved(part, false).into_iter().map(|r| (r.group, r.index, r.target)).collect()
+    }
+    /// knobBanks: the banks a group `width` wide pages through for `part`, what each slot plays.
+    pub fn knob_banks(&self, part: u32, width: u32) -> Vec<Vec<Assignment>> {
+        let source = self.assignment_source(self.physical.assignments.clone());
+        knob_banks(&source, part, width).into_iter().map(|b| b.slots.into_iter().map(|slot| slot.0).collect()).collect()
+    }
+
     /// ControllerInput::functions: each control with a function and the function's name ("modulation").
     fn functions(&self) -> BTreeMap<String, String> {
         resolve_controls(&AssignmentSource::default(), &self.controller.groups, 0, &[])

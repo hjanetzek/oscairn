@@ -8,7 +8,7 @@
 #![allow(clippy::missing_safety_doc)] // the module's, above
 
 use crate::session::{
-    AudioDevices, AudioHost, AudioSetting, ControlInput, ControlInputKind, ControllerHost, ControllerMidi, EndpointKind, Lamp, Lamps,
+    AudioDevices, AudioHost, AudioSetting, ControlInput, ControlInputKind, ControllerHost, ControllerMidi, EndpointKind, HostError, Lamp, Lamps,
     MidiClockEvent, MidiEndpoint, MidiPort, Navigation, NavigationAction, SessionAudio,
 };
 use crate::{LocalServer, Session};
@@ -203,13 +203,11 @@ pub unsafe extern "C" fn oscairn_server_listen(server: *mut LocalServer, path: *
 }
 
 /// A connection made elsewhere (one end of a socket pair), the server's from now on, closed by it; false (and closed) if refused.
-#[cfg(unix)]
 #[no_mangle]
-pub unsafe extern "C" fn oscairn_server_adopt(server: *mut LocalServer, socket: i32) -> bool {
+pub unsafe extern "C" fn oscairn_server_adopt(server: *mut LocalServer, socket: crate::local_transport::Raw) -> bool {
     guard(false, None, || {
-        use std::os::fd::FromRawFd;
         // SAFETY: the caller hands over an open socket it no longer uses.
-        let stream = unsafe { crate::local_transport::UnixStream::from_raw_fd(socket) };
+        let stream = unsafe { crate::sys::from_raw(socket) };
         // SAFETY: a live server, on the control thread.
         unsafe { server.as_mut() }.is_some_and(|s| s.adopt(stream))
     })
@@ -552,6 +550,7 @@ pub unsafe extern "C" fn oscairn_session_set_host_status(session: *mut Session, 
             port_list: st.midi_port_list,
             midi_drops: st.midi_event_drops,
             notice: text(st.notice).unwrap_or_default().to_owned(),
+            ..Default::default() // shortcut: the seam carries no device channels; the Rust host sets them, and the seam goes with the C++ one
         });
     })
 }
@@ -646,15 +645,16 @@ pub unsafe extern "C" fn oscairn_session_set_lamp_host(session: *mut Session, se
 pub type JsonCall = extern "C" fn(*mut c_void, *const c_char, *mut c_char, usize) -> usize;
 
 /// The host's call with `request`, its answer parsed; a reply of {"error":TEXT} is that error.
-fn host_call(call: JsonCall, context: *mut c_void, request: &str) -> Result<crate::json::Value, String> {
+fn host_call(call: JsonCall, context: *mut c_void, request: &str) -> Result<crate::json::Value, HostError> {
     let request = std::ffi::CString::new(request).map_err(|e| e.to_string())?;
     let mut buffer = vec![0u8; 1 << 16];
     let n = call(context, request.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len());
     buffer.truncate(n.min(buffer.len().saturating_sub(1)));
     let value = crate::json::parse(&buffer).ok_or("the host's answer is not JSON")?;
     match value.member("error") {
-        Some(crate::json::Value::String(e)) => Err(e.clone()),
-        Some(_) => Err("the host refused".to_owned()),
+        Some(crate::json::Value::String(e)) if value.member("invalid").is_some() => Err(HostError::Invalid(e.clone())),
+        Some(crate::json::Value::String(e)) => Err(HostError::Failed(e.clone())),
+        Some(_) => Err("the host refused".into()),
         None => Ok(value),
     }
 }
@@ -668,10 +668,10 @@ pub unsafe extern "C" fn oscairn_session_set_audio_host(session: *mut Session, c
         // SAFETY: the caller's context is for the control thread, where the session calls it.
         unsafe impl Send for Host {}
         impl AudioHost for Host {
-            fn devices(&mut self) -> Result<AudioDevices, String> {
-                crate::rpc::audio_devices_from(&host_call(self.0, self.1, "{}")?)
+            fn devices(&mut self) -> Result<AudioDevices, HostError> {
+                Ok(crate::rpc::audio_devices_from(&host_call(self.0, self.1, "{}")?)?)
             }
-            fn set(&mut self, s: &AudioSetting) -> Result<AudioDevices, String> {
+            fn set(&mut self, s: &AudioSetting) -> Result<AudioDevices, HostError> {
                 let mut fields = Vec::new();
                 if let Some(o) = &s.output {
                     fields.push(format!(r#""output":{}"#, crate::json::quote(o)));
@@ -685,7 +685,7 @@ pub unsafe extern "C" fn oscairn_session_set_audio_host(session: *mut Session, c
                 if let Some(b) = s.buffer_size {
                     fields.push(format!(r#""bufferSize":{b}"#));
                 }
-                crate::rpc::audio_devices_from(&host_call(self.0, self.1, &format!("{{{}}}", fields.join(",")))?)
+                Ok(crate::rpc::audio_devices_from(&host_call(self.0, self.1, &format!("{{{}}}", fields.join(",")))?)?)
             }
         }
         // SAFETY: a live session, on the control thread.
@@ -705,20 +705,20 @@ pub unsafe extern "C" fn oscairn_session_set_controller_host(session: *mut Sessi
         // SAFETY: the caller's context is for the control thread, where the session calls it.
         unsafe impl Send for Host {}
         impl Host {
-            fn ports(&self, request: &str) -> Result<Vec<MidiPort>, String> {
-                crate::rpc::midi_ports_from(&host_call(self.0, self.1, request)?)
+            fn ports(&self, request: &str) -> Result<Vec<MidiPort>, HostError> {
+                Ok(crate::rpc::midi_ports_from(&host_call(self.0, self.1, request)?)?)
             }
         }
         impl ControllerHost for Host {
-            fn list(&mut self) -> Result<Vec<MidiPort>, String> {
+            fn list(&mut self) -> Result<Vec<MidiPort>, HostError> {
                 self.ports(r#"{"list":true}"#)
             }
-            fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
+            fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, HostError> {
                 let profiles =
                     profiles.map_or_else(|| "null".to_owned(), |p| format!("[{}]", p.iter().map(|x| crate::json::quote(x)).collect::<Vec<_>>().join(",")));
                 self.ports(&format!(r#"{{"choose":{},"profiles":{profiles}}}"#, crate::json::quote(input)))
             }
-            fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
+            fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, HostError> {
                 self.ports(&format!(r#"{{"ignore":{},"ignored":{ignored}}}"#, crate::json::quote(input)))
             }
         }
@@ -823,6 +823,51 @@ mod tests {
         assert!(!played, "the block failed");
         assert!(left.iter().chain(&right).all(|&x| x == 0.0), "and its outputs are silent");
         assert!(audio.midi_output().is_empty(), "with no MIDI out");
+        Ok(())
+    }
+
+    /// A socket pair's end handed over as the engine host does for performance.reopen, as the platform's raw socket: a request
+    /// written before a half-close is answered; past the client limit the end is refused and closed.
+    #[test]
+    fn a_socket_handed_over_is_served() -> Result<(), String> {
+        use crate::local_transport::{socket_pair, wait_for, Stream, UnixStream, POLLIN};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let mut session = Session::new(48000.0, 256)?;
+        let server = oscairn_server_new();
+        let hand_over = || -> (bool, UnixStream) {
+            let (theirs, ours) = socket_pair().unwrap();
+            ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); // macOS takes it only while the other end is open
+            let socket = crate::sys::raw(&theirs);
+            std::mem::forget(theirs); // the server's to close
+            // SAFETY: a live server; an open socket nothing else uses.
+            (unsafe { oscairn_server_adopt(server, socket) }, ours)
+        };
+        let (taken, mut ours) = hand_over();
+        assert!(taken);
+        ours.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.hello\",\"params\":{}}\n").unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut stream = Stream::new(ours).unwrap();
+        let (mut lines, until) = (Vec::new(), Instant::now() + Duration::from_secs(5));
+        while !stream.eof {
+            assert!(Instant::now() < until, "the server neither answered nor closed");
+            // SAFETY: both live, on this thread.
+            unsafe { oscairn_server_poll(server, &mut session, 0) };
+            let _ = wait_for(stream.raw().unwrap(), POLLIN, Instant::now() + Duration::from_millis(5));
+            stream.read(1 << 20).unwrap();
+            lines.extend(std::iter::from_fn(|| stream.line()));
+        }
+        let answers: Vec<_> = lines.iter().map(|l| String::from_utf8_lossy(l)).collect();
+        assert!(matches!(answers.as_slice(), [one] if one.contains(r#""id":1,"result""#)), "one answer, then closed: {answers:?}");
+
+        let kept: Vec<_> = (0..crate::local_socket::MAX_CLIENTS).map(|_| hand_over()).collect();
+        assert!(kept.iter().all(|(taken, _)| *taken), "up to the limit");
+        let (taken, mut ours) = hand_over();
+        assert!(!taken, "past it, refused");
+        let end = ours.read(&mut [0; 1]);
+        assert!(matches!(&end, Ok(0)) || matches!(&end, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset), "and closed: {end:?}");
+        // SAFETY: made above, freed once.
+        unsafe { oscairn_server_free(server) };
         Ok(())
     }
 }

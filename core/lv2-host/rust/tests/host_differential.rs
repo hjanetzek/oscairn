@@ -16,6 +16,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/host.txt"));
+
 fn hex(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "-".to_string();
@@ -645,7 +650,29 @@ fn scenario_rest(bundle: &str) -> String {
     s
 }
 
-fn run_oracle(oracle: &Path, cwd: &Path, script: &str) -> String {
+/// A test's folder, with `cpp` and `rust` in it to run in and the fixture bundle at a path of one length in every run;
+/// none where no bundle is named: other ctests run `cargo test` without a filter, and only lv2-host-rust names it.
+fn work(tag: &str) -> Option<(PathBuf, String)> {
+    let fixture = std::env::var_os("OSCAIRN_LV2_TEST_BUNDLE")?;
+    let root = recorded::folder(&format!("lv2-host-{tag}"));
+    let _ = fs::remove_dir_all(&root);
+    let bundle = root.join("test fixture.lv2");
+    for dir in [&root.join("cpp"), &root.join("rust"), &bundle] {
+        fs::create_dir_all(dir).expect("a work directory");
+    }
+    for file in fs::read_dir(fixture).expect("the fixture bundle") {
+        let file = file.expect("a file of the bundle");
+        fs::copy(file.path(), bundle.join(file.file_name())).expect("copies the bundle");
+    }
+    Some((root, bundle.to_str().expect("a UTF-8 path").into()))
+}
+
+fn run_oracle(cwd: &Path, script: &str) -> String {
+    CPP.text(script, || ask_cpp(cwd, script))
+}
+
+fn ask_cpp(cwd: &Path, script: &str) -> String {
+    let oracle = std::env::var_os("OSCAIRN_LV2_HOST_ORACLE").expect("OSCAIRN_LV2_HOST_ORACLE, which ctest sets");
     let mut child = Command::new(oracle)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -692,18 +719,9 @@ fn first_difference(expected: &str, actual: &str) -> String {
 /// The whole host script through Host.cpp and the Rust port: every output at full precision.
 #[test]
 fn the_host_matches_the_cpp() {
-    // Other ctests run `cargo test` without a filter; only the lv2-host-rust test sets these.
-    let Some(oracle) = std::env::var_os("OSCAIRN_LV2_HOST_ORACLE") else { return };
-    let oracle = PathBuf::from(oracle);
-    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
-    let root = std::env::temp_dir().join(format!("oscairn-lv2-host-diff-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let cpp = root.join("cpp");
-    let rust = root.join("rust");
-    let empty = root.join("empty.lv2");
-    for dir in [&cpp, &rust, &empty] {
-        fs::create_dir_all(dir).expect("a work directory");
-    }
+    let Some((root, bundle)) = work("diff") else { return };
+    let (cpp, rust, empty) = (root.join("cpp"), root.join("rust"), root.join("empty.lv2"));
+    fs::create_dir_all(&empty).expect("an empty bundle");
     for dir in [&cpp, &rust] {
         fs::write(dir.join("asset-file.txt"), "3.25\n").expect("the resolved asset file");
         fs::create_dir_all(dir.join("empty-state")).expect("an empty state directory");
@@ -714,7 +732,7 @@ fn the_host_matches_the_cpp() {
     }
     let mut script = scenario(&bundle, empty.to_str().expect("a UTF-8 path"));
     script.push_str(&scenario_rest(&bundle));
-    let expected = run_oracle(&oracle, &cpp, &script);
+    let expected = run_oracle(&cpp, &script);
     let actual = rust_lines(&script, &rust);
     assert!(expected == actual, "{}", first_difference(&expected, &actual));
     let lines = expected.lines().count();
@@ -730,27 +748,17 @@ fn the_host_matches_the_cpp() {
     let _ = fs::remove_dir_all(&root);
 }
 
-fn run_script_pair(tag: &str, script: &str) -> (String, String) {
-    let Some(oracle) = std::env::var_os("OSCAIRN_LV2_HOST_ORACLE") else {
-        return (String::new(), String::new());
-    };
-    let oracle = PathBuf::from(oracle);
-    let root = std::env::temp_dir().join(format!("oscairn-lv2-host-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let cpp = root.join("cpp");
-    let rust = root.join("rust");
-    fs::create_dir_all(&cpp).expect("cpp work directory");
-    fs::create_dir_all(&rust).expect("rust work directory");
-    let expected = run_oracle(&oracle, &cpp, script);
-    let actual = rust_lines(script, &rust);
-    let _ = fs::remove_dir_all(&root);
+fn run_script_pair(root: &Path, script: &str) -> (String, String) {
+    let expected = run_oracle(&root.join("cpp"), script);
+    let actual = rust_lines(script, &root.join("rust"));
+    let _ = fs::remove_dir_all(root);
     (expected, actual)
 }
 
 /// Patch properties: properties(), requestProperty(), setProperty(), service(), propertyValue().
 #[test]
 fn patch_properties_match_the_cpp() {
-    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let Some((root, bundle)) = work("patch") else { return };
     let b = hex(bundle.as_bytes());
     let val_uri = id("urn:oscairn:test:value");
     let text_uri = id("urn:oscairn:test:text");
@@ -777,10 +785,7 @@ fn patch_properties_match_the_cpp() {
     writeln!(s, "service 0").unwrap();
     writeln!(s, "propval 0 {val_uri}").unwrap();
     writeln!(s, "propval 0 {text_uri}").unwrap();
-    let (expected, actual) = run_script_pair("patch", &s);
-    if expected.is_empty() {
-        return;
-    }
+    let (expected, actual) = run_script_pair(&root, &s);
     assert!(expected == actual, "{}", first_difference(&expected, &actual));
     assert!(expected.contains(&format!("propval 0 {val_uri} float {:08x}", 1.25f32.to_bits())));
     assert!(expected.contains(&format!("propval 0 {val_uri} float {:08x}", 3.75f32.to_bits())));
@@ -790,7 +795,7 @@ fn patch_properties_match_the_cpp() {
 /// Transport with CLAP_TRANSPORT_HAS_BEATS_TIMELINE and NO tempo, at start == 0 and mid-block start > 0.
 #[test]
 fn transport_without_tempo_matches_the_cpp() {
-    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let Some((root, bundle)) = work("notempo") else { return };
     let b = hex(bundle.as_bytes());
     let mut s = String::new();
     writeln!(s, "load 0 {b} {} 48000 512 0 16384 1048576 4194304", id("urn:oscairn:test:audit")).unwrap();
@@ -807,10 +812,7 @@ fn transport_without_tempo_matches_the_cpp() {
     writeln!(s, "transport 1 {no_tempo_flags:x} {beats2:x} {seconds1:x} {:x} {:x} {bar_start2:x} 3 4 4", bits(0.0), bits(0.0)).unwrap();
     event_lines(&mut s, &[param_event(0, 1.0, 17)]);
     writeln!(s, "block 0 64 1 1").unwrap();
-    let (expected, actual) = run_script_pair("notempo", &s);
-    if expected.is_empty() {
-        return;
-    }
+    let (expected, actual) = run_script_pair(&root, &s);
     assert!(expected == actual, "{}", first_difference(&expected, &actual));
     // Verify the fixture actually observed beat == 5.5 on block 1 and beat == 9.25 on block 2.
     assert!(expected.contains(&format!("value 0 7 {}", f64hex(5.5))));
@@ -820,7 +822,7 @@ fn transport_without_tempo_matches_the_cpp() {
 /// Emitting > 512 MIDI events in a single block must drop past 512 and set outputPanic, matching C++.
 #[test]
 fn emitted_midi_overflow_matches_the_cpp() {
-    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let Some((root, bundle)) = work("midioverflow") else { return };
     let b = hex(bundle.as_bytes());
     let mut s = String::new();
     writeln!(s, "load 0 {b} {} 48000 512 0 16384 1048576 4194304", id("urn:oscairn:test:synth")).unwrap();
@@ -830,10 +832,7 @@ fn emitted_midi_overflow_matches_the_cpp() {
         writeln!(s, "event {}", hex(&e.bytes)).unwrap();
     }
     writeln!(s, "block 0 64 1 1").unwrap();
-    let (expected, actual) = run_script_pair("midioverflow", &s);
-    if expected.is_empty() {
-        return;
-    }
+    let (expected, actual) = run_script_pair(&root, &s);
     assert!(expected == actual, "{}", first_difference(&expected, &actual));
     // C++ drops the 8 excess events and sets outputPanic (so emitted count is 512, dropped_events == 8).
     assert!(expected.contains("events 512\n"));

@@ -41,10 +41,33 @@ pub struct AudioSetting {
     pub buffer_size: Option<u32>,
 }
 
+/// Why a host's callback did not do it, distinguishing `-32602` (`Invalid`, the C++'s `std::invalid_argument`) from `-32005`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    Invalid(String),
+    Failed(String),
+}
+impl From<String> for HostError {
+    fn from(message: String) -> Self {
+        HostError::Failed(message)
+    }
+}
+impl From<&str> for HostError {
+    fn from(message: &str) -> Self {
+        HostError::Failed(message.into())
+    }
+}
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (HostError::Invalid(message) | HostError::Failed(message)) = self;
+        f.write_str(message)
+    }
+}
+
 /// Host callback backing `audio.devices` and `audio.set` (`Session::setAudioHost`).
 pub trait AudioHost: Send {
-    fn devices(&mut self) -> Result<AudioDevices, String>;
-    fn set(&mut self, setting: &AudioSetting) -> Result<AudioDevices, String>;
+    fn devices(&mut self) -> Result<AudioDevices, HostError>;
+    fn set(&mut self, setting: &AudioSetting) -> Result<AudioDevices, HostError>;
 }
 
 /// A controller profile attached to a MIDI port (`Control::ControllerProfile`).
@@ -74,9 +97,9 @@ impl Default for MidiPort {
 
 /// Host callback backing `controllers.inputs`, `controllers.choose`, and `controllers.ignore` (`Session::setControllerHost`).
 pub trait ControllerHost: Send {
-    fn list(&mut self) -> Result<Vec<MidiPort>, String>;
-    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String>;
-    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String>;
+    fn list(&mut self) -> Result<Vec<MidiPort>, HostError>;
+    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, HostError>;
+    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, HostError>;
 }
 
 /// A single panel lamp update (`Control::Lamp`).
@@ -214,7 +237,7 @@ impl Session {
     }
 
     /// Lists audio devices via the installed `AudioHost`, or returns the C++ `-32005` message when unset.
-    pub fn audio_devices(&mut self) -> Result<AudioDevices, String> {
+    pub fn audio_devices(&mut self) -> Result<AudioDevices, HostError> {
         match self.hosts.audio.as_mut() {
             Some(host) => host.devices(),
             None => Err("This engine has no audio device to choose".into()),
@@ -222,7 +245,7 @@ impl Session {
     }
 
     /// Applies an audio device change via the installed `AudioHost`, or returns the C++ `-32005` message when unset.
-    pub fn set_audio(&mut self, setting: &AudioSetting) -> Result<AudioDevices, String> {
+    pub fn set_audio(&mut self, setting: &AudioSetting) -> Result<AudioDevices, HostError> {
         match self.hosts.audio.as_mut() {
             Some(host) => host.set(setting),
             None => Err("This engine has no audio device to choose".into()),
@@ -235,7 +258,7 @@ impl Session {
     }
 
     /// Lists MIDI controller ports via the installed `ControllerHost`.
-    pub fn midi_ports(&mut self) -> Result<Vec<MidiPort>, String> {
+    pub fn midi_ports(&mut self) -> Result<Vec<MidiPort>, HostError> {
         match self.hosts.controller.as_mut() {
             Some(host) => host.list(),
             None => Err("This engine has no MIDI controllers to choose".into()),
@@ -243,7 +266,7 @@ impl Session {
     }
 
     /// Chooses profiles (or automatic when `profiles` is `None`) for a MIDI input via `ControllerHost`.
-    pub fn choose_midi_port(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
+    pub fn choose_midi_port(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, HostError> {
         match self.hosts.controller.as_mut() {
             Some(host) => host.choose(input, profiles),
             None => Err("This engine has no MIDI controllers to choose".into()),
@@ -251,7 +274,7 @@ impl Session {
     }
 
     /// Ignores or un-ignores a MIDI input via `ControllerHost`.
-    pub fn ignore_midi_port(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
+    pub fn ignore_midi_port(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, HostError> {
         match self.hosts.controller.as_mut() {
             Some(host) => host.ignore(input, ignored),
             None => Err("This engine has no MIDI controllers to choose".into()),

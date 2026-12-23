@@ -1,7 +1,7 @@
 # A Rust program of the core's workspace (core/Cargo.toml): `package`'s binary of its name built by cargo with the engine core's
-# flags and put at `output`; `name` is an imported executable, for tests and installs. ENV: more of cargo's environment.
+# flags and put at `output`; `name` is an imported executable, for tests and installs. ENV: more of cargo's environment. FEATURES: the package's.
 function(oscairn_core_program name package output)
-    cmake_parse_arguments(PARSE_ARGV 3 program "" "" "ENV")
+    cmake_parse_arguments(PARSE_ARGV 3 program "" "" "ENV;FEATURES")
     set(env ${OSCAIRN_CORE_CARGO_ENV})
     string(ASCII 31 us) # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f
     set(flags "")
@@ -18,6 +18,9 @@ function(oscairn_core_program name package output)
     if(OSCAIRN_LV2) # the Rust LV2 host, whichever the C++ graph has (OSCAIRN_LV2_HOST)
         set(options --features lv2)
     endif()
+    foreach(feature IN LISTS program_FEATURES)
+        list(APPEND options --features ${feature})
+    endforeach()
     set(built "")
     set(commands "")
     foreach(triple IN LISTS _sp_triples)

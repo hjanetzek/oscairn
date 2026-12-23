@@ -66,8 +66,9 @@ install(PROGRAMS "${ui_binary}" DESTINATION bin)
 # Its tests: headless (the software renderer into a buffer, no window), a fake engine on a
 # socket, and the real engine with no audio device when this build has it.
 set(ui_test_env "")
-if(TARGET oscairn_engine_host)
-    list(APPEND ui_test_env "OSCAIRN_ENGINE=$<TARGET_FILE:oscairn_engine_host>")
+get_property(engine_program GLOBAL PROPERTY OSCAIRN_ENGINE_PROGRAM) # hosts/engine's: the shell installed
+if(engine_program)
+    list(APPEND ui_test_env "OSCAIRN_ENGINE=$<TARGET_FILE:${engine_program}>")
 endif()
 if(TARGET oscairn_basic_synth) # a plugin the tests install in a store (src/tests/widget_check.rs)
     list(APPEND ui_test_env "OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth>")

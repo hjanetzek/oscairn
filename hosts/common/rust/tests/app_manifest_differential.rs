@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/app_manifest.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../../..");
@@ -45,6 +50,13 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 #[cfg(not(unix))]
 fn path_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().to_string_lossy().as_bytes().to_vec()
+}
+
+/// What the C++ makes of `folder`, whose app.json files are `contents`.
+fn cpp(mode: &str, folder: &Path, contents: &[u8]) -> String {
+    // The builds are named for the platform, which the answer does not tell.
+    let contents = String::from_utf8_lossy(contents).replace(&app_manifest::platform(), "PLATFORM");
+    CPP.text([mode.as_bytes(), b" ", &path_bytes(folder), b"\n", contents.as_bytes()].concat(), || oracle(mode, folder))
 }
 
 fn oracle(mode: &str, folder: &Path) -> String {
@@ -97,8 +109,7 @@ fn with_build(build: &str) -> Vec<u8> {
 
 #[test]
 fn manifests_match_cpp() {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    let root = target.join(format!("manifest-cases-{}", std::process::id()));
+    let root = recorded::folder("manifest-cases");
     let mut cases: Vec<(&str, Option<Vec<u8>>)> = vec![
         ("valid", Some(base().into_bytes())),
         ("missing", None),
@@ -135,10 +146,10 @@ fn manifests_match_cpp() {
     for (name, contents) in cases {
         let folder = root.join(name);
         std::fs::create_dir_all(&folder).expect("the case folder");
-        if let Some(contents) = contents {
+        if let Some(contents) = &contents {
             std::fs::write(folder.join("app.json"), contents).expect("the app.json case");
         }
-        let expected = oracle("read", &folder);
+        let expected = cpp("read", &folder, &contents.unwrap_or_default());
         let actual = actual_read(&folder);
         assert!(expected == actual, "manifest {name}:\n--- C++\n{expected}\n--- Rust\n{actual}");
     }
@@ -146,27 +157,28 @@ fn manifests_match_cpp() {
     {
         use std::os::unix::ffi::OsStringExt;
         let folder = root.join(std::ffi::OsString::from_vec(b"nonutf8-\xff".to_vec()));
-        let expected = oracle("read", &folder);
+        let expected = cpp("read", &folder, b"");
         let actual = actual_read(&folder);
         assert!(expected == actual, "non-UTF-8 folder:\n--- C++\n{expected}\n--- Rust\n{actual}");
     }
+    std::fs::remove_dir_all(&root).expect("remove the cases");
 }
 
 #[test]
 fn find_apps_matches_cpp_order_and_skips() {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    let root = target.join(format!("manifest-find-{}", std::process::id()));
+    let root = recorded::folder("manifest-find");
     for (folder, contents) in [("z", base().replace("app.one", "z.app")), ("a", base().replace("app.one", "a.app")), ("bad", "{".into())] {
         let directory = root.join(folder);
         std::fs::create_dir_all(&directory).expect("the find case folder");
         std::fs::write(directory.join("app.json"), contents).expect("the find app.json");
     }
-    let expected = oracle("find", &root);
+    let expected = cpp("find", &root, base().as_bytes());
     let mut actual = String::new();
     for manifest in app_manifest::find_apps(&root) {
         actual.push_str(&dump_ordered(&manifest));
     }
     assert!(expected == actual, "findApps:\n--- C++\n{expected}\n--- Rust\n{actual}");
+    std::fs::remove_dir_all(&root).expect("remove the find cases");
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -187,26 +199,23 @@ fn unhex(text: &str) -> Vec<u8> {
 #[test]
 fn apps_folder_matches_cpp_layouts() {
     let rust_exe = std::env::current_exe().expect("the Rust test executable");
-    let rust_parent = rust_exe.parent().expect("the Rust executable folder");
-    let cpp_parent = ORACLE.parent().expect("the oracle executable folder");
-    let rust_apps = rust_parent.join("Apps");
-    let cpp_apps = cpp_parent.join("Apps");
-    assert_eq!(rust_apps.exists(), cpp_apps.exists(), "the probes must start with the same Apps layout");
-    let created = !rust_apps.exists();
-    if created {
-        let expected = oracle("apps", Path::new(""));
-        let cpp = PathBuf::from(String::from_utf8(unhex(expected.lines().next().expect("the oracle path"))).expect("UTF-8"));
-        let actual = app_manifest::apps_folder();
-        assert!(actual.ends_with("share/oscairn/apps") && cpp.ends_with("share/oscairn/apps"));
-        std::fs::create_dir(&rust_apps).expect("the Rust Apps folder");
-        std::fs::create_dir(&cpp_apps).expect("the C++ Apps folder");
-    }
-    let expected = oracle("apps", Path::new(""));
-    let cpp = PathBuf::from(String::from_utf8(unhex(expected.lines().next().expect("the oracle path"))).expect("UTF-8"));
+    let rust_apps = rust_exe.parent().expect("the Rust executable folder").join("Apps");
+    let _ = std::fs::remove_dir(&rust_apps); // an earlier run's
+    assert!(app_manifest::apps_folder().ends_with("share/oscairn/apps"));
+    std::fs::create_dir(&rust_apps).expect("the Rust Apps folder");
     assert_eq!(app_manifest::apps_folder(), rust_apps);
-    assert_eq!(cpp, cpp_apps);
-    if created {
-        std::fs::remove_dir(&rust_apps).expect("remove the test Rust Apps folder");
+    std::fs::remove_dir(&rust_apps).expect("remove the test Rust Apps folder");
+    if recorded::live() {
+        // The C++'s own: the same layouts, beside its program.
+        let apps = || {
+            let expected = oracle("apps", Path::new(""));
+            PathBuf::from(String::from_utf8(unhex(expected.lines().next().expect("the oracle path"))).expect("UTF-8"))
+        };
+        let cpp_apps = ORACLE.parent().expect("the oracle executable folder").join("Apps");
+        let _ = std::fs::remove_dir(&cpp_apps);
+        assert!(apps().ends_with("share/oscairn/apps"));
+        std::fs::create_dir(&cpp_apps).expect("the C++ Apps folder");
+        assert_eq!(apps(), cpp_apps);
         std::fs::remove_dir(&cpp_apps).expect("remove the test C++ Apps folder");
     }
 }

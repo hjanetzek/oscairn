@@ -216,6 +216,19 @@ edit sequences on the Rust and compare a digest of every answer and the whole st
 steps, with `core/engine/tests/graph-vectors/engine-graph-*-diff.digests`. A test's `record FILE` mode writes them;
 recording again needs the C++ back (`git show` before the deletion), since only it is the reference.
 
+The Rust ports outside the engine core (`core/hardware`, `core/lv2-host`, `core/package`, `core/clap-host`, the sample
+store, `hosts/common`, `hosts/audio`) are compared with what the C++ answered to each question, kept in
+`tests/recorded/` of each crate (`core/test-support/recorded.rs`). They need no C++ compiler. `OSCAIRN_ORACLE` changes that,
+for `ctest` and `cargo test` alike:
+
+- `live` also builds the C++ and asks it: it must still answer what the record holds, and the Rust what it answers.
+- `record` writes the records anew from the C++. Run whole test programs, and look at the diff. A file named for a system
+  or processor is recorded there; any other must come out the same on macOS and Linux.
+- On Windows nothing is recorded: the tests that run there still ask the C++. `replay` tries the records there.
+
+A question the record does not hold fails, so a changed test case needs `record`. Two answers are only held `live`: the
+computer's own cores and memory, and the order lilv gives a plugin's properties in.
+
 #### Per-block cost budgets
 
 The owner's rule for the engine thread: a feature that is not acting costs nothing measurable, at rest above all.

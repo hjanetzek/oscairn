@@ -111,6 +111,9 @@ pub fn bundle<const N: usize>(home: &Home, plugins: [String; N]) -> Res<[String;
     let folder = folder.canonicalize().map_err(|e| e.to_string())?; // as a saved path hint names it
     for p in &plugins {
         let p = Path::new(p);
+        if folder.join(p.file_name().unwrap_or_default()).exists() {
+            continue; // copied before: Linux may keep it loaded, and writing its file again takes the module's memory from under it
+        }
         if p.is_file() {
             std::fs::copy(p, folder.join(p.file_name().unwrap_or_default())).map_err(|e| format!("{}: {e}", p.display()))?;
             continue;

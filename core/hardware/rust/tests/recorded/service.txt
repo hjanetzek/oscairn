@@ -1,0 +1,285 @@
+# What the C++ answered (core/test-support/recorded.rs): `> HASH LENGTH` of a question, then the answer's bytes.
+> f8f4fb717103aa59 18668
+status cpu.count 0
+info cpu.get0 ok=0
+status cpu.supports0 0
+status cpu.reserve 5
+text cpu.unavailable  19:no such accelerator
+failures cpu.failures count=0
+json cpu.json  85:{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+status cpu.current.count 0
+json cpu.current.json  85:{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+info none.get0 ok=1
+hex id 73696d30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex kind 73696d756c617465640000000000000000000000000000000000000000000000
+hex abi 6f73636169726e2e73696d2f31000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware 6f73636169726e2e73696d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware_version 3100000000000000000000000000000000000000000000000000000000000000
+capacity voices=8 parts=2 memory=65536 pipeline=0 offline=1 available=0
+text none.unavailable  43:this build has no service for oscairn.sim/1
+text none.unavailable1  19:no such accelerator
+status none.reserve 16
+json none.json  650:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":false,"reason":"this build has no service for oscairn.sim/1","reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+info wrong.get0 ok=1
+hex id 73696d30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex kind 73696d756c617465640000000000000000000000000000000000000000000000
+hex abi 6f73636169726e2e73696d2f31000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware 6f73636169726e2e73696d2e62657461000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware_version 3100000000000000000000000000000000000000000000000000000000000000
+capacity voices=8 parts=2 memory=65536 pipeline=0 offline=1 available=0
+text wrong.unavailable  37:firmware oscairn.sim is not installed
+json wrong.json  649:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim.beta","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":false,"reason":"firmware oscairn.sim is not installed","reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+info s.get0 ok=1
+hex id 73696d30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex kind 73696d756c617465640000000000000000000000000000000000000000000000
+hex abi 6f73636169726e2e73696d2f31000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware 6f73636169726e2e73696d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware_version 3100000000000000000000000000000000000000000000000000000000000000
+capacity voices=8 parts=2 memory=65536 pipeline=0 offline=1 available=1
+status s.get1 0
+status s.supports.sine 1
+status s.supports.saw 0
+status s.supports.null 0
+status s.supports.index1 0
+status s.reserve.nullop 5
+status s.reserve.biginput 5
+status s.reserve.bigoutput 5
+status s.reserve.index1 5
+status s.reserve.5 0
+lease l1 id=129 pipeline=0 fallback=0
+status s.reserve.4 18
+status s.reserve.3 0
+lease l2 id=130 pipeline=0 fallback=0
+status s.reserve.region_after_ignored_release 0
+lease l3 id=131 pipeline=0 fallback=0
+status s.reserve.4_after_release 0
+lease l1b id=257 pipeline=0 fallback=0
+status s.reserve.mem40000 0
+status s.reserve.mem30000 18
+status s.reserve.region1 0
+status s.reserve.region_busy 19
+status s.reserve.badbank 17
+status s.reserve.badregion 17
+status s.reserve.badop 17
+status s.reserve.emptybank 17
+status s.reserve.emptyregion 17
+status s.reserve.parts3 18
+status s.reserve.parts2 0
+lease l3parts id=258 pipeline=0 fallback=0
+status s.submit.other_owner 5
+status s.collect.nothing 7
+status s.submit.1 0
+status s.submit.busy 6
+out collect.1 status=0 steady=0 bytes=256 data=0000000076754c3df96fcb3d6d4e173ed761473e4477753e698c903e73eba43ea6a4b73e1d88c83ea46ad73e2a26e43e1d9aee3ec0abf63e6f46fc3ed55bff3e0ee4ff3ebfddfd3e144ef93eb940f23eb7c7e83e4afbdc3e9ff9ce3e89e6be3e28ebac3e7835993ee6f7833e89d15a3e91832b3ec7fdf43dc381903d7c50aa3cba19efbc1688a1bd49d602bedc9933be0a9262be57a387beb8a29cbe7111b0becfbdc1be9c7ad1be971fdfbeda89eabe329cf3be6a3ffabe8962febef8faffbea504ffbe0482fbbe107cf5be3102edbe162ae2be7b0fd5bee5d3c5be4a9eb4beb19aa1bebaf98cbe56e06dbec36c3fbe8c0f0fbecf88babdc72a2abd4ebd093c
+status s.submit.2 0
+out collect.stale status=4 steady=0 bytes=0 data=
+status s.submit.3 0
+status s.collect.small 5
+small bytes=0
+status s.submit.4 0
+status s.collect.null 5
+null bytes=0
+status s.submit.biginput 5
+status s.submit.nullinput 5
+status s.submit.zeroinput 0
+out collect.zeroinput status=5 steady=0 bytes=0 data=
+status s.submit.time123 0
+out collect.time123 status=0 steady=123 bytes=256 data=0000000076754c3df96fcb3d6d4e173ed761473e4477753e698c903e73eba43ea6a4b73e1d88c83ea46ad73e2a26e43e1d9aee3ec0abf63e6f46fc3ed55bff3e0ee4ff3ebfddfd3e144ef93eb940f23eb7c7e83e4afbdc3e9ff9ce3e89e6be3e28ebac3e7835993ee6f7833e89d15a3e91832b3ec7fdf43dc381903d7c50aa3cba19efbc1688a1bd49d602bedc9933be0a9262be57a387beb8a29cbe7111b0becfbdc1be9c7ad1be971fdfbeda89eabe329cf3be6a3ffabe8962febef8faffbea504ffbe0482fbbe107cf5be3102edbe162ae2be7b0fd5bee5d3c5be4a9eb4beb19aa1bebaf98cbe56e06dbec36c3fbe8c0f0fbecf88babdc72a2abd4ebd093c
+status s.submit.id0 5
+status s.submit.id65 5
+status s.collect.id0 5
+status s.release.id0 0
+status s.reserve.fb20 0
+lease l2fb id=386 pipeline=0 fallback=1
+status s.reserve.fb20_again 0
+lease l4fb id=259 pipeline=0 fallback=0
+json s.json.empty  609:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":30,"reserved":0},"failures":[]}
+status s.reserve.fb30 0
+lease l2fb30 id=641 pipeline=0 fallback=1
+status s.reserve.fb31 0
+lease l2fb31 id=769 pipeline=0 fallback=0
+status s.reserve.fb0 0
+lease l2fb0 id=514 pipeline=0 fallback=0
+json s.json.freed  609:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":30,"reserved":0},"failures":[]}
+status s.reserve.max_transfer 0
+lease max_transfer id=897 pipeline=0 fallback=0
+status many.reserve 0
+many.id 129
+status many.reserve 0
+many.id 130
+status many.reserve 0
+many.id 131
+status many.reserve 0
+many.id 132
+status many.reserve 0
+many.id 133
+status many.reserve 0
+many.id 134
+status many.reserve 0
+many.id 135
+status many.reserve 0
+many.id 136
+status many.reserve 0
+many.id 137
+status many.reserve 0
+many.id 138
+status many.reserve 0
+many.id 139
+status many.reserve 0
+many.id 140
+status many.reserve 0
+many.id 141
+status many.reserve 0
+many.id 142
+status many.reserve 0
+many.id 143
+status many.reserve 0
+many.id 144
+status many.reserve 0
+many.id 145
+status many.reserve 0
+many.id 146
+status many.reserve 0
+many.id 147
+status many.reserve 0
+many.id 148
+status many.reserve 0
+many.id 149
+status many.reserve 0
+many.id 150
+status many.reserve 0
+many.id 151
+status many.reserve 0
+many.id 152
+status many.reserve 0
+many.id 153
+status many.reserve 0
+many.id 154
+status many.reserve 0
+many.id 155
+status many.reserve 0
+many.id 156
+status many.reserve 0
+many.id 157
+status many.reserve 0
+many.id 158
+status many.reserve 0
+many.id 159
+status many.reserve 0
+many.id 160
+status many.reserve 0
+many.id 161
+status many.reserve 0
+many.id 162
+status many.reserve 0
+many.id 163
+status many.reserve 0
+many.id 164
+status many.reserve 0
+many.id 165
+status many.reserve 0
+many.id 166
+status many.reserve 0
+many.id 167
+status many.reserve 0
+many.id 168
+status many.reserve 0
+many.id 169
+status many.reserve 0
+many.id 170
+status many.reserve 0
+many.id 171
+status many.reserve 0
+many.id 172
+status many.reserve 0
+many.id 173
+status many.reserve 0
+many.id 174
+status many.reserve 0
+many.id 175
+status many.reserve 0
+many.id 176
+status many.reserve 0
+many.id 177
+status many.reserve 0
+many.id 178
+status many.reserve 0
+many.id 179
+status many.reserve 0
+many.id 180
+status many.reserve 0
+many.id 181
+status many.reserve 0
+many.id 182
+status many.reserve 0
+many.id 183
+status many.reserve 0
+many.id 184
+status many.reserve 0
+many.id 185
+status many.reserve 0
+many.id 186
+status many.reserve 0
+many.id 187
+status many.reserve 0
+many.id 188
+status many.reserve 0
+many.id 189
+status many.reserve 0
+many.id 190
+status many.reserve 0
+many.id 191
+status many.reserve 0
+many.id 192
+status many.65 18
+status many.reuse 0
+many.reuse.id 257
+json many.json  608:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+status f.reserve 0
+lease f.l id=129 pipeline=0 fallback=0
+status f.submit0 0
+out f.collect0 status=0 steady=0 bytes=256 data=0000000076754c3df96fcb3d6d4e173ed761473e4477753e698c903e73eba43ea6a4b73e1d88c83ea46ad73e2a26e43e1d9aee3ec0abf63e6f46fc3ed55bff3e0ee4ff3ebfddfd3e144ef93eb940f23eb7c7e83e4afbdc3e9ff9ce3e89e6be3e28ebac3e7835993ee6f7833e89d15a3e91832b3ec7fdf43dc381903d7c50aa3cba19efbc1688a1bd49d602bedc9933be0a9262be57a387beb8a29cbe7111b0becfbdc1be9c7ad1be971fdfbeda89eabe329cf3be6a3ffabe8962febef8faffbea504ffbe0482fbbe107cf5be3102edbe162ae2be7b0fd5bee5d3c5be4a9eb4beb19aa1bebaf98cbe56e06dbec36c3fbe8c0f0fbecf88babdc72a2abd4ebd093c
+status f.submit100 0
+out f.collect100 status=3 steady=100 bytes=0 data=
+status f.submit_again 3
+text f.unavailable  6:failed
+info f.get0 ok=1
+hex id 73696d30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex kind 73696d756c617465640000000000000000000000000000000000000000000000
+hex abi 6f73636169726e2e73696d2f31000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware 6f73636169726e2e73696d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware_version 3100000000000000000000000000000000000000000000000000000000000000
+capacity voices=8 parts=2 memory=65536 pipeline=0 offline=1 available=0
+status f.reserve_after_fail 16
+failures f.failures count=1
+failure 0 accelerator= 4:sim0 lease=129 time=100 fallback=0
+json f.json  673:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":false,"reason":"failed","reserved":{"voices":1,"parts":0,"memory":0,"regions":["osc"]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":100,"reserved":0},"failures":[{"accelerator":"sim0","time":100,"cpuFallback":false}]}
+failures f.failures_released count=1
+failure 0 accelerator= 4:sim0 lease=129 time=100 fallback=0
+json f.json_released  668:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":false,"reason":"failed","reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":100,"reserved":0},"failures":[{"accelerator":"sim0","time":100,"cpuFallback":false}]}
+status late.reserve 0
+status late.submit50 0
+out late.collect50 status=2 steady=50 bytes=0 data=
+status late.submit52 0
+out late.collect52 status=0 steady=52 bytes=256 data=0000000076754c3df96fcb3d6d4e173ed761473e4477753e698c903e73eba43ea6a4b73e1d88c83ea46ad73e2a26e43e1d9aee3ec0abf63e6f46fc3ed55bff3e0ee4ff3ebfddfd3e144ef93eb940f23eb7c7e83e4afbdc3e9ff9ce3e89e6be3e28ebac3e7835993ee6f7833e89d15a3e91832b3ec7fdf43dc381903d7c50aa3cba19efbc1688a1bd49d602bedc9933be0a9262be57a387beb8a29cbe7111b0becfbdc1be9c7ad1be971fdfbeda89eabe329cf3be6a3ffabe8962febef8faffbea504ffbe0482fbbe107cf5be3102edbe162ae2be7b0fd5bee5d3c5be4a9eb4beb19aa1bebaf98cbe56e06dbec36c3fbe8c0f0fbecf88babdc72a2abd4ebd093c
+failures late.failures count=0
+text late.unavailable  0:
+json late.json  608:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+info unknown.get0 ok=1
+hex id 73696d30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex kind 73696d756c617465640000000000000000000000000000000000000000000000
+hex abi 6f73636169726e2e73696d2f31000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware 6f73636169726e2e73696d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+hex firmware_version 3100000000000000000000000000000000000000000000000000000000000000
+capacity voices=4294967295 parts=4294967295 memory=18446744073709551615 pipeline=0 offline=1 available=1
+status unknown.voices1 20
+status unknown.memory1 20
+status unknown.parts1 20
+status unknown.zero 0
+lease unknown.l id=129 pipeline=0 fallback=0
+json unknown.json  613:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":null,"parts":null,"memory":null,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+json styled.json  1057:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"a\"b\\c\u000ad\u0001e","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":false,"reason":"this build has no service for oscairn.sim/1","reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":0.10000000000000001,"driftPpm":-0,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"},{"id":"c2","rate":0.0001,"driftPpm":1.0000000000000001e-05,"leadMicros":null,"queue":null,"cancel":false,"evidence":"documented"},{"id":"c3","rate":10000000000000000,"driftPpm":1e+17,"leadMicros":null,"queue":null,"cancel":false,"evidence":"documented"},{"id":"c4","rate":9.8813129168249309e-324,"driftPpm":1234567890123456,"leadMicros":null,"queue":null,"cancel":false,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+current.count 1
+json current.json  608:{"accelerators":[{"id":"sim0","kind":"simulated","abi":"oscairn.sim/1","device":"simulated, in-process","firmware":{"id":"oscairn.sim","version":"1"},"operations":["oscairn.sim.sine/1"],"banks":["sine"],"regions":["osc"],"voices":8,"parts":2,"memory":65536,"clock":"sim-timer","pipelineFrames":0,"offline":true,"evidence":"documented","available":true,"reason":null,"reserved":{"voices":0,"parts":0,"memory":0,"regions":[]}}],"clocks":[{"id":"sim-timer","rate":48000000,"driftPpm":50,"leadMicros":1000,"queue":256,"cancel":true,"evidence":"documented"}],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}
+current.restored 0
+

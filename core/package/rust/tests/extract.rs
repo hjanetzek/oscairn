@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/extract.txt"));
+
 /// The oracle, built once: extract.cpp as a program answering `--extract <extractor> <file>`.
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -35,14 +40,18 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 /// What the C++ answers for `path`: whether it answered, and its stdout.
-fn oracle(path: &Path) -> (bool, Vec<u8>) {
-    let out = Command::new(&*ORACLE).args(["--extract", "audio"]).arg(path).stdin(Stdio::null()).output().expect("runs the oracle");
-    (out.status.success(), out.stdout)
+fn oracle(extractor: &str, path: &Path) -> (bool, Vec<u8>) {
+    let file = std::fs::read(path).expect("the file");
+    let mut answer = CPP.answer([extractor.as_bytes(), b"\n", &file].concat(), || {
+        let out = Command::new(&*ORACLE).args(["--extract", extractor]).arg(path).stdin(Stdio::null()).output().expect("runs the oracle");
+        [vec![u8::from(out.status.success()) + b'0'], out.stdout].concat()
+    });
+    (answer.remove(0) == b'1', answer)
 }
 
 /// The same file through both, every byte compared.
 fn compare(path: &Path) {
-    let (ok, want) = oracle(path);
+    let (ok, want) = oracle("audio", path);
     let got = extract("audio", path);
     assert_eq!(ok, got.is_ok(), "{}: the C++ answered {} and the Rust {:?}", path.display(), ok, got);
     if let Ok(got) = got {
@@ -315,8 +324,7 @@ fn the_rust_port_answers_what_the_cpp_does() {
     // An extractor it does not have: both refuse.
     let path = scratch.file("a/one.wav", &wav("One", &audio));
     assert!(extract("nope", &path).is_err(), "the Rust refuses an extractor it does not have");
-    let out = Command::new(&*ORACLE).args(["--extract", "nope"]).arg(&path).output().expect("runs the oracle");
-    assert!(!out.status.success(), "the C++ refuses an extractor it does not have");
+    assert!(!oracle("nope", &path).0, "the C++ refuses an extractor it does not have");
 
     // Nothing is written: the extractor reads, so the folder is as it was.
     let before = tree(&scratch.0);
