@@ -4,6 +4,7 @@
 //! navigation given to the app in front.
 
 use super::*;
+use crate::SwitcherState;
 use std::os::unix::net::UnixDatagram;
 
 struct Shown {
@@ -92,6 +93,26 @@ fn an_open_app_is_a_tile_reached_and_left_by_the_panel() {
     assert_eq!(s.tiles().len(), own);
     s.panel(json!({"move": 2 + own as i64, "confirm": 2, "cancel": 1}));
     assert!(s.silent());
+}
+
+// The switcher's button (#274) with an app in front: this UI comes back and the switcher is seen, with the panel its own.
+#[test]
+fn the_switchers_button_brings_the_ui_back() {
+    let s = Shown::new();
+    let (_, _) = (s.heard(), s.heard());
+    let open = || s.screen.ui.global::<SwitcherState>().get_open();
+    s.panel(json!({"move": 0, "apps": 0}));
+    s.say(3, &[(3, "Stepper")]);
+    s.panel(json!({"move": 0, "apps": 1}));
+    assert_eq!(s.heard(), json!({"front": 0}));
+    assert!(open());
+    s.panel(json!({"move": 1, "apps": 1}));
+    assert!(s.silent(), "the dial is the switcher's");
+    // An app that comes to the front over the open switcher: the button shows the switcher, not puts it away unseen.
+    s.say(4, &[(3, "Stepper"), (4, "Deck")]);
+    s.panel(json!({"move": 1, "apps": 2}));
+    assert_eq!(s.heard(), json!({"front": 0}));
+    assert!(open());
 }
 
 #[test]
