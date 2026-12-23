@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Both engine control layers apply the same real device profile's CPU budget.
+"""Both engine control layers set up the session the same from a real device profile, with a repository of its own added:
+the budget and memory classes, the repositories and the capture bounds (SessionSetup).
 
     profile_budget.py CPP_ENGINE RUST_ENGINE PROFILE.json
 """
@@ -14,6 +15,9 @@ import time
 cpp_engine, rust_engine, profile_file = sys.argv[1:4]
 with open(profile_file, encoding="utf-8") as source:
     profile = json.load(source)
+profile["repositories"] = {"list": [{"address": "https://packages.example.org", "name": "Example", "key": "ab" * 32}], "hideOfficial": True}
+profile["alwaysAvailable"] = ["oscairn.performance"]
+profile["compute"].update(captureSeconds=15, captureBufferMax=60)
 # hosts/common/Profile.h:165: pass-through .6, instrument .75, desktop .9.
 expected = {"pass-through": 0.6, "instrument": 0.75}.get(profile.get("reliability"), 0.9)
 
@@ -34,8 +38,11 @@ def rpc(path, method):
     return reply["result"]
 
 
-def engine_budget(engine):
+def engine_setup(engine):
     with tempfile.TemporaryDirectory() as home:
+        profile_file = os.path.join(home, "profile.json")
+        with open(profile_file, "w", encoding="utf-8") as out:
+            json.dump(profile, out)
         path = os.path.join(home, "run", "engine.sock")
         os.mkdir(os.path.dirname(path), 0o700)
         env = {**os.environ, "HOME": home, "OSCAIRN_DATA_HOME": os.path.join(home, "data"),
@@ -51,7 +58,10 @@ def engine_budget(engine):
                     break
                 time.sleep(0.1)
             assert os.path.exists(path), "the engine did not listen"
-            return rpc(path, "budget.estimate")["budget"]["cpu"]
+            memory = rpc(path, "memory.state")
+            del memory["systemAvailable"]  # read from the system as it is now
+            return {"budget": rpc(path, "budget.estimate")["budget"], "memory": memory,
+                    "repositories": rpc(path, "packages.repositories"), "capture": rpc(path, "record.get")["retro"]}
         except Exception:
             log.seek(0)
             print(log.read())
@@ -62,8 +72,10 @@ def engine_budget(engine):
             log.close()
 
 
-cpp = engine_budget(cpp_engine)
-rust = engine_budget(rust_engine)
-assert cpp == expected, (cpp, expected, profile_file)
+cpp = engine_setup(cpp_engine)
+rust = engine_setup(rust_engine)
+assert cpp["budget"]["cpu"] == expected, (cpp, expected, profile_file)
+assert cpp["memory"]["alwaysAvailable"], cpp
+assert any(r["address"] == "https://packages.example.org" for r in cpp["repositories"]["repositories"]), cpp
 assert rust == cpp, (cpp, rust, profile_file)
-print("ok: C++ and Rust engines report the profile's CPU budget", cpp)
+print("ok: C++ and Rust engines set the session up alike from the profile:", json.dumps(cpp))

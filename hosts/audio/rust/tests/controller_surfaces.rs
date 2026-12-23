@@ -97,32 +97,32 @@ impl Session for TestSession {
     }
 }
 
-fn send<S: Session>(surfaces: &mut ControllerSurfaces<'_, S>, source: u8, bytes: &[u8], sent: &mut Vec<(Key, Vec<u8>)>) {
-    surfaces.midi(source, bytes);
-    surfaces.service(|key, bytes| sent.push((key.clone(), bytes.to_vec())));
+fn send<S: Session>(surfaces: &mut ControllerSurfaces, session: &mut S, source: u8, bytes: &[u8], sent: &mut Vec<(Key, Vec<u8>)>) {
+    surfaces.input().midi(source, bytes);
+    surfaces.service(session, |key, bytes| sent.push((key.clone(), bytes.to_vec())));
 }
 
 #[test]
 fn cpp_controller_surfaces_reference_flow() {
     let mut session = TestSession::with_part();
     let state = session.0.clone();
-    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let mut surfaces = ControllerSurfaces::default();
     let port = Key::new("mcu", 1);
     surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), true)]), true);
     let mut sent = Vec::new();
-    send(&mut surfaces, 6, &[0x90, 0x10, 127], &mut sent);
+    send(&mut surfaces, &mut session, 6, &[0x90, 0x10, 127], &mut sent);
     assert!(!state.borrow().graph.parts[0].mute);
-    send(&mut surfaces, 5, &[0xe0, 0x00, 0x40], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0xe0, 0x00, 0x40], &mut sent);
     assert!((state.borrow().graph.parts[0].level - 8192.0 / 16383.0).abs() < 0.01);
-    send(&mut surfaces, 5, &[0x90, 0x10, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x10, 127], &mut sent);
     assert!(state.borrow().graph.parts[0].mute);
-    send(&mut surfaces, 5, &[0x90, 0x08, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x08, 127], &mut sent);
     assert!(state.borrow().graph.parts[0].solo);
     assert!(!sent.is_empty());
     assert!(sent.iter().all(|(key, _)| key == &port));
     surfaces.bind(BTreeMap::new(), BTreeMap::new(), false);
     sent.clear();
-    send(&mut surfaces, 5, &[0x90, 0x10, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x10, 127], &mut sent);
     assert!(state.borrow().graph.parts[0].mute);
     assert!(sent.is_empty());
 }
@@ -131,18 +131,18 @@ fn cpp_controller_surfaces_reference_flow() {
 fn hostile_messages_and_queue_limit_do_not_panic() {
     let mut session = TestSession::with_part();
     let state = session.0.clone();
-    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let mut surfaces = ControllerSurfaces::default();
     let port = Key::new("mcu", 1);
     surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
-    surfaces.midi(5, &[]);
-    surfaces.midi(5, &[0x90, 0x10, 127, 0]);
-    surfaces.midi(6, &[0x90, 0x10, 127]);
+    surfaces.input().midi(5, &[]);
+    surfaces.input().midi(5, &[0x90, 0x10, 127, 0]);
+    surfaces.input().midi(6, &[0x90, 0x10, 127]);
     for _ in 0..1024 {
-        surfaces.midi(5, &[0x90, 0x54, 0]);
+        surfaces.input().midi(5, &[0x90, 0x54, 0]);
     }
-    surfaces.midi(5, &[0x90, 0x10, 127]);
+    surfaces.input().midi(5, &[0x90, 0x10, 127]);
     let mut sent = Vec::new();
-    surfaces.service(|key, bytes| sent.push((key.clone(), bytes.to_vec())));
+    surfaces.service(&mut session, |key, bytes| sent.push((key.clone(), bytes.to_vec())));
     assert!(sent.is_empty());
     assert!(!state.borrow().graph.parts[0].mute);
 }
@@ -151,17 +151,17 @@ fn hostile_messages_and_queue_limit_do_not_panic() {
 fn transport_and_note_release_paths() {
     let mut session = TestSession::with_part();
     let state = session.0.clone();
-    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let mut surfaces = ControllerSurfaces::default();
     let port = Key::new("mcu", 1);
     surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
     let mut sent = Vec::new();
-    send(&mut surfaces, 5, &[0x90, 0x5e, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x5e, 127], &mut sent);
     assert!(state.borrow().playing);
-    send(&mut surfaces, 5, &[0x90, 0x5e, 0], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x5e, 0], &mut sent);
     assert!(state.borrow().playing);
-    send(&mut surfaces, 5, &[0x80, 0x5e, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x80, 0x5e, 127], &mut sent);
     assert!(state.borrow().playing);
-    send(&mut surfaces, 5, &[0x90, 0x5d, 127], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0x90, 0x5d, 127], &mut sent);
     assert!(!state.borrow().playing);
 }
 
@@ -171,11 +171,11 @@ fn parameter_and_scene_assignments_use_session_ranges() {
     let state = session.0.clone();
     state.borrow_mut().parameters.insert((11, 7), (ParamInfo { minimum: 10.0, maximum: 20.0 }, 15.0));
     state.borrow_mut().view.groups.push(ControlGroup::default());
-    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let mut surfaces = ControllerSurfaces::default();
     let port = Key::new("mcu", 1);
     surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
     state.borrow_mut().banks.push(Bank { slots: vec![Assignment::parameter(11, 7), Assignment::default()] });
     let mut sent = Vec::new();
-    send(&mut surfaces, 5, &[0xb0, 0x10, 3], &mut sent);
+    send(&mut surfaces, &mut session, 5, &[0xb0, 0x10, 3], &mut sent);
     assert!((state.borrow().parameters[&(11, 7)].1 - (10.0 + (0.5 + 3.0 / 127.0) * 10.0)).abs() < 1e-9);
 }

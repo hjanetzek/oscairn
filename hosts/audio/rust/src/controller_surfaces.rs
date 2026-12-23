@@ -3,7 +3,7 @@
 
 use crate::control_surface::{ActionKind, Assignment, AssignmentKind, GraphState, KnobFeedback, LiveValues, MackieControl, MackieState, SurfaceView};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub use crate::control_surface::{Bank, KnobMessage, LiveFader, Macro, ResolvedControl};
@@ -59,54 +59,13 @@ struct Queued {
     queue: Vec<Incoming>,
 }
 
-/// A bound set of controller surfaces. Input messages are queued under a lock and consumed by
-/// `service`, as in the C++ class; all indexing is checked so malformed messages are ignored.
-pub struct ControllerSurfaces<'a, S: Session + ?Sized> {
-    session: &'a mut S,
-    source_time: Option<Instant>,
-    outputs: bool,
-    queued: Mutex<Queued>,
-    graph: GraphState,
-    values: LiveValues,
-    view: SurfaceView,
-    recent: BTreeMap<Assignment, (f64, Instant)>,
-    surfaces: BTreeMap<Key, (MackieControl, bool)>,
-    knobs: KnobFeedback,
-}
+/// The queue the MIDI input threads fill, theirs beside the control thread's `ControllerSurfaces`.
+#[derive(Clone, Default)]
+pub struct SurfaceInput(Arc<Mutex<Queued>>);
 
-impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
-    pub fn new(session: &'a mut S) -> Self {
-        Self {
-            session,
-            source_time: None,
-            outputs: false,
-            queued: Mutex::new(Queued::default()),
-            graph: GraphState::default(),
-            values: LiveValues::default(),
-            view: SurfaceView::default(),
-            recent: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
-            knobs: KnobFeedback::default(),
-        }
-    }
-
+impl SurfaceInput {
     fn queue(&self) -> MutexGuard<'_, Queued> {
-        self.queued.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Rebinds sources and displays. Surface and knob feedback history starts again.
-    pub fn bind(&mut self, sources: BTreeMap<u8, Key>, displays: BTreeMap<Key, bool>, feedback: bool) {
-        {
-            let mut queued = self.queue();
-            queued.sources = sources;
-            queued.queue.clear();
-        }
-        self.surfaces.clear();
-        for (port, display) in displays {
-            self.surfaces.insert(port, (MackieControl::default(), display));
-        }
-        self.knobs.reset();
-        self.outputs = feedback;
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Queues one input message. Empty, overlong, unknown-source and overflow messages are ignored.
@@ -122,10 +81,47 @@ impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
             return;
         }
         let mut incoming = Incoming { port, bytes: [0; 3] };
-        for (index, byte) in bytes.iter().enumerate() {
-            incoming.bytes[index] = *byte;
+        for (to, byte) in incoming.bytes.iter_mut().zip(bytes) {
+            *to = *byte;
         }
         queued.queue.push(incoming);
+    }
+}
+
+/// A bound set of controller surfaces. Input messages are queued under a lock and consumed by
+/// `service`, as in the C++ class; all indexing is checked so malformed messages are ignored.
+#[derive(Default)]
+pub struct ControllerSurfaces {
+    source_time: Option<Instant>,
+    outputs: bool,
+    input: SurfaceInput,
+    graph: GraphState,
+    values: LiveValues,
+    view: SurfaceView,
+    recent: BTreeMap<Assignment, (f64, Instant)>,
+    surfaces: BTreeMap<Key, (MackieControl, bool)>,
+    knobs: KnobFeedback,
+}
+
+impl ControllerSurfaces {
+    /// The queue, for the MIDI input threads.
+    pub fn input(&self) -> SurfaceInput {
+        self.input.clone()
+    }
+
+    /// Rebinds sources and displays. Surface and knob feedback history starts again.
+    pub fn bind(&mut self, sources: BTreeMap<u8, Key>, displays: BTreeMap<Key, bool>, feedback: bool) {
+        {
+            let mut queued = self.input.queue();
+            queued.sources = sources;
+            queued.queue.clear();
+        }
+        self.surfaces.clear();
+        for (port, display) in displays {
+            self.surfaces.insert(port, (MackieControl::default(), display));
+        }
+        self.knobs.reset();
+        self.outputs = feedback;
     }
 }
 
@@ -135,28 +131,29 @@ struct Pending {
     value: f64,
 }
 
-impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
+impl ControllerSurfaces {
     /// Consumes queued input, applies the resulting actions, and sends changed feedback.
-    pub fn service<F>(&mut self, mut send: F)
+    pub fn service<S, F>(&mut self, session: &mut S, mut send: F)
     where
+        S: Session + ?Sized,
         F: FnMut(&Key, &[u8]),
     {
         let taken = {
-            let mut queued = self.queue();
+            let mut queued = self.input.queue();
             std::mem::take(&mut queued.queue)
         };
         let had_input = !taken.is_empty();
         if !had_input && !self.outputs {
             return;
         }
-        let values = self.session.live_values();
+        let values = session.live_values();
         let moved = values != self.values;
         self.values = values;
         let fresh =
             moved || self.source_time.is_none_or(|time| time.elapsed() > if had_input { Duration::from_millis(200) } else { Duration::from_millis(100) });
         if fresh {
-            self.graph = self.session.graph_state();
-            self.view = self.session.controller_surface();
+            self.graph = session.graph_state();
+            self.view = session.controller_surface();
             self.source_time = Some(Instant::now());
         }
         let mut pending = Vec::new();
@@ -164,12 +161,12 @@ impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
             let Some((mut surface, display)) = self.surfaces.remove(&incoming.port) else {
                 continue;
             };
-            let state = MackieState { parts: self.graph.parts.clone(), playing: self.session.transport_playing() };
-            let session = &*self.session;
+            let state = MackieState { parts: self.graph.parts.clone(), playing: session.transport_playing() };
             let graph = &self.graph;
             let recent = &mut self.recent;
+            let reads = &*session;
             let actions =
-                surface.handle(&state, |part, width| session.knob_banks(part, width), &incoming.bytes, |target| read_value(session, graph, recent, target));
+                surface.handle(&state, |part, width| reads.knob_banks(part, width), &incoming.bytes, |target| read_value(reads, graph, recent, target));
             self.surfaces.insert(incoming.port, (surface, display));
             for action in actions {
                 match action.kind {
@@ -177,27 +174,26 @@ impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
                         self.recent.insert(action.target, (action.value, Instant::now()));
                         pending.push(Pending { target: action.target, value: action.value });
                     }
-                    ActionKind::Play => self.session.set_playing(true),
-                    ActionKind::Stop => self.session.set_playing(false),
+                    ActionKind::Play => session.set_playing(true),
+                    ActionKind::Stop => session.set_playing(false),
                     ActionKind::Solo => {
-                        if self.session.set_part_solo(action.part, action.on).is_ok() {
-                            self.session.commit();
+                        if session.set_part_solo(action.part, action.on).is_ok() {
+                            session.commit();
                         }
                     }
                 }
             }
         }
         for action in latest(pending) {
-            self.apply(action.target, action.value);
+            self.apply(session, action.target, action.value);
         }
         if fresh || had_input {
-            self.feedback(&mut send);
+            self.feedback(session, &mut send);
         }
     }
 
-    fn apply(&mut self, target: Assignment, value: f64) {
+    fn apply<S: Session + ?Sized>(&mut self, session: &mut S, target: Assignment, value: f64) {
         self.recent.insert(target, (value, Instant::now()));
-        let session = &mut *self.session;
         let mut commit = false;
         let result = match target.kind {
             AssignmentKind::Parameter => {
@@ -231,21 +227,21 @@ impl<'a, S: Session + ?Sized> ControllerSurfaces<'a, S> {
         }
     }
 
-    fn feedback<F>(&mut self, send: &mut F)
+    fn feedback<S, F>(&mut self, session: &S, send: &mut F)
     where
+        S: Session + ?Sized,
         F: FnMut(&Key, &[u8]),
     {
         if !self.outputs || self.source_time.is_none() {
             return;
         }
-        let state = MackieState { parts: self.graph.parts.clone(), playing: self.session.transport_playing() };
+        let state = MackieState { parts: self.graph.parts.clone(), playing: session.transport_playing() };
         for (port, (surface, display)) in self.surfaces.iter_mut() {
             for message in surface.feedback(&state, *display) {
                 send(port, &message);
             }
         }
-        let resolved = self.session.resolved_controls(&self.view);
-        let session = &*self.session;
+        let resolved = session.resolved_controls(&self.view);
         let graph = &self.graph;
         let recent = &mut self.recent;
         let view = &self.view;
