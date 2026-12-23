@@ -556,6 +556,17 @@ add_test(NAME worker-failures COMMAND oscairn-worker-failures-test $<TARGET_FILE
     $<TARGET_FILE:kick-clap-fixture-process_crash> $<TARGET_FILE:kick-clap-fixture-process_hang> $<TARGET_FILE:kick-clap-fixture-slow>
     $<TARGET_FILE:kick-clap-fixture-leak> ${worker_timing})
 set_tests_properties(worker-failures PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+if(NOT WIN32) # a Windows worker's output stays the engine's (engine/rust/src/worker_host/os_windows.rs)
+    add_executable(oscairn-worker-logs-test engine/tests/worker_logs.cpp)
+    target_link_libraries(oscairn-worker-logs-test PRIVATE oscairn_engine)
+    add_test(NAME worker-logs COMMAND oscairn-worker-logs-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>
+        $<TARGET_FILE:kick-clap-fixture-noisy> $<TARGET_FILE:kick-clap-fixture-slow> $<TARGET_FILE:kick-clap-fixture-process_crash> ${worker_timing})
+    set_tests_properties(worker-logs PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+# The logs' crate (log/rust, RFC 0038): the rings, the line, what is kept on the disk.
+add_test(NAME log-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --offline
+    --target-dir "${CMAKE_BINARY_DIR}/hardware-timeline-cargo" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/log/rust")
+set_tests_properties(log-rust PROPERTIES TIMEOUT 300)
 # RFC 0045: a worker that answered nothing for a while is serviced less often.
 add_executable(oscairn-worker-service-test engine/tests/worker_service.cpp)
 target_link_libraries(oscairn-worker-service-test PRIVATE oscairn_engine)

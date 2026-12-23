@@ -511,7 +511,7 @@ namespace oscairn::host
             // The device's underruns and overruns, where its host reports them (ALSA's); else the callbacks that came a buffer late.
             status.audioUnderruns=stats.xruns>=0?uint64_t(stats.xruns):lateCallbacks_.load(std::memory_order_relaxed);
             if(stats.latencyMs>0)outputLatencyMs_.store(std::max(stats.latencyMs,1000.0*info_.frames/std::max(1.0,info_.rate)),std::memory_order_relaxed);
-            if(stats.errors){const auto error=stream_->lastError();if(!error.empty()&&error!=lastDeviceError_){lastDeviceError_=error;std::fprintf(stderr,"oscairn: the audio device reported: %s\n",error.c_str());}}
+            if(stats.errors){const auto error=stream_->lastError();if(!error.empty()&&error!=lastDeviceError_){lastDeviceError_=error;std::fprintf(stderr,"%soscairn: the audio device reported: %s\n",std::getenv("OSCAIRN_LOG_DIR")?"<4>":"",error.c_str());}}
         }
         status.audioDeviceList=deviceList_;
         status.audioReady=started_.load() && !reopenings_ && !silent_;

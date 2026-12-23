@@ -829,7 +829,9 @@ the screen's `"ui"` option and `OSCAIRN_UI` are gone) makes
   KMS backend (`SLINT_BACKEND=linuxkms-software`), its picture turned by the screen's `rotation`
   (90 on the FANTOM-07, `SLINT_KMS_ROTATION`), at most `frameRate` frames a second (30 by
   default on a device), as a trusted client of `/run/oscairn/engine.sock`; logged to
-  `var/oscairn/log/oscairn-ui.log`. The Setlist prototype drawn this way missed 0 audio blocks in
+  `var/oscairn/log/oscairn-ui.log`, which, as the engine's `oscairn-engine.log`, leads to a ring in RAM
+  (`run/oscairn/log`; [RFC 0038](rfcs/0038-diagnostics-backup-and-reset.md#built-logs-the-screen-and-the-support-file)), gone at a power-off; warnings and errors are kept in
+  `Logs/system.log` in the data folder. The Setlist prototype drawn this way missed 0 audio blocks in
   a 10 s scroll where the same scroll under X missed about 650 (November 14).
 - **Touch** turned with the picture: libinput reads `LIBINPUT_CALIBRATION_MATRIX` from udev, so
   the start script writes `/run/udev/rules.d/99-oscairn-touch.rules` (the matrix `0 1 0 -1 0 1` for
