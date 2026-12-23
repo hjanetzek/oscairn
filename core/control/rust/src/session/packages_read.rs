@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Slice 4 of RFC 0049 stage 4 section 6: library.save, library.load, packages.installed,
-//! packages.removal and packages.preinstalled (performance.cpp, packages.cpp, preinstall.cpp).
+//! packages.removal (performance.cpp, packages.cpp).
 
 use super::performance::{self, AssetRef, Origin};
 use super::{RemovalWarning, Session};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The release string (CMakeLists.txt's OSCAIRN_RELEASE), passed by CMake via `OSCAIRN_RELEASE`.
-const OSCAIRN_RELEASE: &str = match option_env!("OSCAIRN_RELEASE") {
+pub(super) const OSCAIRN_RELEASE: &str = match option_env!("OSCAIRN_RELEASE") {
     Some(v) => v,
     None => "0.1.0-alpha.1",
 };
@@ -936,12 +936,6 @@ impl Session {
         self.load_performance(&path, fresh)?;
         l.used(id)?;
         Ok(())
-    }
-
-    /// `Session::preinstalled` (`packages.preinstalled`).
-    pub fn preinstalled(&mut self) -> Result<Preinstall, String> {
-        // shortcut: Session::preinstall() and advancePreinstall() wait on package jobs (packages.list / packages.install).
-        Ok(Preinstall { state: "none".into(), release: OSCAIRN_RELEASE.into(), error: String::new(), job: 0, packages: Vec::new() })
     }
 
     /// `Session::installedPackages` (`packages.installed`).

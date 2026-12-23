@@ -39,8 +39,10 @@ namespace oscairn::host
     inline namespace rust
     {
     using EngineSession = RustSession;
+    using EngineSurfaces = RustSurfaces;
 #else
     using EngineSession = Session;
+    using EngineSurfaces = ControllerSurfaces;
 #endif
     /// The demo instrument: the step sequencer and pads playing the basic synth, through
     /// the delay, on the default audio device, with every MIDI input as a source of notes,
@@ -148,7 +150,7 @@ namespace oscairn::host
         std::unique_ptr<ControllerPorts> controllers_;
         uint64_t controllerChanges_ = 0;
         // Mackie Control surfaces the engine drives, and the outputs of their feedback (indexes into midiOutputs_), main thread.
-        std::unique_ptr<ControllerSurfaces> surfaces_;
+        std::unique_ptr<EngineSurfaces> surfaces_;
         std::map<ControllerSurfaces::Key, std::vector<size_t>> surfaceOutputs_;
         void bindSurfaces();
         uint64_t seenMidiGeneration_ = 0;

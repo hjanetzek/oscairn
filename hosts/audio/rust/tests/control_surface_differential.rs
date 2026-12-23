@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/control_surface.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), PathBuf::from);
@@ -74,6 +79,9 @@ fn script(ops: &[Op]) -> String {
     out
 }
 fn run_cpp(ops: &[Op]) -> String {
+    CPP.text(script(ops), || ask_cpp(ops))
+}
+fn ask_cpp(ops: &[Op]) -> String {
     let mut child = Command::new(&*ORACLE).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(script(ops).as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();

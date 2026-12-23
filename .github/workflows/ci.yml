@@ -489,8 +489,7 @@ jobs:
   daw-formats:
     # The DAW plugin as VST3 and, on macOS, AU (RFC 0047 steps 3 and 4), built through clap-wrapper (OSCAIRN_DAW_FORMATS),
     # then checked without a DAW: Steinberg's validator on Oscairn.vst3 (the plugin-vst3 tests), auval on Oscairn.component,
-    # and a test host of our own that plays a Performance through each (plugin-vst3-host, plugin-auv2-host). Each check runs
-    # on the C++ shell's and on the Rust one's (rust/), until RFC 0049's flip leaves one. Windows waits for the plugin
+    # and a test host of our own that plays a Performance through each (plugin-vst3-host, plugin-auv2-host). Windows waits for the plugin
     # core's port (RFC 0041): it is not built there yet. The bundles are kept as an artifact, unsigned, to try by hand.
     name: daw-formats (${{ matrix.os }})
     needs: [changes, choose-macos-runner]
@@ -513,7 +512,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-formats -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_DAW_FORMATS=ON
       - name: Build
-        run: cmake --build build-formats --target oscairn_clap oscairn_clap_rust oscairn_vst3_validator oscairn-daw-formats-test # which builds every format
+        run: cmake --build build-formats --target oscairn_clap oscairn_vst3_validator oscairn-daw-formats-test # which builds every format
       - name: VST3 validator and test hosts
         run: ctest --test-dir build-formats -R "^plugin-(vst3|auv2)" --output-on-failure
       - name: auval
@@ -525,13 +524,10 @@ jobs:
           mkdir -p "${unit%/*}"
           if [ -e "$unit" ]; then mv "$unit" "$RUNNER_TEMP/kept.component"; fi
           trap 'rm -rf "$unit"; if [ -e "$RUNNER_TEMP/kept.component" ]; then mv "$RUNNER_TEMP/kept.component" "$unit"; fi' EXIT
-          for shell in . rust; do
-            rm -rf "$unit"
-            cp -R build-formats/hosts/plugin-clap/$shell/Oscairn.component "$unit"
-            killall -9 AudioComponentRegistrar || true
-            for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
-            auval -strict -v aumu Oscr Oscn
-          done
+          cp -R build-formats/hosts/plugin-clap/Oscairn.component "$unit"
+          killall -9 AudioComponentRegistrar || true
+          for i in $(seq 30); do auval -a | grep -q Oscn && break; sleep 2; done
+          auval -strict -v aumu Oscr Oscn
       - name: Keep the bundles
         uses: actions/upload-artifact@v4
         with:
@@ -540,7 +536,6 @@ jobs:
             build-formats/hosts/plugin-clap/Oscairn.clap
             build-formats/hosts/plugin-clap/Oscairn.vst3
             build-formats/hosts/plugin-clap/Oscairn.component
-            build-formats/hosts/plugin-clap/rust/Oscairn.*
             build-formats/Release/Oscairn.vst3
           if-no-files-found: ignore
       - name: Package them as a release does
@@ -635,13 +630,13 @@ jobs:
     # and worker-vectors-record makes new vectors from them, kept as the artifact worker-vectors-<os> (for a reviewed change
     # of behavior). Windows builds what the windows job does of the plugin host (OSCAIRN_POSIX_HOST off).
     name: worker vectors (${{ matrix.os }})
-    needs: [changes, choose-macos-runner]
+    needs: changes
     if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
-    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os }} # macOS always hosted, where the worker host's vectors were recorded: they do not hold on newer Macs (#834)
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja (Linux)
@@ -704,12 +699,17 @@ jobs:
           if-no-files-found: ignore
 
   control-rust:
-    # RFC 0049 step 4: the engine on the Rust control layer (OSCAIRN_CONTROL=rust): its link (the control staticlib before the
-    # engine core's, one engine core), the engine's tests on the Rust Session, engine-midi-rust and engine-rust-session among
-    # them, the Rust engine shell's own (audio-rust), and the control replay through the Rust. Linux only; the default (cpp) build runs everywhere above.
-    name: control layer in Rust (ubuntu-24.04)
+    # RFC 0049 step 4: the engine and its tests (elsewhere only Windows runs any) on the Rust control layer: its link (its
+    # Rust staticlib before the engine core's, one engine core), the engine's tests on the Rust Session, engine-midi-rust and engine-rust-session among
+    # them, the Rust engine shell's own (audio-rust), and the control replay. And the same built on the C++ one
+    # (OSCAIRN_CONTROL=cpp), the way back until step 5 deletes it, with the DAW plugin's C++ shell. Linux only.
+    name: control layer in ${{ matrix.control }} (ubuntu-24.04)
     needs: changes
     if: needs.changes.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [rust, cpp]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -719,12 +719,17 @@ jobs:
         run: tools/install-rust.sh
       - name: Build
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_CONTROL=rust -DOSCAIRN_ENGINE=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_CONTROL=${{ matrix.control }} -DOSCAIRN_ENGINE=ON
           cmake --build build
+      - name: Clippy (the Rust engine shell and its audio host, with the devices the core workspace's step leaves out)
+        if: matrix.control == 'rust'
+        run: |
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path core/Cargo.toml -p oscairn-engine-host --features roland-fantom0 -- -D warnings
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0 -- -D warnings
       - name: Test
         # engine-midi and engine-midi-rust open ports through the ALSA sequencer, which a hosted runner lacks (no snd-seq
         # module for its kernel); they run on macOS (CoreMIDI) and on the device.
-        run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|control-replay|audio-rust$)' -E '^engine-midi(-rust)?$'
+        run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|control-replay|audio-rust$|plugin-clap)' -E '^engine-midi(-rust)?$'
 
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,

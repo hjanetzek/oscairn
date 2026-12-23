@@ -1,0 +1,778 @@
+# What the C++ answered (core/test-support/recorded.rs): `> HASH LENGTH` of a question, then the answer's bytes.
+> 013fc8903ad458e6 60
+refused hardware: accelerator a's abi is <family>/<version>
+
+> 015bb04ff3243e7d 48
+refused hardware: the profile is not valid JSON
+
+> 0359aa32c3315663 24
+clocks 0
+accelerators 0
+
+> 05f7ade968b5f91d 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 0712d6de04d77df7 46
+refused hardware: hardware.clocks is an array
+
+> 0731f57b03c13b8c 46
+refused hardware: hardware.clocks is an array
+
+> 08f44b07b5901a25 24
+clocks 0
+accelerators 0
+
+> 09612b07b5ecb5a5 24
+clocks 0
+accelerators 0
+
+> 0abc18bcd17922aa 46
+refused hardware: hardware.clocks is an array
+
+> 0c6ec76eef88459f 48
+refused hardware: the profile is not valid JSON
+
+> 0f6e97989a9079dc 66
+refused hardware: unknown field extra in accelerator a's firmware
+
+> 10dbbf5fcff9ea08 47
+refused hardware: two accelerators are named a
+
+> 118e7a5591d655f2 24
+clocks 0
+accelerators 0
+
+> 12a8df4c19973d2a 44
+refused hardware: clock a's rate is above 0
+
+> 1343f93c7c2a62ee 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 161952efe3b28a6c 3231
+clocks 0
+accelerators 16
+accelerator 2:a0 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a1 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a2 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a3 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a4 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a5 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a6 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a7 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a8 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 2:a9 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a10 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a11 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a12 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a13 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a14 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+accelerator 3:a15 kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 1a4f7ee46ab4be20 91
+clocks 1
+clock 1:a rate=1 drift=- lead=- queue=- cancel=0 evidence=measured
+accelerators 0
+
+> 1ed9a8335372c397 54
+refused hardware: accelerator a's banks lists a twice
+
+> 1fc6623e3409f1c1 221
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=measured
+operation  8:fam.op/1
+
+> 221cfb657dd9434f 46
+refused hardware: hardware.clocks is an array
+
+> 24cca92b279ec05e 46
+refused hardware: hardware.clocks is an array
+
+> 2611a67f51443d6d 45
+refused hardware: clock a's rate is a number
+
+> 281e5a9e8853e6a8 79
+refused hardware: accelerator a's operation other.op/1 is fam.<name>/<version>
+
+> 29456d134323c3f4 24
+clocks 0
+accelerators 0
+
+> 296d02a34483cd5d 58
+refused hardware: unknown field unknown in an accelerator
+
+> 2c1c18e948b669c9 46
+refused hardware: hardware.clocks is an array
+
+> 302b285c93b70319 66
+refused hardware: accelerator a's operations lists fam.op/1 twice
+
+> 3091d97edf6e0a18 94
+clocks 1
+clock 1:a rate=1 drift=-0 lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> 31007e694b27746a 24
+clocks 0
+accelerators 0
+
+> 3353b256e55f0a92 59
+refused hardware: accelerator a's offline is true or false
+
+> 37d2d35dde504459 68
+refused hardware: accelerator a's clock c is not in hardware.clocks
+
+> 3990cba393057913 46
+refused hardware: hardware.clocks is an array
+
+> 3a9afcbb6342ea27 46
+refused hardware: hardware.clocks is an array
+
+> 3ba5ea364b1294a8 46
+refused hardware: hardware.clocks is an array
+
+> 3c81b27277395b92 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 3dca4e1ea6db2b74 46
+refused hardware: hardware.clocks is an array
+
+> 3f028baa2eaa4805 48
+refused hardware: the profile is not valid JSON
+
+> 4b9c82e7cc370ed9 48
+refused hardware: the profile is not valid JSON
+
+> 50042e43af809ea9 56
+refused hardware: accelerator a's firmware is an object
+
+> 50865cfdb238f29e 24
+clocks 0
+accelerators 0
+
+> 516e80a5695fc67c 62
+refused hardware: clock a's evidence holds 1 to 16 characters
+
+> 570e03f43e1ea14a 83
+refused hardware: accelerator a's pipelineFrames is a whole number from 0 to 65536
+
+> 587e741a660d9de5 69
+refused hardware: accelerator a's evidence is documented or measured
+
+> 5886c042889cd8f5 46
+refused hardware: hardware.clocks is an array
+
+> 58a6b618d926bbd7 60
+refused hardware: accelerator a's abi is <family>/<version>
+
+> 5b5c98ef514dbfa5 24
+clocks 0
+accelerators 0
+
+> 5b9bc4ba528108e4 24
+clocks 0
+accelerators 0
+
+> 5e60bbe0197caec6 67
+refused hardware: accelerator a's device holds 1 to 128 characters
+
+> 5e94b6a59d5a2c5e 52
+refused hardware: clock a's cancel is true or false
+
+> 63c3965370485fb7 40
+refused hardware: hardware is an object
+
+> 67515f540148240d 223
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 676810b093dd711c 56
+refused hardware: a clock's id holds 1 to 63 characters
+
+> 68bc9faa9e66174d 227
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=65536 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 6c2918c822242b59 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 6c7bb5a51055e6a5 60
+refused hardware: accelerator a's abi is <family>/<version>
+
+> 6eaa97d7017a074e 46
+refused hardware: hardware.clocks is an array
+
+> 6f1b2d1a1bafdbb6 48
+refused hardware: the profile is not valid JSON
+
+> 7097f18d5abce439 48
+refused hardware: the profile is not valid JSON
+
+> 71c2c88814a3586b 64
+refused hardware: accelerator a's kind holds 1 to 31 characters
+
+> 73e1c1707f34baaa 1151
+clocks 16
+clock 2:c0 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c1 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c2 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c3 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c4 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c5 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c6 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c7 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c8 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 2:c9 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c10 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c11 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c12 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c13 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c14 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+clock 3:c15 rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> 757eee1b59cc7956 75
+refused hardware: accelerator a's operation fam.op is fam.<name>/<version>
+
+> 760f6119cb74724c 46
+refused hardware: hardware.clocks is an array
+
+> 7647876b60ded2ee 229
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=1000000 parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 795fb6540da49a37 24
+clocks 0
+accelerators 0
+
+> 7b884c6e2c70769a 93
+clocks 1
+clock 1:a rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> 7c0074da32d27145 48
+refused hardware: the profile is not valid JSON
+
+> 7d6f820385417f3f 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 7f5ee6fc3b1c6fca 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> 80dd01cd9945ae64 40
+refused hardware: hardware is an object
+
+> 84918483e01b5c4f 24
+clocks 0
+accelerators 0
+
+> 86108ac8ccb58276 70
+refused hardware: accelerator a's operation a is fam.<name>/<version>
+
+> 86de640a4d961994 24
+clocks 0
+accelerators 0
+
+> 86e4ad29b9947261 50
+refused hardware: clock a's driftPpm is 0 or more
+
+> 88af46916fbda0cb 156
+clocks 1
+clock 63:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> 89ee468640b2b670 63
+refused hardware: accelerator a's firmware version is a string
+
+> 8a465d6a81d53e32 86
+refused hardware: accelerator a's memory is a whole number from 0 to 1125899906842624
+
+> 8f5c4713d714236f 48
+refused hardware: the profile is not valid JSON
+
+> 9091ec5c6eb8d639 48
+refused hardware: the profile is not valid JSON
+
+> 915bbf0131778002 353
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 128:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 937ff2e8cf0f2af1 92
+refused hardware: accelerator a's kind is dsp, fpga, sound-chip, realtime-core or simulated
+
+> 9404b1bd74b86fa9 71
+refused hardware: accelerator a's firmware id holds 1 to 63 characters
+
+> 956e25ab64fd9653 6739
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=256 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  9:fam.op0/1
+operation  9:fam.op1/1
+operation  9:fam.op2/1
+operation  9:fam.op3/1
+operation  9:fam.op4/1
+operation  9:fam.op5/1
+operation  9:fam.op6/1
+operation  9:fam.op7/1
+operation  9:fam.op8/1
+operation  9:fam.op9/1
+operation  10:fam.op10/1
+operation  10:fam.op11/1
+operation  10:fam.op12/1
+operation  10:fam.op13/1
+operation  10:fam.op14/1
+operation  10:fam.op15/1
+operation  10:fam.op16/1
+operation  10:fam.op17/1
+operation  10:fam.op18/1
+operation  10:fam.op19/1
+operation  10:fam.op20/1
+operation  10:fam.op21/1
+operation  10:fam.op22/1
+operation  10:fam.op23/1
+operation  10:fam.op24/1
+operation  10:fam.op25/1
+operation  10:fam.op26/1
+operation  10:fam.op27/1
+operation  10:fam.op28/1
+operation  10:fam.op29/1
+operation  10:fam.op30/1
+operation  10:fam.op31/1
+operation  10:fam.op32/1
+operation  10:fam.op33/1
+operation  10:fam.op34/1
+operation  10:fam.op35/1
+operation  10:fam.op36/1
+operation  10:fam.op37/1
+operation  10:fam.op38/1
+operation  10:fam.op39/1
+operation  10:fam.op40/1
+operation  10:fam.op41/1
+operation  10:fam.op42/1
+operation  10:fam.op43/1
+operation  10:fam.op44/1
+operation  10:fam.op45/1
+operation  10:fam.op46/1
+operation  10:fam.op47/1
+operation  10:fam.op48/1
+operation  10:fam.op49/1
+operation  10:fam.op50/1
+operation  10:fam.op51/1
+operation  10:fam.op52/1
+operation  10:fam.op53/1
+operation  10:fam.op54/1
+operation  10:fam.op55/1
+operation  10:fam.op56/1
+operation  10:fam.op57/1
+operation  10:fam.op58/1
+operation  10:fam.op59/1
+operation  10:fam.op60/1
+operation  10:fam.op61/1
+operation  10:fam.op62/1
+operation  10:fam.op63/1
+operation  10:fam.op64/1
+operation  10:fam.op65/1
+operation  10:fam.op66/1
+operation  10:fam.op67/1
+operation  10:fam.op68/1
+operation  10:fam.op69/1
+operation  10:fam.op70/1
+operation  10:fam.op71/1
+operation  10:fam.op72/1
+operation  10:fam.op73/1
+operation  10:fam.op74/1
+operation  10:fam.op75/1
+operation  10:fam.op76/1
+operation  10:fam.op77/1
+operation  10:fam.op78/1
+operation  10:fam.op79/1
+operation  10:fam.op80/1
+operation  10:fam.op81/1
+operation  10:fam.op82/1
+operation  10:fam.op83/1
+operation  10:fam.op84/1
+operation  10:fam.op85/1
+operation  10:fam.op86/1
+operation  10:fam.op87/1
+operation  10:fam.op88/1
+operation  10:fam.op89/1
+operation  10:fam.op90/1
+operation  10:fam.op91/1
+operation  10:fam.op92/1
+operation  10:fam.op93/1
+operation  10:fam.op94/1
+operation  10:fam.op95/1
+operation  10:fam.op96/1
+operation  10:fam.op97/1
+operation  10:fam.op98/1
+operation  10:fam.op99/1
+operation  11:fam.op100/1
+operation  11:fam.op101/1
+operation  11:fam.op102/1
+operation  11:fam.op103/1
+operation  11:fam.op104/1
+operation  11:fam.op105/1
+operation  11:fam.op106/1
+operation  11:fam.op107/1
+operation  11:fam.op108/1
+operation  11:fam.op109/1
+operation  11:fam.op110/1
+operation  11:fam.op111/1
+operation  11:fam.op112/1
+operation  11:fam.op113/1
+operation  11:fam.op114/1
+operation  11:fam.op115/1
+operation  11:fam.op116/1
+operation  11:fam.op117/1
+operation  11:fam.op118/1
+operation  11:fam.op119/1
+operation  11:fam.op120/1
+operation  11:fam.op121/1
+operation  11:fam.op122/1
+operation  11:fam.op123/1
+operation  11:fam.op124/1
+operation  11:fam.op125/1
+operation  11:fam.op126/1
+operation  11:fam.op127/1
+operation  11:fam.op128/1
+operation  11:fam.op129/1
+operation  11:fam.op130/1
+operation  11:fam.op131/1
+operation  11:fam.op132/1
+operation  11:fam.op133/1
+operation  11:fam.op134/1
+operation  11:fam.op135/1
+operation  11:fam.op136/1
+operation  11:fam.op137/1
+operation  11:fam.op138/1
+operation  11:fam.op139/1
+operation  11:fam.op140/1
+operation  11:fam.op141/1
+operation  11:fam.op142/1
+operation  11:fam.op143/1
+operation  11:fam.op144/1
+operation  11:fam.op145/1
+operation  11:fam.op146/1
+operation  11:fam.op147/1
+operation  11:fam.op148/1
+operation  11:fam.op149/1
+operation  11:fam.op150/1
+operation  11:fam.op151/1
+operation  11:fam.op152/1
+operation  11:fam.op153/1
+operation  11:fam.op154/1
+operation  11:fam.op155/1
+operation  11:fam.op156/1
+operation  11:fam.op157/1
+operation  11:fam.op158/1
+operation  11:fam.op159/1
+operation  11:fam.op160/1
+operation  11:fam.op161/1
+operation  11:fam.op162/1
+operation  11:fam.op163/1
+operation  11:fam.op164/1
+operation  11:fam.op165/1
+operation  11:fam.op166/1
+operation  11:fam.op167/1
+operation  11:fam.op168/1
+operation  11:fam.op169/1
+operation  11:fam.op170/1
+operation  11:fam.op171/1
+operation  11:fam.op172/1
+operation  11:fam.op173/1
+operation  11:fam.op174/1
+operation  11:fam.op175/1
+operation  11:fam.op176/1
+operation  11:fam.op177/1
+operation  11:fam.op178/1
+operation  11:fam.op179/1
+operation  11:fam.op180/1
+operation  11:fam.op181/1
+operation  11:fam.op182/1
+operation  11:fam.op183/1
+operation  11:fam.op184/1
+operation  11:fam.op185/1
+operation  11:fam.op186/1
+operation  11:fam.op187/1
+operation  11:fam.op188/1
+operation  11:fam.op189/1
+operation  11:fam.op190/1
+operation  11:fam.op191/1
+operation  11:fam.op192/1
+operation  11:fam.op193/1
+operation  11:fam.op194/1
+operation  11:fam.op195/1
+operation  11:fam.op196/1
+operation  11:fam.op197/1
+operation  11:fam.op198/1
+operation  11:fam.op199/1
+operation  11:fam.op200/1
+operation  11:fam.op201/1
+operation  11:fam.op202/1
+operation  11:fam.op203/1
+operation  11:fam.op204/1
+operation  11:fam.op205/1
+operation  11:fam.op206/1
+operation  11:fam.op207/1
+operation  11:fam.op208/1
+operation  11:fam.op209/1
+operation  11:fam.op210/1
+operation  11:fam.op211/1
+operation  11:fam.op212/1
+operation  11:fam.op213/1
+operation  11:fam.op214/1
+operation  11:fam.op215/1
+operation  11:fam.op216/1
+operation  11:fam.op217/1
+operation  11:fam.op218/1
+operation  11:fam.op219/1
+operation  11:fam.op220/1
+operation  11:fam.op221/1
+operation  11:fam.op222/1
+operation  11:fam.op223/1
+operation  11:fam.op224/1
+operation  11:fam.op225/1
+operation  11:fam.op226/1
+operation  11:fam.op227/1
+operation  11:fam.op228/1
+operation  11:fam.op229/1
+operation  11:fam.op230/1
+operation  11:fam.op231/1
+operation  11:fam.op232/1
+operation  11:fam.op233/1
+operation  11:fam.op234/1
+operation  11:fam.op235/1
+operation  11:fam.op236/1
+operation  11:fam.op237/1
+operation  11:fam.op238/1
+operation  11:fam.op239/1
+operation  11:fam.op240/1
+operation  11:fam.op241/1
+operation  11:fam.op242/1
+operation  11:fam.op243/1
+operation  11:fam.op244/1
+operation  11:fam.op245/1
+operation  11:fam.op246/1
+operation  11:fam.op247/1
+operation  11:fam.op248/1
+operation  11:fam.op249/1
+operation  11:fam.op250/1
+operation  11:fam.op251/1
+operation  11:fam.op252/1
+operation  11:fam.op253/1
+operation  11:fam.op254/1
+operation  11:fam.op255/1
+
+> 97bd7c1beff04b49 43
+refused hardware: a clock's id is a string
+
+> 9a015acfede76b8a 223
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 9a055b64b1471e8a 46
+refused hardware: hardware.clocks is an array
+
+> 9ba692fc5c7e6636 230
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 7:Ā-😀 firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 9bdd5dbafd122b31 63
+refused hardware: accelerator a's operations holds at most 256
+
+> 9bf4f920e21cb435 238
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=- memory=1125899906842624 clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> 9db3478c314fbf2a 60
+refused hardware: accelerator a's abi is <family>/<version>
+
+> 9ef189d9b47e3fb7 93
+clocks 1
+clock 1:a rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> a0d41be321224b6c 46
+refused hardware: hardware.clocks is an array
+
+> a2456a0e1ab62008 57
+refused hardware: accelerator a's operations is an array
+
+> a4f6c2053a5e06a2 63
+refused hardware: clock a's evidence is documented or measured
+
+> a7bc692b9581a138 44
+refused hardware: clock a's rate is above 0
+
+> af63a84c86019430 24
+clocks 0
+accelerators 0
+
+> b0a06322f9b1d2b1 77
+refused hardware: accelerator a's voices is a whole number from 0 to 1000000
+
+> b3c6fddba16401ce 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> b4d7d5189a571b86 53
+refused hardware: unknown field hardware in hardware
+
+> b7d2424f35132d7c 48
+refused hardware: the profile is not valid JSON
+
+> b8ff84a99943f0c0 48
+refused hardware: the profile is not valid JSON
+
+> ba04e5aa6733bc38 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> ba7a4f3b824ca638 46
+refused hardware: hardware.clocks is an array
+
+> bd3dc74a57960911 226
+clocks 0
+accelerators 1
+accelerator 1:a kind= 3:dsp abi= 5:fam/1 device= 0: firmware= 0:/ 0: operations=1 banks=0 regions=0 voices=- parts=1024 memory=- clock= 0: pipeline=0 offline=0 evidence=documented
+operation  8:fam.op/1
+
+> bf3b44549bdbc383 43
+refused hardware: a clock's id is a string
+
+> c4c7c71849faf7d6 52
+refused hardware: unknown field unknown in hardware
+
+> c4d3f5f18b7e6f85 46
+refused hardware: hardware.clocks is an array
+
+> c81a1ad83bb1764c 45
+refused hardware: clock a's rate is a number
+
+> c8508370c7376b88 60
+refused hardware: accelerator a's abi is <family>/<version>
+
+> cbf29ce484222325 48
+refused hardware: the profile is not valid JSON
+
+> cc543c0d171e4602 67
+refused hardware: accelerator a's device holds 1 to 128 characters
+
+> ce86ff8bd614d0ee 24
+clocks 0
+accelerators 0
+
+> d718bfccea6bcddd 57
+refused hardware: hardware.accelerators holds at most 16
+
+> d7a26b9532c25ece 73
+refused hardware: accelerator a's parts is a whole number from 0 to 1024
+
+> d966dd73a1d55f4d 48
+refused hardware: the profile is not valid JSON
+
+> d9b515e97e9da936 51
+refused hardware: hardware.clocks holds at most 16
+
+> dc127bb46865ac52 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> de920c4c61f0e1b4 24
+clocks 0
+accelerators 0
+
+> e3f75c421844301e 48
+refused hardware: the profile is not valid JSON
+
+> e7a6f154ca314d97 59
+refused hardware: accelerator a's banks' items is a string
+
+> e95a54d7c1f2e008 39
+refused hardware: a clock is an object
+
+> e9e0cd78b7c9883b 93
+clocks 1
+clock 1:a rate=1 drift=- lead=- queue=- cancel=0 evidence=documented
+accelerators 0
+
+> ea6bfe15f88f6449 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> ea9bbaf79fb78658 49
+refused hardware: unknown field extra in a clock
+
+> ec3a65fb49b4f9c3 48
+refused hardware: the profile is not valid JSON
+
+> ee24eeddd2872dab 24
+clocks 0
+accelerators 0
+
+> ee5e67ba88d8403c 39
+refused hardware: a clock is an object
+
+> f35f213844136c09 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> f3e0534b264cc077 48
+refused hardware: the profile is not valid JSON
+
+> f41b0d672d46fc33 109
+refused hardware: a clock's id holds letters, digits, dots and hyphens, and is not audio (the audio clock's)
+
+> f76a016e43319891 46
+refused hardware: hardware.clocks is an array
+
+> f7ec151a43091ccb 48
+refused hardware: the profile is not valid JSON
+
+> f8f4fb717103aa59 417
+clocks 1
+clock 9:sim-timer rate=48000000 drift=50 lead=1000 queue=256 cancel=1 evidence=documented
+accelerators 1
+accelerator 4:sim0 kind= 9:simulated abi= 13:oscairn.sim/1 device= 21:simulated, in-process firmware= 11:oscairn.sim/ 1:1 operations=1 banks=1 regions=1 voices=8 parts=2 memory=65536 clock= 9:sim-timer pipeline=0 offline=1 evidence=documented
+operation  18:oscairn.sim.sine/1
+bank  4:sine
+region  3:osc
+
+> f8f79b92fd270393 48
+refused hardware: the profile is not valid JSON
+
+> fa29f5dc9bad9ee0 48
+refused hardware: the profile is not valid JSON
+
+> fe4d7a4ff603226b 64
+refused hardware: accelerator a's operations lists at least one
+
+> ff0c6c654e6d19c8 43
+refused hardware: a clock's id is a string
+

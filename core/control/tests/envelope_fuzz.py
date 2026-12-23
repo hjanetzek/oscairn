@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The JSON-RPC envelope's differential (RFC 0049 step 4): random messages, mutated from requests and
-JSON fragments, sent to two control layers by replay.py's drivers; their transcripts must be equal
-(codes, IDs and data; the wording of messages may differ). Mutations include members given twice at any
+JSON fragments, sent to a control layer by replay.py's driver; it must answer as the C++ did, whose transcript is
+kept in vectors/envelope_fuzz.txt.xz (codes, IDs and data; the wording of messages may differ). Mutations include members given twice at any
 depth and IDs at and past the edges of the rules. Methods are ones both answer: session.hello
 and names no control layer has, so what differs is how the message was read, never a method.
 
-  envelope_fuzz.py --driver CPP --driver RUST [--seed N] [--count N]
+  envelope_fuzz.py --recorded FILE --driver RUST               the messages FILE holds
+  envelope_fuzz.py --record FILE --driver CPP [--seed N] [--count N]    writes FILE
+  envelope_fuzz.py --driver CPP --driver RUST [--seed N] [--count N]    both now, over new messages
 """
+import lzma
 import os
 import random
 import re
@@ -52,6 +55,8 @@ def mutate(rng):
 
 
 def main(argv):
+    recorded, argv = replay.value_of('--recorded', argv)
+    record, argv = replay.value_of('--record', argv)
     drivers, _, rest = replay.options(argv)
     seed, count = 1, 4000
     for flag, value in zip(rest[::2], rest[1::2]):
@@ -59,12 +64,17 @@ def main(argv):
             seed = int(value)
         elif flag == '--count':
             count = int(value)
-    if len(drivers) != 2:
+    if len(drivers) != (1 if recorded or record else 2):
         sys.exit(__doc__)
-    rng = random.Random(seed)
-    lines = [b'! session 48000 512']
-    for _ in range(count):
-        lines += [b'> ' + mutate(rng), b'<']
+    if recorded:
+        with lzma.open(recorded) as f:
+            lines = f.read().split(b'\n')[:-1]
+        count, seed = sum(line.startswith(b'>') for line in lines), 'recorded'
+    else:
+        rng = random.Random(seed)
+        lines = [b'! session 48000 512']
+        for _ in range(count):
+            lines += [b'> ' + mutate(rng), b'<']
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, 'fuzz.txt')
         with open(path, 'wb') as f:
@@ -74,7 +84,12 @@ def main(argv):
         if error:
             print(f'{d}: {error.strip()}')
             return 1
-    differences = replay.compare(runs[0][0], runs[1][0], limit=10)
+    if record:
+        with lzma.open(record, 'wb', preset=9) as f:
+            f.write(b'\n'.join(replay.normalize(runs[0][0])) + b'\n')
+        print(f'{count} messages (seed {seed}): recorded')
+        return 0
+    differences = replay.compare(lines if recorded else runs[0][0], runs[-1][0], limit=10)
     for d in differences:
         print(d)
     print(f'{count} messages (seed {seed}): {"equal" if not differences else "DIFFER"}')

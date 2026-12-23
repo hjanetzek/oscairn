@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/preinstalled_folder.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), PathBuf::from);
@@ -34,6 +39,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn oracle(path: &Path) -> String {
+    CPP.text(path.to_str().unwrap(), || ask_cpp(path))
+}
+
+fn ask_cpp(path: &Path) -> String {
     let output = Command::new(&*ORACLE).arg(path).output().expect("runs the oracle");
     assert!(output.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).expect("UTF-8 oracle output").trim_end().to_string()
@@ -45,7 +54,7 @@ fn check(path: &Path) {
 
 #[test]
 fn cpp_reference_layouts_match() {
-    let root = std::env::temp_dir().join(format!("oscairn-rust-preinstalled-{}", std::process::id()));
+    let root = recorded::folder("preinstalled");
     let linux = root.join("linux/bin");
     let mac = root.join("Oscairn.app/Contents");
     std::fs::create_dir_all(&linux).unwrap();
@@ -60,7 +69,7 @@ fn cpp_reference_layouts_match() {
 
 #[test]
 fn missing_shipped_folder_and_empty_parent_match() {
-    let root = std::env::temp_dir().join(format!("oscairn-rust-preinstalled-missing-{}", std::process::id()));
+    let root = recorded::folder("preinstalled-missing");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     check(&bin.join("Oscairn"));

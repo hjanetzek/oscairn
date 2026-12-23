@@ -2,6 +2,7 @@
 //! Integration tests for RFC 0049 Stage 4 Section 6 (`versions.*` RPCs).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
+use oscairn_control::files::library::LibraryQuery;
 use oscairn_control::files::signing::make_key;
 use oscairn_control::files::versions::{write_journal, Journal, JournalItem, MovesLock, PluginVersion};
 use oscairn_control::session::{ChainPlace, PartInput, TrustedKey};
@@ -628,4 +629,85 @@ fn version_moves_skip_unselected_added_and_removed_pickers() -> Result<(), Strin
     assert_eq!(str_of(got.member("status")), "movable");
     assert!(matches!(got.member("models"), Some(Value::Array(models)) if models.is_empty()), "no model entries: {:?}", got.member("models"));
     Ok(())
+}
+
+/// moves_review.cpp's crashes: the process ends at each step of a move, then of its undo (OSCAIRN_MOVE_CRASH_AT), and
+/// the next start finds the item whole, at one version or the other, and the kept move settled with the old one in it.
+#[test]
+fn a_crash_at_any_step_of_a_move_or_its_undo_loses_nothing() {
+    const ITEM: &str = "perf000000000001";
+    let home = TempHome::new("crash");
+    let start = |stage: &str| {
+        let _ = std::fs::remove_dir_all(&home.path);
+        home.install_dummy_plugin("clap", "org.test.synth", "1.0");
+        home.install_dummy_plugin("clap", "org.test.synth", "2.0");
+        write_perf(&home.path.join("Performances/Lead.oscairn"), ITEM, "Lead", "rev1", "1.0", true);
+        if stage == "undo" {
+            assert_eq!(crash_child(&home, "move", 0), Some(0), "a whole move");
+        }
+    };
+    for stage in ["move", "undo"] {
+        let mut step = 1;
+        loop {
+            start(stage);
+            let code = crash_child(&home, stage, step);
+            let what = format!("{stage}, step {step}");
+            assert!(matches!(code, Some(0 | 86)), "{what}: the child ends with {code:?}");
+
+            let mut session = Session::new(48_000.0, 512).unwrap();
+            let listed = session.library_query(&LibraryQuery { id: ITEM.into(), ..LibraryQuery::default() }).unwrap().items;
+            assert_eq!(listed.len(), 1, "{what}: the item is in the library once");
+            let document = std::fs::read_to_string(Path::new(&listed[0].item.path).join("performance.json")).unwrap();
+            let (old, new) = (document.contains(r#""version":"1.0""#), document.contains(r#""version":"2.0""#));
+            assert!(old != new, "{what}: the item is whole, at one version: {document}");
+            let moves = call(&mut session, &mut JsonRpc::new(), "versions.moves", "{}");
+            let Some(Value::Array(moves)) = result(&moves).member("moves") else { panic!("moves array") };
+            assert!(moves.len() <= 1, "{what}");
+            if new {
+                assert_eq!(moves.len(), 1, "{what}: a moved item's move is kept");
+                assert!(bool_of(moves[0].member("undoable")), "{what}: and can be undone");
+                let kept = home.path.join("Moves").join(str_of(moves[0].member("move"))).join(ITEM).join("performance.json");
+                assert!(std::fs::read_to_string(&kept).unwrap().contains(r#""version":"1.0""#), "{what}: the old one is kept");
+            }
+            for folder in std::fs::read_dir(home.path.join("Moves")).into_iter().flatten() {
+                for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
+                    let name = file.unwrap().file_name();
+                    assert!(!name.to_string_lossy().ends_with(".new"), "{what}: a copy left behind: {name:?}");
+                }
+            }
+            if code == Some(0) {
+                assert_eq!(new, stage == "move", "{what}: with no crash it is done");
+                break;
+            }
+            step += 1;
+        }
+        assert!(step > 3, "the {stage} was cut at {} steps only", step - 1);
+    }
+}
+
+/// `stage` in a process of its own that ends at journal step `step` (0: never), and its exit code.
+fn crash_child(home: &TempHome, stage: &str, step: u32) -> Option<i32> {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "crash_child_of_a_move"]).env("OSCAIRN_DATA_HOME", &home.path).env("OSCAIRN_TEST_CRASH_STAGE", stage);
+    child.env("OSCAIRN_MOVE_CRASH_AT", step.to_string()).env("OSCAIRN_TEST_CRASH_WORKER", home.fake_worker());
+    child.output().unwrap().status.code()
+}
+
+/// Nothing by itself: crash_child runs it.
+#[test]
+fn crash_child_of_a_move() {
+    let Ok(stage) = std::env::var("OSCAIRN_TEST_CRASH_STAGE") else { return };
+    let (mut session, mut rpc) = (Session::new(48_000.0, 512).unwrap(), JsonRpc::new());
+    session.set_version_worker(std::env::var("OSCAIRN_TEST_CRASH_WORKER").unwrap());
+    if stage == "undo" {
+        let moves = call(&mut session, &mut rpc, "versions.moves", "{}");
+        let Some(Value::Array(moves)) = result(&moves).member("moves") else { panic!("moves array") };
+        let undo = format!(r#"{{"move":"{}"}}"#, str_of(moves[0].member("move")));
+        result(&call(&mut session, &mut rpc, "versions.undo", &undo));
+        return;
+    }
+    let moving = r#"{"plugin":{"format":"clap","id":"org.test.synth","version":"1.0"},"to":"2.0","items":["perf000000000001"],"withoutClaim":true}"#;
+    let started = call(&mut session, &mut rpc, "versions.move", moving);
+    let job = u64_of(result(&started).member("job"));
+    assert_eq!(str_of(poll_until_done(&mut session, &mut rpc, job).member("state")), "done");
 }

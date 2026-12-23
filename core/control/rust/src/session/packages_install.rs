@@ -228,9 +228,10 @@ impl Drop for PackageWork {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) app_consent: BTreeMap<String, AppConsent>,
-    package_jobs: u64,
+    pub(super) package_jobs: u64,
     package_work: Option<PackageWork>,
-    preinstall_folder: PathBuf,
+    pub(super) preinstall_folder: PathBuf,
+    pub(super) preinstall: super::Preinstall,
 }
 
 /// `AppRecord` (`performance.cpp`): `Apps/<id>@<version>/installed.json`.

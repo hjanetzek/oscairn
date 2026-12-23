@@ -20,6 +20,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/worker.txt"));
+
 /// The oracle, built once: the C++ Worker as a program reading a script from stdin.
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -47,6 +52,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// The oracle's output for `script` on stdin.
 fn run_oracle(script: &str) -> String {
+    CPP.text(script, || settled(script, &ask_cpp(script)))
+}
+
+fn ask_cpp(script: &str) -> String {
     let mut child = Command::new(&*ORACLE).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
     let mut stdin = child.stdin.take().expect("the oracle's stdin");
     let script = script.to_string();
@@ -234,19 +243,21 @@ fn settled_counts(out: &str) -> String {
     result
 }
 
+/// What `out` says that no thread's timing changes: all of it offline; online the work calls, the plugin's answers and the
+/// responses delivered, each in order, then the rest.
+fn settled(script: &str, out: &str) -> String {
+    if !script.contains("attach online") {
+        return out.into();
+    }
+    let parts = [filter(out, &["w"]), filter(out, &["s respond"]), filter(out, &["r"]), filter_out(&settled_counts(out), &["w", "r", "s respond"])];
+    parts.join("--\n")
+}
+
 /// The same script through both, every result compared.
 fn compare(script: &str) {
     let expected = run_oracle(script);
-    let actual = run_rust(script);
-    if script.contains("attach online") {
-        assert_eq!(filter(&expected, &["w"]), filter(&actual, &["w"]), "the work calls in order:\n--- C++\n{expected}\n--- Rust\n{actual}");
-        assert_eq!(filter(&expected, &["s respond"]), filter(&actual, &["s respond"]), "the answers in order:\n--- C++\n{expected}\n--- Rust\n{actual}");
-        assert_eq!(filter(&expected, &["r"]), filter(&actual, &["r"]), "the responses emit delivered:\n--- C++\n{expected}\n--- Rust\n{actual}");
-        let (expected_rest, actual_rest) = (settled_counts(&expected), settled_counts(&actual));
-        assert_eq!(filter_out(&expected_rest, &["w", "r", "s respond"]), filter_out(&actual_rest, &["w", "r", "s respond"]), "the rest:\n--- C++\n{expected}\n--- Rust\n{actual}");
-    } else {
-        assert_eq!(expected, actual, "the worker:\n--- C++\n{expected}\n--- Rust\n{actual}");
-    }
+    let actual = settled(script, &run_rust(script));
+    assert_eq!(expected, actual, "the worker:\n--- C++\n{expected}\n--- Rust\n{actual}");
 }
 
 #[test]

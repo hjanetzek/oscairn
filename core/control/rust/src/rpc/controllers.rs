@@ -2,7 +2,7 @@
 //! controllers.view, controllers.get, and the external controllers' ports (controllers.inputs, choose and ignore), as
 //! json_rpc.cpp has them.
 
-use super::{array, boolean, encode, fields, integer, invalid, join, node, string, Failure, Result};
+use super::{array, boolean, encode, fields, host_failure, integer, invalid, join, node, string, Failure, Result};
 use crate::json::{quote, Value};
 use crate::session::{Assignment, AssignmentKind, ControlView, ScreenPage, Session};
 
@@ -109,7 +109,7 @@ pub(super) fn ports(session: &mut Session, method: &str, p: &Value) -> Result<St
         fields(p, &[])?;
         session.midi_ports()
     }
-    .map_err(|e| Failure::new(-32005, e))?;
+    .map_err(host_failure)?;
     let ids = |list: &[String]| {
         let out: Vec<String> = list.iter().map(|id| quote(id)).collect();
         join(&out)

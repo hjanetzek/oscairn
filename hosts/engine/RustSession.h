@@ -5,8 +5,8 @@
 // step 4). Threads as Session's: process, midiOutput, panicInput and blockTimes the audio thread's; controllerMidi any
 // thread's but that; controllerControl a panel thread's (queued here for the control thread, which the Rust Session's
 // controller input is); the rest the control thread's.
-// shortcut: no profile memory classes, repositories or capture policy, no preinstalled packages
-// and no Mackie surfaces; the profile's CPU budget comes with its slice.
+#include "RustHost.h"
+#include "../audio/ControllerSurfaces.h"
 #include "oscairn/control_rust.h"
 #include "oscairn/realtime.h"
 #include "oscairn/session.h"
@@ -148,11 +148,11 @@ namespace oscairn::host
             ports_ = std::move( host );
             oscairn_session_set_controller_host( session_, ports_.list ? &RustSession::ports : nullptr, this );
         }
-        void setCpuBudget( double cpu )
+        /// SessionSetup.h's setUpSession, from a profile's name or file.
+        void setUp( const std::string& profile )
         {
-            const auto request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"budget.set\",\"params\":{\"cpu\":" + number( cpu ) + "}}";
-            char reply[256] = "";
-            if( !oscairn_session_request( session_, request.c_str(), reply, sizeof reply ) ) throw std::runtime_error( std::string( "budget.set: " ) + reply );
+            char why[512] = "";
+            if( !oscairn_host_set_up_session( session_, profile.c_str(), why, sizeof why ) ) throw std::runtime_error( why );
         }
         void recordRetro( double seconds )
         {
@@ -160,7 +160,11 @@ namespace oscairn::host
             const auto request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"record.retro\",\"params\":{\"seconds\":" + std::to_string( seconds ) + "}}";
             if( !oscairn_session_request( session_, request.c_str(), reply, sizeof reply ) ) throw std::runtime_error( std::string( "record.retro: " ) + reply );
         }
-        void preinstall( const std::filesystem::path& ) {} // shortcut: preinstalled packages (above)
+        void preinstall( const std::filesystem::path& folder )
+        {
+            char why[512] = "";
+            if( !oscairn_host_preinstall( session_, folder.string().c_str(), why, sizeof why ) ) throw std::runtime_error( std::string( "preinstalled packages: " ) + why );
+        }
 
     private:
         struct Played { std::string control; ControlInput input; bool navigating; Navigation navigation; };
@@ -248,6 +252,7 @@ namespace oscairn::host
         template <typename F> static size_t answered( F work, char* reply, size_t size ) noexcept
         {
             try { return answer( work(), reply, size ); }
+            catch( const std::invalid_argument& e ) { return answer( "{\"invalid\":true,\"error\":" + quote( e.what() ) + '}', reply, size ); }
             catch( const std::exception& e ) { return answer( "{\"error\":" + quote( e.what() ) + '}', reply, size ); }
         }
         static bool lamps( void* self, const OscairnLamp* lamps, size_t count, uint8_t* unknown, uint32_t* sent )
@@ -357,5 +362,38 @@ namespace oscairn::host
         Session::ControllerHost ports_;
         std::mutex controlsLock_; // the panel threads' and the control thread's, never the audio thread's
         std::vector<Played> controls_;
+    };
+
+    /// ControllerSurfaces on the Rust Session, with its calls and threads.
+    class RustSurfaces
+    {
+    public:
+        using Key = ControllerSurfaces::Key;
+        explicit RustSurfaces( RustSession& session ) : session_( session ) {}
+        ~RustSurfaces() { oscairn_surfaces_free( surfaces_ ); }
+        RustSurfaces( const RustSurfaces& ) = delete;
+        RustSurfaces& operator=( const RustSurfaces& ) = delete;
+        void bind( const std::map<uint8_t, Key>& sources, const std::map<Key, bool>& displays, bool feedback )
+        {
+            std::vector<OscairnSurfacePort> ports;
+            for( const auto& [port, display] : displays )
+            {
+                int32_t source = -1;
+                for( const auto& [number, key] : sources ) if( !( key < port ) && !( port < key ) ) source = number;
+                ports.push_back( { port.device.c_str(), port.port, source, display } );
+            }
+            oscairn_surfaces_bind( surfaces_, ports.data(), ports.size(), feedback );
+        }
+        void midi( uint8_t source, const uint8_t* bytes, size_t size ) noexcept { oscairn_surfaces_midi( surfaces_, source, bytes, size ); }
+        void service( const ControllerSurfaces::Send& send )
+        {
+            oscairn_surfaces_service( surfaces_, session_.handle(), []( void* to, const char* device, uint32_t port, const uint8_t* bytes, size_t size ) {
+                ( *static_cast<const ControllerSurfaces::Send*>( to ) )( { device, port }, bytes, size );
+            }, const_cast<ControllerSurfaces::Send*>( &send ) );
+        }
+
+    private:
+        RustSession& session_;
+        OscairnSurfaces* surfaces_ = oscairn_surfaces_new();
     };
 }

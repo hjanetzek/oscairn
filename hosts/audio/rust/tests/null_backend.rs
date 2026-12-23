@@ -11,6 +11,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/null_backend.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = manifest.join("../null_backend_oracle.cpp");
@@ -25,6 +30,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn run_oracle() -> String {
+    CPP.text("", ask_cpp)
+}
+
+fn ask_cpp() -> String {
     let out = Command::new(&*ORACLE).output().expect("runs the oracle");
     assert!(out.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("the oracle's output is UTF-8")

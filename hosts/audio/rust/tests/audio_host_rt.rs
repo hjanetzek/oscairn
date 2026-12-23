@@ -63,7 +63,7 @@ fn the_callback_allocates_nothing() -> Result<(), String> {
     backend.set_midi(vec![port("in")], vec![port("out")]);
     let mut config = AudioConfiguration::default();
     config.set_option("--buffer-frames", "1300").map_err(|e| e.message())?;
-    let mut engine = AudioEngine::new(config, Some(Backend::Null(backend.clone())), |rate, frames, _| {
+    let mut engine = AudioEngine::new(config, None, Some(Backend::Null(backend.clone())), |rate, frames, _| {
         let mut session = Session::with_layout(rate, frames, Vec::new(), vec![Port { id: 0, channels: 2 }])?;
         session.add_part("Keys", Default::default(), None)?;
         session.commit()?;
@@ -86,7 +86,7 @@ fn the_callback_allocates_nothing() -> Result<(), String> {
         }
         if stream == 0 {
             let rate = AudioSetting { sample_rate: Some(96000.0), ..AudioSetting::default() };
-            engine.with_session(|s| s.set_audio(&rate))?;
+            engine.with_session(|s| s.set_audio(&rate)).map_err(|e| e.to_string())?;
         }
     }
     assert!(!backend.sent().is_empty() && engine.with_session(|s| s.session_status()).midi_event_drops > 0, "the paths meant were taken");

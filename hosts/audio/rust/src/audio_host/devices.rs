@@ -9,6 +9,7 @@ use crate::cpal_backend::{CpalBackend, CpalMidiInput, CpalMidiOutput, CpalStream
 use crate::device_selection::{device_candidates, device_fixed, make_stream_request, validate_device_setting, AudioDevice, AudioDevices, AudioSetting, DeviceSettings};
 use crate::json::{self, Value};
 use crate::null_backend::{AudioCaps, Device, MidiInputPort, MidiOutputPort, MidiPortInfo, MidiReceive, NullBackend, NullStream, StreamInfo, StreamRequest, StreamStats};
+use oscairn_control::session::{DeviceChannel, HostAudio, HostError};
 use oscairn_control::Session;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::*;
@@ -599,8 +600,8 @@ impl Devices {
     }
 
     /// `audio.set`: the device restarted as asked, or as it was. `settle` follows, once the Session is free.
-    pub fn set(&mut self, asked: &AudioSetting) -> Result<AudioDevices, String> {
-        validate_device_setting(&self.list(), asked, &self.config, &settings(&self.config), self.fixed)?;
+    pub fn set(&mut self, asked: &AudioSetting) -> Result<AudioDevices, HostError> {
+        validate_device_setting(&self.list(), asked, &self.config, &settings(&self.config), self.fixed).map_err(HostError::Invalid)?;
         let previous = self.setup.clone();
         let next = Setup {
             output: asked.output.clone().unwrap_or_else(|| previous.output.clone()),
@@ -618,10 +619,10 @@ impl Devices {
                 self.keep_silent_callbacks();
             }
             let (next, previous) = (next.output, previous.output);
-            return Err(match back {
+            return Err(HostError::Failed(match back {
                 Ok(()) => format!("{next} did not open: {error}; {previous} plays again, as it was"),
                 Err(back) => format!("{next} did not open: {error}; nor did {previous} again: {back}"),
-            });
+            }));
         }
         if asked.output.is_some() || asked.input.is_some() {
             self.source = "user".into();
@@ -646,8 +647,8 @@ impl Devices {
     }
 
     /// The Session status's audio device; the MIDI drops are of the callback's queues.
-    pub fn status(&self) -> oscairn_control::session::HostAudio {
-        let mut status = oscairn_control::session::HostAudio {
+    pub fn status(&self) -> HostAudio {
+        let mut status = HostAudio {
             ready: self.playable && self.reopenings == 0 && !self.silent,
             device_list: self.list_changes,
             cpu_load: self.shared.load.get(),
@@ -659,6 +660,12 @@ impl Devices {
             if !self.silent {
                 status.device.clone_from(&self.info.output);
             }
+            let channels = |kind: &str, selected: &[u32], count: u32| {
+                let channel = |&i: &u32| DeviceChannel { device_channel: i, name: if i < count { format!("{kind} {}", u64::from(i) + 1) } else { "Unavailable".into() }, available: i < count };
+                selected.iter().map(channel).collect()
+            };
+            status.inputs = channels("Input", &self.config.inputs, self.info.input_channels);
+            status.outputs = channels("Output", &self.config.outputs, self.info.output_channels);
             status.sample_rate = self.info.rate;
             status.buffer_size = self.info.frames;
             // The device's own count, where its system keeps one; else the callbacks that came a buffer late.

@@ -83,6 +83,21 @@ pub(super) use load::in_room;
 
 pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 
+/// How each switch's outgoing notes went, counted since the engine started (`SessionStatus::RingOut`, control.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingOut {
+    pub cut: u64,
+    pub faded: u64,
+    pub choked_older: u64,
+    pub partial: u64,
+    pub panic_ended: u64,
+    pub limit_ended: u64,
+    pub fade_ended: u64,
+    pub kept: u64,
+    pub released_silent: u64,
+    pub released_faded: u64,
+}
+
 /// The Session's Performance state so far.
 #[derive(Default)]
 pub(super) struct State {
@@ -99,6 +114,14 @@ pub(super) struct State {
     pub(in crate::session) releasing: Vec<std::thread::JoinHandle<()>>,
     /// Outgoing sounds beside incoming ones, going once idle (retiringSounds_).
     retiring: Vec<load::Retiring>,
+    /// A change over the CPU budget: the frame the last Performance's fade began at (fading_), the one its end was first heard
+    /// from (faded_), the nodes it fades and whether its retiring sounds are choked then; those ring_out takes at its next tick.
+    fading: Option<u64>,
+    faded: Option<u64>,
+    fading_nodes: std::collections::BTreeSet<u32>,
+    fade_chokes: bool,
+    end_now: std::collections::BTreeSet<u32>,
+    pub(in crate::session) ring_out: RingOut,
     /// A fresh load: every plugin read afresh (fresh_).
     fresh: bool,
     pub(super) info: PerformanceInfo,

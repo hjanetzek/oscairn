@@ -11,6 +11,15 @@ use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered, over this system's own HTTP; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(if cfg!(target_os = "macos") {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/web_transport-macos.txt")
+} else {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/web_transport-linux.txt")
+});
+
 type Log = Arc<Mutex<Vec<String>>>;
 
 struct Server {
@@ -123,6 +132,15 @@ fn theirs(url: &str, from: u64, stop: bool) -> String {
     String::from_utf8(out.stdout).expect("the oracle's output is UTF-8")
 }
 
+/// An answer, a long body as its length and hash, and what the server was asked for it.
+fn summary(answer: &str, server: &Server) -> String {
+    let asked = std::mem::take(&mut *server.log.lock().unwrap()).join("\n");
+    match answer.split_once(" body ") {
+        Some((status, body)) if body.len() > 1000 => format!("{status} body of {} {:016x}\n{asked}", body.len(), recorded::hash(body.as_bytes())),
+        _ => format!("{}\n{asked}", answer.replace(&server.base, "BASE")),
+    }
+}
+
 #[test]
 fn every_answer_matches_the_cpp() {
     let server = server();
@@ -144,12 +162,10 @@ fn every_answer_matches_the_cpp() {
     ];
     for (path, from, stop, start) in cases {
         let url = format!("{}{path}", server.base);
-        let want = theirs(&url, from, stop);
-        let asked = std::mem::take(&mut *server.log.lock().unwrap());
+        let want = CPP.text(format!("{path} {from} {stop}"), || summary(&theirs(&url, from, stop), &server));
         let got = ours(&url, from, stop);
-        assert!(got == want, "{path} from {from}, stop {stop}:\n--- C++\n{:.300}\n--- Rust\n{got:.300}", want);
         assert!(got.starts_with(start), "{path}: {got:.300}");
-        assert_eq!(std::mem::take(&mut *server.log.lock().unwrap()), asked, "what {path} asks the server");
+        assert_eq!(summary(&got, &server), want, "{path} from {from}, stop {stop}");
     }
     let whole: String = file().iter().fold(String::new(), |mut s, b| {
         write!(s, "{b:02x}").unwrap();
@@ -161,10 +177,12 @@ fn every_answer_matches_the_cpp() {
 #[test]
 fn an_unreachable_server_and_a_bad_address_fail_as_the_cpp_does() {
     let closed = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("a free port");
+    let port = closed.port().to_string();
     for url in [format!("http://{closed}/x"), format!("https://{closed}/x"), "http://".into(), "https://no such host/".into()] {
         let got = ours(&url, 0, false);
         assert!(got.starts_with(&format!("error cannot reach {url}")), "{got}");
-        assert_eq!(got, theirs(&url, 0, false));
+        let any_port = |text: &str| text.replace(&port, "PORT");
+        assert_eq!(any_port(&got), CPP.text(any_port(&url), || any_port(&theirs(&url, 0, false))));
     }
 }
 

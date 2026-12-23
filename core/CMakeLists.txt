@@ -112,8 +112,9 @@ set(core_cargo_source "")
 if(OSCAIRN_UI_VENDOR)
     set(core_cargo_source --offline --config "source.crates-io.replace-with='oscairn-vendor'" --config "source.oscairn-vendor.directory='${OSCAIRN_UI_VENDOR}'")
 endif()
-# For the Rust programs on the engine core (hosts/CMakeLists.txt's oscairn_core_program).
+# For the Rust programs on the engine core (hosts/CMakeLists.txt's oscairn_core_program) and the engine host's staticlib (hosts/engine).
 set(OSCAIRN_CORE_CARGO_ENV ${engine_core_env} PARENT_SCOPE)
+set(OSCAIRN_CORE_CARGO_FEATURES ${engine_core_features} PARENT_SCOPE)
 set(OSCAIRN_CORE_CARGO_SOURCE ${core_cargo_source} PARENT_SCOPE)
 set(engine_core_cmds)
 set(engine_core_libs)

@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/desktop.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../../..");
@@ -108,8 +113,13 @@ fn unhex(text: &str) -> Vec<u8> {
 
 #[test]
 fn desktop_matches_cpp() {
-    let expected = oracle(false);
-    let actual = dump(&desktop_profile());
+    let profile = desktop_profile();
+    // This computer's own, for which a record has nothing to hold the Rust to: only OSCAIRN_ORACLE=live compares it.
+    let (p, c) = (&profile.platform, &profile.compute);
+    let own = [(format!("os {}\ncpu {}\n", p.os, p.cpu), "PLATFORM\n"), (format!("cores {}\nmemory {}\n", c.cores, c.memory), "COMPUTE\n")];
+    assert!(c.cores >= 1 && c.memory >= 256, "{} cores, {} MiB", c.cores, c.memory);
+    let expected = recorded::unmarked(&CPP.text("", || recorded::marked(&oracle(false), &own)), &own);
+    let actual = dump(&profile);
     assert!(expected == actual, "desktop profile:\n--- C++\n{expected}\n--- Rust\n{actual}");
 }
 
@@ -118,6 +128,9 @@ fn executable_matches_os_and_cpp() {
     let actual = oscairn_hosts_common::executable::executable_file();
     let current = std::env::current_exe().expect("the Rust test executable");
     assert_eq!(actual, current, "Rust executableFile differs from current_exe");
+    if !recorded::live() {
+        return; // the rest is the C++'s own
+    }
     let expected = oracle(true);
     let encoded = expected.lines().next().expect("the oracle path");
     let cpp = PathBuf::from(String::from_utf8(unhex(encoded)).expect("the oracle path is UTF-8"));

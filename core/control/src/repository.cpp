@@ -143,15 +143,21 @@ namespace oscairn::repository
                         if(have > size) { fs::remove(to, e); have = 0; }
                         std::ofstream out(to, std::ios::binary | std::ios::app);
                         bool first = true;
-                        const auto status = have == size ? 206 : get(url, have, [&](int answer, const char* data, size_t n) {
-                            if(answer != 200 && answer != 206) return false;
-                            // A 200 to a range is the whole file again: what was there goes first.
-                            if(first && answer == 200 && have) { out.close(); out.open(to, std::ios::binary | std::ios::trunc); have = 0; }
-                            first = false;
-                            if(have + n > size) return false;
-                            out.write(data, std::streamsize(n)); have += n;
-                            return bool(out);
-                        });
+                        int status = 206;
+                        try
+                        {
+                            if(have != size) status = get(url, have, [&](int answer, const char* data, size_t n) {
+                                if(answer != 200 && answer != 206) return false;
+                                // A 200 to a range is the whole file again: what was there goes first.
+                                if(first && answer == 200 && have) { out.close(); out.open(to, std::ios::binary | std::ios::trunc); have = 0; }
+                                first = false;
+                                if(have + n > size) return false;
+                                out.write(data, std::streamsize(n)); have += n;
+                                return bool(out);
+                            });
+                        }
+                        // A connection lost midway (an error from libcurl, a status from NSURLSession): what came is kept, judged below.
+                        catch(const std::runtime_error&) { if(first) throw; }
                         out.close();
                         if(status != 200 && status != 206) { because(why, url + " answered " + std::to_string(status)); continue; }
                         if(have < size) { because(why, "the download from " + url + " was cut short; installing again resumes it"); continue; }

@@ -8,6 +8,7 @@
 //! is passed to the read, including the memory-pressure shared fallback.
 
 use super::load::{field, performance_root, stamp, text, Prepared};
+use super::super::budget::Sharing;
 use super::super::Session;
 use super::bad;
 use crate::files::data_home;
@@ -45,13 +46,13 @@ impl Session {
         let root = performance_root(directory)?;
         let mut opportunistic = false;
         let mut estimated_memory = 0u64;
-        let mut sharing = Self::shares_parts();
+        let mut sharing = Sharing { share: Self::shares_parts(), ..Sharing::default() };
         if self.budget().cpu > 0.0 {
-            let e = self.estimate(&root.to_string_lossy())?;
-            sharing = e.share;
+            sharing = self.sharing(&root.to_string_lossy(), false)?;
+            let e = &sharing.estimate;
             estimated_memory = e.memory;
             if !e.fits {
-                return Err(bad(format!("this Performance {}", self.too_much(&e))));
+                return Err(bad(format!("this Performance {}", self.too_much(e))));
             }
             if !e.seamless && !e.fades {
                 let b = self.budget();
@@ -67,7 +68,7 @@ impl Session {
                 opportunistic = true;
             }
         }
-        let mut prepared = self.read_taking(&root, false, false, sharing)?;
+        let mut prepared = self.read_taking(&root, false, false, &sharing)?;
         prepared.estimated_memory = estimated_memory;
         self.graph.reserve_ids(&prepared.next);
         self.performance.prepared = Some(Box::new(prepared));
@@ -170,13 +171,13 @@ impl Session {
     fn prepare_more(&mut self, directory: &str, held: u64) -> Result<Option<Prepared>, String> {
         let root = performance_root(directory)?;
         let mut estimated_memory = 0u64;
-        let mut sharing = Self::shares_parts();
+        let mut sharing = Sharing { share: Self::shares_parts(), ..Sharing::default() };
         if self.budget().cpu > 0.0 {
             if !self.memory_classes() {
                 return Ok(None);
             }
-            let e = self.estimate(&root.to_string_lossy())?;
-            sharing = e.share;
+            sharing = self.sharing(&root.to_string_lossy(), false)?;
+            let e = &sharing.estimate;
             estimated_memory = e.memory;
             let b = self.budget();
             let opp_next = self
@@ -196,7 +197,7 @@ impl Session {
                 return Ok(None);
             }
         }
-        let mut prepared = self.read_taking(&root, false, false, sharing)?;
+        let mut prepared = self.read_taking(&root, false, false, &sharing)?;
         prepared.estimated_memory = estimated_memory;
         self.graph.reserve_ids(&prepared.next);
         Ok(Some(prepared))

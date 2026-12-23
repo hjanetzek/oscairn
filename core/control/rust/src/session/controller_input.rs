@@ -861,7 +861,7 @@ pub(super) struct ControllerInput {
     pub(super) positions: Vec<u32>,
     bindings: BTreeMap<u8, Vec<(String, u32)>>, // by source: each profile's device and port it is
     source: AssignmentSource,
-    part: u32,
+    pub(super) part: u32,
     pub(super) screen: ScreenPage,
     lists: bool,
     mapping: ControllerMapping,

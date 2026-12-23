@@ -856,10 +856,12 @@ dependencies = [
 name = "oscairn-audio-host"
 version = "0.1.0"
 dependencies = [
+ "alsa-sys",
  "libc",
  "oscairn-audio-device",
  "oscairn-control",
  "oscairn-engine-core",
+ "oscairn-fantom-link",
 ]
 
 [[package]]
@@ -909,6 +911,10 @@ dependencies = [
  "oscairn-package",
  "serde_json",
 ]
+
+[[package]]
+name = "oscairn-fantom-link"
+version = "0.1.0"
 
 [[package]]
 name = "oscairn-hardware-timeline"
