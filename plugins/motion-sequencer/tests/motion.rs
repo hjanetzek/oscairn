@@ -343,7 +343,7 @@ fn hostile_events_allocate_nothing_and_stay_in_range() {
 /// plugins/README.md's table has every parameter: its id, name, range or labels, and default.
 #[test]
 fn the_readme_lists_every_parameter() {
-    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap();
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap().replace("\r\n", "\n"); // a Windows checkout's line ends
     let section = readme.split("\n## Motion Sequencer\n").nth(1).expect("its section").split("\n## ").next().unwrap();
     let version = Motion::DESCRIPTOR.version.to_str().unwrap();
     assert!(section.contains(&format!("`org.oscairn.motion-sequencer` (`oscairn-motion-sequencer.clap`, {version})")), "its version");
