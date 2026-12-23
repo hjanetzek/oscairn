@@ -2367,9 +2367,10 @@ namespace
         all("layout", "check", "layout-check", checkLayout());
         all("layout", "widgets", "layout-widgets", widgetsLayout());
         all("layout", "gain", "layout-gain", repoFile("sdk/rust/examples/gain/Layouts/gain.json"));
+        // part-layout.json is ui/layouts/part.json as it was when layouts-drawn.txt was recorded (its reader is gone); layout_check reads today's.
         for(const auto& [set, file] : std::vector<std::pair<std::string, std::string>>{{"fm", "ui/tests/fixtures/fm-layout.json"}, {"fm", "ui/tests/fixtures/fm-layout-compact.json"},
                                                                                        {"organ", "ui/tests/fixtures/organ-layout.json"}, {"organ", "ui/tests/fixtures/organ-layout-compact.json"},
-                                                                                       {"part10", "ui/layouts/part.json"}, {"part12", "ui/layouts/part.json"}})
+                                                                                       {"part10", "core/control/tests/vectors/part-layout.json"}, {"part12", "core/control/tests/vectors/part-layout.json"}})
         {
             const auto text = repoFile(file);
             if(text.empty()) throw std::logic_error("cannot read " + file);
