@@ -15,7 +15,7 @@ set_tests_properties(plugin-core plugin-core-workers PROPERTIES TIMEOUT 120)
 set_tests_properties(plugin-core-workers PROPERTIES ENVIRONMENT "OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")
 
 # RFC 0049: the core and its CLAP shell in Rust (rust/, ../plugin-clap/rust), built by cargo beside the C++ until
-# OSCAIRN_CONTROL's default is rust. Not in a cross build, which runs no tests and ships no DAW plugin, nor with a
+# RFC 0049's step 5 deletes that. Not in a cross build, which runs no tests and ships no DAW plugin, nor with a
 # sanitizer, which the Rust is not built with. Panics unwind, so that one in the engine ends a call, not the DAW.
 if(CMAKE_CROSSCOMPILING OR CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     if(OSCAIRN_CONTROL STREQUAL "rust")

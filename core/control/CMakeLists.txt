@@ -157,10 +157,15 @@ target_include_directories(oscairn-replay PRIVATE ../clap-host/tests)
 target_link_libraries(oscairn-replay PRIVATE oscairn_control_socket oscairn_local_transport) # --socket's server and connections
 target_compile_options(oscairn-replay PRIVATE "${oscairn_warnings}")
 # RFC 0049 step 4: the control layer in Rust (rust/, the oscairn-control crate), grown section by section beside the C++.
-# OSCAIRN_CONTROL picks the one control-replay replays: cpp (the default) over every transcript, or rust over those its
-# sections answer so far (control_rust_transcripts, which grows with them). In every build control-replay-rust replays
-# those through both, the Rust against the transcript and against the C++, and envelope-fuzz sends both random messages.
-set(OSCAIRN_CONTROL cpp CACHE STRING "The control layer control-replay replays: cpp or rust (RFC 0049 step 4)")
+# OSCAIRN_CONTROL picks the one the engine (hosts/engine), the DAW plugin (hosts/plugin-clap) and control-replay have: rust,
+# the default, or cpp, until step 5 deletes the C++. In every build control-replay-rust replays the transcripts through
+# both, the Rust against the transcript and against the C++, and envelope-fuzz sends both random messages.
+set(control_default rust)
+if(WIN32 OR CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+    # Windows: the engine cannot adopt a socket for the Rust yet (hosts/engine). A sanitizer: the Rust is not built with it, so it cannot load the fixtures.
+    set(control_default cpp)
+endif()
+set(OSCAIRN_CONTROL ${control_default} CACHE STRING "The control layer of the engine, the DAW plugin and control-replay: rust or cpp (RFC 0049 step 4)")
 set_property(CACHE OSCAIRN_CONTROL PROPERTY STRINGS cpp rust)
 if(NOT OSCAIRN_CONTROL MATCHES "^(cpp|rust)$")
     message(FATAL_ERROR "OSCAIRN_CONTROL is cpp or rust, not ${OSCAIRN_CONTROL}")
