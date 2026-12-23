@@ -208,7 +208,7 @@
         },
         "navigation": {
           "type": "object",
-          "description": "Totals since the engine started, by key: move, move:N (steps summed), confirm, confirm:N, cancel, cancel:N (presses); N a list pane from the left",
+          "description": "Totals since the engine started, by key: move, move:N (steps summed), confirm, confirm:N, cancel, cancel:N, bank, number:N (presses); N a list pane from the left, number:N's the number of the button, from 1",
           "additionalProperties": {
             "type": "integer"
           }

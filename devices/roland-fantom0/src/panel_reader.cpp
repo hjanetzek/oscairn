@@ -200,13 +200,19 @@ namespace oscairn
             {
                 require(!c.invert, "an inverted control does not navigate");
                 require(c.kind != Kind::Analog, "an analog control cannot navigate: an absolute position has no steps");
-                fields(n, {"action", "pane", "steps"}, "a control's navigate");
+                fields(n, {"action", "pane", "steps", "number"}, "a control's navigate");
                 Navigation nav;
                 const auto action = text(member(n, "action"), "a navigate's action");
-                require(action == "move" || action == "confirm" || action == "cancel" || action == "step" || action == "apps", "a navigate's action is move, confirm, cancel, step or apps");
-                nav.action = action == "move" ? Navigation::Action::Move : action == "confirm" ? Navigation::Action::Confirm : action == "step" ? Navigation::Action::Step : action == "apps" ? Navigation::Action::Apps : Navigation::Action::Cancel;
+                require(action == "move" || action == "confirm" || action == "cancel" || action == "step" || action == "apps" || action == "number" || action == "bank", "a navigate's action is move, confirm, cancel, step, apps, number or bank");
+                nav.action = action == "move" ? Navigation::Action::Move : action == "confirm" ? Navigation::Action::Confirm : action == "step" ? Navigation::Action::Step : action == "apps" ? Navigation::Action::Apps : action == "number" ? Navigation::Action::Number : action == "bank" ? Navigation::Action::Bank : Navigation::Action::Cancel;
                 require(c.kind != Kind::Encoder || nav.action == Navigation::Action::Move, "an encoder's navigate is move");
-                if(const auto* pane = member(n, "pane")) nav.pane = int(whole(pane, "a navigate's pane", 0, 15));
+                if(nav.action == Navigation::Action::Number) nav.pane = int(whole(member(n, "number"), "a navigate's number", 1, 16));
+                else require(!member(n, "number"), "only a navigate that is number has a number");
+                if(const auto* pane = member(n, "pane"))
+                {
+                    require(nav.action != Navigation::Action::Number && nav.action != Navigation::Action::Bank, "a number or bank has no pane");
+                    nav.pane = int(whole(pane, "a navigate's pane", 0, 15));
+                }
                 if(const auto* s = member(n, "steps"))
                 {
                     require(c.kind == Kind::SwitchOn && (nav.action == Navigation::Action::Move || nav.action == Navigation::Action::Step), "only a switch that moves or steps has steps");
