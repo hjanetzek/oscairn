@@ -1867,6 +1867,7 @@ mod library_shots;
 mod library_shell;
 #[cfg(unix)]
 mod logs;
+mod settings_diagnostics;
 mod settings_fake;
 mod settings;
 mod settings_second;

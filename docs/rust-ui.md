@@ -856,7 +856,7 @@ screen under the shared tab family (a strip or a rail by the theme's `tabPlaceme
 page a `Page` that makes its rows and the panel's lines and takes a press, a menu's choice, a question's answer and the
 keyboard's text.
 
-- **Pages and where they show:** Appearance, Top bar, MIDI controllers, Package repositories, Signing keys and About on every
+- **Pages and where they show:** Appearance, Top bar, MIDI controllers, Package repositories, Signing keys, Diagnostics and About on every
   profile; **Audio** only where the profile does not fix the audio device (`audio.device` absent: a computer, and the devices
   that leave the choice to the engine), so not on the keyboard, where the engine says `fixed`. A page for hardware a product
   lacks is not there at all (the reference's Bluetooth, network, storage and date pages have no request and are not built).

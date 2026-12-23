@@ -167,6 +167,9 @@ pub struct Settings {
     /// What `transport.get` answers for `clockOutputs`: the device rules the clock goes to.
     pub clock_outputs: Vec<Value>,
     next_key: u32,
+    /// `graph.get` and `performance.info`, for the support file.
+    pub graph: Value,
+    pub performance: Value,
 }
 
 impl Settings {
@@ -218,6 +221,8 @@ impl Settings {
             midi_outputs: vec![],
             clock_outputs: vec![],
             next_key: 1,
+            graph: json!({"nodes": []}),
+            performance: json!({"id": "", "name": "", "unsaved": false}),
         }
     }
 
@@ -708,6 +713,10 @@ impl Settings {
                 }
                 Ok(json!({"accepted": true}))
             }
+            "session.status" => Ok(self.status()),
+            "record.storage" => Ok(json!({"free": 3u64 << 30, "capacity": 8u64 << 30})),
+            "graph.get" => Ok(self.graph.clone()),
+            "performance.info" => Ok(self.performance.clone()),
             _ => Err(refused(-32601, "Method not found")),
         }
     }

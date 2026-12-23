@@ -983,13 +983,20 @@ impl App {
     }
 
     fn send(&mut self, request: Request, method: &str, params: Value) {
+        self.sent(request, method, params);
+    }
+
+    /// Sends it; false: there was no engine to send it to.
+    fn sent(&mut self, request: Request, method: &str, params: Value) -> bool {
         if wakes_meters(method) {
             self.wake_meters();
         }
         let waited = request.waited_on();
-        if self.client.send(request, method, params) && waited {
+        let sent = self.client.send(request, method, params);
+        if sent && waited {
             self.refresh_wait();
         }
+        sent
     }
 
     /// Asks unless the same is already out: an answer slower than the meters never piles up.
