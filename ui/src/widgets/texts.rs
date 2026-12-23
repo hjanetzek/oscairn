@@ -226,10 +226,9 @@ pub fn bounded(root: &ElementRc, elements: &[(ElementRc, String)]) -> Result<(),
     let mut over = grew;
     for s in &sources {
         s.from.visit_recursive(&mut |x| {
-            if matches!(x, Expression::BinaryExpression { op: '+', .. } | Expression::FunctionCall { function: Callable::Builtin(_), .. }) {
-                if over.is_none() && longest(x, &s.inside, &most) > MOST_TEXT as f64 {
-                    over = Some(s.at);
-                }
+            let builds = matches!(x, Expression::BinaryExpression { op: '+', .. } | Expression::FunctionCall { function: Callable::Builtin(_), .. });
+            if builds && over.is_none() && longest(x, &s.inside, &most) > MOST_TEXT as f64 {
+                over = Some(s.at);
             }
         });
     }
