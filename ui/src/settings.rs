@@ -62,6 +62,9 @@ const RESTORED: [&str; 8] = ["appearance.txt", "home.json", "keyboard.txt", "lib
 /// and themes before then, so it takes those itself, by the same rule (core/package/rust/src/backup/apply.rs): the ones here
 /// are replaced only when the restore says so. The engine takes what is left, a theme to be replaced among it.
 pub fn take_restored(data: &std::path::Path, config: &std::path::Path) {
+    if oscairn_factory_reset::pending(data).is_some() {
+        return; // the engine resets first, then restores: what is taken now would be removed again
+    }
     let stage = data.join(".restore");
     let ready = std::fs::read(stage.join("ready.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let Some(ready) = ready else { return };
