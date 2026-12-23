@@ -15,7 +15,7 @@ fn files(root: &Path) -> Result<Files, String> {
             if path.is_dir() {
                 folders.push(path);
             } else {
-                let name = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+                let name = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/"); // Windows' separators
                 out.insert(name, std::fs::read(&path).map_err(|e| e.to_string())?);
             }
         }

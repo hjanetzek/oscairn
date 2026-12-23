@@ -661,7 +661,7 @@ fn every_load_gives_the_same_layout() -> Res {
             part_with(&mut s, "Effect", PartInput::default(), effect)?;
             s.save_performance(&five)?;
             let file = Path::new(&synth).file_name().ok_or("no file name")?.to_string_lossy();
-            let carried = document(&five)?.replace(&format!(r#""pathHint":"{synth}""#), &format!(r#""pathHint":"{file}""#));
+            let carried = document(&five)?.replace(&format!(r#""pathHint":"{}""#, in_json(&synth)), &format!(r#""pathHint":"{file}""#));
             assert!(carried.contains(&format!(r#""pathHint":"{file}""#)), "its plugin by name alone");
             std::fs::write(Path::new(&five).join("performance.json"), carried).map_err(|e| e.to_string())?;
             std::env::set_var("OSCAIRN_SHARING", bias);
