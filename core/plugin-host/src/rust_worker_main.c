@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* oscairn-plugin-worker-rust FD [MEMORY_LIMIT [SLOT]]: the plugin worker in Rust (core/engine/rust/src/worker), its
  * entry. Only main is C: the engine core's static library is one object, so a Rust main in it would clash with every
- * other program's. Whether this program is sanitized is the C compiler's to say. OSCAIRN_WORKER_ENTRY names another
- * entry for a test worker (engine/rust/src/worker/hostile.rs). */
+ * other program's. Whether this program is sanitized is the C compiler's or the build's to say. OSCAIRN_WORKER_ENTRY
+ * names another entry for a test worker (engine/rust/src/worker/hostile.rs). */
 #include <stdbool.h>
 
 #ifndef OSCAIRN_WORKER_ENTRY

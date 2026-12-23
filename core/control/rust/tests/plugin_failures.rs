@@ -98,7 +98,6 @@ fn presets(rpc: &mut JsonRpc, s: &mut Rig, node: &str) -> Res<String> {
 }
 #[cfg(unix)] // a bundle copied as one file
 #[test]
-#[ignore = "the Rust lists presets on the caller's thread, afresh each time, and gives no reason for none (#810)"]
 fn presets_come_from_the_scan_helper() -> Res {
     let Some([normal, worker, scan]) = fixtures(["OSCAIRN_TEST_FIXTURE_V1", "OSCAIRN_VERSIONS_WORKER", "OSCAIRN_TEST_SCAN"]) else { return Ok(()) };
     let home = Home::new("failures-presets")?;

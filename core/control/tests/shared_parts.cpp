@@ -267,6 +267,51 @@ int main(int argc, char** argv)
         ::setenv("OSCAIRN_SHARING", "memory", 1);
     }
 
+    // The engine's saved state damaged (#331): its parts open failed and silent, the part beside them plays, and a save keeps
+    // the state as it was; shared and split alike.
+    if(fixture) for(const bool sharing : {true, false})
+    {
+        const std::string how = sharing ? "a damaged engine, shared: " : "a damaged engine, split: ";
+        const auto mixed = temp.path / (sharing ? "mixed" : "mixed-split"), kept = temp.path / (sharing ? "kept" : "kept-split");
+        {
+            Session s(48000, frames); s.loadPerformance(shared.string());
+            const auto n = s.add("bare", fixture, "org.kick.test.no-state");
+            s.insertIntoPart(s.addPart("Bare"), 0, n); s.commit(); block(s);
+            s.savePerformance(mixed.string());
+        }
+        if(!sharing) ::unsetenv("OSCAIRN_SHARING");
+        const auto engine = fs::path("nodes") / "node-1" / "engine";
+        const auto snapshot = slurp(mixed / engine / "snapshot"), state = slurp(mixed / engine / "state" / "state.clap");
+        check(!snapshot.empty() && !state.empty(), how + "saved with an engine state");
+        for(const auto& [file, bytes] : std::vector<std::pair<fs::path, std::string>>{{"snapshot", ""}, {"snapshot", "sta"}, {fs::path("state") / "plugin.id", "org.other"},
+                {fs::path("state") / "state.clap", ""}, {fs::path("state") / "state.clap", state.substr(0, state.size() / 2)}, {fs::path("state") / "state.clap", "\xff\xfe junk"}})
+        {
+            const auto what = how + file.string() + " of " + std::to_string(bytes.size()) + " bytes: ";
+            const auto was = slurp(mixed / engine / file);
+            std::ofstream(mixed / engine / file, std::ios::binary | std::ios::trunc) << bytes;
+            try
+            {
+                Session s(48000, frames);
+                s.add("bare", fixture, "org.kick.test.no-state"); s.add("synth", synth); // a saved path is loaded where a Session added it
+                s.loadPerformance(mixed.string()); block(s);
+                std::set<std::string> failed;
+                for(const auto& f : s.sessionStatus().failures) failed.insert(f.name);
+                std::string names; for(const auto& f : failed) names += " " + f;
+                check(failed == std::set<std::string>{"synth 0", "synth 1", "synth 2"}, what + "its three parts failed, no other:" + names);
+                check(s.parts().size() == 4, what + "every part is there");
+                std::string notices; for(const auto& n : s.sessionStatus().notices) notices += n + "\n";
+                check(notices.find("synth 0 (org.oscairn.basic-synth) ") != std::string::npos && notices.find("silent") != std::string::npos, what + "the notice says so: " + notices);
+                play(s);
+                fs::remove_all(kept); s.savePerformance(kept.string());
+                for(const auto& f : {fs::path("snapshot"), fs::path("state") / "plugin.id", fs::path("state") / "state.clap"})
+                    check(slurp(kept / engine / f) == slurp(mixed / engine / f), what + "a save keeps " + f.string());
+            }
+            catch(const std::exception& e) { check(false, what + "opens: " + e.what()); }
+            std::ofstream(mixed / engine / file, std::ios::binary | std::ios::trunc) << was;
+        }
+        ::setenv("OSCAIRN_SHARING", "memory", 1);
+    }
+
     // Spilling as it is read: an instance holds eight sounds, so the ninth part opens on a second one.
     {
         Session s(48000, frames);

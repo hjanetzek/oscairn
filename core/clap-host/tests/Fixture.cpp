@@ -604,7 +604,12 @@ struct Plugin {
                 else std::snprintf(out, size, "%.2f", value);
                 // KICK_FIXTURE_SELF_WAKE: the sleep instrument wakes itself, as a plugin whose own thread has something to
                 // play (worker-rest-diff): asked for a text on the main thread, it asks for a block and sounds .25 in it.
-                if (get(p).kind == 5 && std::getenv("KICK_FIXTURE_SELF_WAKE")) { get(p).selfWoken = true; get(p).host->request_process(get(p).host); }
+                // With the variable "flush" it asks for a parameter flush instead (worker-sleep).
+                if (const char* wake = get(p).kind == 5 ? std::getenv("KICK_FIXTURE_SELF_WAKE") : nullptr) {
+                    auto& s = get(p); s.selfWoken = true;
+                    if (std::strcmp(wake, "flush")) s.host->request_process(s.host);
+                    else static_cast<const clap_host_params_t*>(s.host->get_extension(s.host, CLAP_EXT_PARAMS))->request_flush(s.host);
+                }
                 return true;
             },
             [](const clap_plugin_t*, clap_id, const char* text, double* value) { *value = std::atof(text); return true; },
@@ -650,6 +655,8 @@ struct Plugin {
                     { std::ofstream f(nth, std::ios::trunc); f << left - 1; }
                     if (left == 1) return false;
                 }
+                // KICK_FIXTURE_CRASH_STATE=FILE: while the file exists, a state load ends the process (in a worker only).
+                if (const char* crash = std::getenv("KICK_FIXTURE_CRASH_STATE")) if (std::filesystem::exists(crash)) std::_Exit(3);
                 if (const char* refuse = std::getenv("KICK_FIXTURE_REFUSE_STATE")) if (std::filesystem::exists(refuse))
                 {
                     int left = 0; { std::ifstream f(refuse); f >> left; }

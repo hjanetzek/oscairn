@@ -3,7 +3,9 @@ description: >
   Hands a job's built CMake folder to the jobs that run its tests (CI builds each tree once and fans the tests
   out over shards). Phase pack, at the end of the build job: the folder as one zstd tarball, uploaded as an
   artifact of this run. Phase unpack, in a test job after the checkout: downloads it and extracts it at the same
-  path (the folder holds absolute paths of the runner's workspace, which is the same on every runner of an OS).
+  path (the folder holds absolute paths of the runner's workspace, which is the same on every hosted runner of an
+  OS). Self-hosted runners' workspaces differ: a tree from another path is dropped and the output moved is true,
+  and the job builds its own.
 
 inputs:
   phase:
@@ -16,6 +18,11 @@ inputs:
     description: The CMake build folder, relative to the workspace
     required: true
 
+outputs:
+  moved:
+    description: 'unpack: true when the tree was built at another path and is not there'
+    value: ${{ steps.unpack.outputs.moved }}
+
 runs:
   using: composite
   steps:
@@ -25,6 +32,7 @@ runs:
       run: |
         set -eu
         start=$(date +%s)
+        pwd > "${{ inputs.dir }}/built-in.txt"
         # object files are not needed to run tests (7.5 GB of the sanitizer tree is mostly them)
         tar --zstd --exclude='*.o' -cf "$RUNNER_TEMP/tree.tar.zst" "${{ inputs.dir }}"
         echo "packed ${{ inputs.dir }}: $(du -sh "${{ inputs.dir }}" | cut -f1) to $(du -sh "$RUNNER_TEMP/tree.tar.zst" | cut -f1) in $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -47,6 +55,7 @@ runs:
         path: ${{ runner.temp }}/tree
 
     - name: Unpack the build folder
+      id: unpack
       if: inputs.phase == 'unpack'
       shell: bash
       run: |
@@ -54,4 +63,11 @@ runs:
         tar --zstd -xf "$RUNNER_TEMP/tree/tree.tar.zst"
         rm -rf "$RUNNER_TEMP/tree"
         test -f "${{ inputs.dir }}/CTestTestfile.cmake"
+        built=$(cat "${{ inputs.dir }}/built-in.txt")
+        if [ "$built" != "$(pwd)" ]; then
+          echo "the tree was built in $built, not $(pwd): not usable here"
+          rm -rf "${{ inputs.dir }}"
+          echo "moved=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         echo "unpacked ${{ inputs.dir }}: $(du -sh "${{ inputs.dir }}" | cut -f1)"

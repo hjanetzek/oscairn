@@ -6,6 +6,7 @@
 use super::Session;
 use crate::files::{self, repository::older};
 use crate::json::{self, Value};
+use oscairn_engine_core::graph::Graph;
 use clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN;
 use oscairn_package::rules::{platform, plugin_folder_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Default guess for a plugin never measured here (budget.cpp's `unmeasuredCpu`, `workerFloor`).
 const UNMEASURED_CPU: f64 = 0.02;
 const WORKER_FLOOR: u64 = 8 << 20;
+const MAX_RUNNING_APPS: usize = 64; // json_rpc.cpp:912 caps app arrays at 64; retained RPC app state uses the same bound.
+const MAX_APP_NAME_BYTES: usize = 128; // hosts/common/rust/src/app_manifest.rs:55-57 caps an app ID at 128 bytes.
 
 /// Measurement constants (budget.cpp).
 const REST_BLOCKS: f64 = 4000.0;
@@ -129,6 +132,7 @@ impl Default for Cost {
 pub struct Estimate {
     pub cpu: f64,
     pub memory: u64,
+    pub share: bool,
     pub plugins: Vec<Cost>,
     pub budget: Budget,
     pub fits: bool,
@@ -144,6 +148,7 @@ impl Default for Estimate {
         Self {
             cpu: 0.0,
             memory: 0,
+            share: false,
             plugins: Vec::new(),
             budget: Budget::default(),
             fits: true,
@@ -245,7 +250,7 @@ pub(super) struct State {
     shell: u64,
     measured: BTreeMap<String, Measurement>,
     states: BTreeMap<String, String>,
-    state_of: BTreeMap<u32, String>,
+    pub(in crate::session) state_of: BTreeMap<u32, String>,
     measurements_loaded: bool,
     measurements_changed: bool,
     measurements_saved: Option<Instant>,
@@ -460,6 +465,29 @@ pub(crate) fn state_digest(folder: &Path) -> String {
         add(&data);
     }
     format!("{h:016x}")
+}
+
+/// One reading of an instance's memory into its measurement (`Session::measure`): `holds` sounds in it, `again` when another
+/// instance of the plugin was read this tick. With the fewest sounds seen it is the instance's memory; what each sound past
+/// those adds is the most seen, at least a byte (`shared` instances only). Returns whether the measurement changed.
+fn record_memory(m: &mut Measurement, bytes: u64, holds: u32, again: bool, shared: bool) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let was = (m.memory, m.sounds, m.per_context);
+    let bytes = if again && holds == m.sounds { bytes.max(m.memory) } else { bytes };
+    let mut learn = |more: u64, of: u32, fewer: u64, than: u32| {
+        m.per_context = m.per_context.max((more.saturating_sub(fewer) / u64::from(of.saturating_sub(than).max(1))).max(1));
+    };
+    if m.memory != 0 && shared && holds > m.sounds {
+        learn(bytes, holds, m.memory, m.sounds);
+    } else {
+        if m.memory != 0 && shared && holds < m.sounds {
+            learn(m.memory, m.sounds, bytes, holds); // what the figure it replaces says
+        }
+        (m.memory, m.sounds) = (bytes, holds);
+    }
+    was != (m.memory, m.sounds, m.per_context)
 }
 
 /// Further part of a shared instance (`Session::furtherPart`, budget.cpp).
@@ -717,8 +745,8 @@ impl Session {
 
     /// `Session::warmMemory`.
     pub(crate) fn warm_memory(&self) -> u64 {
-        // shortcut: in-process plugins report 0 resident bytes (as in C++ performance.cpp's warmMemory).
-        0
+        // shortcut: a plugin in the engine's process reports no memory of its own, so only workers' count; measure in-process plugins by key if they matter.
+        self.performance.warm.iter().filter_map(|w| w.host.as_ref()).map(|h| h.resident_bytes()).fold(0, u64::saturating_add)
     }
 
     /// `Session::committedMemory`.
@@ -740,6 +768,25 @@ impl Session {
         // shortcut: in-process prepared hosts count estimated_memory, not worker RSS.
         n.saturating_add(self.recording.recorder.committed_bytes())
     }
+    /// `Session::memoryRoom`: what the incoming graph's declared states may use beside it.
+    pub(crate) fn memory_room(&self, graph: &Graph, beside: &[u32]) -> u64 {
+        let ceiling = if self.budget.budget.cpu > 0.0 { self.memory_ceiling() } else { 0 };
+        if ceiling == 0 {
+            return 0;
+        }
+        let mut used = self.recording.recorder.committed_bytes();
+        for &node in beside {
+            if graph.contains(node) {
+                used = used.saturating_add(self.node_cost_in(graph, node, "", 0).memory);
+            }
+        }
+        if used < ceiling { ceiling - used } else { 1 }
+    }
+    /// `Session::memoryRoom()`: what a plugin or sound added to the open graph may declare.
+    pub(super) fn open_memory_room(&self) -> u64 {
+        let open: Vec<_> = self.nodes.keys().copied().collect();
+        self.memory_room(&self.graph, &open)
+    }
 
     /// `Session::evictOpportunistic`.
     pub(crate) fn evict_opportunistic(&mut self) {
@@ -748,30 +795,28 @@ impl Session {
         }
         let used = self.reserved_memory(false).saturating_add(self.budget.budget.margin).saturating_add(self.committed_memory());
         let room = self.budget.budget.device.saturating_sub(used);
-        let opp = |s: &Self| {
-            let mut total = s.warm_memory();
-            if let Some(p) = &s.performance.prepared {
-                if s.performance.prepared_opportunistic {
-                    total = total.saturating_add(p.estimated_memory);
-                }
+        let next = self.performance.prepared.as_ref().filter(|_| self.performance.prepared_opportunistic).map_or(0, |p| p.estimated_memory);
+        let more = |s: &Self| s.performance.prepared_more.iter().fold(next, |n, p| n.saturating_add(p.estimated_memory));
+        // The instances kept warm, least recently used first.
+        let (mut bytes, beside) = (self.warm_memory(), more(self));
+        self.let_go(|w| {
+            if bytes.saturating_add(beside) <= room {
+                return false;
             }
-            for p in &s.performance.prepared_more {
-                total = total.saturating_add(p.estimated_memory);
-            }
-            total
-        };
-        if opp(self) > room {
-            self.performance.warm.clear();
+            bytes = bytes.saturating_sub(w.host.as_ref().map_or(0, |h| h.resident_bytes()));
+            true
+        });
+        // The further entries prepared ahead, the farthest first, beside what is still kept warm.
+        while !self.performance.prepared_more.is_empty() && self.warm_memory().saturating_add(more(self)) > room {
+            eprintln!("oscairn: let go of a further entry prepared ahead: its memory is needed");
+            self.performance.prepared_more.pop();
         }
-        while opp(self) > room {
-            if self.performance.prepared_more.pop().is_none() {
-                break;
-            }
+        if next == 0 || self.warm_memory().saturating_add(more(self)) <= room {
+            return;
         }
-        if opp(self) > room && self.performance.prepared_opportunistic {
-            self.performance.prepared = None;
-            self.performance.prepared_opportunistic = false;
-        }
+        eprintln!("oscairn: let go of the next entry prepared to cut: its memory is needed");
+        self.performance.prepared = None;
+        self.performance.prepared_opportunistic = false;
     }
 
     /// `Session::memoryPressure`: one stage let go per report, as the C++: the instances kept warm, else the farthest
@@ -779,7 +824,7 @@ impl Session {
     pub fn memory_pressure(&mut self) -> bool {
         if !self.performance.warm.is_empty() {
             eprintln!("oscairn: memory short: let go of {} plugin instances kept warm", self.performance.warm.len());
-            self.performance.warm.clear();
+            self.let_go(|_| true);
             return true;
         }
         if self.performance.prepared_more.pop().is_some() {
@@ -804,6 +849,12 @@ impl Session {
 
     /// `Session::setAlwaysAvailable`.
     pub fn set_always_available(&mut self, apps: Vec<AppMemory>) -> Result<(), String> {
+        if apps.len() > MAX_RUNNING_APPS {
+            return Err(format!("at most {MAX_RUNNING_APPS} always-available apps can be retained"));
+        }
+        if apps.iter().any(|a| a.app.len() > MAX_APP_NAME_BYTES) {
+            return Err(format!("an app name is at most {MAX_APP_NAME_BYTES} bytes"));
+        }
         if self.memory_classes() {
             let mut added = 0u64;
             for a in &apps {
@@ -831,8 +882,14 @@ impl Session {
         if app.app.is_empty() {
             return Err("an app launch names the app".into());
         }
+        if app.app.len() > MAX_APP_NAME_BYTES {
+            return Err(format!("an app name is at most {MAX_APP_NAME_BYTES} bytes"));
+        }
         if self.budget.running.iter().any(|a| a.app == app.app) {
             return Ok(AppLaunch { admitted: true, ..AppLaunch::default() });
+        }
+        if self.budget.running.len() >= MAX_RUNNING_APPS {
+            return Err(format!("at most {MAX_RUNNING_APPS} apps can be retained"));
         }
         let always = self.budget.always_available.iter().find(|a| a.app == app.app).cloned();
         if !self.memory_classes() || always.is_some() {
@@ -1073,25 +1130,36 @@ impl Session {
     pub fn release_residents(&mut self) -> Released {
         let instances = self.performance.warm.len().min(u32::MAX as usize) as u32;
         let bytes = self.warm_memory();
-        self.performance.warm.clear();
+        self.let_go(|_| true);
         Released { instances, bytes }
     }
 
-    /// `Session::tendResidents` (budget's `available` floor check).
+    /// `Session::tendResidents`: once a second, the instances kept warm are serviced, one whose build was replaced on disk
+    /// (no load can take it) let go, and as many as bring the system's memory back over the budget's `available` floor.
     pub(super) fn tend_residents(&mut self) {
         let now = Instant::now();
         if self.performance.warm.is_empty() || self.budget.residents_tended.is_some_and(|t| now < t + Duration::from_secs(1)) {
             return;
         }
         self.budget.residents_tended = Some(now);
+        for host in self.performance.warm.iter().filter_map(|w| w.host.as_ref()) {
+            host.service();
+        }
+        let stale: Vec<bool> = self.performance.warm.iter().map(|w| self.replaced(w)).collect();
+        let mut stale = stale.into_iter();
+        self.let_go(|_| stale.next().unwrap_or(false));
         let floor = self.budget.budget.available;
-        if floor == 0 {
+        if floor == 0 || self.performance.warm.is_empty() {
             return;
         }
         let have = Self::system_available();
-        if have != 0 && have < floor {
-            // In-process warm instances report 0 resident bytes; once worker hosts report resident_bytes,
-            // release largest-first until `freed >= floor - have` as in C++ `letGoResidents`.
+        if have == 0 || have >= floor {
+            return;
+        }
+        let freed = self.let_go_residents(floor - have, &BTreeSet::new());
+        if freed != 0 {
+            eprintln!("oscairn: memory short ({} MiB available): let go of {} MiB of instances kept warm", have >> 20, freed >> 20);
+            self.budget.residents_tended = Some(now + Duration::from_secs(2)); // their workers' memory comes back as they end: not let go of twice
         }
     }
 
@@ -1254,9 +1322,9 @@ impl Session {
         self.save_measurements();
     }
 
-    /// `Session::pluginKey`.
-    fn plugin_key(&self, node: u32) -> Option<String> {
-        let host = self.graph.node(node).map(|n| &n.host)?;
+    /// `Session::pluginKey` in the graph being read.
+    fn plugin_key_in(&self, graph: &Graph, node: u32) -> Option<String> {
+        let host = graph.node(node).map(|n| &n.host)?;
         let (id, version, path) = host.descriptor(|d| {
             (
                 d.id.to_string_lossy().into_owned(),
@@ -1276,6 +1344,10 @@ impl Session {
             key.push_str(&d.to_string());
         }
         Some(key)
+    }
+
+    fn plugin_key(&self, node: u32) -> Option<String> {
+        self.plugin_key_in(&self.graph, node)
     }
 
     /// `Session::measurementFor`.
@@ -1390,16 +1462,37 @@ impl Session {
         }
     }
 
-    /// `Session::nodeCost`.
-    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
-        let Some(host) = self.graph.node(node).map(|n| &n.host) else {
+    /// `Session::nodeCost` in the graph being read.
+    fn node_cost_in(&self, graph: &Graph, node: u32, name: &str, limit: u32) -> Cost {
+        let Some(host) = graph.node(node).map(|n| &n.host) else {
             return Cost { name: name.to_owned(), ..Cost::default() };
         };
         let (id, path) = host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
-        let key = self.plugin_key(node).unwrap_or_default();
+        let key = self.plugin_key_in(graph, node).unwrap_or_default();
         let mut c = self.cost_of(&key, name, &id, limit, &path);
         let declared = host.declared_memory();
+        if let Some(context) = host.context().filter(|context| !context.leads()) {
+            let lower = 1u32.checked_shl(u32::from(context.channel)).map_or(u32::MAX, |bit| bit - 1);
+            let rank = (context.engine.channels.load(std::sync::atomic::Ordering::Relaxed) & lower).count_ones();
+            let measured = self.measurement_for(&key);
+            let declared_total = declared
+                .map(|d| d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes))
+                .or_else(|| measured.as_ref().map(|m| m.declared))
+                .unwrap_or(0);
+            if let Some(memory) = further_part(measured.as_ref(), rank, declared_total) {
+                c.memory = memory;
+            }
+            return c;
+        }
         let resources = if declared.is_none() { host.effect_resources() } else { None };
+        if graph.effect_source(node, &[]) != node {
+            if let Some(d) = declared {
+                c.memory = d.context_bytes.saturating_add(d.asset_bytes);
+            } else if let Some(r) = resources {
+                c.memory = r.context_bytes;
+            }
+            return c;
+        }
         let own = if let Some(d) = declared {
             d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes)
         } else if let Some(r) = resources {
@@ -1411,6 +1504,10 @@ impl Session {
             c.memory = if c.measured { c.memory.max(own) } else { own };
         }
         c
+    }
+
+    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
+        self.node_cost_in(&self.graph, node, name, limit)
     }
 
     /// `Session::ringingCost`.
@@ -1449,6 +1546,21 @@ impl Session {
         0
     }
 
+    /// The voices sounding through a node, whether it is silent, and the sounds on its instance. A shared instance is measured
+    /// once, by its first context, for all its parts' (the outgoing Performance's on it too, which it renders).
+    fn sounding_on(&self, node: u32, host: &oscairn_engine_core::graph::Host, quiet: u64) -> (u32, bool, u32) {
+        let (own, silent) = (self.graph.sounding(node), self.graph.silent(node, quiet));
+        let Some(context) = host.context() else { return (own, silent, 1) };
+        let (mut voices, mut silent) = (0u32, silent);
+        for &n in self.nodes.keys().chain(&self.performance.leaving) {
+            if self.graph.node(n).and_then(|x| x.host.context()).is_some_and(|c| std::sync::Arc::ptr_eq(&c.engine, &context.engine)) {
+                voices = voices.saturating_add(self.graph.sounding(n)); // u32::MAX, not counted yet, stays so
+                silent = silent && self.graph.silent(n, quiet);
+            }
+        }
+        (voices, silent, context.engine.channels.load(std::sync::atomic::Ordering::Relaxed).count_ones().max(1))
+    }
+
     /// `Session::measure`: never throws out of `service()`.
     pub(super) fn measure(&mut self) {
         if self.budget.budget.cpu <= 0.0 {
@@ -1464,19 +1576,27 @@ impl Session {
         let quiet_frames = (QUIET_SECONDS * self.rate) as u64;
         let today = today_days();
         let rate = self.rate;
+        // The plugins whose memory this tick has read: every instance of a plugin counts at its one figure, so that is the most
+        // any of them holds now.
+        let mut memory_read = BTreeSet::new();
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            if !host.failure().is_empty() {
+                self.budget.learning.remove(&node); // a failed plugin, or a stand-in for one not here, costs nothing to learn from
+                continue;
+            }
             let Some(key) = self.plugin_key(node) else { continue };
             let stats = host.statistics();
+            let (voices, silent, sounds) = self.sounding_on(node, &host, quiet_frames);
             let sample = SampleInput {
                 total_blocks: stats.blocks,
                 total_cpu_us: stats.cpu_microseconds,
                 restarts: stats.restarts,
                 deadline_misses: stats.deadline_misses,
-                voices: self.graph.sounding(node),
-                silent: self.graph.silent(node, quiet_frames),
-                sounds: host.sound_contexts().len() as u32,
+                voices,
+                silent,
+                sounds,
             };
             let (rest, voice, voices, cpu) = {
                 let m = self.budget.measured.entry(key.clone()).or_default();
@@ -1499,13 +1619,39 @@ impl Session {
                     }
                 }
             }
-            if let Some(d) = host.declared_memory() {
+            // From its own instance, not an effect context, whose share is its context's.
+            if let Some(d) = host.declared_memory().filter(|_| self.graph.effect_source(node, &[]) == node) {
                 let total = d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes);
-                let m = self.budget.measured.entry(key).or_default();
+                let m = self.budget.measured.entry(key.clone()).or_default();
                 if total != m.declared {
                     m.declared = total;
                     self.budget.measurements_changed = true;
                 }
+            }
+            if !memory_now {
+                continue;
+            }
+            // A shared instance's sounds are asked of its worker once, by its lead node, with its memory: not each tick for
+            // each part (RFC 0045). The worker may have died since the failure was read: its supervisor's to handle.
+            let mut holds = 1;
+            if let Some(context) = host.context() {
+                let engine = &context.engine;
+                let Some(held) = context.leads().then(|| engine.host.try_sound_contexts().ok()).flatten() else { continue };
+                let held = held.len() as u32;
+                let carries = engine.room_beside(held) + engine.buses.load(std::sync::atomic::Ordering::Relaxed).count_ones();
+                let m = self.budget.measured.entry(key.clone()).or_default();
+                if carries != m.contexts {
+                    m.contexts = carries;
+                    self.budget.measurements_changed = true;
+                }
+                holds = held.max(1);
+            }
+            // shortcut: a plugin in the engine's process reports 0, so its memory stays its declaration or the guess (loadedBytes_).
+            let bytes = host.resident_bytes();
+            if bytes != 0 {
+                let again = !memory_read.insert(key.clone());
+                let m = self.budget.measured.entry(key).or_default();
+                self.budget.measurements_changed |= record_memory(m, bytes, holds, again, host.context().is_some());
             }
         }
         let live: BTreeSet<u32> = self.nodes.keys().copied().collect();
@@ -1548,7 +1694,7 @@ impl Session {
         }
         let ceiling = self.memory_ceiling();
         e.budget.memory = ceiling;
-        let recording = 0u64;
+        let recording = self.recording.recorder.committed_bytes();
         let memory_fits = ceiling == 0 || e.memory.saturating_add(recording) <= ceiling;
         let budget_cpu = self.budget.budget.cpu;
         let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
@@ -1628,7 +1774,7 @@ impl Session {
             )
         };
         let ceiling = self.memory_ceiling();
-        let recording = 0u64;
+        let recording = self.recording.recorder.committed_bytes();
         let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
         let memory_over = ceiling != 0 && e.memory.saturating_add(recording) > ceiling;
         let guess: u64 = e.plugins.iter().filter(|c| !c.measured && !c.certain).map(|c| c.memory).sum();
@@ -1680,23 +1826,138 @@ impl Session {
         matches!(std::env::var("OSCAIRN_SHARING").as_deref(), Ok("memory" | "balanced"))
     }
 
+    fn memory_fits_with_recording(ceiling: u64, memory: u64, recording: u64) -> bool {
+        ceiling == 0 || memory.saturating_add(recording) <= ceiling
+    }
+
+    fn keep_apart(apart_share: bool, apart_fits: bool, shared_fits: bool, cpu: f64, directory_empty: bool) -> bool {
+        apart_share || directory_empty || cpu <= 0.0 || apart_fits || !shared_fits
+    }
+
     fn memory_fits(&self, e: &Estimate) -> bool {
-        let ceiling = self.memory_ceiling();
-        ceiling == 0 || e.memory <= ceiling
+        Self::memory_fits_with_recording(self.memory_ceiling(), e.memory, self.recording.recorder.committed_bytes())
+    }
+
+    /// budget.cpp:694 also considers the outgoing Performance's Steps. Rust has no Steps
+    /// plan yet, so only a memory shortfall is safe to answer by evicting apps; a fits,
+    /// non-seamless, non-fades estimate must defer until that plan exists.
+    fn app_switch_tight(&self, e: &Estimate) -> bool {
+        !self.memory_fits(e)
+    }
+
+    /// `Session::makeRoomFromApps`: plan app evictions before refusing a switch.
+    /// The running list is restored until the whole plan is known to fit.
+    pub(crate) fn make_room_from_apps(&mut self, directory: &str) -> Result<(), String> {
+        if !self.memory_classes() {
+            return Ok(());
+        }
+        let mut planned = self.estimate(directory)?;
+        if !self.app_switch_tight(&planned) {
+            return Ok(());
+        }
+        let drop = self.evictable();
+        let recording = self.recording.recorder.committed_bytes();
+        let mut room = self.memory_ceiling();
+        for app in &drop {
+            room = room.saturating_add(app.reserve);
+        }
+        if planned.memory.saturating_add(recording) > room {
+            let mut kept = String::new();
+            for app in &self.budget.running {
+                if app.locked || !app.reason.is_empty() {
+                    if !kept.is_empty() {
+                        kept.push_str(", ");
+                    }
+                    let why = if app.locked { "locked".to_owned() } else { app.reason.clone() };
+                    kept.push_str(&format!("{} ({}, {} MiB)", app.app, why, app.reserve >> 20));
+                }
+            }
+            if !kept.is_empty() {
+                return Err(format!(
+                    "Performance: this Performance was not opened and the last one stays: it needs {} MiB of memory, and {} hold what it would need, with the last Performance gone too",
+                    planned.memory.saturating_add(recording) >> 20,
+                    kept
+                ));
+            }
+            return Ok(());
+        }
+        self.performance.app_notices.clear();
+        let before = self.budget.running.clone();
+        let mut go = Vec::new();
+        let planning = (|| -> Result<(), String> {
+            for app in drop {
+                if !self.app_switch_tight(&planned) {
+                    break;
+                }
+                self.budget.running.retain(|a| a.app != app.app);
+                go.push(app.app.clone());
+                planned = self.estimate(directory)?;
+            }
+            Ok(())
+        })();
+        self.budget.running = before;
+        planning?;
+        if go.is_empty() || !planned.fits {
+            return Ok(());
+        }
+        let mut let_go = String::new();
+        for app in go {
+            self.let_go_app(&app, false)?;
+            if !let_go.is_empty() {
+                let_go.push_str(", ");
+            }
+            let_go.push_str(&app);
+        }
+        self.performance.app_notices.push(format!("{let_go} let go to make room for this Performance"));
+        self.wait_for_app_exit(planned.memory.saturating_add(recording));
+        Ok(())
+    }
+
+    /// `Session::waitForAppExit`, bounded as in budget.cpp.
+    fn wait_for_app_exit(&mut self, need: u64) {
+        self.wait_for_app_exit_with(need, Self::system_available);
+    }
+
+    /// The sampler is injectable so the final wait state can be tested deterministically.
+    fn wait_for_app_exit_with(&mut self, need: u64, mut available: impl FnMut() -> u64) {
+        if self.budget.ending.is_empty() || self.budget.budget.available == 0 {
+            return;
+        }
+        let floor = self.budget.budget.available.saturating_add(need);
+        let mut low = || {
+            let have = available();
+            have != 0 && have < floor
+        };
+        if !low() {
+            return;
+        }
+        let began = Instant::now();
+        while low() && began.elapsed() < Duration::from_secs(7) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ms = began.elapsed().as_millis();
+        self.performance.app_notices.push(format!(
+            "this Performance waited {ms} ms for the apps let go to end: the device's free memory would have gone below its floor with them still there{}",
+            if low() { ", and still was when the wait ended" } else { "" }
+        ));
     }
 
     /// `Session::estimate` (via `sharing`).
     pub fn estimate(&mut self, directory: &str) -> Result<Estimate, String> {
         let share = Self::shares_parts();
-        let est = self.estimate_with(directory, share)?;
+        let mut est = self.estimate_with(directory, share)?;
+        est.share = share;
         if share || directory.is_empty() || self.budget.budget.cpu <= 0.0 || self.memory_fits(&est) {
             return Ok(est);
         }
-        let shared = self.estimate_with(directory, true)?;
-        if self.memory_fits(&shared) {
-            Ok(shared)
-        } else {
+        let mut shared = self.estimate_with(directory, true)?;
+        let apart_fits = self.memory_fits(&est);
+        let shared_fits = self.memory_fits(&shared);
+        if Self::keep_apart(share, apart_fits, shared_fits, self.budget.budget.cpu, directory.is_empty()) {
             Ok(est)
+        } else {
+            shared.share = true;
+            Ok(shared)
         }
     }
 
@@ -1893,6 +2154,7 @@ impl Drop for Session {
             self.save_measurements();
         }
         self.budget.pressure = None; // Session::~Session: armPressure(false)
+        self.performance.releasing.drain(..).for_each(|t| drop(t.join())); // the workers let go have ended with the Session
         self.item_listing.close();
     }
 }
@@ -1936,7 +2198,7 @@ mod tests {
                 note_inputs,
                 note_outputs: 0,
                 parameters: Vec::new(),
-                reason: "budget test".into(),
+                reason: String::new(), // a failed plugin is not measured
             })))
         };
         for rate in [44100.0, 48000.0, 96000.0] {
@@ -2109,6 +2371,20 @@ mod tests {
     }
 
     #[test]
+    fn running_app_input_is_bounded() -> Result<(), String> {
+        let mut s = test_session()?;
+        assert!(s.launch_app(AppMemory { app: "x".repeat(MAX_APP_NAME_BYTES + 1), ..AppMemory::default() }, false).is_err());
+        for i in 0..MAX_RUNNING_APPS {
+            s.launch_app(AppMemory { app: format!("app{i}"), ..AppMemory::default() }, false)?;
+        }
+        assert!(s.launch_app(AppMemory { app: "overflow".into(), ..AppMemory::default() }, false).is_err());
+        assert!(s.set_always_available(vec![AppMemory::default(); MAX_RUNNING_APPS + 1]).is_err());
+        assert!(s.set_always_available(vec![AppMemory { app: "x".repeat(MAX_APP_NAME_BYTES + 1), ..AppMemory::default() }]).is_err());
+        assert_eq!(s.memory_state().running.len(), MAX_RUNNING_APPS);
+        Ok(())
+    }
+
+    #[test]
     fn busiest_load_ignores_short_spike() {
         let mut bl = BusiestLoad::default();
         for _ in 0..4 {
@@ -2178,6 +2454,62 @@ mod tests {
         let big = vec![Cost { name: "huge".into(), plugin: "p.huge".into(), cpu: 0.1, memory: 300 * MIB, measured: true, certain: true, rest: 0.05, ..Cost::default() }];
         let e3 = s.estimate_of(big, &[], &Feeds::new(), &Feeds::new());
         assert!(!e3.fits && !e3.uncertain);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_bytes_count_in_admission() -> Result<(), String> {
+        use oscairn_engine_core::recorder::{NoteTap, Taps};
+
+        let mut s = test_session()?;
+        // Recorder::set_retro creates the same committed capture allocation as record_retro.
+        s.recording
+            .recorder
+            .set_retro(10.0, &Taps { notes: vec![NoteTap::default()], ..Taps::default() })
+            .map_err(|e| format!("{e:?}"))?;
+        let recording = s.recording.recorder.committed_bytes();
+        assert!(recording != 0, "the regression needs a nonzero recording allocation");
+        s.set_budget(Budget { cpu: 0.5, device: 1024 * MIB, system: 256 * MIB, floor: 256 * MIB, margin: 128 * MIB, ..Budget::default() })?;
+        let ceiling = s.memory_ceiling();
+        assert!(recording < ceiling);
+        // budget.cpp:935-937,983-986,996-1005,1093-1096 counts recording beside the Performance.
+        let e = Estimate { cpu: 0.0, memory: ceiling, cores: 1, ..Estimate::default() };
+        assert!(!s.memory_fits(&e), "recording was omitted from memory_fits");
+        assert!(s.too_much(&e).contains("recording's"), "too_much omitted recording: {}", s.too_much(&e));
+        let estimated = s.estimate_of(
+            vec![Cost { name: "full".into(), plugin: "p.full".into(), memory: ceiling, measured: true, certain: true, ..Cost::default() }],
+            &[],
+            &Feeds::new(),
+            &Feeds::new(),
+        );
+        assert!(!estimated.fits, "estimate_of ignored committed recording bytes");
+        assert!(!estimated.seamless && !estimated.fades);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_step_plan_defers_app_eviction() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.budget.budget = Budget { cpu: 0.5, memory: 100, ..Budget::default() };
+        // budget.cpp:694 does not evict when the outgoing steps can fit without a sounding cut.
+        // Rust has no Steps plan, so this fits/non-seamless/non-fades case must defer, not guess.
+        let e = Estimate { fits: true, seamless: false, fades: false, ..Estimate::default() };
+        assert!(!s.app_switch_tight(&e), "an unknown outgoing step plan was treated as tight");
+        let over = Estimate { memory: 101, ..e };
+        assert!(s.app_switch_tight(&over), "a real memory shortfall must remain tight");
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_app_exit_resamples_the_final_state() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.budget.budget.available = 100;
+        s.budget.ending.push(AppMemory::default());
+        let mut samples = [1024, 2048, 1024].into_iter();
+        s.wait_for_app_exit_with(1000, || samples.next().unwrap_or(1024));
+        let notice = s.performance.app_notices.last().ok_or_else(|| "missing wait notice".to_owned())?;
+        // budget.cpp:681 calls low() again after the loop; the final sample is low again.
+        assert!(notice.contains("still was when the wait ended"), "the final memory sample was reused: {notice}");
         Ok(())
     }
 
@@ -2283,5 +2615,72 @@ mod tests {
         assert!(armed, "memory classes did not arm the PSI trigger");
         assert!(disarmed, "disabling memory classes left the PSI trigger armed");
         Ok(())
+    }
+
+    /// An instance's memory is the one with the fewest sounds seen, the most any instance holds in a tick, and what each
+    /// sound past those adds the most seen.
+    #[test]
+    fn an_instances_memory_and_each_further_sounds_are_learned() {
+        let mut m = Measurement::default();
+        assert!(record_memory(&mut m, 100, 3, false, true));
+        assert_eq!((m.memory, m.sounds, m.per_context), (100, 3, 0));
+        assert!(record_memory(&mut m, 160, 5, false, true), "two sounds more");
+        assert_eq!((m.memory, m.sounds, m.per_context), (100, 3, 30));
+        assert!(record_memory(&mut m, 40, 1, false, true), "fewer sounds: the instance's own figure");
+        assert_eq!((m.memory, m.sounds, m.per_context), (40, 1, 30));
+        assert!(!record_memory(&mut m, 30, 1, true, true), "a smaller copy read the same tick");
+        assert!(record_memory(&mut m, 30, 1, false, true));
+        assert_eq!(m.memory, 30, "the next tick's own reading");
+        assert!(!record_memory(&mut m, 0, 1, false, false), "a plugin that reports none");
+    }
+
+    #[test]
+    fn nonleading_shared_context_uses_further_part_cost() -> Result<(), String> {
+        use oscairn_clap_host::{Descriptor, Instance, Port, StandInPlugin};
+        use oscairn_engine_core::context::{Engine, SoundContext};
+        use oscairn_engine_core::graph::Host;
+
+        let mut session = test_session()?;
+        let (mut graph, _audio) = Graph::new(48000.0, 256).map_err(|e| e.0)?;
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![
+                Port { id: 1, name: Default::default(), channels: 2, flags: 1 },
+                Port { id: 2, name: Default::default(), channels: 2, flags: 0 },
+            ],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host, 99);
+        let first = SoundContext::new(engine.clone(), 0, 0, Some(1), true)?;
+        let second = SoundContext::new(engine, 1, 1, Some(2), true)?;
+        graph.add_host(Arc::new(Host::Context(first)))?;
+        let second = graph.add_host(Arc::new(Host::Context(second)))?;
+        let key = session.plugin_key_in(&graph, second).ok_or("no plugin key")?;
+        let measured = Measurement { declared: 100, memory: 40, sounds: 2, per_context: 30, ..Measurement::default() };
+        session.budget.measured.insert(key.clone(), measured.clone());
+        assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
+        // Measured only under a declaration of its own: found as measurementFor finds it (budget.cpp's nodeCost).
+        session.budget.measured.clear();
+        session.budget.measured.insert(format!("{key}#100"), measured);
+        assert_eq!(session.node_cost_in(&graph, second, "", 0).memory, 0);
+        // What it takes to render is shared by both sounds on it, so each is measured at its own share (RFC 0045).
+        let host = graph.node(second).map(|n| n.host.clone()).ok_or("no node")?;
+        assert_eq!(session.sounding_on(second, &host, 0).2, 2, "the sounds on its instance");
+        Ok(())
+    }
+
+    #[test]
+    fn sharing_fallback_and_memory_fit_include_all_memory() {
+        assert!(!Session::memory_fits_with_recording(100, 60, 50));
+        assert!(Session::memory_fits_with_recording(100, 40, 50));
+        assert!(Session::memory_fits_with_recording(0, u64::MAX, u64::MAX));
+        assert!(!Session::keep_apart(false, false, true, 1.0, false));
+        assert!(Session::keep_apart(false, true, true, 1.0, false));
+        assert!(Session::keep_apart(false, false, false, 1.0, false));
+        assert!(Session::keep_apart(true, false, true, 1.0, false));
     }
 }

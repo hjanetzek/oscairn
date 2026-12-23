@@ -1006,7 +1006,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let n = node(session, p.member("node"))?;
             let values: Vec<String> = session
                 .presets(n)
-                .map_err(|e| invalid(&e))?
+                .map_err(|f| if f.kind == oscairn_clap_host::INVALID_ARGUMENT { invalid(&f.message) } else { Failure::new(-32005, f.message) })?
                 .into_iter()
                 .map(|(uri, name)| format!(r#"{{"uri":{},"name":{}}}"#, json::quote(&uri), json::quote(&name)))
                 .collect();
@@ -2957,5 +2957,49 @@ mod tests {
         .unwrap();
         let answer = rpc.dispatch(&mut engine, br#"{"jsonrpc":"2.0","id":2,"method":"graph.get"}"#).unwrap();
         assert!(answer.contains(r#""audioOutputs":[{"id":0,"name":"Device outputs""#), "{answer}");
+    }
+    #[test]
+    fn save_sound_returned_id_feeds_from_sound() {
+        struct TempHome(std::path::PathBuf);
+        impl Drop for TempHome {
+            fn drop(&mut self) {
+                crate::files::TEST_DATA_HOME.set(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let home = std::env::temp_dir().join(format!("oscairn-rpc-sound-round-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::files::TEST_DATA_HOME.set(Some(home.clone()));
+        let _home = TempHome(home);
+
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let part = session.add_part("Lead", PartInput::default(), None).unwrap();
+        session.commit().unwrap();
+        let mut rpc = JsonRpc::new();
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"parts.saveSound","params":{{"part":{part},"name":"Check","new":true}}}}"#
+        );
+        let saved = rpc.dispatch(&mut session, request.as_bytes()).unwrap();
+        let document = json::parse(saved.as_bytes()).unwrap();
+        let id = document
+            .member("result")
+            .and_then(|result| result.member("id"))
+            .and_then(|value| match value {
+                Value::String(id) => Some(id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!id.is_empty(), "saveSound returned no Sound ID: {saved}");
+        // Another Sound in the library, saved later: only the ID asked for tells the two apart.
+        let other = rpc.dispatch(&mut session, request.replace("Check", "Other").as_bytes()).unwrap();
+        assert!(other.contains(r#""result":{"id":"#) && !other.contains(&id), "a second Sound of its own: {other}");
+
+        let request = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"parts.fromSound","params":{{"id":"{id}"}}}}"#);
+        let loaded = rpc.dispatch(&mut session, request.as_bytes()).unwrap();
+        assert_eq!(session.parts().len(), 2, "the returned ID made a second part: {loaded}");
+        let made = session.parts().last().unwrap();
+        assert_eq!(loaded, format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"part":{}}}}}"#, made.id));
+        assert_eq!((made.from.sound.as_str(), made.from.name.as_str()), (id.as_str(), "Check"), "the Sound asked for");
     }
 }

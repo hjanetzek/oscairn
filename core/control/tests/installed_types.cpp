@@ -159,6 +159,12 @@ int main()
                   ((two.items[0].version == 1 && two.items[1].version == 2) || (two.items[0].version == 2 && two.items[1].version == 1)),
                   "assets.items keeps duplicate IDs with different versions and hashes");
             check(s.assetItems("com.example.models.model", 1).items.size() == 1, "maxVersion filters documents above it");
+            // An indented document, as packages publish them, is listed too; its hash is its own text's without the info object.
+            write(temp.path / "assets/Items/com.example.models.model/Indented.omodel/model.json", "{\n  \"format\": \"com.example.models.model\",\n  \"version\": 1,\n  \"info\": {\n    \"id\": \"indented\",\n    \"name\": \"Indented\",\n    \"description\": \"\",\n    \"tags\": [],\n    \"color\": \"\",\n    \"revision\": \"\",\n    \"parent\": \"\",\n    \"hash\": \"\",\n    \"origin\": null\n  },\n  \"payload\": \"x\"\n}\n");
+            s.libraryRescan();
+            const auto indented = s.assetItems("com.example.models.model", 0).items;
+            check(std::any_of(indented.begin(), indented.end(), [](const auto& i) { return i.id == "indented" && i.hash == "c59a67521b98ff7454c8e63cef11d7e748286b904636b1c280e1bcf41eb51aa4"; }), "an indented model document is listed with its hash");
+            fs::remove_all(temp.path / "assets/Items/com.example.models.model/Indented.omodel");
 #ifndef _WIN32
             // RFC 0052 hashes the item-folder path, not a symlink's target.
             const auto linkedDocument = model("link-id", "Link", 1, "same");

@@ -328,6 +328,52 @@ mod unix {
         Ok(at)
     }
 
+    /// A whole file mapped to read (samples.cpp's Mapping): its pages are read as they are touched. Never locked: under the
+    /// memory policy's MCL_FUTURE (RFC 0025) a readable mapping is read in whole and locked by the mmap itself, which a 1 GiB
+    /// pack cannot afford. On Linux it is mapped unreadable, unlocked, then made readable.
+    /// shortcut: a file cut short while it is mapped ends the process (SIGBUS); only this device's own files are mapped.
+    pub struct Mapping(*mut libc::c_void, usize);
+    impl Mapping {
+        pub fn open(file: &Path) -> io::Result<Mapping> {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open(file)?;
+            let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+            if size == 0 {
+                return Ok(Mapping(std::ptr::null_mut(), 0));
+            }
+            let access = if cfg!(target_os = "linux") { libc::PROT_NONE } else { libc::PROT_READ };
+            // SAFETY: a new mapping of an open file, which keeps it past the close.
+            let at = unsafe { libc::mmap(std::ptr::null_mut(), size, access, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+            if at == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let map = Mapping(at, size);
+            // SAFETY: the whole of the mapping just made.
+            if cfg!(target_os = "linux") && unsafe { libc::munlock(at, size) != 0 || libc::mprotect(at, size, libc::PROT_READ) != 0 } {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(map)
+        }
+    }
+    impl std::ops::Deref for Mapping {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            if self.1 == 0 {
+                return &[];
+            }
+            // SAFETY: mapped readable at this size until the drop.
+            unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
+        }
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            if self.1 != 0 {
+                // SAFETY: this mapping, given back once.
+                unsafe { libc::munmap(self.0, self.1) };
+            }
+        }
+    }
+
     /// Plain-file flag, hard link count, and byte size for `path`, without following symlinks (`lstat`).
     pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
         let meta = std::fs::symlink_metadata(path)?;
@@ -377,6 +423,7 @@ mod windows {
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
     use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
     pub use uds_windows::{UnixListener, UnixStream};
@@ -417,6 +464,48 @@ mod windows {
             if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
                 // SAFETY: an open handle of ours, closed once.
                 unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// A whole file mapped to read (samples.cpp's Mapping): its pages are read as they are touched, and nothing locks them.
+    pub struct Mapping(MEMORY_MAPPED_VIEW_ADDRESS, usize);
+    impl Mapping {
+        pub fn open(file: &Path) -> io::Result<Mapping> {
+            use std::os::windows::io::AsRawHandle;
+            let file = std::fs::File::open(file)?;
+            let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+            if size == 0 {
+                return Ok(Mapping(MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() }, 0));
+            }
+            // SAFETY: an open file and no name.
+            let mapping = Handle(unsafe { CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) });
+            if mapping.0.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the mapping just made, which the view keeps past its handle's close.
+            let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, size) };
+            if view.Value.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Mapping(view, size))
+        }
+    }
+    impl std::ops::Deref for Mapping {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            if self.1 == 0 {
+                return &[];
+            }
+            // SAFETY: mapped readable at this size until the drop.
+            unsafe { std::slice::from_raw_parts(self.0.Value.cast(), self.1) }
+        }
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            if self.1 != 0 {
+                // SAFETY: this view, given back once.
+                unsafe { UnmapViewOfFile(self.0) };
             }
         }
     }
@@ -464,6 +553,17 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(Identity { device: u64::from(info.dwVolumeSerialNumber), file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow) })
+    }
+
+    /// Whether both paths lead to one file, links followed. Both are open while they are compared, so neither's index is reused.
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+        let open = |path: &Path| {
+            let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+            Ok::<_, io::Error>(Handle(file.into_raw_handle()))
+        };
+        let (Ok(a), Ok(b)) = (open(a), open(b)) else { return false };
+        matches!((identity_of(&a), identity_of(&b)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// As chmod 0600: the endpoint just bound gets a DACL of its own, the user and SYSTEM only, whatever its folder would

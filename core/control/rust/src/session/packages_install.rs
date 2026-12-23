@@ -2119,7 +2119,7 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     fn install_library_unit(
-        &self,
+        &mut self,
         p4: &Package4,
         part: &Part,
         unit: &StagedLibrary,
@@ -2128,6 +2128,18 @@ impl Session {
     ) -> Result<Installed, String> {
         let mut lib = open_library()?;
         let mut out = Installed::default();
+        // Its samples and waveforms (the types the sample and waveform handlers keep), before anything else: every one verified
+        // and named by its id, or none is kept; the samples added to the device's packs, one already here skipped.
+        let files_of = |handler: &str| -> Vec<PathBuf> {
+            let Some(t) = item_types::handler_type(&lib.types, handler).or_else(|| item_types::handler_type(&unit.types, handler)) else { return Vec::new() };
+            unit.files.keys().filter(|f| f.starts_with(&format!("{}/", t.folder))).map(|f| unit.root.join(f)).collect()
+        };
+        let (packs, waveforms) = (files_of("sample"), files_of("waveform"));
+        samples::check_waveforms(&waveforms)?;
+        if !packs.is_empty() {
+            samples::install_samples(&assets_root()?, &packs)?;
+        }
+        samples::install_waveforms(&assets_root()?, &waveforms)?;
         for t in &unit.types {
             if let Some(manifest) = unit.type_manifests.get(&t.id) {
                 lib.install_type(t.clone(), manifest)?;
@@ -2172,6 +2184,7 @@ impl Session {
                 }
             }
         }
+        let mut placed: Vec<(String, PathBuf)> = Vec::new();
         if as_library {
             let root = lib.libraries().join(&part.id);
             let fresh_root = !root.exists();
@@ -2199,6 +2212,7 @@ impl Session {
                     }
                     if meta.is_err() {
                         created.push(to.clone());
+                        placed.push((i.name.clone(), to.clone()));
                         move_into(&unit.root.join(&i.path), &to)?;
                         out.added += 1;
                         continue;
@@ -2219,6 +2233,7 @@ impl Session {
                     fs::rename(&to, &old).map_err(|e| format!("{}: {e}", to.display()))?;
                     aside.push((to.clone(), old));
                     fs::rename(&fresh, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                    placed.push((i.name.clone(), to.clone()));
                     created.push(to);
                     out.added += 1;
                 }
@@ -2290,6 +2305,7 @@ impl Session {
                 let _ = fs::remove_dir_all(old);
             }
             let _ = lib.rescan();
+            self.note_unfit(&placed, &mut out);
             return Ok(out);
         }
         // Unlocked: copy into the user's own storage under fresh IDs (sounds, performances, setlists).
@@ -2359,6 +2375,7 @@ impl Session {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
             move_into(&unit.root.join(&i.path), &to)?;
+            placed.push((i.name.clone(), to.clone()));
             let doc = to.join(&t.document);
             let mut item_info = info::read_info_file(&doc, &t.format, &all_types)?;
             item_info.id = fresh_id();
@@ -2371,7 +2388,19 @@ impl Session {
             out.added += 1;
         }
         let _ = lib.rescan();
+        self.note_unfit(&placed, &mut out);
         Ok(out)
+    }
+
+    /// RFC 0025: what will not fit this device, from its plugins' estimates (its own measurements, else the packages'
+    /// declared ones), is said; installed all the same, as opening refuses it. `placed`: each new item's name and folder.
+    fn note_unfit(&mut self, placed: &[(String, PathBuf)], out: &mut Installed) {
+        for (name, folder) in placed {
+            let why = self.unfit(&folder.to_string_lossy());
+            if !why.is_empty() {
+                out.notes.push(format!("{name} does not fit this device: it {why}"));
+            }
+        }
     }
 
     /// `Session::installParts` (`performance.cpp:3628`): install a staged format 4 package.

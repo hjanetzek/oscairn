@@ -158,12 +158,26 @@ pub fn content_hash(document_without_info: &[u8], nodes: &Path) -> Result<String
     Ok(Sha256::digest(&summary).iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The opening brace of `,"info":{`, with any JSON whitespace between its parts: a package's documents may be indented.
+fn info_brace(text: &[u8]) -> Option<usize> {
+    const KEY: &[u8] = b"\"info\"";
+    let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
+    let next = |from: usize, want: u8| {
+        let at = from + text.get(from..)?.iter().position(|c| !space(c))?;
+        (text.get(at) == Some(&want)).then_some(at)
+    };
+    text.windows(KEY.len()).enumerate().filter(|(_, w)| *w == KEY).find_map(|(key, _)| {
+        let before = text.get(..key)?.iter().rev().find(|c| !space(c))?;
+        (*before == b',').then_some(())?;
+        next(next(key + KEY.len(), b':')? + 1, b'{')
+    })
+}
+
 /// The top-level info object, by its key, from its opening brace to just past its matching one, outside strings.
 pub fn info_span(text: &[u8], file: &Path) -> Result<(usize, usize), String> {
-    const KEY: &[u8] = b",\"info\":{";
-    let key = text.windows(KEY.len()).position(|w| w == KEY).ok_or_else(|| format!("no info block in {}", file.display()))?;
+    let from = info_brace(text).ok_or_else(|| format!("no info block in {}", file.display()))?;
     let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for (at, &ch) in text.iter().enumerate().skip(key + 8) {
+    for (at, &ch) in text.iter().enumerate().skip(from) {
         if quoted {
             if escaped {
                 escaped = false;
@@ -180,7 +194,7 @@ pub fn info_span(text: &[u8], file: &Path) -> Result<(usize, usize), String> {
             b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Ok((key + 8, at + 1));
+                    return Ok((from, at + 1));
                 }
             }
             _ => {}

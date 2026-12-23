@@ -28,7 +28,7 @@ Planned: an SDK, plugin UIs that show on every device and export to VST3, AU and
    everywhere ([Editing without the plugin's window](#editing-without-the-plugins-window));
    the plugin's own window opens on the desktop only ([The plugin's window](#the-plugins-window)).
 5. **Add `oscairn.ui` hints and roles** so the right parameters land on the physical knobs,
-   and views for envelopes, key maps and FM operators so they are drawn to drag
+   and views for envelopes and key maps so they are drawn to drag
    ([Editor hints and roles](#editor-hints-and-roles)).
 6. **Declare memory with `oscairn.memory`** if activating allocates a lot (delay lines, sample
    pools, reverb tables).
@@ -476,7 +476,7 @@ development; rebuild against the current headers.
 
 | Extension | Why | Reference | Bundled example |
 | --- | --- | --- | --- |
-| Editor hints (`oscairn.ui/draft-6`) | Puts the right parameters first on small screens and on the physical knobs, and draws envelopes, key maps and FM operator views to drag (an FM view draws its algorithm as a horizontal flow, one graph of every operator's envelope (each line scaled by the operator's `operatorLevel` field when it has one) and a table with a row per operator: a level bar, coarse, fine, ratio or frequency and detune, each column only where the data has the field, and mute and solo as audition switches (mute is a transient `operatorMute` field the host reads; solo is derived by the host muting the others, restored on release). The selected operator's detail names its envelope stages (Hold, Attack, Decay 1, Decay 2, Release) as a Time row over a Level row under a larger graph of that operator with the others dim behind it, and its other parameters as compact controls) | [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md) | Basic Synth (cutoff and level, its envelope as an ADSR view), Delay (Wet is its `mix`) |
+| Editor hints (`oscairn.ui/draft-6`) | Puts the right parameters first on small screens and on the physical knobs, and draws envelopes and key maps to drag. FM operator fields are described the same way, but the host has no drawing of its own for them: a plugin draws its operators with [widgets of its layout](layout-widgets.md), as Oscairn FM does | [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md) | Basic Synth (cutoff and level, its envelope as an ADSR view), Delay (Wet is its `mix`) |
 | Declared memory (`oscairn.memory/draft`) | A device near its memory limit refuses the plugin before its large allocation, and a worker gets a memory limit that fits it | [memory](https://github.com/oscairn/oscairn-clap/blob/main/docs/memory.md) | KICK memory test fixture |
 | Native sound contexts (`oscairn.sound-contexts/draft-5`) | Multitimbral playing and instant switching: prepared sounds in one instance (up to the plugin's capacity, at most 256; the SDK's default is 8), each MIDI channel choosing one, held notes keeping theirs, presets prepared while playing | [sound-contexts](https://github.com/oscairn/oscairn-clap/blob/main/docs/sound-contexts.md), SDK [sound-contexts-plugin](https://github.com/oscairn/oscairn-clap/blob/main/docs/sound-contexts-plugin.md) | Basic Synth, Legacy Sampler |
 | Snapshots prepared beside (`oscairn.sound-snapshots/draft-4`) | Instant Performance changes without loading a snapshot into an instance; tails ringing out through the outgoing Performance's effects; parts sharing one instance | [sound-snapshots](https://github.com/oscairn/oscairn-clap/blob/main/docs/sound-snapshots.md) | Basic Synth |
@@ -875,7 +875,7 @@ screen knob move a border cursor over the rows, the right screen knob changes th
 (a stepped parameter by one value a step, a continuous one by a hundredth of its range a step, in a
 gesture that ends when the cursor leaves the row); a press does what it did on the grid (a switch
 flips, a list opens, a value takes the dial). With a mouse or touch a tap chooses a row and a drag
-or the wheel changes it. A range's high end is a row of its own. Rich views (envelopes, FM) are
+or the wheel changes it. A range's high end is a row of its own. Rich views (envelopes, key maps) are
 drawn only on a layout file's pages.
 
 ### Layout files
@@ -1244,7 +1244,7 @@ stepped, hidden and read-only flags. How the editors use them:
   priority;
 - an envelope's parameters (described, or recognized by name below), and an LFO's or
   filter's recognized by name, are linked into one group of tiles, as a hint's group would;
-- an envelope, a key or velocity map and an FM operator view are drawn from a plugin's
+- an envelope and a key or velocity map are drawn from a plugin's
   `oscairn.ui` views ([ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md#rich-views)), and dragged to
   edit them. For parameters in no view, an envelope is still drawn as a curve you can drag
   when one module holds its parameters under one of these sets of names: `Attack`, `Decay`,

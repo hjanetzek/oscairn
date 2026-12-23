@@ -20,25 +20,25 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 
 impl Host {
     /// `Lv2Host::restore` (`Host.cpp:157-183`).
-    pub(crate) fn restore(&mut self, state: *const LilvState, assets: &BTreeMap<Vec<u8>, AssetReference>, directory: &Path) -> Result<(), String> {
+    pub(crate) fn restore(&self, state: *const LilvState, assets: &BTreeMap<Vec<u8>, AssetReference>, directory: &Path) -> Result<(), String> {
         if state.is_null() || unsafe { node_text(lilv_state_get_plugin_uri(state)) } != self.descriptor.id {
             return Err("State belongs to a different LV2 plugin".to_string());
         }
         if unsafe { lilv_state_get_num_properties(state) != 0 } && self.state.is_null() {
             return Err("LV2 plugin has no state interface".to_string());
         }
-        let host_ptr = self as *mut Host;
-        let _guard = unsafe { Quiescent::new(host_ptr) };
-        let was_active = self.active;
-        self.state_port_error = false;
-        if self.active {
+        let host_ptr = std::ptr::from_ref(self).cast_mut(); // set_port and get_port make a &Host of it
+        let _guard = Quiescent::new(self);
+        let was_active = self.active.get();
+        self.state_port_error.set(false);
+        if was_active {
             unsafe { instance_deactivate(self.instance) };
-            self.active = false;
+            self.active.set(false);
         }
         let result = (|| -> Result<(), String> {
             let mut bridge = unsafe { StateBridge::new(self.instance, self.state) };
             let mut table = assets.clone();
-            bridge.assets = self.assets;
+            bridge.assets = self.assets.get();
             bridge.table = Some(&mut table);
             if !directory.as_os_str().is_empty() {
                 let mut bytes = path_bytes(directory);
@@ -59,7 +59,7 @@ impl Host {
                     self.feature_pointers.as_ptr(),
                 );
             }
-            if bridge.status != LV2_STATE_SUCCESS || bridge.missing_path || self.state_port_error {
+            if bridge.status != LV2_STATE_SUCCESS || bridge.missing_path || self.state_port_error.get() {
                 let message = if bridge.missing_path {
                     let mut m = String::from("Missing LV2 state asset");
                     if !bridge.asset_error.is_empty() {
@@ -72,16 +72,16 @@ impl Host {
                 };
                 return Err(message);
             }
-            self.state_assets = assets.clone();
+            self.state_assets.replace(assets.clone());
             let head = self.head.load(Ordering::SeqCst);
             crate::tsan::acquire(&self.head);
             crate::tsan::release(&self.tail);
             self.tail.store(head, Ordering::SeqCst);
-            if let Some(patch) = self.patch.as_mut() {
+            if let Some(patch) = self.patch.as_ref() {
                 patch.clear();
             }
             unsafe { instance_activate(self.instance) };
-            self.active = true;
+            self.active.set(true);
             self.faulted.store(false, Ordering::SeqCst);
             self.resume_panic.store(was_active, Ordering::SeqCst);
             Ok(())
@@ -93,13 +93,13 @@ impl Host {
     }
 
     /// `Lv2Host::saveState` (`Host.cpp:568-593`).
-    pub fn save_state(&mut self, directory: &str) -> Result<(), String> {
+    pub fn save_state(&self, directory: &str) -> Result<(), String> {
         if !self.supports_state() {
             return Err("LV2 plugin has no complete state interface".to_string());
         }
         let mut bundle = Bundle::new(directory)?;
-        let host_ptr = self as *mut Host;
-        let _guard = unsafe { Quiescent::new(host_ptr) };
+        let host_ptr = std::ptr::from_ref(self).cast_mut(); // set_port and get_port make a &Host of it
+        let _guard = Quiescent::new(self);
         if self.faulted.load(Ordering::SeqCst) {
             return Err("Cannot save a failed LV2 instance".to_string());
         }
@@ -110,15 +110,15 @@ impl Host {
         let head = self.head.load(Ordering::SeqCst);
         crate::tsan::acquire(&self.head);
         while tail != head {
-            let event = self.commands[tail % MAX_EVENTS];
-            self.apply(&event);
+            // SAFETY: the guard holds the gate, so the queue's reader and the ports are this thread's.
+            unsafe { self.apply(&mut *self.ports.get(), &*self.commands[tail % MAX_EVENTS].get()) };
             tail = tail.wrapping_add(1);
         }
         crate::tsan::release(&self.tail);
         self.tail.store(tail, Ordering::SeqCst);
         let mut bridge = unsafe { StateBridge::new(self.instance, self.state) };
         let mut table: BTreeMap<Vec<u8>, AssetReference> = BTreeMap::new();
-        bridge.assets = self.assets;
+        bridge.assets = self.assets.get();
         bridge.table = Some(&mut table);
         let dir_bytes = path_bytes(&bundle.temporary.path);
         let dir_c = CString::new(dir_bytes).map_err(|_| "Cannot write LV2 state".to_string())?;
@@ -128,7 +128,7 @@ impl Host {
             lilv_state_new_from_instance(
                 self.plugin,
                 &mut proxy,
-                &mut self.map,
+                std::ptr::from_ref(&self.map).cast_mut(),
                 scratch_c.as_ptr(),
                 dir_c.as_ptr(),
                 dir_c.as_ptr(),
@@ -148,7 +148,7 @@ impl Host {
             return Err(message);
         }
         let filename = CString::new("state.ttl").unwrap();
-        if unsafe { lilv_state_save(self.world, &mut self.map, &mut self.unmap, state.0, std::ptr::null(), dir_c.as_ptr(), filename.as_ptr()) } != 0 {
+        if unsafe { lilv_state_save(self.world, std::ptr::from_ref(&self.map).cast_mut(), std::ptr::from_ref(&self.unmap).cast_mut(), state.0, std::ptr::null(), dir_c.as_ptr(), filename.as_ptr()) } != 0 {
             return Err("Cannot write LV2 state".to_string());
         }
         let mut list: Vec<u8> = Vec::new();
@@ -167,12 +167,12 @@ impl Host {
         }
         state_files::materialize(&bundle.temporary.path)?;
         bundle.publish()?;
-        self.state_assets = table;
+        self.state_assets.replace(table);
         Ok(())
     }
 
     /// `Lv2Host::loadState` (`Host.cpp:601-620`).
-    pub fn load_state(&mut self, directory: &str) -> Result<(), String> {
+    pub fn load_state(&self, directory: &str) -> Result<(), String> {
         let folder = std::fs::canonicalize(directory).map_err(|e| e.to_string())?;
         let file = folder.join("state.ttl");
         let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
@@ -180,7 +180,7 @@ impl Host {
             return Err("LV2 state file exceeds size limit".to_string());
         }
         let file_c = CString::new(path_bytes(&file)).map_err(|_| "Cannot read LV2 state".to_string())?;
-        let state = OwnedState(unsafe { lilv_state_new_from_file(self.world, &mut self.map, std::ptr::null(), file_c.as_ptr()) });
+        let state = OwnedState(unsafe { lilv_state_new_from_file(self.world, std::ptr::from_ref(&self.map).cast_mut(), std::ptr::null(), file_c.as_ptr()) });
         if state.0.is_null() {
             return Err("Cannot read LV2 state".to_string());
         }
@@ -214,7 +214,7 @@ impl Host {
     }
 
     /// `Lv2Host::presets` (`Host.cpp:621-632`).
-    pub fn presets(&mut self) -> Vec<PresetInfo> {
+    pub fn presets(&self) -> Vec<PresetInfo> {
         let type_node = unsafe { OwnedNode::uri(self.world, PRESETS__PRESET) };
         let label = unsafe { OwnedNode::uri(self.world, RDFS__LABEL) };
         let related = OwnedNodes(unsafe { lilv_plugin_get_related(self.plugin, type_node.as_ptr()) });
@@ -236,13 +236,13 @@ impl Host {
     }
 
     /// `Lv2Host::loadPreset` (`Host.cpp:633-639`).
-    pub fn load_preset(&mut self, id: &str) -> Result<(), String> {
+    pub fn load_preset(&self, id: &str) -> Result<(), String> {
         let available = self.presets();
         if !available.iter().any(|p| p.uri == id) {
             return Err("Unknown LV2 preset".to_string());
         }
         let node = unsafe { OwnedNode::uri(self.world, id) };
-        let state = OwnedState(unsafe { lilv_state_new_from_world(self.world, &mut self.map, node.as_ptr()) });
+        let state = OwnedState(unsafe { lilv_state_new_from_world(self.world, std::ptr::from_ref(&self.map).cast_mut(), node.as_ptr()) });
         if state.0.is_null() {
             return Err("Cannot read LV2 preset".to_string());
         }

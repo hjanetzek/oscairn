@@ -226,7 +226,7 @@ The i.MX has two USB 2.0 controllers (ChipIdea):
   The backlight is `pwm-backlight` on PWM3 (1 kHz), brightness 0 to 255, at 255.
 - **No ADC** (no IIO device), no other PWM, and no exported GPIO. GPIO5_10 picks the factory
   test at boot. Roland's app maps GPIO2's registers to make GPIO2_12 an output and set it
-  high once it has started ([What the app does that the hardware depends on](#what-the-app-does-that-the-hardware-depends-on));
+  high once it has started;
   GPIO2_6 is held high by the kernel (the device tree's `modem-reset`, a name left from NXP's
   board).
 - **The wheels, lever, sliders and pedals** are panel analog sources by the test tool's
@@ -1654,19 +1654,20 @@ on the display; `--engine-only` the engine alone.
    is created (`OSCAIRN_SAMPLER_MAX_VOICES`, `OSCAIRN_ANALOG_FAST_OSC`,
    `OSCAIRN_FM_POLYPHONY` and so on), and the workers inherit the engine's environment, which
    `start-chroot.sh` empties. So the start script hands on every variable named
-   `OSCAIRN_SAMPLER_*`, `OSCAIRN_ANALOG_*`, `OSCAIRN_FM_*`, `OSCAIRN_ARPEGGIATOR_*` or
-   `OSCAIRN_EFFECTS_*` in the same way: its own environment's value first, else the file's (an
+   `OSCAIRN_VA_*`, `OSCAIRN_SAMPLER_*`, `OSCAIRN_ANALOG_*`, `OSCAIRN_FM_*`, `OSCAIRN_ARPEGGIATOR_*`
+   or `OSCAIRN_EFFECTS_*` in the same way: its own environment's value first, else the file's (an
    empty one counts as unset), for the app and for `--engine-only`; no other variable passes. A
    value with anything but letters, digits and `. , : / = @ % + _ -` (a space, a quote, `;`) is
    refused with a message and a nonzero exit, not quoted. For example
    `OSCAIRN_SAMPLER_MAX_VOICES=64 ./oscairn-fantom-start --dry-run` shows it on the engine's line.
 
-   The Sampler reads four: `OSCAIRN_SAMPLER_MAX_VOICES` (1 to 64, default none, its fixed pool of
+   The Sampler reads five: `OSCAIRN_SAMPLER_MAX_VOICES` (1 to 64, default none, its fixed pool of
    64; it caps the instance, which all of a Performance's sampled parts share),
    `OSCAIRN_SAMPLER_MAX_VOICES_PER_SOUND` (1 to 64, default none; caps each sound),
-   `OSCAIRN_SAMPLER_INTERPOLATION` (`hermite`, for comparisons only) and
+   `OSCAIRN_SAMPLER_INTERPOLATION` (`hermite`, for comparisons only),
    `OSCAIRN_SAMPLER_DECODE_WHOLE` (`1`, for comparisons and tests, never on the device: it holds
-   whole samples in RAM). The FANTOM sets none of them; the host's voice budget sheds by measured
+   whole samples in RAM) and `OSCAIRN_SAMPLER_TRACE` (`1`: a line on stderr for each sound
+   prepared). The FANTOM sets none of them; the host's voice budget sheds by measured
    load.
 
    The FANTOM's device defaults live in the profile now (`fantom-07.json`'s `compute`, issue 8),

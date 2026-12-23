@@ -25,8 +25,7 @@ pub const HEADING: f32 = 30.;
 /// The touch target's least height (`Theme.touch`, RFC 0019).
 pub const TOUCH: f32 = 44.;
 pub const LINE: f32 = TOUCH;
-/// The views' heights in touch mode (ParameterGrid.cpp build): envelope, LFO, filter, key map. The FM operator
-/// view has no fixed one: it is the top pane of a master and detail block that fills the area.
+/// The views' heights in touch mode (ParameterGrid.cpp build): envelope, LFO, filter, key map.
 const ENVELOPE: f32 = 180.;
 const LFO: f32 = 140.;
 const FILTER: f32 = 160.;
@@ -318,8 +317,7 @@ pub fn layout(params: &[Param], groups: &[(String, Vec<usize>)], width: f32, gap
             out.panels.push(Panel { rect: Rect { x: 0., y: *y, w: width, h: high }, view, params: list });
             *y += high + gap;
         };
-        // The FM operator view where its algorithm is, then an envelope per view and index.
-        // (A second operator view on a page is not a master: it keeps no panel, its parameters stay tiles.)
+        // An envelope per view and index.
         for (view, index) in keys {
             let list: Vec<usize> = members.iter().copied().filter(|&i| params[i].view == view && params[i].index == index && is_envelope(&params[i].field)).collect();
             let fields: Vec<&str> = list.iter().map(|&i| params[i].field.as_str()).collect();

@@ -452,7 +452,8 @@ the protocol too. On macOS (M3 Max) the leaking plugin is stopped at 132 MB, res
 and given up, with the other instrument identical to playing alone and no overruns. In
 Linux arm64 (Docker Desktop's VM on the same Mac) it is stopped at 131 MB and given up, the
 CPU time is reported, and `/proc/PID/limits` shows the 16 GiB address-space limit of a worker
-with the default limit; the `RLIMIT_AS` backstop itself is not exercised by a test. The timing
+with the default limit (since #816 `core/control/rust/tests/worker_address_space.rs` checks it; no
+test makes an allocation the backstop refuses). The timing
 checks fail there for the slow fixture, as in step 3.
 
 Proposed in [RFC 0025](0025-resource-budgets.md#memory-reserved-committed-and-opportunistic),

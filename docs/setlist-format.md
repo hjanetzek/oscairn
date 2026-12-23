@@ -66,9 +66,8 @@ A slot's members, all four required, all text:
 
 ### Writing one by hand
 
-- Write `info` straight after `"version":2`, exactly as `,"info":{` with no spaces: the library
-  edits the info block in place and finds it by that text (the example's first line). The rest
-  may be laid out freely.
+- Write `info` after `version`, not first: the library edits the info block in place and finds it by
+  its key after a comma. The file may be laid out freely.
 - `revision`, `parent` and `hash` may be empty: the library makes them when it saves or copies the
   setlist. `origin` is `null`.
 - UTF-8, at most 1 MiB. Names count in bytes, not characters.

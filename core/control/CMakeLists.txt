@@ -177,7 +177,8 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_install.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/find_item.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt")
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/write_directives.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
     list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
@@ -209,11 +210,14 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panic.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controller_channels.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panel.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/record_button.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_sounds.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sounds_parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_edit_steps.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_edit_steps_scene_after_undo.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_whole.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
@@ -231,6 +235,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/version_move_choices.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_parts.txt")
     # POSIX only: on Windows the fixture's slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) does not take hold in this replay,
@@ -304,6 +309,8 @@ set(control_items_fixtures
 # and the Rust replay excludes them under ThreadSanitizer (the fixture needs its runtime).
 set(control_slice9_transcripts
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates_untrusted.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/estimates_v5.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/group_guard.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/measured_costs.txt")
 set(control_slice9_fixtures "")
@@ -335,11 +342,16 @@ set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_
 set(control_app_transcripts "")
 set(control_app_fixtures "")
 set(control_app_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/app-fixture")
-set(control_app_fixture_v1 "${control_app_fixture_dir}/app-v1.olib")
-set(control_app_fixture_v2 "${control_app_fixture_dir}/app-v2.olib")
+set(control_app_fixture_names app-v1 app-v2 app-v1-other app-v2-wider app-v2-unknown app-v3 app-twin)
+set(control_app_fixture_outputs "")
+set(control_app_fixtures "")
+foreach(name IN LISTS control_app_fixture_names)
+    list(APPEND control_app_fixture_outputs "${control_app_fixture_dir}/${name}.olib")
+    string(REPLACE "-" "_" key "${name}")
+    list(APPEND control_app_fixtures --fixture "${key}=${control_app_fixture_dir}/${name}.olib")
+endforeach()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     set(control_app_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/app_install.txt")
-    set(control_app_fixtures --fixture app_v1=${control_app_fixture_v1} --fixture app_v2=${control_app_fixture_v2})
     list(APPEND control_items_fixtures ${control_app_fixtures})
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         list(APPEND control_rust_transcripts ${control_app_transcripts})
@@ -384,6 +396,9 @@ if(NOT CMAKE_CROSSCOMPILING)
         list(APPEND control_rust_env OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal>)
         list(APPEND control_rust_env OSCAIRN_TEST_HOSTILE_NOTES=$<$<TARGET_EXISTS:oscairn-hostile-notes-fixture>:$<TARGET_FILE:oscairn-hostile-notes-fixture>>) # for hostile_notes.rs
         list(APPEND control_rust_env OSCAIRN_TEST_FIXTURE_V1=$<TARGET_FILE:kick-clap-fixture-normal> OSCAIRN_TEST_FIXTURE_V2=$<TARGET_FILE:kick-clap-fixture-v2> OSCAIRN_TEST_SIGN=${package_sign})
+        if(control_lv2_features)
+            list(APPEND control_rust_env "OSCAIRN_TEST_LV2=${PROJECT_BINARY_DIR}/core/lv2-host/tests/test fixture.lv2") # for lv2.rs
+        endif()
         list(APPEND control_rust_env OSCAIRN_TEST_CRASH=$<TARGET_FILE:kick-clap-fixture-process_crash> OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>
             OSCAIRN_TEST_SCAN=$<$<TARGET_EXISTS:oscairn-plugin-scan>:$<TARGET_FILE:oscairn-plugin-scan>> OSCAIRN_TEST_SEQUENCER=$<TARGET_FILE:oscairn_step_sequencer> OSCAIRN_TEST_LFO=$<TARGET_FILE:oscairn_lfo>)
     endif()
@@ -393,6 +408,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     # 8 workspace crates (now including oscairn-hardware-timeline) + integration tests with release LTO (codegen-units=1)
     # — ~1453s on macos-15.
     set_tests_properties(control-rust PROPERTIES TIMEOUT 2400)
+    # The crate in rust/vendor is the samplepack the C++ links (rust/vendor/README.md).
+    add_test(NAME control-samplepack-vendor COMMAND ${CMAKE_COMMAND} "-DA=${samplepack_SOURCE_DIR}/crates/samplepack/src"
+        "-DB=${CMAKE_CURRENT_SOURCE_DIR}/rust/vendor/samplepack/src" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/same_folder.cmake")
     # RFC 0045's timed blocks alone on the machine, which control-rust leaves out; not timed under a sanitizer (worker_timing).
     if(control_rust_env)
         set(control_timing_env ${control_rust_env})
@@ -460,7 +478,10 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_failing.txt"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt")
         if(NOT WIN32) # apps.connect hands its connection over with SCM_RIGHTS, which both layers have only on POSIX so far
-            list(APPEND control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt" "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept_socket.txt")
+            list(APPEND control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt")
+            if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread") # it loads fixture plugins (above)
+                list(APPEND control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept_socket.txt")
+            endif()
         endif()
         add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
@@ -531,11 +552,11 @@ if(NOT CMAKE_CROSSCOMPILING)
 endif()
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
-        OUTPUT "${control_app_fixture_v1}" "${control_app_fixture_v2}"
+        OUTPUT ${control_app_fixture_outputs}
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_fixture.py" "${package_sign}" "${control_app_fixture_dir}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_fixture.py" oscairn_package_sign
         COMMENT "make the signed app replay fixtures" VERBATIM)
-    add_custom_target(oscairn-app-fixtures ALL DEPENDS "${control_app_fixture_v1}" "${control_app_fixture_v2}")
+    add_custom_target(oscairn-app-fixtures ALL DEPENDS ${control_app_fixture_outputs})
 endif()
 if(TARGET oscairn-app-fixtures)
     add_dependencies(oscairn-replay oscairn-app-fixtures)

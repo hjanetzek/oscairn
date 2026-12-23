@@ -1,0 +1,11 @@
+[package]
+name = "samplepack"
+description = "Reader for sample packs: bounds-checked decoder for a restricted subset of FLAC frames"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.95"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

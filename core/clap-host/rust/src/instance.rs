@@ -11,6 +11,7 @@ use crate::state::{self, Bundle};
 use clap_sys::events::clap_event_transport;
 use clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_CLAP;
 use oscairn_clap_sys::*;
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -48,7 +49,8 @@ pub struct StandInPlugin {
 /// A stand-in's own: why it stands in, and the saved snapshot's files by relative path (control thread only).
 pub struct StandIn {
     reason: String,
-    files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    files: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+    unread: std::sync::Mutex<String>, // why the saved snapshot is not in files; empty when it is
 }
 const STAND_IN_FILES: usize = 4096;
 const STAND_IN_BYTES: u64 = 512 << 20; // the saved state kept in memory, at most
@@ -75,10 +77,20 @@ impl Drop for Instance {
 }
 
 impl StandIn {
-    /// The saved snapshot, kept as it was, every file; a parameter snapshot's values shown as they were saved.
-    fn load(&self, h: &Host, directory: &str) -> Result<(), Failure> {
+    /// The saved snapshot, kept as it was, every file; a parameter snapshot's values shown as they were saved. One that
+    /// cannot be read whole does not fail the load (#331: the Performance opens without it), only a save, which would lose it.
+    fn load(&self, h: &Host, directory: &str) {
+        let kept = self.keep(h, directory);
+        let unread = kept.as_ref().err().map(|e| e.message.clone()).unwrap_or_default();
+        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = kept.unwrap_or_default();
+        *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = unread;
+    }
+    fn keep(&self, h: &Host, directory: &str) -> Result<BTreeMap<String, Vec<u8>>, Failure> {
         let root = Path::new(directory);
-        let mut files = std::collections::BTreeMap::new();
+        let mut files = BTreeMap::new();
+        if matches!(root.try_exists(), Ok(false)) {
+            return Ok(files); // a folder that is gone: nothing to keep
+        }
         let (mut bytes, mut folders) = (0u64, vec![root.to_path_buf()]);
         while let Some(folder) = folders.pop() {
             let entries = std::fs::read_dir(&folder).map_err(|e| state::fs_error("directory_iterator::directory_iterator", &e, &[&folder]))?;
@@ -117,11 +129,14 @@ impl StandIn {
                 }
             }
         }
-        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = files;
-        Ok(())
+        Ok(files)
     }
     /// The files kept, written back unchanged, in a bundle published at `directory`.
     fn save(&self, directory: &str) -> Result<(), Failure> {
+        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !unread.is_empty() {
+            return Err(Failure::runtime(format!("its saved state could not be read, so a save would lose it: {unread}")));
+        }
         let bundle = Bundle::new(directory)?;
         for (path, data) in self.files.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let to = bundle.temporary.join(path);
@@ -168,7 +183,7 @@ impl Instance {
         h.note_inputs.set((0..p.note_inputs).map(port).collect());
         h.note_outputs.set((0..p.note_outputs).map(port).collect());
         h.sleeping.store(true, SeqCst);
-        Instance(h, Some(Box::new(StandIn { reason: p.reason, files: Default::default() })))
+        Instance(h, Some(Box::new(StandIn { reason: p.reason, files: Default::default(), unread: Default::default() })))
     }
     /// Why it plays nothing (PluginHost::failure): a stand-in's reason; empty for a plugin that loaded.
     pub fn failure(&self) -> &str {
@@ -468,7 +483,8 @@ impl Instance {
     /// PluginHost::loadSnapshot.
     pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
         if let Some(s) = &self.1 {
-            return s.load(&self.0, directory);
+            s.load(&self.0, directory);
+            return Ok(());
         }
         let contexts = self.sound_context_capacity() != 0;
         state::load_snapshot(directory, &self.parameters(<[_]>::to_vec), contexts, |d| self.load_state(d), |id, value| self.set_parameter(id, value))

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const AUDIO_PORT_IS_MAIN: u32 = 1; // sound_context.cpp:62
 const QUEUE_CAPACITY: usize = 256; // sound_context.h:162
@@ -43,27 +44,82 @@ fn snapshot_version(token: &str) -> Option<(u32, bool)> {
     Some((value, at != bytes.len()))
 }
 
+/// Control-thread sound-context cache (`SoundContext::Engine`'s serviced, contexts and read).
+#[derive(Default)]
+struct Service {
+    serviced: Option<Instant>,
+    contexts: Vec<oscairn_sound_context_info_t>,
+    read: u64,
+}
+impl Service {
+    /// Apply a context read; false is the C++ catch path, leaving the old list and generation intact.
+    fn refresh(&mut self, contexts: Result<Vec<oscairn_sound_context_info_t>, Failure>) -> bool {
+        let Ok(contexts) = contexts else { return false };
+        self.contexts = contexts;
+        self.read = self.read.wrapping_add(1);
+        true
+    }
+}
+
+
+
+
 /// What several contexts share: the instance, its free channels and buses, and its graph identity.
 pub struct Engine {
     pub host: Arc<Host>,
     pub bus_parameter: u32,
     pub channels: AtomicU32,
     pub buses: AtomicU32,
-    pub group: Arc<()>,
+    pub group: Arc<u8>, // the graph's effect group of every node on this engine
     pub activity: Arc<Activity>,
+    service: UnsafeCell<Service>,
+    build: UnsafeCell<String>,
 }
 
+// SAFETY: `service` and `build` are accessed only by the control thread.
+unsafe impl Send for Engine {}
+// SAFETY: the audio thread never accesses either cell; its fields are atomics or shared immutable state.
+unsafe impl Sync for Engine {}
+
 impl Engine {
+    pub fn new(host: Arc<Host>, bus_parameter: u32) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            bus_parameter,
+            channels: AtomicU32::new(0),
+            buses: AtomicU32::new(0),
+            group: Arc::default(),
+            activity: Arc::default(),
+            service: UnsafeCell::new(Service::default()),
+            build: UnsafeCell::new(String::new()),
+        })
+    }
+
+    /// The build this engine was formed from (`SoundContext::Engine::build`).
+    pub fn build(&self) -> String {
+        // SAFETY: control-thread-only identity, never read by the audio callback.
+        unsafe { &*self.build.get() }.clone()
+    }
+
+    pub fn set_build(&self, build: String) {
+        // SAFETY: control-thread-only formation, before the engine is offered for adoption.
+        unsafe { *self.build.get() = build; }
+    }
+
     /// `SoundContext::room`: free output buses, MIDI channels and native sound slots, whichever is least.
     pub fn room(&self) -> u32 {
+        self.room_beside(self.host.sound_contexts().len() as u32)
+    }
+
+    /// The same with the sounds it holds already read (`held`): a worker is not asked again.
+    pub fn room_beside(&self, sounds: u32) -> u32 {
         let ports = self.host.ports(false, |ps| ps.len() as u32);
-        let maximum = self.host.parameters(|ps| {
-            ps.iter().find(|p| p.id == self.bus_parameter).map_or(0.0, |p| p.maximum)
+        let maximum = self.host.parameters(|ps| ps.iter().find(|p| p.id == self.bus_parameter).map(|p| p.maximum));
+        let buses = maximum.map_or(0, |maximum| {
+            u32::min(ports, (maximum as u32).saturating_add(1)) // a hostile maximum must not overflow
         });
-        let buses = u32::min(ports, maximum as u32 + 1);
         let used_buses = self.buses.load(Relaxed).count_ones();
         let used_channels = self.channels.load(Relaxed).count_ones();
-        let sounds = self.host.sound_contexts().len() as u32;
         let capacity = self.host.sound_context_capacity();
         buses
             .saturating_sub(used_buses)
@@ -88,6 +144,7 @@ struct Control {
     own: u32,
     later: bool,
     shown: u64,
+    seen: u64,
 }
 
 /// One node's channel, output bus and sound on an `Engine`.
@@ -144,14 +201,7 @@ impl SoundContext {
         if !host.sound_contexts().iter().any(|c| c.selected_channels == 0xffff) {
             return None;
         }
-        Some(Arc::new(Engine {
-            host: host.clone(),
-            bus_parameter,
-            channels: AtomicU32::new(0),
-            buses: AtomicU32::new(0),
-            group: Arc::new(()),
-            activity: Arc::default(),
-        }))
+        Some(Engine::new(host.clone(), bus_parameter))
     }
 
     /// `SoundContext::SoundContext`: reserve a free channel and bus and select the sound there.
@@ -180,7 +230,6 @@ impl SoundContext {
                 .map(|p| (p.id, engine.host.parameter_value(p.id)))
                 .collect()
         });
-        let contexts = engine.host.sound_contexts();
         let mut this = SoundContext {
             engine: engine.clone(),
             channel,
@@ -190,7 +239,7 @@ impl SoundContext {
             queue: UnsafeCell::new(vec![Event::default(); QUEUE_CAPACITY].into_boxed_slice()),
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
-            control: UnsafeCell::new(Control { values, left: BTreeMap::new(), mine: BTreeSet::new(), own: sound.unwrap_or(0), later: later && sound.is_some(), shown: 0 }),
+            control: UnsafeCell::new(Control { values, left: BTreeMap::new(), mine: BTreeSet::new(), own: sound.unwrap_or(0), later: later && sound.is_some(), shown: 0, seen: 0 }),
         };
         engine.channels.fetch_or(1u32 << channel, Relaxed);
         engine.buses.fetch_or(1u32 << bus, Relaxed);
@@ -199,14 +248,27 @@ impl SoundContext {
             this.control.get_mut().mine.insert(id);
         } else {
             this.service();
+            let contexts = engine.host.sound_contexts();
             let own = this.sound.load(Relaxed);
             this.control.get_mut().own = own;
             this.control.get_mut().mine.extend(contexts.iter().map(|c| c.id));
         }
         this.control.get_mut().values.insert(engine.bus_parameter, f64::from(bus));
-        if (sound.is_some() && !later && !engine.host.select_sound(sound.unwrap_or(0), channel as i16).unwrap_or(false))
-            || !this.queue(engine.bus_parameter, f64::from(bus))
-        {
+        let selected = if sound.is_some() && !later {
+            match engine.host.select_sound(sound.unwrap_or(0), channel as i16) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    engine.channels.fetch_and(!(1u32 << channel), Relaxed);
+                    engine.buses.fetch_and(!(1u32 << bus), Relaxed);
+                    return Err(error.message);
+                }
+            }
+        } else {
+            true
+        };
+        if !selected || !this.queue(engine.bus_parameter, f64::from(bus)) {
+            engine.channels.fetch_and(!(1u32 << channel), Relaxed);
+            engine.buses.fetch_and(!(1u32 << bus), Relaxed);
             return Err("the shared engine's sound could not be selected".into());
         }
         Ok(Arc::new(this))
@@ -224,20 +286,55 @@ impl SoundContext {
     }
 
     pub fn service(&self) {
-        self.engine.host.service();
-        if self.control().later {
+        let now = Instant::now();
+        let interval = crate::worker_host::service_interval_ms();
+        // SAFETY: the engine's service cache is control-thread-only, as is this method.
+        let refresh = unsafe { &*self.engine.service.get() }.serviced.is_none_or(|last| {
+            interval <= 0 || now.duration_since(last) >= Duration::from_millis(interval as u64)
+        });
+        if refresh {
+            {
+                // SAFETY: the engine's service cache is control-thread-only, as is this method.
+                let service = unsafe { &mut *self.engine.service.get() };
+                service.serviced = Some(now); // sound_context.cpp:106, before the guarded read
+            }
+            self.engine.host.service();
+            let contexts = self.engine.host.try_sound_contexts();
+            // SAFETY: as above; no audio-thread method accesses the cache.
+            let service = unsafe { &mut *self.engine.service.get() };
+            if !service.refresh(contexts) {
+                return;
+            }
+        }
+        // SAFETY: control and service are separate control-thread cells.
+        let (read, later, seen) = unsafe {
+            let service = &*self.engine.service.get();
+            let control = &*self.control.get();
+            (service.read, control.later, control.seen)
+        };
+        if later || seen == read {
             return;
         }
-        for context in self.engine.host.sound_contexts() {
+        // SAFETY: as above; the audio thread does not read or write these cells.
+        let control = unsafe { &mut *self.control.get() };
+        control.seen = read;
+        // SAFETY: as above; the audio thread does not read or write this cell.
+        let contexts = unsafe { &(*self.engine.service.get()).contexts };
+        for context in contexts {
             if context.selected_channels >> self.channel & 1 != 0 {
                 self.sound.store(context.id, Relaxed);
-                self.control_mut().own = context.id;
+                control.own = context.id;
             }
         }
     }
 
     pub fn sound(&self) -> u32 {
         self.sound.load(Relaxed)
+    }
+
+    /// SoundContext::own: this node's own sound, whichever is selected on its channel.
+    pub fn own(&self) -> u32 {
+        self.control().own
     }
 
     pub fn port(&self) -> &Port {
@@ -314,6 +411,19 @@ impl SoundContext {
         let id = self.engine.host.prepare_sound(name, &own, state, preset, sfz, library, directory)?;
         self.control_mut().mine.insert(id);
         Ok(id)
+    }
+
+    /// Select a sound deferred by the context constructor (`SoundContext::select`).
+    pub fn select(&self) -> Result<bool, Failure> {
+        if !self.control().later {
+            return Ok(true);
+        }
+        let own = self.control().own;
+        if !self.engine.host.select_sound(own, self.channel as i16)? {
+            return Ok(false);
+        }
+        self.control_mut().later = false;
+        Ok(true)
     }
 
     pub fn select_sound(&self, id: u32, _channel: i16) -> Result<bool, Failure> {
@@ -436,7 +546,7 @@ impl SoundContext {
         }
         let mut event = Event::header(PARAM_SIZE, 0, CORE_SPACE, PARAM_VALUE, 0);
         event.set_u32(16, id);
-        event.set_address(PARAM_NOTE, -1, -1, -1, self.channel as i16);
+        event.set_address(PARAM_NOTE, -1, -1, self.channel as i16, -1); // clap_event_param_value_t: channel, then key (sound_context.cpp:187-188)
         event.set_f64(48, value);
         if let Some(slot) = queue.get_mut((head as usize) % queue.len()) {
             *slot = event;
@@ -465,5 +575,69 @@ impl Drop for SoundContext {
     fn drop(&mut self) {
         self.engine.channels.fetch_and(!(1u32 << self.channel), Relaxed);
         self.engine.buses.fetch_and(!(1u32 << self.bus), Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(id: u32) -> oscairn_sound_context_info_t {
+        oscairn_sound_context_info_t { id, name: [0; 64], selected_channels: 0, active_voices: 0, idle: false }
+    }
+
+    #[test]
+    fn failed_context_read_keeps_the_service_cache() {
+        let mut service = Service { serviced: None, contexts: vec![context(1)], read: 7 };
+        assert!(!service.refresh(Err(Failure::runtime("worker failed"))));
+        assert_eq!(service.read, 7);
+        assert_eq!(service.contexts.first().map(|c| c.id), Some(1));
+        assert!(service.refresh(Ok(vec![context(2)])));
+        assert_eq!(service.read, 8);
+        assert_eq!(service.contexts.first().map(|c| c.id), Some(2));
+        assert!(service.refresh(Ok(Vec::new())));
+        assert!(service.contexts.is_empty());
+        assert_eq!(service.read, 9);
+    }
+
+    #[test]
+    fn selection_errors_keep_their_identity() {
+        use oscairn_clap_host::{Descriptor, Instance, StandInPlugin};
+
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![Port { id: 7, name: Default::default(), channels: 2, flags: AUDIO_PORT_IS_MAIN }],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host, 99);
+        let result = SoundContext::new(engine, 0, 0, Some(1), false);
+        assert!(result.is_err(), "a host without native sound contexts must refuse selection");
+        let error = result.err().unwrap_or_default();
+        assert!(error.contains("Plugin has no native sound contexts"), "{error}");
+    }
+
+    #[test]
+    fn missing_bus_parameter_means_no_room() {
+        use oscairn_clap_host::{Descriptor, Instance, StandInPlugin};
+
+        let host = Host::wrap(
+            Instance::stand_in(StandInPlugin {
+                descriptor: Descriptor::default(),
+                inputs: Vec::new(),
+                outputs: vec![Port { id: 7, name: Default::default(), channels: 2, flags: AUDIO_PORT_IS_MAIN }],
+                note_inputs: 1,
+                note_outputs: 0,
+                parameters: Vec::new(),
+                reason: String::new(),
+            }),
+            48000.0,
+            256,
+        );
+        let engine = Engine::new(Arc::new(host), 99);
+        assert_eq!(engine.room(), 0, "sound_context.cpp:33-37 gives no buses without the parameter");
     }
 }

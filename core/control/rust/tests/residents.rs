@@ -2,15 +2,16 @@
 //! control-residents-workers (performance_switch.cpp, OSCAIRN_SWITCH_RESIDENTS) on the Rust Session: instances kept warm
 //! cost nothing but memory, and give it back (RFC 0045). An instrument and four of another kept warm while a third
 //! Performance plays, paced as a device's callback: their workers use next to no CPU, and memory.release lets go of them
-//! alone. The four are plain instruments, not the C++'s Samplers, whose samples need the host's asset store. The C++
-//! test's other half (a replaced build let go, the budget's floor of available memory) waits for the Rust Session's
-//! tend_residents, which does neither yet (#808).
+//! alone. And on their own: one whose build was replaced on disk, and as many as the budget's floor of available
+//! memory asks, also before a load. The four are plain instruments, not the C++'s Samplers, whose samples need the host's
+//! asset store.
 //! Its own test binary: the environment and the placement policy are the process's.
 #![cfg(unix)]
-use oscairn_control::session::{ChainPlace, PartInput, Session, SessionAudio};
+use oscairn_control::session::{Budget, ChainPlace, PartInput, Session, SessionAudio};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const FRAMES: u32 = 128;
@@ -88,14 +89,32 @@ fn cpu(pid: i32) -> Option<f64> {
     Some((user + system) as f64 / 100.0)
 }
 
-#[test]
-fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
-    let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|p| !p.is_empty())
+}
+static ALONE: Mutex<()> = Mutex::new(()); // the environment, the placement policy and the workers are the process's
+
+/// The plugins, and Performances of one instrument, of four of another, and of two plugins more, a worker for each
+/// instance; none without the fixtures.
+struct Saved {
+    home: PathBuf,
+    fixture: String,
+    folders: Vec<PathBuf>,
+    one: String,
+    four: String,
+    playing: String,
+}
+impl Drop for Saved {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+fn saved() -> Result<Option<Saved>, String> {
     let (Some(synth), Some(delay), Some(fixture), Some(worker)) =
         (var("OSCAIRN_TEST_PLUGIN"), var("OSCAIRN_TEST_EFFECT"), var("OSCAIRN_TEST_MEMORY"), var("OSCAIRN_VERSIONS_WORKER"))
     else {
         eprintln!("OSCAIRN_TEST_PLUGIN, _EFFECT, _MEMORY or OSCAIRN_VERSIONS_WORKER not set: skipped");
-        return Ok(());
+        return Ok(None);
     };
     let home = std::env::temp_dir().join(format!("oscairn-residents-{}", std::process::id()));
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
@@ -111,18 +130,32 @@ fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
     save(&four, &[&[(fixture.as_str(), "org.kick.test.synth")][..]; 4])?;
     save(&playing, &[&[(&synth, ""), (&delay, "")]])?;
 
-    let mut s = Session::new(RATE, FRAMES)?;
-    let mut audio = s.take_audio().ok_or("no audio half")?;
     // Plugins load only from installed builds: the test's, as bundled ones.
     let folders: BTreeSet<PathBuf> = [&synth, &delay, &fixture].iter().filter_map(|p| Path::new(p).parent().map(PathBuf::from)).collect();
-    s.set_bundled_plugins(folders.into_iter().collect());
-    for performance in [&one, &four, &playing] {
+    Ok(Some(Saved { home, fixture, folders: folders.into_iter().collect(), one, four, playing }))
+}
+/// A Session playing the third Performance, with the first two's instruments (`one`'s, then four) kept warm.
+fn warmed(saved: &Saved, one: &str) -> Result<(Session, SessionAudio), String> {
+    let mut s = Session::new(RATE, FRAMES)?;
+    let mut audio = s.take_audio().ok_or("no audio half")?;
+    s.set_bundled_plugins(saved.folders.clone());
+    for performance in [one, &saved.four, &saved.playing] {
         s.load_performance(performance, false)?;
         quiet(&mut s, &mut audio)?;
     }
+    let five = BTreeMap::from([(ONE.to_owned(), 1), (FOUR.to_owned(), 4)]);
+    assert_eq!(instances(&mut s, false), five, "the first two Performances' instruments kept warm");
+    Ok((s, audio))
+}
+const ONE: &str = "org.kick.test.midi";
+const FOUR: &str = "org.kick.test.synth";
+
+#[test]
+fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(saved) = saved()? else { return Ok(()) };
+    let (mut s, mut audio) = warmed(&saved, &saved.one)?;
     let warm = instances(&mut s, false);
-    let five = BTreeMap::from([("org.kick.test.midi".to_owned(), 1), ("org.kick.test.synth".to_owned(), 4)]);
-    assert_eq!(warm, five, "the first two Performances' instruments kept warm");
     let used = instances(&mut s, true);
     oscairn_engine_core::drop_spare_workers();
     let in_use: BTreeSet<i32> = s.graph().nodes().flat_map(|(_, n)| n.host.workers()).filter_map(|w| w.worker_pid().try_into().ok()).collect();
@@ -159,7 +192,7 @@ fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
 
     let released = s.release_residents();
     assert_eq!(released.instances, 5, "memory.release lets go of every instance kept warm");
-    // Not released.bytes, which the C++ checks: the Rust Session's warm_memory is always 0 yet (#808).
+    assert!(released.bytes > 0, "and says what they held");
     assert!(instances(&mut s, false).is_empty(), "none left");
     assert_eq!(instances(&mut s, true), used, "none in use let go");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -167,6 +200,78 @@ fn instances_kept_warm_cost_no_cpu_and_are_released() -> Result<(), String> {
         assert!(Instant::now() < deadline, "their workers end");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = std::fs::remove_dir_all(&home);
+    Ok(())
+}
+
+const GIB: u64 = 1 << 30;
+/// The system's available memory, as the Session reads it.
+fn available(saved: &Saved, kb: u64) -> Result<(), String> {
+    let file = saved.home.join("meminfo");
+    std::fs::write(&file, format!("MemTotal:       8000000 kB\nMemFree:         100000 kB\nMemAvailable:   {kb} kB\n")).map_err(|e| e.to_string())?;
+    std::env::set_var("OSCAIRN_MEMINFO", file);
+    Ok(())
+}
+/// Blocks at a callback's pace until `n` are kept warm, for at most `seconds`; how many are.
+fn until_warm(s: &mut Session, audio: &mut SessionAudio, seconds: f64, n: usize) -> Result<usize, String> {
+    let end = Instant::now() + Duration::from_secs_f64(seconds);
+    loop {
+        let warm = instances(s, false).values().sum();
+        if warm == n || Instant::now() > end {
+            return Ok(warm);
+        }
+        blocks(s, audio, 1)?;
+        std::thread::sleep(Duration::from_micros(2667));
+    }
+}
+
+#[test]
+fn instances_kept_warm_go_when_replaced_or_when_memory_is_short() -> Result<(), String> {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut saved) = saved()? else { return Ok(()) };
+    std::env::remove_var("OSCAIRN_MEMINFO");
+    // The first's instrument from a build of its own, which a library install replaces.
+    let own = saved.home.join("own");
+    std::fs::create_dir_all(&own).map_err(|e| e.to_string())?;
+    let own = own.canonicalize().map_err(|e| e.to_string())?;
+    let copied = Command::new("cp").arg("-R").arg(&saved.fixture).arg(&own).status().map_err(|e| e.to_string())?;
+    assert!(copied.success(), "the fixture is copied");
+    let build = own.join(Path::new(&saved.fixture).file_name().ok_or("a fixture's name")?);
+    saved.folders.push(own);
+    let replaced = saved.home.join("replaced").to_string_lossy().into_owned();
+    save(&replaced, &[&[(&build.to_string_lossy(), ONE)]])?;
+    let (mut s, mut audio) = warmed(&saved, &replaced)?;
+    let mut binary = build.clone(); // a bundle's binary (macOS), else the file
+    if build.is_dir() {
+        let inside = std::fs::read_dir(build.join("Contents/MacOS")).map_err(|e| e.to_string())?.next().ok_or("a bundle's binary")?;
+        binary = inside.map_err(|e| e.to_string())?.path();
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).open(&binary).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, b"a new build").map_err(|e| e.to_string())?;
+    drop(file);
+    until_warm(&mut s, &mut audio, 5.0, 4)?;
+    assert_eq!(instances(&mut s, false), BTreeMap::from([(FOUR.to_owned(), 4)]), "a replaced build's instance goes, the others stay");
+
+    // 1 KiB short of the floor: one kept warm goes, none in use. Above it nothing more goes.
+    let used = instances(&mut s, true);
+    available(&saved, (GIB >> 10) - 1)?;
+    s.set_budget(Budget { cpu: 64.0, available: GIB, ..Budget::default() })?;
+    until_warm(&mut s, &mut audio, 5.0, 3)?;
+    assert_eq!((instances(&mut s, false), instances(&mut s, true)), (BTreeMap::from([(FOUR.to_owned(), 3)]), used), "one let go for the floor");
+    let state = s.memory_state();
+    assert_eq!((state.available, state.system_available), (GIB, GIB - 1024), "memory.state gives the floor and what is available");
+    available(&saved, (4 * GIB) >> 10)?;
+    assert_eq!(until_warm(&mut s, &mut audio, 3.5, 0)?, 3, "above the floor the rest stay");
+    drop((audio, s));
+
+    // About to load with too little available: the instrument it does not use goes first, those it may take are taken.
+    std::env::remove_var("OSCAIRN_MEMINFO");
+    let (mut s, _audio) = warmed(&saved, &saved.one)?;
+    available(&saved, (GIB >> 10) - 1)?;
+    s.set_budget(Budget { cpu: 64.0, available: GIB, ..Budget::default() })?;
+    s.load_performance(&saved.four, false)?;
+    let open = s.engine_timing(false).open;
+    assert_eq!((open.loaded, open.reused), (0, 4), "the four kept warm are taken over");
+    assert!(instances(&mut s, false).is_empty(), "the instrument let go before the load: {:?}", instances(&mut s, false));
+    std::env::remove_var("OSCAIRN_MEMINFO");
     Ok(())
 }

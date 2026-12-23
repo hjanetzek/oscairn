@@ -46,8 +46,9 @@ fn temporary_folder(parent: &Path) -> Option<PathBuf> {
 /// std::filesystem's filesystem_error text for a call on paths (libc++'s on macOS, libstdc++'s elsewhere).
 pub fn fs_error(call: &str, e: &std::io::Error, paths: &[&Path]) -> Failure {
     let what = match e.raw_os_error() {
+        // Windows' own numbers are not errno's: a missing folder is its 3. ENOENT is 2 everywhere.
         // SAFETY: strerror's string, copied at once.
-        Some(n) => unsafe { std::ffi::CStr::from_ptr(strerror(n)) }.to_string_lossy().into_owned(),
+        Some(n) => unsafe { std::ffi::CStr::from_ptr(strerror(if e.kind() == std::io::ErrorKind::NotFound { 2 } else { n })) }.to_string_lossy().into_owned(),
         None => e.to_string(),
     };
     let message = if cfg!(target_os = "macos") {
@@ -269,6 +270,15 @@ mod tests {
             super::msvc_message("file_size", system, &[r"D:\t\performance.json".into()]),
             r#"file_size: The system cannot find the file specified.: "D:\t\performance.json""#
         );
+    }
+
+    /// Whether a file or its whole folder is gone, it is a missing file: the control layer goes by these words.
+    #[test]
+    fn a_missing_folder_is_a_missing_file() {
+        let gone = std::env::temp_dir().join(format!("oscairn-state-gone-{}", std::process::id()));
+        for path in [gone.clone(), gone.join("snapshot")] {
+            assert!(super::read(&path, 5).is_err_and(|e| e.message.contains("No such file")), "{}", path.display());
+        }
     }
 
     #[test]

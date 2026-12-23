@@ -21,7 +21,9 @@
 #include "oscairn/realtime.h"
 #include "AllocationGuard.h"
 #include "../../test-support/relaxed.h"
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -106,23 +108,40 @@ int main(int argc,char** argv){try{
     // On a real-time thread, as the engine renders: on another a loaded machine holds blocks up,
     // which the budget counts as the voices' cost, and gives up whole notes for.
     std::exception_ptr error;
-    for(int attempt=1;;++attempt){error=nullptr;
     std::thread([&]{worker::makeRealtime(frames/48000.0*1e6);try{
+        constexpr double each=30; // us a voice
         ::setenv("OSCAIRN_FIXTURE_VOICE_US","60",1);::setenv("OSCAIRN_FIXTURE_LAYERS","4",1);::setenv("OSCAIRN_FIXTURE_VOICE_BUDGET","1",1);
         Graph g(48000,frames);const auto s=g.add(argv[2]);
         g.connectNotes(graphInput,s);g.connectAudio(s,graphOutput);g.commit();
-        // 30 us a voice: the soft limit, 85% of 600 us, holds about 17 of the 32 voices eight notes ask for.
         g.setVoiceBudget(600);
-        auto block=[&](std::span<const Event> events={}){forbidAllocation=true;const bool ok=g.process(out,frames,nullptr,events.data(),uint32_t(events.size()));forbidAllocation=false;check(ok,"rendered without allocating");};
-        for(int i=0;i<20;++i)block(); // at rest, measured
-        for(int k=0;k<8;++k){const auto e=Event::note(true,60+k,1);block({&e,1});block();}
-        for(int i=0;i<40;++i)block();
-        double cost;const oscairn_voice_budget_note_t* notes;uint32_t count;
+        double took=0,cost;const oscairn_voice_budget_note_t* notes;uint32_t count;
+        auto block=[&](std::span<const Event> events={}){
+            const auto began=std::chrono::steady_clock::now();
+            forbidAllocation=true;const bool ok=g.process(out,frames,nullptr,events.data(),uint32_t(events.size()));forbidAllocation=false;
+            took=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-began).count();
+            check(ok,"rendered without allocating");};
+        std::array<double,20> still{};
+        for(auto& t:still){block();t=took;} // at rest, measured
+        std::nth_element(still.begin(),still.begin()+still.size()/2,still.end());
+        // The voices' share is the same on every machine: 85% of 600 us (the soft limit) holds about 17 of the 32 voices eight
+        // notes ask for, beside what a block costs with none. That cost (the trip to the worker and back) came out of the 600
+        // before, and from about 140 us of it on, as on a slow machine under a sanitizer, too little was left for eight notes (#811).
+        const double rest=g.noteCost(s).rest;
+        g.setVoiceBudget(600+rest/.85);
+        // A block held up by the machine: well past what its voices spend, counted as their cost.
+        int heldUp=0;
+        auto timed=[&](std::span<const Event> events={}){
+            const double most=still[still.size()/2]+each*(g.host(s).voiceReport(cost,notes,count)+4.0*double(events.size()));
+            block(events);heldUp+=took>1.25*most+50;};
+        for(int k=0;k<8;++k){const auto e=Event::note(true,60+k,1);timed({&e,1});timed();}
+        for(int i=0;i<40;++i)timed();
         const uint32_t voices=g.host(s).voiceReport(cost,notes,count);
         const auto given=g.noteCost(s);
-        std::printf("layers: %u voices for %u notes, %.1f us a voice measured, %llu notes faded and %llu choked by the host\n",voices,count,given.perNote,(unsigned long long)given.stolen,(unsigned long long)given.hardChokes);
+        std::printf("layers: %u voices for %u notes, %.1f us a voice measured, %.1f at rest, %d blocks held up, %llu notes faded and %llu choked by the host\n",voices,count,given.perNote,rest,heldUp,(unsigned long long)given.stolen,(unsigned long long)given.hardChokes);
+        check(voices<=20,"its quietest elements gave way: "+std::to_string(voices)+" voices");
+        // One or two held up do not move the lane's time (the median of five blocks); more are cost the budget answers with notes.
+        if(oscairn::test::relaxed() && heldUp>2){std::puts("not checked: that no note went, the machine held up more than two blocks");return;}
         check(count==8,"every note still sounds: "+std::to_string(count));
-        check(voices<32 && voices<=20,"its quietest elements gave way: "+std::to_string(voices)+" voices");
         uint32_t whole=0;for(uint32_t i=0;i<count;++i)whole+=notes[i].voices==4;
         check(whole<8,"elements dropped from notes, not notes from the sound");
         for(uint32_t i=0;i<count;++i)check(notes[i].loudness>.9f,"each note keeps its loudest element");
@@ -130,8 +149,6 @@ int main(int argc,char** argv){try{
         // none of its notes is faded or choked from outside.
         check(g.sounding(s)==8 && given.hardChokes==0,"the host gave up none of its notes: "+std::to_string(g.sounding(s))+" held");
     }catch(...){error=std::current_exception();}}).join();
-    // Relaxed (a shared runner, a sanitizer: CI saw 7 of 8 notes and 1) a stall counts as the voices' cost and gives notes up: measured again, up to three times.
-    if(!error||!oscairn::test::relaxed()||attempt>=3)break;}
     if(error)std::rethrow_exception(error);
     std::puts("ok: one pool's policy across sounds, and elements given up before notes");
     return 0;

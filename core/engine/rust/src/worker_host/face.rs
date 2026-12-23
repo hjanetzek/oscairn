@@ -500,24 +500,8 @@ impl WorkerPlugin {
         WorkerPlugin::new(self.node.create_effect_context().map_err(failure)?).map_err(failure)
     }
     /// The scan helper's listing (RFC 0005): the plugin's provider never runs in the worker, nor in this process.
-    // shortcut: listed afresh at each call, on the caller's thread, where scanPluginPresets keeps one listing per binary
-    // and lists off the caller's thread; keep listings when presets.list on a worker plugin is asked often.
-    pub fn presets(&self) -> Vec<(String, String)> {
-        let scan = placement_policy().scan;
-        if scan.is_empty() {
-            return Vec::new();
-        }
-        let path = self.descriptor.path.to_string_lossy().into_owned();
-        let id = self.descriptor.id.to_string_lossy().into_owned();
-        let Ok(listing) = oscairn_clap_host::discovery::index_presets_with_helper(scan.as_ref(), path.as_ref(), Duration::from_secs(10)) else {
-            return Vec::new();
-        };
-        listing
-            .plugins
-            .iter()
-            .filter(|p| p.id == id)
-            .flat_map(|p| p.presets.iter().map(|q| (oscairn_clap_host::preset_uri(q.kind, &q.location, &q.load_key), q.name.clone())))
-            .collect()
+    pub fn presets(&self) -> Result<Vec<(String, String)>, Failure> {
+        crate::plugin::scan_presets(&self.descriptor.path.to_string_lossy(), &self.descriptor.id.to_string_lossy())
     }
     pub fn parameter_value(&self, id: u32) -> f64 {
         self.node.parameter_value(id)
@@ -567,7 +551,11 @@ impl WorkerPlugin {
         Ok(self.node.get_item(picker.as_bytes()).map_err(failure)?.map(|(i, h)| (s(i), s(h))))
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
-        self.node.sound_contexts().unwrap_or_default()
+        self.try_sound_contexts().unwrap_or_default()
+    }
+    /// The worker's context list, or its failure: `SoundContext::service` must not mark a failed read as seen.
+    pub fn try_sound_contexts(&self) -> Result<Vec<oscairn_sound_context_info_t>, Failure> {
+        self.node.sound_contexts().map_err(failure)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_sound(

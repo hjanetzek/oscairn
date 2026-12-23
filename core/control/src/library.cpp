@@ -656,13 +656,28 @@ namespace oscairn
 
     namespace
     {
+        // The opening brace of `,"info":{`, with any JSON whitespace between its parts: a package's documents may be indented.
+        size_t infoBrace(const std::string& text)
+        {
+            constexpr auto space = " \t\r\n";
+            for(auto key = text.find("\"info\""); key != std::string::npos; key = text.find("\"info\"", key + 1))
+            {
+                const auto before = key ? text.find_last_not_of(space, key - 1) : std::string::npos;
+                const auto colon = text.find_first_not_of(space, key + 6);
+                if(before == std::string::npos || text[before] != ',' || colon == std::string::npos || text[colon] != ':') continue;
+                const auto brace = text.find_first_not_of(space, colon + 1);
+                if(brace != std::string::npos && text[brace] == '{') return brace;
+            }
+            return std::string::npos;
+        }
+
         // The top-level info object, by its key, from its opening brace to just past its matching
         // one, outside strings.
         std::pair<size_t, size_t> infoSpan(const std::string& text, const fs::path& file)
         {
-            const auto key = text.find(",\"info\":{");
-            if(key == std::string::npos) throw std::runtime_error("no info block in " + file.string());
-            size_t at = key + 8, depth = 0;
+            const auto from = infoBrace(text);
+            if(from == std::string::npos) throw std::runtime_error("no info block in " + file.string());
+            size_t at = from, depth = 0;
             bool quoted = false, escaped = false;
             for(; at < text.size(); ++at)
             {
@@ -673,7 +688,7 @@ namespace oscairn
                 else if(ch == '}' && --depth == 0) break;
             }
             if(at >= text.size()) throw std::runtime_error("an unfinished info block in " + file.string());
-            return {key + 8, at + 1};
+            return {from, at + 1};
         }
     }
 

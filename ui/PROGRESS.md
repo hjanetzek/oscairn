@@ -332,7 +332,7 @@ and the parameter pages; the Parts work's `Theme.bar-cursor` stays): 208 tests a
   theme (type 1.39, spacing 1.6) below 1200 across: its fixed parts alone are wider (the meters end at 839 of 826 with a slow disk).
 
 Branch `rust-app-fm` (from `rust-app` 3cbfb25f; baseline 147 tests, `cargo clippy --offline --all-targets` clean): the FM operator view
-redesigned on the owner's request (2026-11-15; ui/GRID.md "The FM operator view", a recorded difference from the reference).
+redesigned on the owner's request (2026-11-15; a recorded difference from the reference; the host's view was removed later, #431 and #733).
 - src/fm.rs: the algorithm as a horizontal flow (carriers at the right meeting an output line, layers by distance from the output,
   rows by sweeps that minimize crossings, wires orthogonal through gutters and reserved points so none crosses a box, feedback as a
   loop), one graph of every operator's envelope scaled by its level on one time scale, a strip of operator cells, the operator chosen by

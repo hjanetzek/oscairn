@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! RFC 0021 slice 3 and RFC 0045: shared instrument instances and the `OSCAIRN_SHARING` policy.
 
+use super::performance::in_room;
 use super::{Session, WireKind};
 use oscairn_engine_core::context::SoundContext as SharedSoundContext;
 use oscairn_engine_core::graph::Host;
@@ -20,11 +21,9 @@ fn descriptor(host: &Host) -> (String, String, String) {
     })
 }
 
+/// `fs::equivalent`, shared with the Performance loader (performance.cpp:1907-1908).
 pub(super) fn same_path(a: &str, b: &str) -> bool {
-    a == b || match (std::fs::canonicalize(Path::new(a)), std::fs::canonicalize(Path::new(b))) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    super::same_file(Path::new(a), Path::new(b))
 }
 
 impl Session {
@@ -33,7 +32,8 @@ impl Session {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
-        let id = self.graph.add(path, plugin_id)?;
+        // One declaring more than is left is refused before it activates (RFC 0025).
+        let id = self.graph.add_with_memory(path, plugin_id, self.open_memory_room())?;
         self.nodes.insert(id, name.to_owned());
         self.observe(id);
         self.staged = true;
@@ -93,8 +93,12 @@ impl Session {
             return Ok(None);
         }
         let Some(engine) = SharedSoundContext::lead(&host) else { return Ok(None) };
+        if let Some(loaded) = self.performance.loaded.get(&node) {
+            engine.set_build(loaded.build.clone()); // session.cpp:133: the build it opened from, not the file there now
+        }
         let context = SharedSoundContext::new(engine, 0, 0, None, false)?;
         self.graph.share(node, Arc::new(Host::Context(context)))?;
+        self.performance.loaded.remove(&node); // session.cpp:135: a context is not a free single instance.
         self.staged = true; // session.cpp:112
         Ok(self.graph.node(node).and_then(|n| n.host.context()))
     }
@@ -139,10 +143,11 @@ impl Session {
         let channel = engine.free_channel().ok_or_else(|| "the shared engine's channel or output bus is taken or missing".to_owned())?;
         let bus = engine.free_bus().ok_or_else(|| "the shared engine's channel or output bus is taken or missing".to_owned())?;
         let patch = [SoundParameter { id: engine.bus_parameter, value: f64::from(bus) }];
-        let sound = engine
-            .host
-            .prepare_sound(if name.is_empty() { &plugin_name } else { name }, &patch, "", "", "", "", "")
-            .map_err(|f| f.message)?;
+        // Its sound may take what the budget leaves (RFC 0025).
+        let sound = in_room(&engine.host, self.open_memory_room(), || {
+            engine.host.prepare_sound(if name.is_empty() { &plugin_name } else { name }, &patch, "", "", "", "", "")
+        })
+        .map_err(|f| f.message)?;
         let context = match SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), false) {
             Ok(context) => context,
             Err(error) => {
@@ -157,15 +162,10 @@ impl Session {
         Ok(id)
     }
 
-    fn effect_source(&self, node: u32) -> u32 {
-        let Some(context) = self.graph.node(node).and_then(|n| n.host.context()) else { return node };
-        self.graph
-            .nodes()
-            .find(|(id, n)| {
-                !self.performance.leaving.contains(id)
-                    && n.host.context().is_some_and(|c| Arc::ptr_eq(&c.engine.group, &context.engine.group))
-            })
-            .map_or(node, |(id, _)| id)
+    /// The first node of this one's engine, or of its native effect's contexts, that is not leaving.
+    pub(super) fn effect_source(&self, node: u32) -> u32 {
+        let leaving: Vec<_> = self.performance.leaving.iter().copied().collect();
+        self.graph.effect_source(node, &leaving)
     }
 
     /// The `shared` object in graph.get: the lead node, MIDI channel and output bus.
@@ -218,6 +218,39 @@ mod tests {
         assert!(session.share_instrument(&name, source).is_err(), "the long sound name is refused");
         assert!(session.graph.node(source).and_then(|n| n.host.context()).is_some(), "lead ran");
         assert!(session.staged(), "the lead graph change remains staged");
+        Ok(())
+    }
+
+    #[test]
+    fn lead_keeps_the_build_the_instance_opened_from() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        for (name, opened) in [("opened", "the build it opened from"), ("added", "")] {
+            let node = session.add_instance(name, &path, "")?;
+            if !opened.is_empty() {
+                session.performance.loaded.entry(node).or_default().build = opened.into();
+            }
+            let context = session.lead(node)?.ok_or("the synth shares its instance")?;
+            assert_eq!(context.engine.build(), opened, "session.cpp's lead: {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_context_offers_no_effect_contexts() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_EFFECT") else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add_instance("delay", &path, "")?;
+        let host = session.graph.node(node).ok_or("delay node")?.host.clone();
+        assert!(host.effect_resources().is_some(), "the fixture offers effect contexts");
+        let engine = oscairn_engine_core::context::Engine::new(host, 99);
+        let context = Host::Context(SharedSoundContext::new(engine, 0, 0, Some(1), true)?);
+        assert!(context.effect_resources().is_none(), "a sound context lent its engine's effect contexts");
+        assert!(context.effect_context().is_err());
         Ok(())
     }
 

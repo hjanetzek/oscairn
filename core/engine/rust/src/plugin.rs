@@ -16,7 +16,13 @@ use oscairn_clap_sys::{
     oscairn_effect_resources_t, oscairn_memory_t, oscairn_sound_context_info_t, oscairn_sound_parameter_t, oscairn_voice_budget_context_t,
     oscairn_voice_budget_importance_t, oscairn_voice_budget_note_t,
 };
+use oscairn_clap_host::discovery::{index_presets_with_helper, Scan};
+use oscairn_clap_host::preset_uri;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// What PluginHost::mainAudioPorts throws.
 pub(crate) const NO_MAIN_BUS: &str = "No unambiguous main audio bus; specify port/channel routes";
@@ -30,6 +36,58 @@ pub enum Plugin {
 impl From<Instance> for Plugin {
     fn from(i: Instance) -> Plugin {
         Plugin::Clap(i)
+    }
+}
+
+/// The newest write to a build, or to anything in its bundle: its binary may change inside it.
+fn newest(path: &Path) -> Option<SystemTime> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let inside = meta.is_dir().then(|| std::fs::read_dir(path).ok()).flatten();
+    inside.into_iter().flatten().flatten().filter_map(|e| newest(&e.path())).chain(meta.modified().ok()).max()
+}
+
+type Listing = Arc<OnceLock<Result<Scan, String>>>;
+/// scanPluginPresets: one listing per binary as it is now (its path and newest write), the failures of a helper that ran
+/// included: a hung provider costs one helper timeout, not one per caller or refresh.
+// shortcut: preset files added to a plugin's folders show once its binary changes or the engine restarts; key on the folders too if that matters.
+static LISTINGS: Mutex<BTreeMap<(String, Option<SystemTime>), Listing>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn scan_presets(path: &str, id: &str) -> Result<Vec<(String, String)>, Failure> {
+    let refused = |why: String| Failure::runtime(format!("Presets not listed: {why}"));
+    let helper = placement_policy().scan;
+    if helper.is_empty() {
+        return Err(refused("no plugin scan helper is configured".into()));
+    }
+    let key = (path.to_owned(), newest(Path::new(path)));
+    let mut listings = LISTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    let listing = match listings.get(&key) {
+        Some(listing) => listing.clone(),
+        None => {
+            // Off the caller's thread, which is the engine's control thread: it never waits on a provider. The scan's own
+            // 15 s bounds the helper, and a hung provider dies with it.
+            let listing = Listing::default();
+            let (to, binary) = (listing.clone(), path.to_owned());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = to.set(index_presets_with_helper(helper.as_ref(), binary.as_ref(), Duration::from_secs(15)));
+                })
+                .map_err(|e| refused(format!("cannot start the listing: {e}")))?;
+            listings.insert(key.clone(), listing.clone());
+            listing
+        }
+    };
+    match listing.get() {
+        None => Err(Failure::runtime("Presets are being listed; ask again")),
+        Some(Err(why)) => {
+            if why.starts_with("Cannot ") {
+                listings.remove(&key); // the helper never started: said once, then asked again
+            }
+            Err(refused(why.clone()))
+        }
+        Some(Ok(scan)) => {
+            let presets = scan.plugins.iter().filter(|p| p.id == id).flat_map(|p| &p.presets);
+            Ok(presets.map(|q| (preset_uri(q.kind, &q.location, &q.load_key), q.name.clone())).collect())
+        }
     }
 }
 
@@ -207,8 +265,18 @@ impl Plugin {
             Plugin::Lv2(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
         }
     }
-    pub fn presets(&self) -> Vec<(String, String)> {
-        each!(self, h => h.presets())
+    /// RFC 0005: a CLAP plugin's through the isolated scan helper where one is configured; without one, a plugin already
+    /// running in this process is indexed here too. A stand-in has none.
+    pub fn presets(&self) -> Result<Vec<(String, String)>, Failure> {
+        match self {
+            Plugin::Clap(h) if h.failure().is_empty() && !placement_policy().scan.is_empty() => {
+                h.descriptor(|d| scan_presets(&d.path.to_string_lossy(), &d.id.to_string_lossy()))
+            }
+            Plugin::Clap(h) => Ok(h.presets()),
+            Plugin::Worker(w) => w.presets(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => Ok(h.presets()),
+        }
     }
     pub fn parameter_value(&self, id: u32) -> f64 {
         each!(self, h => h.parameter_value(id))
@@ -257,6 +325,14 @@ impl Plugin {
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         each!(self, h => h.sound_contexts())
+    }
+    pub fn try_sound_contexts(&self) -> Result<Vec<oscairn_sound_context_info_t>, Failure> {
+        match self {
+            Plugin::Clap(h) => Ok(h.sound_contexts()),
+            Plugin::Worker(h) => h.try_sound_contexts(),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2(h) => Ok(h.sound_contexts()),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_sound(

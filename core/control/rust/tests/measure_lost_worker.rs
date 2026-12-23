@@ -39,7 +39,6 @@ impl Drop for Stopped {
 /// Two Basic Synth parts, each a sound of its own, on one shared instance in a worker, with a budget, so the measurements
 /// run at each service. None without the plugin and the worker.
 // OSCAIRN_SHARING puts the parts on one instance, whose worker measuring asks for its sounds.
-// shortcut: made here, not opened from a saved Performance as the C++ does: the Rust load forms no shared instances until #795.
 fn measured() -> Result<Option<(Session, SessionAudio)>, String> {
     let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
     let (Some(synth), Some(worker)) = (var("OSCAIRN_TEST_PLUGIN"), var("OSCAIRN_VERSIONS_WORKER")) else {
@@ -98,7 +97,6 @@ fn service_goes_on_past_a_worker_that_stopped_answering() -> Result<(), String> 
 // At rest, measuring asks the shared instance's worker only with its memory (every 200 ticks), not every tick for each part:
 // the control thread asks workers no more than their service does (RFC 0045). A second of ticks every 5 ms.
 #[test]
-#[ignore = "the Rust measure() and SoundContext::service ask the worker for its sounds every tick, for every part (#808)"]
 fn measuring_at_rest_asks_the_worker_seldom() -> Result<(), String> {
     let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some((mut s, _audio)) = measured()? else { return Ok(()) };

@@ -3,8 +3,8 @@
 //! reading: `Patch::new` takes the properties as the C++ constructor fills them (uri, name, type,
 //! readable, writable) and the crate's `Urids`, so it needs no lilv.
 //!
-//! The packet queue is single producer, single consumer: `request`, `pending`, `pop` and `clear` run
-//! on the control thread, `collect` and `service` on the audio thread. `push` and `pop` allocate
+//! The packet queue is single producer, single consumer: `request` and `service` run
+//! on the control thread, `pop` and `collect` on the audio thread, `clear` with rendering excluded. `push` and `pop` allocate
 //! nothing, take no lock and never block (issue #23, point 5): a whole packet is published with one
 //! release store and taken with one acquire load, as the C++'s `std::atomic` head and tail.
 //!
@@ -14,7 +14,7 @@
 #![allow(non_upper_case_globals)]
 
 use crate::Urids;
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const LV2_ATOM__Blank: &str = "http://lv2plug.in/ns/ext/atom#Blank";
@@ -386,7 +386,7 @@ impl<'a> Forge<'a> {
 struct Entry {
     info: PropertyInfo,
     id: u32,
-    value: Option<PropertyValue>,
+    value: RefCell<Option<PropertyValue>>, // the control thread's
 }
 
 /// The C++ `Patch` (`Patch.h:17`), without the lilv reading in its constructor.
@@ -407,7 +407,7 @@ pub struct Patch {
     forge: ForgeUris,
 }
 
-// The queues are the only shared state; `entries` is only touched by the control thread, as the C++'s.
+// The queues are the only shared state; `entries`' values are only touched by the control thread, as the C++'s.
 unsafe impl Sync for Patch {}
 
 impl Patch {
@@ -437,7 +437,7 @@ impl Patch {
                 panic!("LV2 property limit exceeded");
             }
             let id = urids.urid(&info.uri);
-            entries.push(Entry { info, id, value: None });
+            entries.push(Entry { info, id, value: RefCell::new(None) });
         }
         Patch { entries, input: Queue::new(), output: Queue::new(), set_, get_, put_, property_, value_, body_, object_, blank_, urid_, types_, forge }
     }
@@ -449,7 +449,7 @@ impl Patch {
 
     /// `Patch::value` (`Patch.h:119`).
     pub fn value(&self, uri: &str) -> Option<PropertyValue> {
-        self.entries.iter().find(|e| e.info.uri == uri).and_then(|e| e.value.clone())
+        self.entries.iter().find(|e| e.info.uri == uri).and_then(|e| e.value.borrow().clone())
     }
 
     fn find(&self, uri: &str) -> Option<&Entry> {
@@ -457,8 +457,8 @@ impl Patch {
     }
 
     /// `Patch::update` (`Patch.h:63`).
-    fn update(&mut self, id: u32, value: &[u8]) -> bool {
-        let entry = match self.entries.iter_mut().find(|e| e.id == id) {
+    fn update(&self, id: u32, value: &[u8]) -> bool {
+        let entry = match self.entries.iter().find(|e| e.id == id) {
             Some(entry) => entry,
             None => return true, // Unadvertised property, not a generic UI channel.
         };
@@ -466,23 +466,23 @@ impl Patch {
         let type_ = u32::from_ne_bytes(value[4..8].try_into().unwrap());
         let data = &value[8..];
         if type_ == self.types_[0] && size == 4 {
-            entry.value = Some(PropertyValue::Bool(i32::from_ne_bytes(data[..4].try_into().unwrap()) != 0));
+            entry.value.replace(Some(PropertyValue::Bool(i32::from_ne_bytes(data[..4].try_into().unwrap()) != 0)));
         } else if type_ == self.types_[1] && size == 4 {
-            entry.value = Some(PropertyValue::Int(i32::from_ne_bytes(data[..4].try_into().unwrap())));
+            entry.value.replace(Some(PropertyValue::Int(i32::from_ne_bytes(data[..4].try_into().unwrap()))));
         } else if type_ == self.types_[2] && size == 8 {
-            entry.value = Some(PropertyValue::Long(i64::from_ne_bytes(data[..8].try_into().unwrap())));
+            entry.value.replace(Some(PropertyValue::Long(i64::from_ne_bytes(data[..8].try_into().unwrap()))));
         } else if type_ == self.types_[3] && size == 4 {
             let v = f32::from_bits(u32::from_ne_bytes(data[..4].try_into().unwrap()));
             if !v.is_finite() {
                 return false;
             }
-            entry.value = Some(PropertyValue::Float(v));
+            entry.value.replace(Some(PropertyValue::Float(v)));
         } else if type_ == self.types_[4] && size == 8 {
             let v = f64::from_bits(u64::from_ne_bytes(data[..8].try_into().unwrap()));
             if !v.is_finite() {
                 return false;
             }
-            entry.value = Some(PropertyValue::Double(v));
+            entry.value.replace(Some(PropertyValue::Double(v)));
         } else if (type_ == self.types_[5] || type_ == self.types_[6]) && size != 0 && data[size - 1] == 0 {
             // Some production plugins include an extra terminator in forge's
             // length argument. Accept trailing zero padding, never hidden text.
@@ -494,7 +494,7 @@ impl Patch {
                 }
             }
             let text = String::from_utf8_lossy(&text[..length]).into_owned();
-            entry.value = Some(if type_ == self.types_[6] { PropertyValue::Path(FilePath { value: text }) } else { PropertyValue::String(text) });
+            entry.value.replace(Some(if type_ == self.types_[6] { PropertyValue::Path(FilePath { value: text }) } else { PropertyValue::String(text) }));
         } else {
             return false;
         }
@@ -502,7 +502,7 @@ impl Patch {
     }
 
     /// `Patch::request` (`Patch.h:120`).
-    pub fn request(&mut self, uri: &str, value: Option<&PropertyValue>, port_bytes: u32) -> bool {
+    pub fn request(&self, uri: &str, value: Option<&PropertyValue>, port_bytes: u32) -> bool {
         let entry = match self.find(uri) {
             Some(entry) => entry,
             None => return false,
@@ -597,12 +597,12 @@ impl Patch {
     }
 
     /// `Patch::clear` (`Patch.h:162`).
-    pub fn clear(&mut self) {
+    pub fn clear(&self) {
         let mut packet = Packet::default();
         while self.input.pop(&mut packet) {}
         while self.output.pop(&mut packet) {}
-        for entry in &mut self.entries {
-            entry.value = None;
+        for entry in &self.entries {
+            entry.value.replace(None);
         }
     }
 
@@ -623,7 +623,7 @@ impl Patch {
     }
 
     /// `Patch::service` (`Patch.h:164`).
-    pub fn service(&mut self) -> u32 {
+    pub fn service(&self) -> u32 {
         let mut errors = 0;
         let count = self.output.available();
         for _ in 0..count {
