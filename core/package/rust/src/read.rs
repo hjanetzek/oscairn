@@ -16,6 +16,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MAX_CHUNKS: u64 = 262_144;
+/// How a refusal for want of room begins: the package itself is sound, so an installer keeps what it downloaded.
+pub const NO_ROOM: &str = "there is not room for it on this device";
+
 /// The free room a package's files need beyond their bytes, as #645's install check has it: a block for each, and
 /// 64 MiB the system keeps to work in. `Selection::room` is compared against the bytes plus both.
 const ROOM_PER_FILE: u64 = 4096;
@@ -177,7 +180,7 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
     let need = installed.saturating_add(largest);
     let need_room = need.saturating_add((files as u64).saturating_mul(ROOM_PER_FILE)).saturating_add(ROOM_MARGIN);
     if let Some(room) = room(into, selection).filter(|r| need_room > *r) {
-        return Err(refused(format!("there is not room for it on this device: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
+        return Err(refused(format!("{NO_ROOM}: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
     }
     for (part, listing) in manifest.parts.iter().zip(listings) {
         let Some(listing) = listing else {

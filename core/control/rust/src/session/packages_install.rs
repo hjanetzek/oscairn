@@ -1424,6 +1424,12 @@ fn clear_downloads() {
     }
 }
 
+/// What the reader refuses is not kept: a damaged blob in the cache would refuse every attempt after. A package there is no
+/// room for is sound, and its downloads wait for the user to make room.
+fn spoils_downloads(e: &oscairn_package::Error) -> bool {
+    matches!(e, oscairn_package::Error::Refused(why) if !why.starts_with(pkg_read::NO_ROOM))
+}
+
 struct RemoveOnDrop(Option<PathBuf>);
 
 impl Drop for RemoveOnDrop {
@@ -1545,9 +1551,8 @@ fn restore4(
         skip: skip.clone(),
         room: None,
     };
-    // What the reader refuses is not kept: a damaged blob in the cache would refuse every attempt after.
     let refused = |e: oscairn_package::Error| {
-        if matches!(e, oscairn_package::Error::Refused(_)) {
+        if spoils_downloads(&e) {
             clear_downloads();
         }
         format_package4_error(e)
@@ -3841,4 +3846,39 @@ fn cached_index_has(file: &Path, id: &str, least: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The reader's own refusals: one for want of room keeps what was downloaded, one of a damaged package does not.
+    #[test]
+    fn downloads_outlast_a_refusal_for_want_of_room() {
+        let home = std::env::temp_dir().join(format!("oscairn-no-room-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("src")).unwrap();
+        fs::write(home.join("src/a.wav"), b"sound").unwrap();
+        let manifest = format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"org.example.a","name":"A","release":"1.0.0","license":"MIT","dependencies":{{"packages":[]}},"plugins":[],"#,
+                r#""parts":[{{"kind":"assets","role":"required","id":"org.example.a.wav","version":"1.0.0","name":"A","license":"MIT","listing":{{"sha256":"{}","size":1}},"installed":1}}]}}"#,
+            ),
+            "a".repeat(64)
+        );
+        let manifest = oscairn_package::manifest::Manifest::parse(manifest.as_bytes()).unwrap();
+        let file = home.join("a.olib");
+        oscairn_package::write::write(&file, &manifest, &[home.join("src")], None).unwrap();
+        let full = Selection { room: Some(0), ..Selection::default() };
+        let no_room = pkg_read::read(&Container::open(&file).unwrap(), &home.join("into"), &full).err().unwrap();
+        assert!(matches!(no_room, oscairn_package::Error::Refused(_)) && !spoils_downloads(&no_room), "{no_room}");
+
+        let mut bytes = fs::read(&file).unwrap();
+        let at = bytes.windows(5).position(|w| w == b"sound").unwrap();
+        bytes[at] = b'S';
+        fs::write(&file, bytes).unwrap();
+        let damaged = pkg_read::read(&Container::open(&file).unwrap(), &home.join("into"), &Selection::default()).err().unwrap();
+        assert!(spoils_downloads(&damaged), "{damaged}");
+        let _ = fs::remove_dir_all(&home);
+    }
 }

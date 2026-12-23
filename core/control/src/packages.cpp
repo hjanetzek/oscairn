@@ -360,8 +360,9 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
     auto isSkipped=[&](const Package4::Part& q){
         return std::any_of(skip.begin(),skip.end(),[&](const HeldPart& h){return h.kind==q.kind && h.id==q.id && h.version==q.version && h.platform==q.platform && h.listing==q.listing && holdsBuilds(q,h.builds);});
     };
-    // What the reader refuses is not kept: a damaged blob in the cache would refuse every attempt after.
-    auto checked=[](auto read){try{return read();}catch(const std::exception& e){if(std::string_view(e.what()).starts_with("not a usable"))clearDownloads();throw;}};
+    // What the reader refuses is not kept: a damaged blob in the cache would refuse every attempt after. A package there is
+    // no room for (the reader's NO_ROOM) is sound, and its downloads wait for the user to make room.
+    auto checked=[](auto read){try{return read();}catch(const std::exception& e){if(const std::string_view why=e.what();why.starts_with("not a usable") && why.find("there is not room for it")==why.npos)clearDownloads();throw;}};
     for(int round=0;;++round){
         const auto missing=checked([&]{return missingBlobs(source,platform(),optional,skip);});
         if(missing.empty())break;
