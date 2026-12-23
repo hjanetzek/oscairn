@@ -99,7 +99,7 @@ target_include_directories(oscairn-session-test PRIVATE ../clap-host/tests)
 target_link_libraries(oscairn-session-test PRIVATE oscairn_control)
 target_compile_options(oscairn-session-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-session COMMAND oscairn-session-test
-    $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay>)
+    $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay>)
 set_tests_properties(control-session PROPERTIES TIMEOUT 30)
 
 # Issue #471: a scene's optional tempo, a tempo ramp request, and keep-tempo across a switch.
@@ -399,7 +399,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             list(APPEND control_rust_env "OSCAIRN_TEST_LV2=${PROJECT_BINARY_DIR}/core/lv2-host/tests/test fixture.lv2") # for lv2.rs
         endif()
         list(APPEND control_rust_env OSCAIRN_TEST_CRASH=$<TARGET_FILE:kick-clap-fixture-process_crash> OSCAIRN_TEST_CONTROL=$<TARGET_FILE:oscairn-control-fixture>
-            OSCAIRN_TEST_SCAN=$<$<TARGET_EXISTS:oscairn-plugin-scan>:$<TARGET_FILE:oscairn-plugin-scan>> OSCAIRN_TEST_SEQUENCER=$<TARGET_FILE:oscairn_step_sequencer> OSCAIRN_TEST_LFO=$<TARGET_FILE:oscairn_lfo>)
+            OSCAIRN_TEST_SCAN=$<$<TARGET_EXISTS:oscairn-plugin-scan>:$<TARGET_FILE:oscairn-plugin-scan>> OSCAIRN_TEST_SEQUENCER=$<TARGET_FILE:oscairn-test-sequencer> OSCAIRN_TEST_LFO=$<TARGET_FILE:oscairn_lfo>)
     endif()
     # Every test program, past one that fails: one CI run shows them all.
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline --no-fail-fast WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
@@ -429,12 +429,12 @@ if(Python3_Interpreter_FOUND)
     # Each transcript replayed twice: the first run against its recorded answers, the second against the first, audio too.
     add_test(NAME control-replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run
         --driver ${control_replay_driver} --driver ${control_replay_driver}
-        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_replay_transcripts})
+        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn-test-sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_replay_transcripts})
     if(NOT CMAKE_CROSSCOMPILING)
         # --messages and --answers: the Rust answers with the C++'s error messages, word for word (#599).
         add_test(NAME control-replay-rust-cpp COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_rust_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn-test-sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_rust_transcripts})
         add_test(NAME control-envelope-fuzz-cpp COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
         add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
@@ -457,7 +457,7 @@ if(Python3_Interpreter_FOUND)
         endif()
         add_test(NAME control-replay-socket-cpp COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_rust_socket_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn-test-sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${control_rust_socket_transcripts})
         set_tests_properties(control-replay-rust-cpp control-envelope-fuzz control-envelope-fuzz-cpp control-replay-socket-cpp PROPERTIES TIMEOUT 120)
         if(NOT WIN32) # answers.txt is not recorded there yet (replay.py record --merge)
             foreach(over "rust" "socket")
@@ -469,7 +469,7 @@ if(Python3_Interpreter_FOUND)
                 endif()
                 add_test(NAME control-replay-${over} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run ${answered_over}
                     --answers "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/answers.txt" --driver "${oscairn_replay_rust}"
-                    --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${answered})
+                    --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn-test-delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn-test-sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_lv2_fixtures} ${control_slice9_fixtures} ${control_items_fixtures} ${answered})
                 set_tests_properties(control-replay-${over} PROPERTIES TIMEOUT 120)
             endforeach()
         endif()
@@ -552,7 +552,7 @@ endif()
 add_executable(oscairn-libraries-test tests/libraries.cpp)
 target_link_libraries(oscairn-libraries-test PRIVATE oscairn_control)
 add_test(NAME control-libraries COMMAND oscairn-libraries-test "${package_sign}"
-    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn_step_sequencer>
+    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sequencer>
     $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-libraries PROPERTIES TIMEOUT 120)
 if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (step 7)
@@ -777,10 +777,10 @@ endif()
 # RFC 0011's controls driven by plugin lanes, flattened into the graph; again with every plugin in a worker.
 add_executable(oscairn-control-source-test tests/control_source.cpp)
 target_link_libraries(oscairn-control-source-test PRIVATE oscairn_control)
-add_test(NAME control-source COMMAND oscairn-control-source-test $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_lfo> $<TARGET_FILE:oscairn_basic_synth>)
+add_test(NAME control-source COMMAND oscairn-control-source-test $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_lfo> $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(control-source PROPERTIES TIMEOUT 120)
 if(OSCAIRN_POSIX_HOST) # RFC 0041 step 7: the plugin worker
-add_test(NAME control-source-workers COMMAND oscairn-control-source-test $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_lfo> $<TARGET_FILE:oscairn_basic_synth>)
+add_test(NAME control-source-workers COMMAND oscairn-control-source-test $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_lfo> $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(control-source-workers PROPERTIES TIMEOUT 120 ENVIRONMENT "OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")
 endif()
 
@@ -863,7 +863,7 @@ add_executable(oscairn-performance-test tests/performance.cpp)
 target_include_directories(oscairn-performance-test PRIVATE ../clap-host/tests)
 target_link_libraries(oscairn-performance-test PRIVATE oscairn_control)
 add_test(NAME control-performance COMMAND oscairn-performance-test
-    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
+    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-performance PROPERTIES TIMEOUT 60)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set_tests_properties(control-performance PROPERTIES TIMEOUT 600) # 58 to 59 s in CI's ThreadSanitizer job
@@ -1010,12 +1010,12 @@ if(OSCAIRN_POSIX_HOST) # RFC 0041 step 7: the plugin worker
 set(control_worker_tests
     "control-sound-presets|oscairn-sound-presets-test|$<TARGET_FILE:oscairn_basic_synth>"
     "control-worker-count|oscairn-worker-count-test|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:oscairn_basic_synth>"
-    "control-scene-save|oscairn-scene-save-test|$<TARGET_FILE:oscairn_step_sequencer>|$<TARGET_FILE:oscairn_basic_synth>"
+    "control-scene-save|oscairn-scene-save-test|$<TARGET_FILE:oscairn-test-sequencer>|$<TARGET_FILE:oscairn_basic_synth>"
     "control-shared-parts|oscairn-shared-parts-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:kick-clap-fixture-normal>"
     "control-json-audio|oscairn-json-rpc-test|$<TARGET_FILE:oscairn_basic_synth>"
     "control-hostile-notes|oscairn-hostile-notes-test|$<TARGET_FILE:oscairn-hostile-notes-fixture>|$<TARGET_FILE:kick-clap-fixture-normal>|$<TARGET_FILE:oscairn_basic_synth>"
     "control-performance-switch-stress|oscairn-performance-switch-stress-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:kick-clap-fixture-normal>"
-    "control-performance|oscairn-performance-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:oscairn_step_sequencer>|$<TARGET_FILE:kick-clap-fixture-normal>")
+    "control-performance|oscairn-performance-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:oscairn-test-sequencer>|$<TARGET_FILE:kick-clap-fixture-normal>")
 list(APPEND control_worker_tests
     "control-performance-switch|oscairn-performance-switch-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-sampler>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:kick-clap-fixture-normal>")
 if(UNIX)
@@ -1058,7 +1058,7 @@ endif()
 
 add_executable(oscairn-scene-save-test tests/scene_save.cpp)
 target_link_libraries(oscairn-scene-save-test PRIVATE oscairn_control)
-add_test(NAME control-scene-save COMMAND oscairn-scene-save-test $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_basic_synth>)
+add_test(NAME control-scene-save COMMAND oscairn-scene-save-test $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(control-scene-save PROPERTIES TIMEOUT 60)
 
 add_executable(oscairn-edit-steps-test tests/edit_steps.cpp)

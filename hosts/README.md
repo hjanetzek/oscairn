@@ -31,7 +31,8 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   parsed by `MidiStream.h`) into the same path.
   The startup Performance has two parts: Synth (the keys play the Basic Synth)
   and Sequencer (the step sequencer, also playing that synth). Its nodes are named
-  `sequencer` and `synth`, which the panel layouts bind to.
+  `sequencer` and `synth`, which the panel layouts bind to. The step sequencer is moving to a
+  repository of its own (#441): when its file is not in the plugins folder there is no Sequencer part.
   MIDI notes, polyphonic/channel pressure, sustain (CC64), emergency releases (CC120/123)
   and optional MIDI clock enter here.
   `rust/` is its Rust port (RFC 0049), beside it until step 5 deletes it: the parts, their tests against the C++, and

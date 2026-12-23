@@ -14,6 +14,13 @@ function(oscairn_add_plugin target output source)
 endfunction()
 
 oscairn_add_plugin(oscairn_step_sequencer oscairn-step-sequencer step-sequencer/step_sequencer.cpp)
+# The sequencer the host's tests use: a copy of the plugin above, which is moving to a repository of its own (#441), with the
+# ID and state the recorded transcripts hold. Not installed, and in a folder of its own: a folder is read for one plugin per ID.
+add_library(oscairn-test-sequencer MODULE ../core/engine/tests/test_sequencer.cpp)
+target_link_libraries(oscairn-test-sequencer PRIVATE oscairn_clap_headers)
+target_compile_options(oscairn-test-sequencer PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+set_target_properties(oscairn-test-sequencer PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugins")
 oscairn_add_plugin(oscairn_basic_synth oscairn-basic-synth basic-synth/basic_synth.cpp)
 # Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md), so the plugins sharing the folder
 # do not read it, and is installed the same way.

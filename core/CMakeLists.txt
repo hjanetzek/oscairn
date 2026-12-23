@@ -317,11 +317,11 @@ endif()
 
 add_executable(oscairn-sequencer-timing-test engine/tests/sequencer_timing.cpp)
 target_link_libraries(oscairn-sequencer-timing-test PRIVATE oscairn_engine)
-add_test(NAME sequencer-timing COMMAND oscairn-sequencer-timing-test $<TARGET_FILE:oscairn_step_sequencer>)
+add_test(NAME sequencer-timing COMMAND oscairn-sequencer-timing-test $<TARGET_FILE:oscairn-test-sequencer>)
 
 add_executable(oscairn-sequencer-tracks-test engine/tests/sequencer_tracks.cpp)
 target_link_libraries(oscairn-sequencer-tracks-test PRIVATE oscairn_engine)
-add_test(NAME sequencer-tracks COMMAND oscairn-sequencer-tracks-test $<TARGET_FILE:oscairn_step_sequencer>)
+add_test(NAME sequencer-tracks COMMAND oscairn-sequencer-tracks-test $<TARGET_FILE:oscairn-test-sequencer>)
 
 add_executable(oscairn-host-policy-test engine/tests/host_policy.cpp)
 target_link_libraries(oscairn-host-policy-test PRIVATE oscairn_plugin_host)
@@ -333,20 +333,20 @@ add_test(NAME chain-mono COMMAND oscairn-chain-mono-test $<TARGET_FILE:kick-clap
 
 add_executable(oscairn-midi-clock-test engine/tests/midi_clock.cpp)
 target_link_libraries(oscairn-midi-clock-test PRIVATE oscairn_engine)
-add_test(NAME midi-clock COMMAND oscairn-midi-clock-test $<TARGET_FILE:oscairn_step_sequencer>)
+add_test(NAME midi-clock COMMAND oscairn-midi-clock-test $<TARGET_FILE:oscairn-test-sequencer>)
 
 add_executable(oscairn-graph-test engine/tests/graph_test.cpp)
 target_link_libraries(oscairn-graph-test PRIVATE oscairn_engine)
-add_test(NAME graph COMMAND oscairn-graph-test $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_basic_synth>
+add_test(NAME graph COMMAND oscairn-graph-test $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:oscairn_basic_synth>
     $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:kick-clap-fixture-normal>)
 
 add_executable(oscairn-param-target-test engine/tests/param_target.cpp)
 target_link_libraries(oscairn-param-target-test PRIVATE oscairn_engine)
-add_test(NAME param-target COMMAND oscairn-param-target-test $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
+add_test(NAME param-target COMMAND oscairn-param-target-test $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:kick-clap-fixture-normal>)
 
 add_executable(oscairn-sequencer-params-test engine/tests/sequencer_params.cpp)
 target_link_libraries(oscairn-sequencer-params-test PRIVATE oscairn_engine)
-add_test(NAME sequencer-params COMMAND oscairn-sequencer-params-test $<TARGET_FILE:oscairn_step_sequencer>)
+add_test(NAME sequencer-params COMMAND oscairn-sequencer-params-test $<TARGET_FILE:oscairn-test-sequencer>)
 
 add_executable(oscairn-basic-synth-value-text-test engine/tests/basic_synth_value_text.cpp)
 target_link_libraries(oscairn-basic-synth-value-text-test PRIVATE oscairn_engine ${CMAKE_DL_LIBS})
@@ -537,7 +537,7 @@ set_tests_properties(widget-data PROPERTIES TIMEOUT 30)
 oscairn_rust_worker(oscairn-size-hostile-worker oscairn_size_hostile_worker_main)
 add_test(NAME worker-host COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker>
     $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-audio-fixture> $<TARGET_FILE:oscairn_transpose>
-    $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_basic_synth>
+    $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:oscairn-test-sequencer> $<TARGET_FILE:oscairn_basic_synth>
     $<TARGET_FILE:oscairn-size-hostile-worker>)
 set_tests_properties(worker-host PROPERTIES TIMEOUT 60)
 # RFC 0019: a plugin's window opens, edits and closes while audio plays, also over a restart of its worker (#126).
@@ -847,12 +847,12 @@ add_executable(oscairn-plugin-selection-test engine/tests/plugin_selection.cpp)
 target_link_libraries(oscairn-plugin-selection-test PRIVATE oscairn_control)
 target_include_directories(oscairn-plugin-selection-test PRIVATE clap-host/tests)
 add_test(NAME plugin-selection COMMAND oscairn-plugin-selection-test
-    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_step_sequencer>
+    $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn-test-sequencer>
     $<TARGET_FILE:oscairn-plugin-scan> $<TARGET_FILE:kick-clap-fixture-crash>)
 set_tests_properties(plugin-selection PROPERTIES TIMEOUT 30)
 if(OSCAIRN_LV2)
     add_test(NAME plugin-selection-lv2 COMMAND oscairn-plugin-selection-test
-        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn_step_sequencer>
+        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-delay> $<TARGET_FILE:oscairn-test-sequencer>
         $<TARGET_FILE:oscairn-plugin-scan> $<TARGET_FILE:kick-clap-fixture-crash>
         "${CMAKE_CURRENT_BINARY_DIR}/lv2-host/tests/test fixture.lv2")
     set_tests_properties(plugin-selection-lv2 PROPERTIES TIMEOUT 30)
@@ -1133,13 +1133,13 @@ set_tests_properties(worker-recovery PROPERTIES TIMEOUT 60 ENVIRONMENT OSCAIRN_W
 # The existing graph tests again, with every CLAP plugin in a worker: native sound and effect
 # contexts, sound assets and tails across the boundary included (RFC 0010 step 5).
 set(worker_tests
-    "graph|oscairn-graph-test|$<TARGET_FILE:oscairn_step_sequencer>|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:kick-clap-fixture-normal>"
+    "graph|oscairn-graph-test|$<TARGET_FILE:oscairn-test-sequencer>|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:kick-clap-fixture-normal>"
     "pressure|oscairn-pressure-test|$<TARGET_FILE:oscairn_basic_synth>"
     "sound-contexts|oscairn-sound-contexts-test|$<TARGET_FILE:oscairn_basic_synth>"
     "effect-contexts|oscairn-effect-contexts-test|$<TARGET_FILE:oscairn-test-delay>|$<TARGET_FILE:oscairn_basic_synth>"
     "clap-presets|oscairn-clap-presets-test|$<TARGET_FILE:kick-clap-fixture-normal>"
     "chain-mono|oscairn-chain-mono-test|$<TARGET_FILE:kick-clap-fixture-normal>"
-    "param-target|oscairn-param-target-test|$<TARGET_FILE:oscairn_step_sequencer>|$<TARGET_FILE:kick-clap-fixture-normal>"
+    "param-target|oscairn-param-target-test|$<TARGET_FILE:oscairn-test-sequencer>|$<TARGET_FILE:kick-clap-fixture-normal>"
     "audio-routing|oscairn-audio-routing-test|$<TARGET_FILE:oscairn-audio-fixture>"
     "graph-lifecycle|oscairn-graph-lifecycle-test|$<TARGET_FILE:oscairn-lifecycle-fixture>"
     "note-routing|oscairn-note-routing-test|$<TARGET_FILE:oscairn_basic_synth>|$<TARGET_FILE:oscairn-lifecycle-fixture>|$<TARGET_FILE:kick-clap-fixture-normal>"
