@@ -945,8 +945,18 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "params.list" => {
             fields(p, &["node"])?;
             let n = node(session, p.member("node"))?;
-            let values: Vec<String> = session.parameters(n).map_err(|e| invalid(&e))?.iter().map(param_json).collect();
-            Ok(format!(r#"{{"node":{n},"parameters":{}}}"#, join(&values)))
+            let parameters = session.parameters(n).map_err(|e| invalid(&e))?;
+            // The pages, tabs and value icons the plugin declares, each only where it does.
+            let editor = session.graph().node(n).map(|x| x.host.descriptor(|d| d.editor.clone())).unwrap_or_default();
+            let placed: BTreeMap<u32, String> = editor.params.iter().map(|(id, tab, icons)| (*id, placed_json(*tab, icons))).collect();
+            let values: Vec<String> = parameters.iter().map(|v| param_json(v, placed.get(&v.id).map_or("", String::as_str))).collect();
+            let tabs: Vec<String> = editor
+                .tabs
+                .iter()
+                .map(|(id, parent, name)| format!(r#"{{"id":{id},"parent":{parent},"name":{}}}"#, json::quote(&name.to_string_lossy())))
+                .collect();
+            let tabs = if tabs.is_empty() { String::new() } else { format!(r#","uiTabs":{}"#, join(&tabs)) };
+            Ok(format!(r#"{{"node":{n},"parameters":{}{tabs}}}"#, join(&values)))
         }
         "params.get" | "params.set" => params_values(session, p, method == "params.set"),
         "params.text" => {
@@ -1370,8 +1380,16 @@ fn field_name(field: u32) -> String {
 }
 const WIDGET_RANGE: u32 = 6;
 
-/// A parameter as params.list writes it: its rich view's fields, a time field's seconds and an algorithm's routings too.
-fn param_json(v: &crate::session::ParamInfo) -> String {
+/// The declared page or tab a parameter is on and its values' icons, as params.list ends the parameter with them.
+fn placed_json(tab: u32, icons: &[u8]) -> String {
+    let on = if tab == 0 { String::new() } else { format!(r#","uiTab":{tab}"#) };
+    let icons: Vec<String> = icons.iter().map(u8::to_string).collect();
+    if icons.is_empty() { on } else { format!(r#"{on},"valueIcons":{}"#, join(&icons)) }
+}
+
+/// A parameter as params.list writes it: its rich view's fields, a time field's seconds and an algorithm's routings too,
+/// then what its plugin declares of its place and icons (`placed_json`).
+fn param_json(v: &crate::session::ParamInfo, placed: &str) -> String {
     let mut view = String::new();
     if v.view != 0 {
         view = format!(r#","view":{},"field":{},"index":{}"#, v.view, json::quote(&field_name(v.field)), v.index);
@@ -1392,7 +1410,7 @@ fn param_json(v: &crate::session::ParamInfo) -> String {
         }
     }
     format!(
-        r#"{{"id":{},"name":{},"minimum":{},"maximum":{},"defaultValue":{},"stepped":{},"flags":{},"module":{},"widget":{},"priority":{},"group":{}{}{}{view}}}"#,
+        r#"{{"id":{},"name":{},"minimum":{},"maximum":{},"defaultValue":{},"stepped":{},"flags":{},"module":{},"widget":{},"priority":{},"group":{}{}{}{view}{placed}}}"#,
         v.id,
         json::quote(&v.name.to_string_lossy()),
         encode(v.minimum),

@@ -188,6 +188,7 @@ namespace oscairn
                 voiceBudget_ = r.u8(); honorsVolume_ = r.u8();
                 sysexIn_ = r.u8(); sysexOut_ = r.u8();
                 wants_ = r.u8();
+                descriptor_.editor = readEditor(r);
                 revision_ = oscairn_worker_host_parameter_revision(node_);
             }
             ~RustWorkerHost() override { oscairn_worker_host_free(node_); }
@@ -207,7 +208,7 @@ namespace oscairn
                     std::string blob;
                     if(!oscairn_worker_host_parameters(node_, keep, &blob)) return;
                     Reader r; r.data = std::move(blob);
-                    try { parameters_ = readParameters(r); revision_ = revision; } catch(const std::exception&) {}
+                    try { auto parameters = readParameters(r); descriptor_.editor = readEditor(r); parameters_ = std::move(parameters); revision_ = revision; } catch(const std::exception&) {}
                 }
             }
             uint64_t parameterRevision() const noexcept override { return revision_; } // moves once parameters_ holds the rescan

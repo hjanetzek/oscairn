@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -214,7 +215,12 @@ void allowance(const std::string& worker, const std::string& fixture)
 void rescan(const std::string& worker, const std::string& fixture)
 {
     constexpr uint32_t frames = 64;
+    setenv("KICK_FIXTURE_UI_TABS", "1", 1); // the worker's too: it declares pages, tabs and icons, and mode 3 its own default
     auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", 48000, frames, oscairn::ProcessingMode::Offline);
+    auto lastTab = [&] { const auto& t = remote->descriptor().editor.tabs; return t.size() == 4 ? std::to_string(t[3].id) + "<" + std::to_string(t[3].parent) + " " + t[3].name : std::string(); };
+    const auto placed = remote->descriptor().editor.params;
+    check(lastTab() == "12<1 Modes" && placed.size() == 3 && placed[0].tab == 1 && placed[2].id == 9 && placed[2].tab == 12 &&
+          placed[2].icons == std::vector<uint8_t>{OSCAIRN_ICON_SINE, OSCAIRN_ICON_SAW, 0, OSCAIRN_ICON_NOISE, 0}, "the declared pages, tabs and icons cross the worker");
     auto toggle = [&] { for(const auto& p : remote->parameters()) if(p.id == 8) return p; return kick::clap::Parameter{}; };
     const auto revision = remote->parameterRevision();
     check(toggle().id == 8 && !(toggle().flags & CLAP_PARAM_IS_HIDDEN), "the Toggle shows at first");
@@ -226,6 +232,12 @@ void rescan(const std::string& worker, const std::string& fixture)
     for(int i = 0; i < 50 && remote->parameterRevision() == revision; ++i) { remote->service(); usleep(2000); }
     check(remote->parameterRevision() != revision && (toggle().flags & CLAP_PARAM_IS_HIDDEN) && toggle().group == 5 && remote->parameterValue(9) == 3,
           "the rescan in the worker hides the Toggle on the engine's side, with a new revision");
+    check(toggle().defaultValue == 1 && remote->parameterValue(8) == 0 && lastTab() == "12<1 Mode 3", "with the mode's default and tabs");
+    // Its worker killed: the one started again describes the plugin as the first did, so it is the same plugin, declared tabs included.
+    check(std::system(("pkill -KILL -P " + std::to_string(getpid()) + " -f oscairn-plugin-worker").c_str()) == 0, "a worker to kill");
+    for(int i = 0; i < 1500 && remote->statistics().restarts == 0; ++i) usleep(2000);
+    check(remote->statistics().restarts == 1 && remote->failure().empty(), "a plugin that declares tabs is restarted: " + remote->failure());
+    unsetenv("KICK_FIXTURE_UI_TABS");
 }
 
 // The plugin's own window (RFC 0019), shown by the worker: the fixture's effect floats one, so

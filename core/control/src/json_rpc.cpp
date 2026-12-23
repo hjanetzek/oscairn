@@ -2570,6 +2570,19 @@ namespace oscairn
                 };
                 fields(p, {"node"});
                 const auto n = node(c, member(p,"node"));
+                // The pages, tabs and value icons the plugin declares, each only where it does.
+                const auto declared = c.pluginEditor(n);
+                std::map<uint32_t, std::string> placed;
+                for(const auto& q : declared.params)
+                {
+                    auto& text = placed[q.id];
+                    if(q.tab) text = ",\"uiTab\":" + std::to_string(q.tab);
+                    std::vector<std::string> icons;
+                    for(const auto i : q.icons) icons.push_back(std::to_string(i));
+                    if(!icons.empty()) text += ",\"valueIcons\":" + join(icons);
+                }
+                std::vector<std::string> tabs;
+                for(const auto& t : declared.tabs) tabs.push_back("{\"id\":" + std::to_string(t.id) + ",\"parent\":" + std::to_string(t.parent) + ",\"name\":" + quote(t.name) + '}');
                 std::vector<std::string> values;
                 for( const auto& v : c.parameters(n) )
                     values.push_back( "{\"id\":" + std::to_string(v.id) + ",\"name\":" + quote(v.name) +
@@ -2578,8 +2591,8 @@ namespace oscairn
                         ",\"flags\":" + std::to_string(v.flags) + ",\"module\":" + quote(v.module) +
                         ",\"widget\":" + quote(widgetName(v.widget)) + ",\"priority\":" + std::to_string(v.priority) + ",\"group\":" + std::to_string(v.group) +
                         (v.widget == OSCAIRN_WIDGET_RANGE ? ",\"rangeHigh\":" + std::to_string(v.rangeHigh) : std::string()) +
-                        (v.role ? ",\"role\":" + quote(roleName(v.role)) : std::string()) + view(v) + '}' );
-                return "{\"node\":" + std::to_string(n) + ",\"parameters\":" + join(values) + '}';
+                        (v.role ? ",\"role\":" + quote(roleName(v.role)) : std::string()) + view(v) + (placed.count(v.id) ? placed.at(v.id) : std::string()) + '}' );
+                return "{\"node\":" + std::to_string(n) + ",\"parameters\":" + join(values) + (tabs.empty() ? std::string() : ",\"uiTabs\":" + join(tabs)) + '}';
             }
             if( method == "params.get" || method == "params.set" )
             {
