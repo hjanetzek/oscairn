@@ -63,27 +63,14 @@ pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
     }
-    let (Ok(a_meta), Ok(b_meta)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino()
+        let id = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        match (a_meta.volume_serial_number(), a_meta.file_index(), b_meta.volume_serial_number(), b_meta.file_index()) {
-            (Some(a_volume), Some(a_index), Some(b_volume), Some(b_index)) => a_volume == b_volume && a_index == b_index,
-            _ => false,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (a_meta, b_meta);
-        false
-    }
+    crate::sys::same_file(a, b)
 }
 
 /// Native effect-context resource counters (oscairn_effect_resources_t).
