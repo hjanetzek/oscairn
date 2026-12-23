@@ -3849,6 +3849,7 @@ fn cached_index_has(file: &Path, id: &str, least: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
