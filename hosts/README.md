@@ -4,8 +4,10 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
 
 - `render/`: `oscairn-render`, the headless file renderer used in CI, in Rust (`render/rust`) on the Rust graph.
 - `engine/rust/`: the engine's shell in Rust, `oscairn-engine-rust`: command line, managed lease, control socket, main loop
-  and the null device on the Rust `Session`. Built only with `OSCAIRN_CONTROL=rust`, for its tests (`engine-shell-*`), and not
+  and the null device on the Rust `Session`. Built with `OSCAIRN_CONTROL=rust` (below), for its tests (`engine-shell-*`), and not
   installed: `oscairn-engine` stays the C++ shell until the devices, MIDI, panel, profiles and sound assets are Rust too.
+  Its library (`src/lib.rs`, `engine/RustHost.h`) is the Rust that C++ shell links: the `Session` and its socket server, and
+  around them web repositories, a profile's session setup, preinstalled packages and Mackie surfaces.
 - `audio/`: shared audio/MIDI adapter. It opens the audio output (cpal, through `audio-device/`,
   behind the `AudioBackend` interface of `AudioBackend.h`) and all MIDI inputs and outputs (midir through the
   same library, on the desktops, and ALSA raw MIDI where a Linux kernel has no sequencer),
@@ -35,18 +37,21 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   control socket (`cargo run --bin oscairn-audio-rust -- --help` in `audio/rust`); no package installs it. What it
   lacks is listed at the top of those two files.
 - `engine/`: `oscairn-engine`, a console process that owns that audio/MIDI adapter and a
-  local JSON-RPC server. No JUCE GUI modules are linked. Closing a connected controller
+  local JSON-RPC server, on the Rust `Session` (`RustSession.h`, `RustEngine.h`). `-DOSCAIRN_CONTROL=cpp` builds it, the DAW
+  plugin and `control-replay` on the C++ one instead, until [RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)'s step 5
+  deletes that; it is still the default on Windows and in a sanitizer build. A build folder configured before the default
+  changed keeps `cpp` in its cache. No JUCE GUI modules are linked. Closing a connected controller
   does not close the audio engine or reset its transport/held notes.
 - `plugin-core/`: the DAW plugin's core ([RFC 0047](../docs/rfcs/0047-daw-plugin.md) step 1),
   a library every plugin format wraps: one Performance per instance, picked from the library and
   loaded on a control thread of its own while the DAW's blocks keep playing, its state the whole
   Performance as the engine saves it. No device layer: the DAW's blocks are the clock.
 - `plugin-core/rust/` and `plugin-clap/rust/`: the same core and its CLAP shell in Rust on the Rust `Session`
-  ([RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)), built and tested beside the C++ (`plugin-core-rust`,
-  `plugin-core-workers-rust`, `plugin-clap-rust`), and alone in following the DAW's tempo and transport,
-  playing every event of a dense block and resetting (`plugin-clap-transport`). `OSCAIRN_CONTROL=rust` makes `Oscairn.clap`, and the VST3 and AU around it,
-  from them; the C++ stays the default until that is the control layer's. With `OSCAIRN_DAW_FORMATS` the Rust shell's VST3 and
-  AU are built beside the C++ one's too, and each is played by a test host (`plugin-vst3-host-rust`, `plugin-auv2-host-rust`).
+  ([RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)), which make `Oscairn.clap` and the VST3 and AU around it (`plugin-core-rust`,
+  `plugin-core-workers-rust`, `plugin-clap`, and with `OSCAIRN_DAW_FORMATS` `plugin-vst3-host` and `plugin-auv2-host`). They alone
+  follow the DAW's tempo and transport, play every event of a dense block and reset (`plugin-clap-transport`). With
+  `OSCAIRN_CONTROL=cpp` those are the C++ core's and shell's, and the Rust ones are built and tested beside them, their tests'
+  names ending in `-rust`.
 - `process/`: process startup and lifetime locks for the engine, independent of JUCE (`EngineLease` for a `--managed`
   engine, `spawnChild`). The desktop app's own start and supervision of the engine is in the Rust UI (`ui/src/desktop.rs`).
 - The Rust UI, `oscairn-ui`, is in [`ui/`](../ui) and is not built by default ([Rust UI](../docs/rust-ui.md)).

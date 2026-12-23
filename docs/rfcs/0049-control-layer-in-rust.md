@@ -13,42 +13,24 @@ Checked when built and tested; the sections below say how.
 - [ ] 3. Transcript recorder, replay harness, and the C++ tests moved onto it (no port)
 - [ ] 4. The Session core in Rust, grown behind `OSCAIRN_CONTROL` and made the default
 
-  Inventory before the flip (2026-12-17, after the integration of the Rust json_protocol, recorder, host plumbing,
-  LocalServer, audition and Performance, and plugins and input branches):
-  - `OSCAIRN_CONTROL` picks only what `control-replay` replays. No host runs the Rust `Session`: `hosts/engine`,
-    `hosts/audio`, `hosts/common` and the DAW plugin core call the C++ (about 48 `Session` calls, 4 host callbacks,
-    `LocalServer` and `LocalClient`). The crate builds a staticlib, cross builds included, but nothing links it.
-  - Not answered in Rust (-32601): `parts.level`, `pan`, `solo`, `name`, `input`, `midiOut`, `addLane`,
-    `removeLane`, `lane`, `meters`, `fromSound`, `loadSound`, `saveSound` and `useVersion`; `wires.connect`,
-    `disconnect`, `mix`, `zones` and `meters`; `instruments.share`. All but `parts.useVersion`, `wires.connect`
-    and `instruments.share` are sent by the UI.
-  - Answered in part: `notes.controller` with `input`, `transport.set` with `clockOutputs` (-32601); `engine.timing`
-    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of shared
-    engines or sound assets (refused); exports of waveform
-    content; `properties.*` (none: CLAP has no properties).
-  - Answered without a transcript: `apps.*` and `engine.attach`/`release` (need a socket with descriptors),
-    `memory.reserve` for a running app, and the successful `budget.estimate` and `record.storage` (machine numbers).
-    Every other method has a transcript, and all 50 transcripts replay 0-diff through the Rust.
-  - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
-  - `process()` and `service()`: no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger. (Audio
-    inputs, external events, MIDI clock in and out, MIDI outputs and the held-key ledger came with slice 2.)
-  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests where no host lends the
-    C++ store or asks for the Rust one (`Session::use_own_assets`, the DAW plugin alone so far), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
-    last open's times, and an instance kept warm's idle time.
-  - The engine host on rust (slice 2): no session setup from a device profile (budget, memory classes, repositories,
-    capture policy), no preinstalled packages, no Mackie surfaces.
-  - The DAW plugin in Rust (#23, `hosts/plugin-core/rust`, `hosts/plugin-clap/rust`): every check of the C++ one's tests
-    passes on it, and `OSCAIRN_CONTROL=rust` ships it as `Oscairn.clap`. Its sound assets come from the data folder's store in
-    Rust (`core/control/rust/src/asset_store.rs`), for plugins in process and in workers, on macOS and Linux. Before
-    `plugin_core.cpp` and `clap_plugin.cpp` can go: Performances the Rust `Session` still refuses (shared engines), LV2
-    plugins, which its build leaves out so far, and a sample pack torn by a stopped append, which the C++ store repairs and the Rust one refuses.
-  - The engine host itself in Rust (#23, `hosts/engine/rust`): the shell (command line, lease, socket, main loop) and the
-    null device call the Rust `Session` directly, tested as `engine-shell-*` beside the C++ one. Before it can replace
-    `hosts/engine/main.cpp` and `hosts/process`: its joining to the Rust `AudioEngine` (`hosts/audio/rust`'s
-    `audio_host`: devices and MIDI) and device profiles (`hosts/common/rust`), the panel and keyboard, the sound asset store lent to plugins (`core/plugin-host/src/assets.cpp`), web repositories, and Windows.
-  - Tests: about 140 ctest entries still drive only the C++ `Session`.
+  `OSCAIRN_CONTROL` defaults to `rust` (2026-12-23): `oscairn-engine` (still the C++ shell, #23 stage 7), the DAW plugin in
+  every format and `control-replay` are on the Rust `Session`. `cpp` stays as a way back until step 5, and is still the
+  default on Windows, where the engine cannot hand a socket to the Rust yet (`hosts/engine/RustEngine.h`), and in a sanitizer
+  build, whose fixtures the Rust cannot load. The box is ticked when the flip's conditions below hold everywhere. Left:
+  - the FANTOM: the timing below, on the unit, and the owner playing it;
+  - the corpus and tests on Linux aarch64 and Windows with the Rust `Session` in the engine;
+  - what the Rust `Session` still does less than the C++ (#819): some adds past the budget, memory left out of the estimate,
+    measured costs not given to the plugin hosts, a failed plugin kept warm, a switch over the budget not given up in steps,
+    and imports of shared parts and sound assets. `session.status` names no device channels (`audioInputs`, `audioOutputs`),
+    `mixedVersions` or `ringOut` counts;
+  - the DAW plugin: LV2 plugins, which its Rust build leaves out, and a sample pack torn by a stopped append, which the C++
+    store repairs and the Rust one (`core/control/rust/src/asset_store.rs`) refuses.
 
-  Slices left, one PR each, each with its transcripts 0-diff:
+  What step 5 waits for besides: the C++'s outputs recorded as vectors, the C++-only tests moved (about 140 ctest entries drove
+  only the C++ `Session` on 2026-12-17), a sanitizer build of the Rust, and the engine shell's own uses of the C++
+  (`hosts/audio`, `hosts/common`: stage 7).
+
+  The slices, one PR each, each with its transcripts 0-diff:
   1. A C seam over the Rust `Session` and `LocalServer` (the calls above), and `oscairn-engine` built with
      `OSCAIRN_CONTROL=rust` on desktop and device, still defaulting to cpp.
   2. `process()` and `service()` complete: audio inputs, external events, MIDI clock, MIDI outputs, the held-key
@@ -268,7 +250,7 @@ Size: 4 to 6 PRs.
 The Session core, the protocol, budget and admission, controls, packages and versions: what
 `Session` is, plus `JsonRpc`, `LocalServer` and `LocalClient`. It cannot be split across languages
 without seams through the middle of one class, so it is one step, built on main in sections behind
-a build option `OSCAIRN_CONTROL=cpp|rust` (default `cpp`), the way the engine core grew behind
+a build option `OSCAIRN_CONTROL=cpp|rust` (default `cpp` until the flip), the way the engine core grew behind
 `OSCAIRN_ENGINE_CORE`. Each PR adds a section and the transcripts and moved tests covering it must
 pass in the `rust` build. Methods not yet ported answer "method not found" in the `rust` build
 only. Nothing changes for a user until the flip.
