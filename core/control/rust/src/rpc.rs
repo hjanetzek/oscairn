@@ -463,6 +463,12 @@ fn host_failure(e: HostError) -> Failure {
     }
 }
 
+fn backup(method: &str, params: String) -> Result<String> {
+    let home = crate::files::data_home().map_err(|e| Failure::new(-32005, e))?;
+    oscairn_package::backup::jobs::answer(&home, method.strip_prefix("system.").unwrap_or(method), &format!("{{{params}}}"))
+        .map_err(|(code, message, reason)| Failure::with_data(code, message, if reason.is_empty() { "null".into() } else { format!(r#"{{"reason":{}}}"#, json::quote(&reason)) }))
+}
+
 fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
@@ -602,6 +608,32 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
                 oscairn_factory_reset::request(&data, mode).map_err(|e| Failure::new(-32005, e))?;
             }
             Ok(format!(r#"{{"pending":"{}"}}"#, oscairn_factory_reset::pending(&data).map_or("none", oscairn_factory_reset::Mode::word)))
+        }
+        // Backup and restore (RFC 0038): the work is a job on a thread of its own (core/package/rust/src/backup/jobs.rs).
+        "system.backupJob" | "system.backupCancel" => {
+            fields(p, &["job"])?;
+            backup(method, format!(r#""job":{}"#, integer(p.member("job"), u32::MAX)?))
+        }
+        "system.backup" | "system.restoreRead" | "system.restore" => {
+            fields(
+                p,
+                match method {
+                    "system.backup" => &["folder", "profile", "passphrase"],
+                    "system.restore" => &["folder", "profile", "settings", "passphrase"],
+                    _ => &["folder", "profile"],
+                },
+            )?;
+            let mut params = format!(r#""folder":{},"profile":{}"#, json::quote(string(p.member("folder"))?), json::quote(string(p.member("profile"))?));
+            if method == "system.restore" {
+                params += &format!(r#","settings":{}"#, boolean(p.member("settings"))?);
+            }
+            if p.member("passphrase").is_some() {
+                params += &format!(r#","passphrase":{}"#, json::quote(string(p.member("passphrase"))?));
+            }
+            if method != "system.restoreRead" && session.transport_state().playing {
+                return Err(Failure::with_data(-32005, "Stop the transport first", r#"{"reason":"playing"}"#));
+            }
+            backup(method, params)
         }
         "graph.get" => {
             fields(p, &[])?;

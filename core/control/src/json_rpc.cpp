@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "oscairn/json_rpc.h"
+#include "oscairn/backup.h"
 #include "oscairn/signing.h"
 #include <oscairn/hardware.h>
 #include "JsonInput.h"
@@ -1905,6 +1906,24 @@ namespace oscairn
                     if( !rust_reset_request(folder,int32_t(mode - modes)) ) throw Failure{-32005,"cannot write " + (dataHome() / "factory-reset").string()};
                 }
                 return std::string(R"({"pending":")") + modes[rust_reset_pending(folder)] + "\"}";
+            }
+            // Backup and restore (RFC 0038): the work is a job on a thread of its own (core/package/rust/src/backup/jobs.rs).
+            if( method == "system.backup" || method == "system.restoreRead" || method == "system.restore" || method == "system.backupJob" || method == "system.backupCancel" )
+            {
+                std::string params;
+                if( method == "system.backupJob" || method == "system.backupCancel" ) { fields(p,{"job"}); params = "\"job\":" + std::to_string(integer(member(p,"job"))); }
+                else
+                {
+                    if( method == "system.backup" ) fields(p,{"folder","profile","passphrase"});
+                    else if( method == "system.restore" ) fields(p,{"folder","profile","settings","passphrase"});
+                    else fields(p,{"folder","profile"});
+                    params = "\"folder\":" + quote(string(member(p,"folder"))) + ",\"profile\":" + quote(string(member(p,"profile")));
+                    if( method == "system.restore" ) params += std::string(",\"settings\":") + (boolean(member(p,"settings")) ? "true" : "false");
+                    if( member(p,"passphrase") ) params += ",\"passphrase\":" + quote(string(member(p,"passphrase")));
+                    if( method != "system.restoreRead" && c.transportState().playing ) throw Failure{-32005,"Stop the transport first",R"({"reason":"playing"})"};
+                }
+                try { return backup::call(std::string(method.substr(7)),'{' + params + '}'); }
+                catch( const backup::Refused& e ) { throw Failure{e.code,e.message,e.reason.empty() ? "null" : "{\"reason\":" + quote(e.reason) + '}'}; }
             }
             // The device panel's button lamps: by control name (the panel map's `lamp`) or lamp number.
             if( method == "panel.lamps" )
