@@ -31,8 +31,11 @@ Checked when built and tested; the sections below say how.
   open, a warning when storage is low) (#147)
 - [ ] 5. The support file: one action, reviewed before it is written, saved to USB, the computer or the web UI (#147)
   (built: the Diagnostics page saves it to a drive or a folder; there is no web UI yet, and no crash reports to put in)
-- [ ] 6. Backup and restore of the whole device, onto the same device, another model or the desktop (#149)
-- [ ] 7. Secrets in a backup: keys, pairings and network credentials, encrypted with a passphrase (#149)
+- [ ] 6. Backup and restore of the whole device, onto the same device, another model or the desktop (#149). Built: to and
+  from a folder, reviewed first, finished by the next start ([Backups](../library-archive.md#backups)). Not yet: missing
+  packages fetched, or whole ones in the backup, by the restore itself; encrypting the whole backup; a paired computer and the web UI
+- [ ] 7. Secrets in a backup: keys, pairings and network credentials, encrypted with a passphrase (#149). Built for signing
+  keys; there are no pairings (#182) or network credentials to back up yet
 - [ ] 8. Factory reset: settings only, or everything, with an erase as thorough as the hardware allows (#205)
   (begun: both choices, from Settings › About and `system.reset`, [as built](#as-built); left: the
   hold, the recovery at boot, reformatting the data partition, which needs #203, and the check on
@@ -85,10 +88,9 @@ What the code did on 2026-11-07, before steps 1, 2, 4 and 5 ([Built](#built-logs
   that moment. It has no history or times and falls when a node is removed. The audio device's
   own underruns and overruns are `audioUnderruns` beside it (RFC 0035), since the device started.
 - **Measurements** (RFC 0025) are kept in `measurements.json` in the data folder.
-- **Backup:** none. The library exports items as `.olib` archives with their samples and plugin
-  builds; the [architecture](../architecture.md) promises "one bundle format, three scopes: a
-  selection, a user export, and a full backup", and RFC 0006 speaks of full backups as a
-  retention choice, but nothing gathers settings, the trust store, keys or app data.
+- **Backup:** a folder with the library, samples, takes, settings, app data and, sealed by a passphrase, the signing keys
+  ([Backups](../library-archive.md#backups)), from the Settings app's Backup page or `system.backup`. The library also exports
+  items as `.olib` archives with their samples and plugin builds.
 - **Factory reset:** begun, [as built](#as-built).
 - Not checked here: whether the image runs BusyBox's `syslogd` and `klogd`, and whether its
   `/var/log` is on the root file system or in RAM. Step 1 settles it on the QEMU image.
@@ -330,6 +332,10 @@ suits USB: files are named by hash, so a second backup to the same folder writes
 changed. The archive limits (8 GiB in all, 2 GiB an entry) are too small for some sample
 collections; the `backup` kind needs larger ones or the folder form for large backups (an open
 question).
+
+As built, the folder form of the version 4 container (`library.json` and `blobs/` by hash) with a format of its own,
+`oscairn.backup`, since version 4 replaced the archive this section describes: it shares the container's reader and safety
+rules, not the package's parts, and packages are only listed in it.
 
 ### Secrets
 
