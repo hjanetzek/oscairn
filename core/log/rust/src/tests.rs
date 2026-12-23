@@ -57,7 +57,8 @@ fn a_line_has_its_time_level_source_and_process() {
         ('I', "no end"),
     ];
     assert_eq!(words(&all), expected, "a debug line and an empty one are left out");
-    assert!(all.iter().all(|l| l.source == "engine" && l.time >= before - 0.001 && l.time <= now()));
+    // A line's time is rounded to a millisecond, so it can be a little after now.
+    assert!(all.iter().all(|l| l.source == "engine" && l.time >= before - 0.001 && l.time <= now() + 0.001));
 }
 
 #[test]
