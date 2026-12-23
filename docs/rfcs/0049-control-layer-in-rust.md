@@ -18,17 +18,14 @@ Checked when built and tested; the sections below say how.
   default in a sanitizer build, whose fixtures the Rust cannot load. The box is ticked when the flip's conditions below hold everywhere. Left:
   - the FANTOM: the timing below, on the unit, and the owner playing it;
   - the corpus and tests on Linux aarch64 and Windows with the Rust `Session` in the engine;
-  - what the Rust `Session` still does less than the C++ (#819): some adds past the budget, memory left out of the estimate,
-    measured costs not given to the plugin hosts, a failed plugin kept warm, a switch over the budget not given up in steps,
-    and imports of shared parts and sound assets. `session.status` names no `mixedVersions` or `ringOut` counts, and under the
-    C++ shell no device channels (`audioInputs`, `audioOutputs`);
-  - the DAW plugin: LV2 plugins, which its Rust build leaves out, and a sample pack torn by a stopped append, which the C++
-    store repairs and the Rust one (`core/control/rust/src/asset_store.rs`) refuses.
+  - `session.status`: `mixedVersions` is always empty, and under the C++ shell no device channels are named (`audioInputs`,
+    `audioOutputs`). The budget and import gaps of #819 are closed;
+  - the DAW plugin: LV2 plugins, which its Rust build leaves out.
 
-  What step 5 waits for besides: the C++'s outputs recorded as vectors, the C++-only tests moved (about 140 ctest entries drove
-  only the C++ `Session` on 2026-12-17), a sanitizer build of the Rust, and the engine shell's own uses of the C++
-  (`hosts/audio`, `hosts/common`): the Rust shell has none, but is not the default yet and lacks Windows' stop event and
-  transport.
+  What step 5 waits for besides: the C++'s outputs recorded on Windows too (they are on macOS and Linux:
+  `core/test-support/recorded.rs`, `core/control/tests/vectors`), the C++-only tests moved, a sanitizer build of the Rust, and
+  the engine shell's own uses of the C++ (`hosts/audio`, `hosts/common`): the Rust shell has none, but is not the default yet
+  and lacks Windows' stop event and transport.
 
   The slices, one PR each, each with its transcripts 0-diff:
   1. A C seam over the Rust `Session` and `LocalServer` (the calls above), and `oscairn-engine` built with
