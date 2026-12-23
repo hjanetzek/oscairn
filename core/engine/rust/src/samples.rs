@@ -192,17 +192,25 @@ pub fn trailer(entries: &[([u8; ID_BYTES], u64, u64, u64)], at: u64) -> Vec<u8> 
 }
 
 #[cfg(test)]
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+
+#[cfg(test)]
 mod tests {
+    use super::recorded::Recorded;
     use super::*;
     use std::process::{Command, Stdio};
+
+    /// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+    static CPP: Recorded = Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/samples.txt"));
 
     // The C++ oracle (tests/samples_oracle.cpp) built once from the real samples.cpp, with the
     // samplepack include and library the ctest names in OSCAIRN_SAMPLEPACK_INCLUDE/LIB. Nothing here
     // opens a device; the oracle only runs the file's pure functions.
-    fn oracle() -> Option<std::path::PathBuf> {
+    fn oracle() -> std::path::PathBuf {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let include = std::env::var("OSCAIRN_SAMPLEPACK_INCLUDE").ok()?;
-        let lib = std::env::var("OSCAIRN_SAMPLEPACK_LIB").ok()?;
+        let include = std::env::var("OSCAIRN_SAMPLEPACK_INCLUDE").expect("OSCAIRN_SAMPLEPACK_INCLUDE, which ctest sets");
+        let lib = std::env::var("OSCAIRN_SAMPLEPACK_LIB").expect("OSCAIRN_SAMPLEPACK_LIB, which ctest sets");
         let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), std::path::PathBuf::from);
         std::fs::create_dir_all(&target).unwrap();
         let out = target.join("samples-oracle");
@@ -223,7 +231,7 @@ mod tests {
             .output()
             .expect("runs the C++ compiler");
         assert!(built.status.success(), "the oracle does not build:\n{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
-        Some(out)
+        out
     }
 
     fn run_oracle(oracle: &std::path::Path, script: &[u8]) -> String {
@@ -310,11 +318,6 @@ mod tests {
 
     #[test]
     fn differential() {
-        let Some(oracle) = oracle() else {
-            eprintln!("samples differential: skipped (OSCAIRN_SAMPLEPACK_INCLUDE/LIB not set)");
-            return;
-        };
-
         // The fixtures the C++ tests of samples.cpp use (sample_store.cpp): the all-zero and all-'a'
         // ids, and the "sample:"/"waveform:" content references.
         let mut cases = vec![
@@ -424,7 +427,7 @@ mod tests {
         for case in &cases {
             render(case, &mut script);
         }
-        let out = run_oracle(&oracle, &script);
+        let out = CPP.text(&script, || run_oracle(&oracle(), &script));
         let lines: Vec<&str> = out.split('\n').collect();
         assert_eq!(lines.len(), cases.len() + 1, "the oracle printed one line per case");
         for (i, case) in cases.iter().enumerate() {

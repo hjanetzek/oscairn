@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/cpal_live.txt"));
+
 struct Counting;
 thread_local! { static COUNTING: Cell<bool> = const { Cell::new(false) }; }
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +114,14 @@ fn devices(folder: &Path) {
     std::env::set_var("ALSA_CONFIG_PATH", format!("/usr/share/alsa/alsa.conf:{}", conf.display()));
 }
 
+/// `answer` with a list's devices the test's own: the others are the machine's.
+fn of_the_test(answer: &str) -> String {
+    match answer.strip_prefix("list\t") {
+        Some(names) => names.split('\t').filter(|name| name.contains("Test ")).fold("list".into(), |line, name| line + "\t" + name),
+        None => answer.into(),
+    }
+}
+
 /// CpalBackend.cpp's answers to `commands`, a line each, from the library cargo built beside this test.
 fn oracle(folder: &Path, commands: &str) -> Vec<String> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -195,9 +208,10 @@ fn live_streams_match_the_cpp_and_play_what_the_sink_wrote() {
             }
         });
     }
-    let cpp = oracle(&folder, &commands);
+    let cpp = CPP.text(&commands, || oracle(&folder, &commands).iter().map(|line| of_the_test(line)).collect::<Vec<_>>().join("\n"));
+    let cpp: Vec<_> = cpp.lines().collect();
     for ((command, cpp), rust) in commands.lines().zip(&cpp).zip(&rust) {
-        assert_eq!(cpp, rust, "{command}");
+        assert_eq!(*cpp, of_the_test(rust), "{command}");
     }
     assert_eq!(cpp.len(), rust.len());
     assert!(rust.iter().filter(|l| l.contains("played 1")).count() == 3, "the streams that play did not open: {rust:#?}");

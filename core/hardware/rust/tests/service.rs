@@ -12,6 +12,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/service.txt"));
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = manifest.join("tests/service_oracle.cpp");
@@ -47,6 +52,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn oracle() -> String {
+    CPP.text(std::fs::read(profile_path()).expect("the simulated profile"), ask_cpp)
+}
+
+fn ask_cpp() -> String {
     let child = Command::new(&*ORACLE).arg(profile_path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
     let out = child.wait_with_output().expect("waits for the oracle");
     assert!(out.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&out.stderr));

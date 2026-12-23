@@ -46,6 +46,11 @@ fn link_args(lib: &str) -> Vec<String> {
     }
 }
 
+#[path = "../../../test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+static CPP: recorded::Recorded = recorded::Recorded::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/patch.txt"));
+
 /// The oracle, built once: the C++ Patch as a program reading a script from stdin.
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -92,13 +97,12 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 /// A bundle the oracle loads: tests/manifest.ttl.in with its @-variables filled as
 /// tests/CMakeLists.txt fills them, and tests/fixture.ttl with `extra` appended. The default bundle
 /// is the fixture unchanged.
-fn bundle(extra: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn bundle(name: &str, extra: &str) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // CMake's CMAKE_SHARED_MODULE_SUFFIX is .so on macOS and Linux and .dll on Windows; Rust's
     // DLL_SUFFIX is .dylib on macOS, so the suffix is mapped.
     let suffix = if cfg!(windows) { ".dll" } else { ".so" };
-    let bundle = std::env::temp_dir().join(format!("oscairn-patch-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let bundle = recorded::folder(name);
     std::fs::create_dir_all(&bundle).expect("the bundle directory");
     let manifest_ttl = std::fs::read_to_string(manifest.join("../tests/manifest.ttl.in")).expect("reads tests/manifest.ttl.in");
     std::fs::write(bundle.join("manifest.ttl"), manifest_ttl.replace("@CMAKE_SHARED_MODULE_SUFFIX@", suffix)).expect("writes the bundle's manifest.ttl");
@@ -107,18 +111,25 @@ fn bundle(extra: &str) -> PathBuf {
     bundle
 }
 
-static BUNDLE: LazyLock<PathBuf> = LazyLock::new(|| bundle(""));
+static BUNDLE: LazyLock<PathBuf> = LazyLock::new(|| bundle("patch", ""));
 
 /// A bundle with a third writable property, typed Path by this RDF. The fixture's own two writable
 /// properties are Float and String, so a FilePath value fails the type check on both sides before
 /// request's Path arm runs; the C++ constructor reads this property's type from the bundle and the
 /// Rust side takes it from the oracle's own `properties` output.
 static PATH_BUNDLE: LazyLock<PathBuf> = LazyLock::new(|| {
-    bundle("\n@prefix patch: <http://lv2plug.in/ns/ext/patch#> .\n<urn:oscairn:test:state> patch:writable <urn:oscairn:test:file> .\n<urn:oscairn:test:file> rdfs:range atom:Path; rdfs:label \"File\" .\n")
+    bundle("patch-path", "\n@prefix patch: <http://lv2plug.in/ns/ext/patch#> .\n<urn:oscairn:test:state> patch:writable <urn:oscairn:test:file> .\n<urn:oscairn:test:file> rdfs:range atom:Path; rdfs:label \"File\" .\n")
 });
 
 /// The oracle's output for `script` on stdin, with the bundle at `bundle`.
 fn run_oracle(bundle: &std::path::Path, script: &str) -> String {
+    let file = |name: &str| std::fs::read_to_string(bundle.join(name)).expect("the bundle's file");
+    let question = [&file("fixture.ttl"), &file("manifest.ttl"), script].join("\n");
+    // lilv gives the properties in the order of its nodes' addresses, which changes from process to process, and the IDs with it.
+    CPP.changing(question, || ask_cpp(bundle, script))
+}
+
+fn ask_cpp(bundle: &std::path::Path, script: &str) -> String {
     let mut child = Command::new(&*ORACLE).arg(bundle).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
     let mut stdin = child.stdin.take().expect("the oracle's stdin");
     let script = script.to_string();

@@ -71,7 +71,7 @@ the fresh IDs a save makes (FRESH fields holding 16 hex digits).
 Audio hashes, and the hashes and plugin platforms of a files answer (MACHINE), are compared only with --audio,
 between runs on one machine.
 
-  replay.py run [--socket] [--messages] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
+  replay.py run [--socket] [--messages] [--answers FILE] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
       Replays each transcript through each driver: the first driver's run is compared with the
       transcript, each later one with the first, audio included (the Rust against the C++, or a
       second run of one build for determinism). With --socket the drivers carry each client's
@@ -80,6 +80,12 @@ between runs on one machine.
       limit, are left out of the comparison, with what they answered. With --messages each later
       run's error messages are compared with the first's too (not the transcript's: an error from
       the system is worded by the machine replaying).
+      With --answers FILE each run's error messages and hashes are compared with the C++'s, kept in FILE by record:
+      what a transcript does not hold, or holds for one machine only.
+  replay.py record [--socket] [--merge] --answers FILE --driver D [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
+      Writes into FILE what the driver answers, for the transcripts given. With --merge, run on another machine, an answer
+      that differs from FILE's is the machine's: an error message is kept beside FILE's (either is right), a hash is
+      struck out (null) and not compared.
   replay.py bless --driver D [--fixture KEY=PATH]... TRANSCRIPT...
       Writes into each transcript what the driver answers now, normalized, in place of its answers;
       its requests, host lines, comments and repeats stay as they are. Read the diff.
@@ -88,6 +94,7 @@ between runs on one machine.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -412,11 +419,131 @@ def options(argv):
     return drivers, fixtures, rest
 
 
+def spoken(lines, transcript, socket=False):
+    """What the lines answer that the transcript does not hold: {place: [error messages and hashes, in order]}. A place is
+    how many compared lines come before it; one a socket leaves out has a + (over_socket)."""
+    masked = {line.split()[2].decode() for line in transcript if line.startswith(b'# mask ') and len(line.split()) == 3}
+    left_out = {line.split()[2].decode() for line in transcript if line.startswith(b'# ignore ') and len(line.split()) == 3}
+    found, place = {}, 0
+
+    def walk(value, machine):
+        if not isinstance(value, Pairs):
+            return [x for v in value for x in walk(v, machine)] if isinstance(value, list) else []
+        keys = {k: v for k, v in value}
+        volatile = isinstance(keys.get('json'), Pairs) and any(k in VOLATILE_JSON for k, _ in keys['json'])
+        out = []
+        for k, v in value:
+            if k in masked or (k == 'sha256' and volatile):
+                continue
+            if k == 'error' and 'jsonrpc' in keys and isinstance(v, Pairs):
+                out += [m for name, m in v if name == 'message']
+            elif machine and k in MACHINE:
+                out.append(json.dumps(v) if isinstance(v, (Pairs, list)) else v)
+            else:
+                out += walk(v, machine)
+        return out
+
+    every = events(normalize(lines))
+    kept = {id(e) for e in over_socket(every)}
+    for e in every:
+        over, value = id(e) not in kept, None
+        if e[2] == b'<':
+            try:
+                value = json.loads(e[3].decode('utf-8'), object_pairs_hook=Pairs)
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if isinstance(value, Pairs) and dict(value).get('method') in left_out:
+            continue
+        place += not over
+        if e[4].startswith(b'poll ') or (over and socket):
+            continue
+        said = walk(value, e[4].startswith((b'render ', b'files ')))
+        if said:
+            found.setdefault(f'{place}+' if over else str(place), []).extend(said)
+    return found
+
+
+def read_answers(path):
+    """The file record writes: a transcript's name on a line, then a line for each place in it, its answers as JSON."""
+    kept, name = {}, None
+    for line in lines_of(path):
+        if line.startswith(b'  '):
+            place, said = line.decode('utf-8').strip().split(' ', 1)
+            kept[name][place] = json.loads(said)
+        elif not line.startswith(b'#'):
+            name = line.decode('utf-8')
+            kept[name] = {}
+    return kept
+
+
+def against_answers(kept, got, limit=5):
+    """The differences between a transcript's kept answers and a run's, as text; null is any answer, a list any of its."""
+    def fits(x, y):
+        return x is None or (y in x if isinstance(x, list) else x == y)
+
+    out = []
+    for place in sorted(set(kept) | set(got), key=lambda p: (int(p.rstrip('+')), p)):
+        a, b = kept.get(place, []), got.get(place, [])
+        if len(a) != len(b) or any(not fits(x, y) for x, y in zip(a, b)):
+            out.append(f'at {place}: the C++ answered {a}\n        got {b}')
+    return out[:limit]
+
+
+def merged(kept, answer):
+    """A kept answer with another machine's to the same line."""
+    if kept is None or kept == answer or (isinstance(kept, list) and answer in kept):
+        return kept
+    if re.fullmatch(r'[0-9a-f]{16,}|\[.*\]|(macos|linux|windows)-\w+', answer):  # a hash, or a package's or this platform
+        return None
+    return (kept if isinstance(kept, list) else [kept]) + [answer]
+
+
+def record(argv):
+    socket, merge = '--socket' in argv, '--merge' in argv
+    argv = [a for a in argv if a not in ('--socket', '--merge')]
+    file, argv = value_of('--answers', argv)
+    drivers, fixtures, paths = options(argv)
+    if len(drivers) != 1 or not paths or not file:
+        sys.exit(__doc__)
+    kept = read_answers(file) if os.path.exists(file) else {}
+    for path in transcripts(paths):
+        name = os.path.basename(path)
+        got, error = replay(drivers[0], fixtures, path, socket)
+        if error:
+            sys.exit(f'{path}: {error}')
+        said = spoken(got, lines_of(path), socket)
+        if merge:
+            before = kept[name]
+            for place, answers in said.items():
+                if len(before[place]) != len(answers):
+                    sys.exit(f'{path}: {len(answers)} answers at {place}, kept {len(before[place])}')
+                before[place] = [merged(x, y) for x, y in zip(before[place], answers)]
+        else:
+            kept[name] = said
+    with open(file, 'wb') as f:
+        f.write(b'# What the C++ control layer answered to each transcript: error messages and hashes (replay.py record)\n')
+        for name in sorted(kept):
+            f.write(name.encode() + b'\n')
+            for place, answers in kept[name].items():
+                f.write(f'  {place} {json.dumps(answers, ensure_ascii=False)}\n'.encode('utf-8', 'surrogateescape'))
+    return 0
+
+
+def value_of(option, argv):
+    """The option's value and the arguments without it; None when it is not given."""
+    if option not in argv[:-1]:
+        return None, argv
+    i = argv.index(option)
+    return argv[i + 1], argv[:i] + argv[i + 2:]
+
+
 def run(argv):
     socket, messages = '--socket' in argv, '--messages' in argv
-    drivers, fixtures, paths = options([a for a in argv if a not in ('--socket', '--messages')])
+    file, argv = value_of('--answers', [a for a in argv if a not in ('--socket', '--messages')])
+    drivers, fixtures, paths = options(argv)
     if not drivers or not paths:
         sys.exit(__doc__)
+    answers = read_answers(file) if file else {}
     failed = 0
     for path in transcripts(paths):
         name = os.path.basename(path)
@@ -432,6 +559,12 @@ def run(argv):
             against, audio = (recorded, False) if first is None else (first, True)
             problems += [f'run {n + 1} against {"the transcript" if first is None else "run 1"}: {d}'
                          for d in compare(against, got, audio, socket=socket, messages=((messages and first is not None) or recorded_messages), notices=recorded_notices)]
+            if file:
+                if name in answers:
+                    held = {place: said for place, said in answers[name].items() if not (socket and place.endswith('+'))}
+                    problems += [f'run {n + 1}, {d}' for d in against_answers(held, spoken(got, recorded, socket))]
+                else:
+                    problems.append(f'{file} has no answers for it: replay.py record')
             first = got if first is None else first
         print(f'{"ok" if not problems else "DIFFERS"}: {name}')
         for p in problems:
@@ -714,9 +847,22 @@ def self_test():
             failures.append('bless: an ignored notification displaced an answer')
     except ValueError as e:
         failures.append(f'bless ignored notification: {e}')
+    # Kept answers: messages and hashes the comparison above leaves out, held to the C++'s and to another machine's.
+    kept = spoken(base, base)
+    if kept != {'6': ['Unknown node'], '10': ['0123456789abcdef']}:
+        failures.append(f'answers: not what base says: {kept}')
+    if against_answers(kept, kept):
+        failures.append('answers: a run differs from itself')
+    for name, old, new in (('a message', b'Unknown node', b'No such node'), ('a hash', b'0123456789abcdef', b'fedcba9876543210')):
+        if not against_answers(kept, spoken(changed(old, new), base)):
+            failures.append(f'answers: {name} changed and was let through')
+    if merged('a b', 'a c') != ['a b', 'a c'] or merged(['a b', 'a c'], 'a c') != ['a b', 'a c'] or merged('0' * 64, '1' * 64) is not None:
+        failures.append("answers: another machine's are not merged")
+    if against_answers({'1': [['a', 'b'], None]}, {'1': ['b', 'x']}) or not against_answers({'1': [['a', 'b']]}, {'1': ['c']}):
+        failures.append('answers: a merged answer is not held')
     for f in failures:
         print('FAIL: ' + f)
-    print(f'{len(same) + len(differ) + 31 - len(failures)} of {len(same) + len(differ) + 31} comparison checks pass')
+    print(f'{len(same) + len(differ) + 37 - len(failures)} of {len(same) + len(differ) + 37} comparison checks pass')
     return 1 if failures else 0
 
 
@@ -724,6 +870,8 @@ if __name__ == '__main__':
     command = sys.argv[1] if len(sys.argv) > 1 else ''
     if command == 'run':
         sys.exit(run(sys.argv[2:]))
+    if command == 'record':
+        sys.exit(record(sys.argv[2:]))
     if command == 'bless':
         sys.exit(bless(sys.argv[2:]))
     if command == 'normalize' and len(sys.argv) == 3:

@@ -9,6 +9,16 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+#[path = "../../../../core/test-support/recorded.rs"]
+mod recorded;
+/// What the C++ answered; it is built and asked only with OSCAIRN_ORACLE set.
+/// A number past an int's range is another int on x86-64 than on arm64, in both languages.
+static CPP: recorded::Recorded = recorded::Recorded::new(if cfg!(target_arch = "x86_64") {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/json-x86_64.txt")
+} else {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recorded/json-arm64.txt")
+});
+
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../../..");
@@ -95,14 +105,23 @@ fn dump(value: &Value, out: &mut String) {
     }
 }
 
-fn run(cases: &[Vec<u8>]) -> String {
+fn framed(cases: &[Vec<u8>]) -> Vec<u8> {
     let mut input = Vec::new();
     for case in cases {
         input.extend_from_slice(&(case.len() as u32).to_ne_bytes());
         input.extend_from_slice(case);
     }
+    input
+}
+
+fn run(cases: &[Vec<u8>]) -> String {
+    let input = framed(cases);
+    CPP.text(&input, || ask_cpp(&input))
+}
+
+fn ask_cpp(input: &[u8]) -> String {
     let mut child = Command::new(&*ORACLE).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
-    child.stdin.take().expect("the oracle's stdin").write_all(&input).expect("writes the oracle's input");
+    child.stdin.take().expect("the oracle's stdin").write_all(input).expect("writes the oracle's input");
     let output = child.wait_with_output().expect("waits for the oracle");
     assert!(output.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).expect("the oracle's output is ASCII")
@@ -203,6 +222,8 @@ fn deeply_nested_input_does_not_overflow_the_rust_stack() {
     let mut case = vec![b'['; 2048];
     case.extend_from_slice(b"0");
     case.extend(std::iter::repeat_n(b']', 2048));
-    let expected = run(&[case.clone()]);
-    assert_eq!(expected, rust(&[case]));
+    // Each depth's text again within the next: megabytes, recorded as their hash.
+    let summary = |out: String| format!("{} {:016x}", out.len(), recorded::hash(out.as_bytes()));
+    let expected = CPP.text("deeply nested", || summary(ask_cpp(&framed(&[case.clone()]))));
+    assert_eq!(expected, summary(rust(&[case])));
 }
