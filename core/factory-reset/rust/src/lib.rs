@@ -39,11 +39,13 @@ const REQUEST: &str = "factory-reset";
 
 /// What a settings reset removes, in whichever of the two folders has it. A new setting's file belongs here. Not here:
 /// what the user made or installed (the themes too), and repositories.json and trust.json, which installed packages update by.
-const SETTINGS: [&str; 18] = [
-    // The UI's (ui/src/settings.rs, settings_look.rs, apps/mod.rs).
+const SETTINGS: [&str; 19] = [
+    // The UI's (ui/src/settings.rs, settings_look.rs, apps/mod.rs, shell/home_glue.rs, apps/host.rs, which measures apps).
+    "app-memory.json",
     "appearance.txt",
     "apps.json",
     "control-popup.txt",
+    "home.json",
     "keyboard.txt",
     "library-view.txt",
     "routing-view.txt",
@@ -60,8 +62,6 @@ const SETTINGS: [&str; 18] = [
     "keep-tempo",
     "library/last.json",
     "measurements.json",
-    // The JUCE app's, no longer read.
-    "app-memory.json",
 ];
 
 /// The reset asked for and not done yet. A file that says anything else asks for nothing.
@@ -271,10 +271,10 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
         let ui = read("ui/src/settings.rs");
-        let code: String = ["ui/src/settings_look.rs", "ui/src/apps/mod.rs", "hosts/audio/AudioEngine.cpp", "hosts/audio/ControllerPorts.cpp", "hosts/common/SessionSetup.cpp",
+        let code: String = ["ui/src/settings_look.rs", "ui/src/apps/mod.rs", "ui/src/apps/host.rs", "ui/src/shell/home_glue.rs", "hosts/audio/AudioEngine.cpp", "hosts/audio/ControllerPorts.cpp", "hosts/common/SessionSetup.cpp",
             "core/control/src/session.cpp", "core/control/rust/src/session/recording.rs", "core/control/rust/src/session/performance.rs", "core/control/rust/src/session/performance/prepare.rs", "core/control/rust/src/session/budget.rs"]
             .iter().map(|f| read(f)).collect::<String>() + &ui;
-        for name in SETTINGS.iter().filter(|n| **n != "app-memory.json") {
+        for name in SETTINGS {
             let file = name.rsplit('/').next().unwrap();
             assert!(code.contains(&format!("\"{file}\"")), "{name} is no setting any more");
         }

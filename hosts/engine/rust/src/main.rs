@@ -2,6 +2,8 @@
 //! oscairn-engine in Rust (hosts/engine/main.cpp and its Pump.h, RFC 0049): the command line, the lease, the control socket
 //! and the main loop around `AudioEngine` on the Rust Session. OSCAIRN_ENGINE_SHELL chooses it or the C++ shell to install.
 // shortcut: POSIX's (signals, the lease, the socket pair); Windows needs its stop event and transport here before it can use it.
+// shortcut: no waiting factory reset (rust_reset_apply) or restore (applyRestore) carried out, nor a cgroup of its own; port each
+// before this shell is the one installed by default.
 
 mod lease;
 mod options;
