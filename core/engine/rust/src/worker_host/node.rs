@@ -56,7 +56,7 @@ pub(super) struct NodeCtl {
     declared: Option<Option<oscairn_memory_t>>, // what it declared at its last activation, as far as known
     grown: u32,                                 // sound contexts prepared since then, each costing its declared context bytes (RFC 0025)
     params: Vec<Param>,
-    params_blob: Vec<u8>,        // the parameters as the worker last described them, for the face
+    params_blob: Vec<u8>,        // the parameters as the worker last described them (after a rescan the declared editor too), for the face
     window_title: Vec<u8>,       // the window the engine last opened, for a restarted worker
     active_outputs: Option<u64>, // the output ports the engine last said it takes sound from, for a restarted worker
     record: PathBuf,             // recovery record: state or snapshot
@@ -245,7 +245,7 @@ impl Node {
         let sysex_in = r.u8()? != 0;
         let sysex_out = r.u8()? != 0;
         let wants = r.u8()?;
-        let description = r.data[at..r.at].to_vec();
+        let description = r.data[at..].to_vec(); // with the editor it declares, for the face
 
         // Shared block, sized for the ports and maximum block, handed over as a descriptor. Room for large blocks, a multiple
         // of the plugin's maximum, so the worker's host splits them exactly as an in-engine host would.
@@ -757,7 +757,8 @@ impl Node {
         // An info rescan (names, flags, hints) keeps the parameters and their order, which the shared block's values and the
         // index rely on. Under control: a restart reads the flags. shortcut: other changes are ignored until the plugin is
         // loaded again; a restarted worker's own info shows only after its next rescan.
-        let Ok((fresh, blob)) = read_parameters(&mut r) else { return };
+        let Ok((fresh, mut blob)) = read_parameters(&mut r) else { return };
+        blob.extend_from_slice(&r.data[r.at..]); // the editor it declares, for the face
         let Ok(_lock) = self.control_for() else { return };
         let c = self.ctl();
         if fresh.len() != c.params.len() || fresh.iter().zip(&c.params).any(|(a, b)| a.id != b.id) {

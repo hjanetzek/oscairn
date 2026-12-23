@@ -20,7 +20,7 @@ pub mod wire;
 
 use crate::bindings::{oscairn_voice_budget_context_t, oscairn_worker_doorbell as Doorbell, oscairn_worker_fused as Fused, oscairn_worker_shared as Shared};
 use oscairn_clap_host::event::{Event, SysexPool, SYSEX_BLOCK};
-use oscairn_clap_host::{Failure, Instance, Parameter, Port};
+use oscairn_clap_host::{Editor, Failure, Instance, Parameter, Port};
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -881,6 +881,20 @@ fn put_parameters(w: &mut Writer, params: &[Parameter]) -> Result<(), Failure> {
     }
     Ok(())
 }
+/// The editor a plugin declares (oscairn.ui draft 6), the last part of a message: nothing for one that declares none.
+fn put_editor(w: &mut Writer, editor: &Editor) {
+    if *editor == Editor::default() {
+        return;
+    }
+    w.u32(editor.tabs.len() as u32);
+    for (id, parent, name) in &editor.tabs {
+        w.u32(*id).u32(*parent).str(name.as_bytes());
+    }
+    w.u32(editor.params.len() as u32);
+    for (id, tab, icons) in &editor.params {
+        w.u32(*id).u32(*tab).str(icons);
+    }
+}
 fn describe<const H: u8>(w: &mut Writer, host: &Instance) -> Result<(), Failure> {
     host.descriptor(|d| {
         for s in [&d.path, &d.id, &d.name, &d.vendor, &d.version, &d.description] {
@@ -925,6 +939,7 @@ fn describe<const H: u8>(w: &mut Writer, host: &Instance) -> Result<(), Failure>
     w.u8(u8::from(host.voice_budget())).u8(u8::from(host.honors_volume()));
     w.u8(u8::from(host.takes_sysex())).u8(u8::from(host.emits_sysex()));
     w.u8(host.wants_events() as u8);
+    host.descriptor(|d| put_editor(w, &d.editor));
     Ok(())
 }
 fn channels(host: &Instance, input: bool) -> u32 {
@@ -1207,6 +1222,7 @@ impl<const H: u8> Worker<H> {
                 w.u8(u8::from(revision != n.revision.get()));
                 if revision != n.revision.get() {
                     host.parameters(|p| put_parameters(&mut w, p))?;
+                    host.descriptor(|d| put_editor(&mut w, &d.editor));
                 }
                 n.reread.set(reread);
                 n.revision.set(revision);

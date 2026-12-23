@@ -837,11 +837,9 @@ an icon, from a closed set of waveform shapes the host draws in its own style, f
 stepped parameter. All four are optional members after `seconds`, and a plugin gives names and
 ids, never a look.
 
-**Oscairn does not use them yet.** Both CLAP hosts ask for draft 6 first, then 5, 4 and 3, but read
-a draft 6 table only through the members of draft 5: the pages and tabs are still made from the
-module paths and the icons are still guessed from a value's text where it names a waveform. Declare
-them now and they take effect when the host draws them; nothing breaks before. The rules, so you
-can declare them correctly:
+The generated editor draws them: the host reads them when it loads the plugin and again after
+`CLAP_PARAM_RESCAN_INFO` (a loaded model may rename or move its tabs), and `params.list` gives them to
+the UI. A plugin with a layout file is drawn from the file instead. The rules:
 
 - Entries are `oscairn_ui_tab_t` (an `id`, a `parent`, a name of at most 63 bytes). A page has
   `parent` 0; a tab names its page. Ids are nonzero, unique and stable across rescans. The host
@@ -1251,9 +1249,8 @@ stepped, hidden and read-only flags. How the editors use them:
   and tabs as one themed family of tabs, the pages a strip over the tabs (a column at the
   left on a tall window), and a plugin cannot change how they look. Draft 6 of the layout
   extension (`oscairn.ui/draft-6`, `tab_count`, `tab`, `param_tab`) lets a plugin name and
-  order its own pages and tabs and place parameters on them, whatever the module paths; the
-  UI is ready for it but the engine does not forward it yet, so declared tabs do not show
-  until it does (ui/TABS.md). A parameter placed on a page that has tabs, but on no tab, is
+  order its own pages and tabs and place parameters on them, whatever the module paths
+  (ui/TABS.md). A parameter placed on a page that has tabs, but on no tab, is
   drawn above the tabs, whichever is open. `value_icon` names an icon for a stepped
   parameter's values (a waveform's shape) in the same way, with the name rule (Saw, Sine...)
   as today's fallback;
@@ -1730,8 +1727,8 @@ page:
   the host's events before the plugin sees them.
   A plugin whose models set defaults (a loaded model's) reports them through `Plugin::param_default`, which the
   param info reads, and calls `Host::rescan_params` (from `on_main_thread`, after `Host::request_callback` on the
-  audio thread) with `CLAP_PARAM_RESCAN_INFO`, and `CLAP_PARAM_RESCAN_VALUES` when it set values too. The host does
-  not take a changed default in place yet (oscairn/oscairn#511).
+  audio thread) with `CLAP_PARAM_RESCAN_INFO`, and `CLAP_PARAM_RESCAN_VALUES` when it set values too. The host takes
+  the new default in place, within the parameter's range, and the editor marks what differs from it.
 - **Processing** is split at every event: `event` at its own sample (even out of order), `render` for each run of
   samples between two events, with the input copied into the output port of the same index first, so an effect
   works in place. Events in an event space the plugin did not ask for are ignored without splitting the render; `render` is called once

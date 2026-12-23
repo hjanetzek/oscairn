@@ -114,13 +114,15 @@ namespace oscairn
                 const auto revision=rust_clap_revision(host);if(revision==revision_)return;
                 descriptor_={};parameters_.clear();inputs_.clear();outputs_.clear();
                 const oscairn_clap_description to{this,
-                    [](void* c,const oscairn_clap_descriptor* d){static_cast<ClapHost*>(c)->descriptor_={d->path,d->id,d->name,d->vendor,d->version,d->description,{},d->preset_discovery,{},{}};},
+                    [](void* c,const oscairn_clap_descriptor* d){static_cast<ClapHost*>(c)->descriptor_={d->path,d->id,d->name,d->vendor,d->version,d->description,{},d->preset_discovery,{},{},{}};},
                     [](void* c,const char* f){static_cast<ClapHost*>(c)->descriptor_.features.emplace_back(f);},
                     [](void* c,const oscairn_clap_preset* p){static_cast<ClapHost*>(c)->descriptor_.presets.push_back({p->name,p->kind,p->location,p->load_key});},
                     [](void* c,uint32_t number,const char* name){static_cast<ClapHost*>(c)->descriptor_.lanes.emplace_back(number,name);},
                     [](void* c,bool input,const oscairn_clap_port* p){auto& h=*static_cast<ClapHost*>(c);(input?h.inputs_:h.outputs_).push_back({p->id,p->name,p->channels,p->flags});},
                     [](void* c,const oscairn_clap_parameter* p){static_cast<ClapHost*>(c)->parameters_.push_back({p->id,p->name,p->module,p->minimum,p->maximum,p->default_value,p->flags,
-                        p->widget,p->priority,p->range_high,p->group,p->role,p->view,p->field,p->index,{reinterpret_cast<const std::array<uint8_t,11>*>(p->algorithms),reinterpret_cast<const std::array<uint8_t,11>*>(p->algorithms)+p->algorithm_count},{p->seconds,p->seconds+p->second_count}});}};
+                        p->widget,p->priority,p->range_high,p->group,p->role,p->view,p->field,p->index,{reinterpret_cast<const std::array<uint8_t,11>*>(p->algorithms),reinterpret_cast<const std::array<uint8_t,11>*>(p->algorithms)+p->algorithm_count},{p->seconds,p->seconds+p->second_count}});},
+                    [](void* c,uint32_t id,uint32_t parent,const char* name){static_cast<ClapHost*>(c)->descriptor_.editor.tabs.push_back({id,parent,name});},
+                    [](void* c,uint32_t id,uint32_t tab,const uint8_t* icons,uint32_t count){static_cast<ClapHost*>(c)->descriptor_.editor.params.push_back({id,tab,{icons,icons+count}});}};
                 rust_clap_describe(host,&to);
                 revision_=revision;
             }

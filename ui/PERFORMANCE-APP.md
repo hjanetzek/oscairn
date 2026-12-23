@@ -28,7 +28,7 @@ gives), the pill view of E1 (no side column to make pills of: the filters are li
 app's), and the Part screen's key range as the strip (two rows; the strip is on the lane only, as the owner asked).
 **Items without a request** (engine requests the Rust app still lacks, none added here; the section below has the reasons): the
 resolved slots of a device's knobs (`controllers.resolved`, A9: the shell ports the rules), the selected line of tiles for knobs
-bound `row:N` (F6), the declared pages, tabs and value icons in `params.list` (`uiTabs`, `uiTab`, `valueIcons`, provisional), the
+bound `row:N` (F6), the
 plugin's own view surface (F9), an engine push of the meters' levels (the meters sleep after two seconds of silence and a note
 shorter than a status interval is not metered until the next wake), and what are not engine calls at all: the plugin scanner and
 the on-screen keyboards.
@@ -86,18 +86,8 @@ through `RemoteControl` to a method of the table. What is not an engine call at 
 
 - **Knobs bound to the selected line of tiles** (F6, `row:N`): the JUCE Panel played them in-process from `Engine::row()` (`ParameterGrid::selectLine`, `publishRow`) in its desktop layouts (keys49, kick; the layouts and the Panel's knobs are deleted); a device's profile has none, and the engine has no request that publishes a line for a group of knobs (`controllers.view` `screen` is the only page a group plays, and it is the page by priority). A request such as `controllers.view` `row` (a list of targets for the knobs bound `row:N`) would be a decision for core/control, not taken here; the shell then also needs a panel that has such knobs.
 
-- **Declared pages, tabs and value icons** (draft 6 of the layout extension, ui.h `tab_count`, `tab`, `param_tab`,
-  `value_icon`; ui/TABS.md): the engine's `params.list` has no field for them yet. What the UI would read, named
-  provisionally by the UI until the protocol names them: at the top of the result `uiTabs`, an array of
-  `{id, parent, name}` (`parent` 0 a page, else a page's id; the plugin's order); on each parameter `uiTab`, the
-  id of the page or tab it is on (absent: the module path puts it); and `valueIcons`, for a stepped parameter of
-  at most 128 values, the `enum oscairn_icon` of each value from its minimum (0 none). The UI fills its pages and
-  tabs model from these where present and from the module paths otherwise, and takes a declared icon before the
-  name rule; with none of it the screens are as they were. This is a request for core/control to forward the
-  fields (a decision not taken here), not a new method.
 
-Items needing a new request: **0** (so no change in core/control or docs/control-protocol.md); one *field* in
-`params.list`, above, would let plugins declare tabs and icons.
+Items needing a new request: **0** (so no change in core/control or docs/control-protocol.md).
 
 ## A. Play (PlayView.cpp)
 
@@ -198,7 +188,7 @@ Items needing a new request: **0** (so no change in core/control or docs/control
 |---|---|---|---|---|---|
 | F1 | Read the plugin's parameters (`params.list`), hide hidden ones, read-only ones show the value only | `params.list` | - | - | [x] |
 | F2 | Pages: one per top-level module path ("Main" when none), numbered pages together; modules from the leading words of names when more than 24 parameters have no paths | derived | - | the first level of the shell's tab family (a strip or a column), the cursor walks it, a press opens (ui/TABS.md) | [x] |
-| F3 | Tabs for the second level on a page of more than 24; a heading per module below | derived | - | the second level of the tab family; plugins may name and order their own (provisional fields, ui/TABS.md) | [x] |
+| F3 | Tabs for the second level on a page of more than 24; a heading per module below | derived | - | the second level of the tab family; plugins may name and order their own (ui/TABS.md) | [x] |
 | F4 | Tiles by priority (oscairn.ui `priority`), each with name, value text, a control: slider, two values a switch, a few values a list of them | `params.get`, `params.set`, `params.text`, `params.gesture` | - | on the grid (ui/GRID.md, branch rust-grid): knob, slider, switch, dropdown, split buttons, range, value; cursor in two dimensions, press, dial; each step sent between a gesture begin and end | [x] |
 | F5 | Search a parameter by name or module on any page | derived | - | keyboard (K1): back from the first tile reaches the search through the tabs and pages (or up from the first row), a press opens the on-screen keyboard, Cancel is Back. Touch: a tap on the Search button of the top bar (it moved from a field above the pages: ui/TABS.md; the cursor no longer stops on it: the bar's cursor does). Built on rust-app-grid (9ee154cb; the field only for a plugin of more than 24 parameters, as the reference) | [x] |
 | F6 | The selected row/column of tiles is what the device's knobs play ("row:N" knobs); on the page, the screen knobs play the page by priority | `controllers.view` (screen page), `params.set` | - | the knob row (A9). The screen page is published by priority (`controllers.view` `screen`, as `publishScreen`: the page, its tab or a search's matches, again whenever they change, withdrawn when the page hides, tested in tests/grid.rs and tests/search.rs) and the device's screen knobs play its first N, engine side. The other half, the selected line of tiles played by `row:N` knobs (`selectLine`, `publishRow`, `Engine::row()`), is **n/a on this shell**: `row:N` is a bind of the JUCE Panel's desktop layouts (keys49.json and kick.json, deleted) played in the JUCE process, and the reference itself draws and publishes the line only when `Engine::rowKnobs() > 0`, which no device profile gives; no engine request binds a group of knobs to a published line (see Items without a request) | [x] |

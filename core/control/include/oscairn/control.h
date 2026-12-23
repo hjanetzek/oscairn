@@ -1038,6 +1038,8 @@ namespace oscairn
         virtual bool hasParameter( NodeId node, uint32_t param ) const = 0;
         virtual std::vector<ParamInfo> parameters( NodeId node ) const = 0;
         virtual ParamInfo parameterInfo( NodeId node, uint32_t param ) const = 0;
+        /// The pages, tabs and value icons the node's plugin declares (oscairn.ui draft 6); a remote adapter reads none.
+        virtual kick::clap::Editor pluginEditor( NodeId ) const { return {}; }
         virtual double parameter( NodeId node, uint32_t param ) const = 0;
         virtual std::string parameterText( NodeId node, uint32_t param, double value ) const = 0;
         // A feed the plugin computes for its layout's widgets (oscairn.widget-data, RFC 0051), its numbers

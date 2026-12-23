@@ -611,6 +611,7 @@ struct Plugin {
                     out->flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE;
                     if (index == 2 && get(p).shownMode >= 2) out->flags |= CLAP_PARAM_IS_HIDDEN; // modes 2 and up have no toggle
                     if (index == 3) out->flags |= CLAP_PARAM_IS_ENUM;
+                    if (index == 2 && get(p).shownMode == 3 && std::getenv("KICK_FIXTURE_UI_TABS")) out->default_value = 1; // mode 3's own default, as a loaded model's
                     out->min_value = 0; out->max_value = index == 2 ? 1 : 4; return true;
                 }
 #if defined(FIXTURE_v2_added) || defined(FIXTURE_v2_added_loud)
@@ -833,10 +834,28 @@ struct Plugin {
             if (id != 8) return false;
             *seconds = value > .5 ? 2 : .25;
             return true;
-        }, [](const clap_plugin_t*) -> uint32_t { return 0; }, [](const clap_plugin_t*, uint32_t, oscairn_ui_tab_t*) { return false; },
-        [](const clap_plugin_t*, clap_id, uint32_t*) { return false; }, [](const clap_plugin_t*, clap_id, double, uint32_t*) { return false; }};
+        }, [](const clap_plugin_t*) -> uint32_t { return std::getenv("KICK_FIXTURE_UI_TABS") ? 5 : 0; },
+        // KICK_FIXTURE_UI_TABS: two pages, the first with two tabs (the second's name mode 3's own), and an entry it has none for;
+        // Gain on the page itself, Toggle and Mode on the tabs; icons for Mode's values, one the host does not know, and
+        // for Gain, which is not stepped.
+        [](const clap_plugin_t* p, uint32_t index, oscairn_ui_tab_t* tab) {
+            static const struct { uint32_t id, parent; const char* name; } entries[]{{1, 0, "Tone"}, {11, 1, "Switch"}, {2, 0, "Drive"}, {12, 1, "Modes"}};
+            if (index >= 4) return false;
+            *tab = {entries[index].id, entries[index].parent, {}};
+            std::strcpy(tab->name, index == 3 && get(p).shownMode == 3 ? "Mode 3" : entries[index].name);
+            return true;
+        }, [](const clap_plugin_t*, clap_id id, uint32_t* tab) {
+            if (id != 7 && id != 8 && id != 9) return false;
+            *tab = id == 7 ? 1 : id == 8 ? 11 : 12;
+            return true;
+        }, [](const clap_plugin_t*, clap_id id, double value, uint32_t* icon) {
+            static const uint32_t icons[]{OSCAIRN_ICON_SINE, OSCAIRN_ICON_SAW, 4242, OSCAIRN_ICON_NOISE};
+            if (!std::getenv("KICK_FIXTURE_UI_TABS") || (id != 7 && id != 9) || value > 3) return false;
+            *icon = icons[int(value)];
+            return true;
+        }};
         // KICK_FIXTURE_UI_DRAFT_3, _4 and _5: offered as draft 3, 4 or 5, as a plugin built before views,
-        // before seconds() or before tabs and icons (draft 6's members, not read yet); its prefix is the same.
+        // before seconds() or before tabs and icons (draft 6's members); its prefix is the same.
         const char* draft = std::getenv("KICK_FIXTURE_UI_DRAFT_3") ? OSCAIRN_EXT_UI_DRAFT_3 : std::getenv("KICK_FIXTURE_UI_DRAFT_4") ? OSCAIRN_EXT_UI_DRAFT_4
                           : std::getenv("KICK_FIXTURE_UI_DRAFT_5") ? OSCAIRN_EXT_UI_DRAFT_5 : OSCAIRN_EXT_UI;
         if (!std::strcmp(id, draft)) return get(plugin).kind == 8 ? &ui : nullptr;

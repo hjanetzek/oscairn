@@ -299,6 +299,7 @@ namespace oscairn
         bool hasParameter( NodeId node, uint32_t param ) const override;
         std::vector<ParamInfo> parameters( NodeId node ) const override;
         ParamInfo parameterInfo( NodeId node, uint32_t param ) const override;
+        kick::clap::Editor pluginEditor( NodeId node ) const override { return graph_.host( node ).descriptor().editor; }
         double parameter( NodeId node, uint32_t param ) const override;
         std::string parameterText( NodeId node, uint32_t param, double value ) const override;
         std::optional<WidgetFeed> widgetFeed( NodeId node, const std::string& name, std::optional<uint32_t> known ) const override { return graph_.host( node ).widgetFeed( name, known ); }
