@@ -7,9 +7,8 @@
 //! Safety, for every function: handles are this seam's or `capi`'s, live, each freed once; strings are NUL-ended.
 #![allow(clippy::missing_safety_doc)] // the module's, above
 
-mod surfaces;
-
 use oscairn_audio_host::controller_surfaces::{ControllerSurfaces, Key, SurfaceInput};
+use oscairn_audio_host::session_surfaces::OnSession;
 use oscairn_audio_host::web_transport;
 pub use oscairn_control::capi;
 use oscairn_control::{repository, Session};
@@ -17,7 +16,6 @@ use oscairn_hosts_common::{profile::read_profile, session_setup::set_up_session}
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use surfaces::OnSession;
 
 /// A C string as text; empty if null.
 unsafe fn text(s: *const c_char) -> String {

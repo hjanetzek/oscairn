@@ -35,7 +35,7 @@ pub mod timing;
 mod library;
 mod packages_install;
 pub use hosts::{
-    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
+    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, HostError, Lamp, LampHost, Lamps, MidiPort,
     PlacementMode, PlacementPolicy,
 };
 mod packages_read;
@@ -124,6 +124,8 @@ pub struct RemovalWarning {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionStatus {
     pub audio_ready: bool,
+    pub audio_inputs: Vec<DeviceChannel>,
+    pub audio_outputs: Vec<DeviceChannel>,
     pub audio_device: String,
     pub midi_inputs: Vec<MidiEndpoint>,
     pub midi_outputs: Vec<MidiEndpoint>,
@@ -150,11 +152,21 @@ pub struct SessionStatus {
     pub workers: Vec<WorkerStatus>,
 }
 
+/// A device channel the host's channel map selects (Control::DeviceChannel).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceChannel {
+    pub device_channel: u32,
+    pub name: String,
+    pub available: bool,
+}
+
 /// The host status's audio device (Control::SessionStatus's host fields): ready unless the host says otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostAudio {
     pub ready: bool,
     pub device: String,
+    pub inputs: Vec<DeviceChannel>,
+    pub outputs: Vec<DeviceChannel>,
     pub sample_rate: f64, // 0: the session's
     pub buffer_size: u32, // 0: the session's
     pub cpu_load: f64,
@@ -169,6 +181,8 @@ impl Default for HostAudio {
         HostAudio {
             ready: true,
             device: String::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             sample_rate: 0.0,
             buffer_size: 0,
             cpu_load: 0.0,
@@ -189,6 +203,8 @@ impl Session {
         notices.extend(self.performance.notices.iter().cloned());
         SessionStatus {
             audio_ready: h.ready,
+            audio_inputs: h.inputs.clone(),
+            audio_outputs: h.outputs.clone(),
             audio_device: h.device.clone(),
             midi_inputs: self.midi_inputs.clone(),
             midi_outputs: self.midi_outputs.clone(),

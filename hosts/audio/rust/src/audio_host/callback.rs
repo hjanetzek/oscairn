@@ -3,6 +3,7 @@
 //! waits for no thread but the plugins' workers, up to its deadline.
 
 use crate::channel_map::{ChannelMap, MAX_AUDIO_CHANNELS};
+use crate::controller_surfaces::SurfaceInput;
 use crate::fifo::Fifo;
 use crate::midi_block::{midi_to_clap, Event as BlockEvent, MidiBlock};
 use crate::null_backend::AudioSink;
@@ -111,8 +112,8 @@ impl Default for Shared {
 
 impl Shared {
     /// `AudioEngine::incoming`, on a MIDI thread: a message from the input numbered `source`, to the next block if it takes
-    /// it, and to the controllers if a control sent it.
-    pub fn incoming(&self, controllers: &ControllerMidi, source: u8, bytes: &[u8]) {
+    /// it, and to the controllers and the Mackie surfaces if a control sent it.
+    pub fn incoming(&self, controllers: &ControllerMidi, surfaces: &SurfaceInput, source: u8, bytes: &[u8]) {
         let Some(&status) = bytes.first() else { return };
         let clock = matches!(status, 0xF8 | 0xFA | 0xFB | 0xFC | 0xF2);
         if !clock && midi_to_clap(bytes, 0, 0).is_none() {
@@ -127,6 +128,7 @@ impl Shared {
         }
         if matches!(status & 0xF0, 0x80 | 0x90 | 0xB0 | 0xD0 | 0xE0) {
             controllers.push(source, bytes);
+            surfaces.midi(source, bytes);
         }
     }
 }

@@ -60,7 +60,44 @@ else()
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_host_process oscairn_local_transport)
 endif()
 add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
-install(TARGETS oscairn_engine_host RUNTIME DESTINATION bin)
+# RFC 0049: the engine's shell in Rust (rust/src/main.rs), oscairn-engine-rust, held to the C++ shell's own tests below. The one
+# chosen here is installed, put in the desktop app and given to the UI's tests, as oscairn-engine.
+set(OSCAIRN_ENGINE_SHELL cpp CACHE STRING "The shell oscairn-engine is installed with: cpp or rust (RFC 0049)")
+set_property(CACHE OSCAIRN_ENGINE_SHELL PROPERTY STRINGS cpp rust)
+if(NOT OSCAIRN_ENGINE_SHELL MATCHES "^(cpp|rust)$")
+    message(FATAL_ERROR "OSCAIRN_ENGINE_SHELL is cpp or rust, not ${OSCAIRN_ENGINE_SHELL}")
+endif()
+# Not under a sanitizer, whose runtime its workers' programs have, not it. A device's build has it only where it is chosen.
+set(engine_shell_rust OFF)
+if(OSCAIRN_CONTROL STREQUAL "rust" AND OSCAIRN_POSIX_HOST AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize" AND (NOT CMAKE_CROSSCOMPILING OR OSCAIRN_ENGINE_SHELL STREQUAL "rust"))
+    set(engine_shell_rust ON)
+    set(shell_features shell)
+    if(OSCAIRN_ROLAND_FANTOM0)
+        list(APPEND shell_features roland-fantom0)
+    endif()
+    # ALSA by this build's pkg-config, as hosts/audio-device.
+    oscairn_core_program(oscairn-engine-rust oscairn-engine-host "${CMAKE_CURRENT_BINARY_DIR}/oscairn-engine-rust" FEATURES ${shell_features} ENV
+        PKG_CONFIG_ALLOW_CROSS=1
+        OSCAIRN_VERSION=${PROJECT_VERSION}
+        OSCAIRN_PLUGIN_DIR=$<TARGET_FILE_DIR:oscairn_step_sequencer>
+        OSCAIRN_PLUGIN_WORKER_PATH=$<TARGET_FILE:oscairn-plugin-worker>
+        OSCAIRN_VERSIONS_WORKER=$<TARGET_FILE:oscairn-plugin-worker>
+        OSCAIRN_PLUGIN_SCAN_PATH=${engine_scan})
+    add_dependencies(oscairn-engine-rust oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+endif()
+if(OSCAIRN_ENGINE_SHELL STREQUAL "rust")
+    if(NOT engine_shell_rust)
+        message(FATAL_ERROR "OSCAIRN_ENGINE_SHELL=rust needs OSCAIRN_CONTROL=rust, no sanitizer, and Linux or macOS")
+    endif()
+    if(NOT OSCAIRN_AUDIO_BUFFER_FRAMES EQUAL 128)
+        message(FATAL_ERROR "The Rust engine shell's default buffer is 128 frames: OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES} is the C++ one's (a device's image passes --buffer-frames)")
+    endif()
+    install(PROGRAMS $<TARGET_FILE:oscairn-engine-rust> DESTINATION bin RENAME oscairn-engine)
+    set_property(GLOBAL PROPERTY OSCAIRN_ENGINE_PROGRAM oscairn-engine-rust)
+else()
+    install(TARGETS oscairn_engine_host RUNTIME DESTINATION bin)
+    set_property(GLOBAL PROPERTY OSCAIRN_ENGINE_PROGRAM oscairn_engine_host)
+endif()
 if(NOT OSCAIRN_POSIX_HOST) # RFC 0041: the timing tool, the Python tests and the pump test are POSIX's (sockets, unistd.h)
     return()
 endif()
@@ -103,14 +140,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(engine-worker-given-up PROPERTIES TIMEOUT 90)
     add_test(NAME engine-reopen-last COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_last.py" $<TARGET_FILE:oscairn_engine_host>)
     set_tests_properties(engine-reopen-last PROPERTIES TIMEOUT 120)
-    if(OSCAIRN_CONTROL STREQUAL "rust" AND NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-        # RFC 0049: the engine's shell in Rust (rust/), null device only and not installed until hosts/audio's devices are
-        # Rust too; held to the C++ shell's own tests. Not under a sanitizer, whose runtime its workers' programs have, not it.
-        oscairn_core_program(oscairn-engine-rust oscairn-engine-host "${CMAKE_CURRENT_BINARY_DIR}/oscairn-engine-rust" ENV
-            OSCAIRN_PLUGIN_DIR=$<TARGET_FILE_DIR:oscairn_step_sequencer>
-            OSCAIRN_PLUGIN_WORKER_PATH=$<TARGET_FILE:oscairn-plugin-worker>
-            OSCAIRN_PLUGIN_SCAN_PATH=${engine_scan})
-        add_dependencies(oscairn-engine-rust oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    if(engine_shell_rust)
         function(engine_shell_test name script)
             add_test(NAME engine-shell-${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/${script}" $<TARGET_FILE:oscairn-engine-rust> ${ARGN})
             set_tests_properties(engine-shell-${name} PROPERTIES TIMEOUT 120)
@@ -148,6 +178,17 @@ if(Python3_Interpreter_FOUND)
         # A Performance shaped like a library's: a Sampler part from a Sound, its sample an asset, opened and heard.
         add_test(NAME engine-rust-sounds COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_sounds.py" $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:oscairn-test-sampler>)
         set_tests_properties(engine-rust-sounds PROPERTIES TIMEOUT 120)
+        if(engine_shell_rust)
+            engine_shell_test(assets rust_assets.py $<TARGET_FILE:oscairn-asset-synth>)
+            engine_shell_test(sounds rust_sounds.py $<TARGET_FILE:oscairn-test-sampler>)
+            # Every answer that is the host's, from both shells: options, status, devices, controllers, the profile's setup.
+            add_test(NAME engine-shell-parity COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_parity.py"
+                $<TARGET_FILE:oscairn_engine_cpp_host> $<TARGET_FILE:oscairn-engine-rust> "${PROJECT_SOURCE_DIR}/hosts/common/profiles/fantom-07.json")
+            set_tests_properties(engine-shell-parity PROPERTIES TIMEOUT 180)
+            add_test(NAME engine-shell-profile-budget COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/profile_budget.py"
+                $<TARGET_FILE:oscairn_engine_cpp_host> $<TARGET_FILE:oscairn-engine-rust> "${PROJECT_SOURCE_DIR}/hosts/common/profiles/fantom-07.json")
+            set_tests_properties(engine-shell-profile-budget PROPERTIES TIMEOUT 120)
+        endif()
     endif()
 endif()
 

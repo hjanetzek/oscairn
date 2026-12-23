@@ -13,21 +13,22 @@ Checked when built and tested; the sections below say how.
 - [ ] 3. Transcript recorder, replay harness, and the C++ tests moved onto it (no port)
 - [ ] 4. The Session core in Rust, grown behind `OSCAIRN_CONTROL` and made the default
 
-  `OSCAIRN_CONTROL` defaults to `rust` (2026-12-23): `oscairn-engine` (still the C++ shell, #23 stage 7), the DAW plugin in
+  `OSCAIRN_CONTROL` defaults to `rust` (2026-12-23): `oscairn-engine` (still the C++ shell; #23 stage 7's Rust one is installed with `OSCAIRN_ENGINE_SHELL=rust`), the DAW plugin in
   every format and `control-replay` are on the Rust `Session`. `cpp` stays as a way back until step 5, and is still the
   default in a sanitizer build, whose fixtures the Rust cannot load. The box is ticked when the flip's conditions below hold everywhere. Left:
   - the FANTOM: the timing below, on the unit, and the owner playing it;
   - the corpus and tests on Linux aarch64 and Windows with the Rust `Session` in the engine;
   - what the Rust `Session` still does less than the C++ (#819): some adds past the budget, memory left out of the estimate,
     measured costs not given to the plugin hosts, a failed plugin kept warm, a switch over the budget not given up in steps,
-    and imports of shared parts and sound assets. `session.status` names no device channels (`audioInputs`, `audioOutputs`),
-    `mixedVersions` or `ringOut` counts;
+    and imports of shared parts and sound assets. `session.status` names no `mixedVersions` or `ringOut` counts, and under the
+    C++ shell no device channels (`audioInputs`, `audioOutputs`);
   - the DAW plugin: LV2 plugins, which its Rust build leaves out, and a sample pack torn by a stopped append, which the C++
     store repairs and the Rust one (`core/control/rust/src/asset_store.rs`) refuses.
 
   What step 5 waits for besides: the C++'s outputs recorded as vectors, the C++-only tests moved (about 140 ctest entries drove
   only the C++ `Session` on 2026-12-17), a sanitizer build of the Rust, and the engine shell's own uses of the C++
-  (`hosts/audio`, `hosts/common`: stage 7).
+  (`hosts/audio`, `hosts/common`): the Rust shell has none, but is not the default yet and lacks Windows' stop event and
+  transport.
 
   The slices, one PR each, each with its transcripts 0-diff:
   1. A C seam over the Rust `Session` and `LocalServer` (the calls above), and `oscairn-engine` built with

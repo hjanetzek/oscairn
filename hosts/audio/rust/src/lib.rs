@@ -2,7 +2,7 @@
 //! The engine shell's pure audio, MIDI and FIFO utilities, ported from `hosts/audio/` in #23 stage 7:
 //!
 //! - `audio_host`: `AudioEngine.{h,cpp}`, the devices playing the Rust Session (the `host` feature), which
-//!   `src/bin/oscairn-audio-rust.rs` runs;
+//!   `hosts/engine/rust` runs, with the device's panel, keyboard and input keys (the `roland-fantom0` feature);
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
 //! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and `AudioConfiguration.h`'s complete options;
 //! - `control_loop`: `ControlLoop.h`'s wake-and-tick main-thread loop;
@@ -16,7 +16,8 @@
 //! - `midi_monitor`: the C++ monitor's event display and allocating summary table;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
 //! - `null_backend`: `NullBackend.h`'s deterministic audio and MIDI test devices;
-//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
+//! - `raw_midi`: `RawMidi.h`'s ALSA raw MIDI inputs, for a kernel without the sequencer (the reader and the devices with `host`);
+//! - `session_surfaces`: the Rust Session as `controller_surfaces` plays it (`session`);
 //! - `preinstalled_folder`: `PreinstalledFolder.h`'s release package folder.
 //!
 //! `AudioSink::process` and `StreamData::render` allocate nothing and take no locks; ownership
@@ -46,4 +47,6 @@ pub mod null_backend;
 pub mod preinstalled_folder;
 pub mod profile;
 pub mod raw_midi;
+#[cfg(feature = "session")]
+pub mod session_surfaces;
 pub mod web_transport;

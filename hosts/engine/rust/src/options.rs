@@ -4,14 +4,18 @@
 use oscairn_audio_host::channel_map::AudioConfiguration;
 use std::ffi::OsString;
 
-pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock [--plugins DIR] --audio null
+pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock [--plugins DIR]
+  [--input-device NAME] [--output-device NAME]
   [--audio-inputs none|0,1,...] [--audio-outputs 0,1,...]
   [--device-channels N] [--sample-rate HZ] [--buffer-frames N]
+  [--panel-device /dev/NAME --panel-map FILE] [--keyboard-device /dev/NAME [--keyboard-local off]] (built with OSCAIRN_ROLAND_FANTOM0)
+  [--input-keys NAME --input-key-map CODE=FUNCTION,...] (an input device's keys, by name; built with OSCAIRN_ROLAND_FANTOM0, Linux)
+  [--device-profile ID|FILE] (the device's control groups, which its panel plays by, until an app sends its own)
+  [--controller FILE]... (a controller's profile, beside the built-in ones)
+  [--audio null] (a device that writes nowhere, at real-time pace, and no MIDI device: for tests)
   [--startup-performance] (the startup Performance, not the one last open)
   [--play] (the startup Performance, its sequencer playing)
-  [--managed] (one engine per socket, stopped when its UIs have quit)
-Channel indices are zero-based; list order defines logical graph channels.
-This is the Rust shell (RFC 0049): it plays the null device only, a device that writes nowhere at real-time pace.";
+Channel indices are zero-based; list order defines logical graph channels.";
 
 #[derive(Debug, Default)]
 pub struct Options {
@@ -44,15 +48,6 @@ impl Options {
         if o.socket.is_empty() {
             return Err("--socket is required; its parent must be a private directory owned by this user".into());
         }
-        o.audio.validate().map_err(|e| e.message().to_owned())?;
-        let a = &o.audio;
-        // shortcut: null device only; AudioEngine's devices, MIDI, panel, keyboard and profiles come with hosts/audio's port (#23).
-        if !a.null_device {
-            return Err("the Rust engine shell plays --audio null only".into());
-        }
-        if !(a.panel_device.is_empty() && a.keyboard_device.is_empty() && a.input_keys.is_empty() && a.profile.is_empty() && a.controllers.is_empty()) {
-            return Err("the Rust engine shell takes no panel, keyboard, input keys, device profile or controller yet".into());
-        }
         Ok(Some(o))
     }
 }
@@ -68,22 +63,22 @@ mod tests {
 
     #[test]
     fn reads_the_options() {
-        let o = parse("--socket /run/e.sock --plugins /p --audio null --buffer-frames 64 --audio-outputs 2,3 --managed --play").unwrap().unwrap();
+        let line = "--socket /run/e.sock --plugins /p --buffer-frames 64 --audio-outputs 2,3 --managed --play --device-profile desktop --controller a --controller b";
+        let o = parse(line).unwrap().unwrap();
         assert_eq!((o.socket.as_str(), o.plugins.as_str(), o.managed, o.startup, o.play), ("/run/e.sock", "/p", true, false, true));
         assert_eq!((o.audio.buffer_frames, o.audio.outputs), (64, vec![2, 3]));
+        assert_eq!((o.audio.profile.as_str(), o.audio.controllers.len(), o.audio.null_device), ("desktop", 2, false));
         assert!(parse("--help").unwrap().is_none());
     }
 
     #[test]
-    fn refuses_what_it_does_not_know_or_do() {
+    fn refuses_what_it_does_not_know() {
         for (line, why) in [
             ("--socket", "Unknown or incomplete argument: --socket"),
             ("--loud", "Unknown or incomplete argument: --loud"),
             ("--audio null", "--socket is required"),
-            ("--socket s --audio null --buffer-frames 0", "--buffer-frames is 16 to 8192"),
-            ("--socket s --audio null --audio-outputs 3 --device-channels 2", "A mapped channel is beyond --device-channels"),
-            ("--socket s", "the Rust engine shell plays --audio null only"),
-            ("--socket s --audio null --device-profile desktop", "the Rust engine shell takes no panel"),
+            ("--socket s --buffer-frames 0", "--buffer-frames is 16 to 8192"),
+            ("--socket s --managed --keyboard-device", "Unknown or incomplete argument: --keyboard-device"),
         ] {
             let e = parse(line).err().unwrap_or_default();
             assert!(e.starts_with(why), "{line}: {e}");
