@@ -916,7 +916,8 @@ Catalog's rows are columns (name, version, publisher, state and summary) each sh
 bundle, the install folder on Linux), on `engine.sock` in a private folder (`OSCAIRN_RUNTIME_DIR`, else `XDG_RUNTIME_DIR/oscairn`
 on Linux, else `/tmp/oscairn-UID`), with `--device-profile desktop` (or the `--profile` given) and the engine's own options out
 of its command line (`--plugins`, `--play`, `--startup-performance` and the audio options of `oscairn-engine --help`), its output
-in `engine.log` beside the socket. The engine does what the JUCE host did in process: `--device-profile desktop` is the computer's
+read into `log/engine.log` beside the socket by a log reader (`logs.rs`, `oscairn-ui --log engine`; [RFC 0038](rfcs/0038-diagnostics-backup-and-reset.md#built-logs-the-screen-and-the-support-file)), and this
+program's own stderr into `log/shell.log`. The engine does what the JUCE host did in process: `--device-profile desktop` is the computer's
 profile (cores, memory, desktop reliability, every app; no screen, which the UI sizes itself), so the engine applies the session's
 setup, the capture length and the compute environment as it does on a device (`applyDeviceProfile`, `setUpSession`), finds the
 plugins beside itself (`plugins/`, else `../lib/clap`) and reopens the last Performance (`--play` plays the startup instrument
@@ -932,7 +933,8 @@ On macOS `oscairn-ui` is the bundle's main executable (`CFBundleExecutable`), so
 construction; the engine inside the bundle has no Dock icon (`LSUIElement` in `hosts/engine/Info.plist`).
 `hosts/standalone/tests/desktop_rust_ui.py` (ctest `desktop-rust-ui`) runs the real `oscairn-ui --no-window` (a hidden flag: the
 supervision alone, ended by SIGTERM) against the real engine on the null device: `--version`, the engine's socket answering, its
-log (null device alone, no MIDI port), the quit stopping the engine, a killed engine started again, an engine given up after
+log (null device alone, no MIDI port), the quit stopping the engine and leaving the log's end in `Logs/`, its log readers killed with nothing
+stalled or ended, a killed engine started again and the error on the disk, an engine given up after
 the fourth end (status 1), a second launch finding the engine and starting none, and no engine beside the program (status 1).
 
 ### Desktop: still to do

@@ -908,6 +908,7 @@ dependencies = [
  "clap-sys",
  "oscairn-clap-host",
  "oscairn-clap-sys",
+ "oscairn-log",
  "oscairn-lv2-host",
  "oscairn-package",
  "serde_json",
@@ -951,6 +952,10 @@ dependencies = [
 
 [[package]]
 name = "oscairn-layout"
+version = "0.1.0"
+
+[[package]]
+name = "oscairn-log"
 version = "0.1.0"
 
 [[package]]

@@ -40,7 +40,8 @@ image is built for the Cortex-A53. See [running on a KICK](../docs/kick.md).
   `/etc/default/oscairn` (`--profile qemu-aarch64`: the image's
   [device profile](../docs/rfcs/0024-device-profiles.md), which fills the screen with the KICK's
   screen layout, starting at Home, and asks for 128-frame audio blocks). Logs: `/var/log/oscairn-engine.log` and
-  `/var/log/oscairn-ui.log`. X.org is still built into the image, unused. Without a display it runs [headless](#headless).
+  `/var/log/oscairn-ui.log`, which lead to rings in RAM ([RFC 0038](../docs/rfcs/0038-diagnostics-backup-and-reset.md#built-logs-the-screen-and-the-support-file));
+  warnings and errors are kept in `Logs/system.log` in the data folder. X.org is still built into the image, unused. Without a display it runs [headless](#headless).
 - HTTPS for package repositories: Mbed TLS, libcurl built against it, `ca-certificates`, and
   the `curl` tool for development ([RFC 0039](../docs/rfcs/0039-network-security.md#progress)).
 - Sound through ALSA. The QEMU image uses the kernel's dummy sound card, which plays
