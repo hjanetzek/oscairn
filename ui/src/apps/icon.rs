@@ -33,7 +33,7 @@ fn plain(svg: &str) -> bool {
         let tag = &rest[..end];
         rest = &rest[end + 1..];
         // A '>' inside a value would end the tag early: such a file is not read further.
-        if tag.matches('"').count() % 2 != 0 || tag.matches('\'').count() % 2 != 0 {
+        if !tag.matches('"').count().is_multiple_of(2) || !tag.matches('\'').count().is_multiple_of(2) {
             return false;
         }
         if tag.starts_with("?xml ") {
@@ -105,6 +105,8 @@ mod tests {
         assert!(load(&file).is_none(), "not text");
         std::fs::write(&file, "<svg><path></svg>").unwrap();
         assert!(load(&file).is_none(), "not XML");
+        std::fs::write(&file, GOOD.replace("<g>", r#"<g stroke-dasharray="0.0001">"#)).unwrap();
+        assert!(load(&file).is_none(), "more than plain shapes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

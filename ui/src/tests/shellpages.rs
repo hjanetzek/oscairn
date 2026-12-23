@@ -23,7 +23,7 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(0); // Performance: Play
     let graph = super::part::part_graph();
-    for _ in 0..12 {
+    for _ in 0..14 {
         let request = f.engine.request();
         let result = match request["method"].as_str().unwrap() {
             "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
@@ -47,7 +47,7 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
             "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
             "params.text" => json!({"text": "t"}),
             "controllers.view" => json!({"accepted": true}),
-            "unsubscribe" | "subscribe" => json!({}),
+            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" => json!({}),
             "edit.history" => json!({"undo": "", "redo": ""}),
             _ => return r,
         };
@@ -315,7 +315,7 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(0); // Performance: Play
     let graph = super::part::part_graph();
-    for _ in 0..12 {
+    for _ in 0..14 {
         let request = f.engine.request();
         let result = match request["method"].as_str().unwrap() {
             "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
@@ -339,7 +339,7 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
             "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
             "params.text" => json!({"text": "t"}),
             "controllers.view" => json!({"accepted": true}),
-            "unsubscribe" | "subscribe" => json!({}),
+            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" => json!({}),
             "edit.history" => json!({"undo": "", "redo": ""}),
             _ => return r,
         };

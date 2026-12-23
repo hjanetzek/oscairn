@@ -482,6 +482,17 @@ mod tests {
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
     }
 
+    #[test]
+    fn an_icon_is_a_file_of_the_apps_own_folder() {
+        let root = temp("icon-place");
+        for (icon, own) in [("icon.svg", true), ("art/icon.svg", true), ("../icon.svg", false), ("/etc/icon.svg", false), ("~/icon.svg", false), ("", false)] {
+            let mut m = setlist_app("com.example.gig", "Gig");
+            m["icon"] = json!(icon);
+            let dir = app(&root, "gig", m);
+            assert_eq!(read(&dir).unwrap().icon, own.then(|| dir.join(icon)), "{icon}");
+        }
+    }
+
     /// The apps the engine installed, as its package records name them (`packages.json`), each from its version's
     /// folder in the store (`Apps/<id>@<version>/<platform>/`, complete once `installed.json` is there): its grants are
     /// the record's, never its app.json's; on trial while an earlier version is kept; it takes the place of a built-in

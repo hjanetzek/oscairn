@@ -412,14 +412,14 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
 - **Without touch:** pane 0 (the left knob, E1) moves a border cursor over the scenes, pane 1 (E6)
   over the parts, the dial the pane last touched; a press (ENTER) on a scene selects it
   (`scenes.select`), on a part selects it (the Part screen, below); EXIT drops the cursors, then goes
-  back. Keys: Left and Right move along the pane last touched, Up goes to the scenes, Down to the
+  back. After the last part come the master and the controls panel's cells. Keys: Left and Right move along the pane last touched, Up goes to the scenes, Down to the
   parts, Home and End the first and last, Page Up and Down are Previous and Next (as in the
   Setlist), Return confirms, Escape cancels. Touch: a scene tile selects, a tap on a strip's name
   selects the part, M and S toggle (the one-press mute on the panel is gone: a press opens the part,
   where mute is a row), a fader
   is touched or dragged (`parts.level`, `master.set`, sent each time it moves a hundredth).
-- **From the engine:** `graph.get` (the shell already asks it on each `graph.changed`; Play adds
-  no request to it), `controls.changed` for levels and mutes moved live (subscribed on opening Play
+- **From the engine:** `graph.get` (the shell already asks it on each `graph.changed`; with it Play, while it shows, asks
+  `assignments.get` and `play.get` for the controls panel), `controls.changed` for levels and mutes moved live (subscribed on opening Play
   and ended on leaving, because it comes up to 60 times a second), and `parts.meters`, asked by a
   100 ms timer that runs only while Play is shown, one request at a time (a slow engine never gets
   a second), and that stops after two seconds of answers with no signal in them (the peaks hold and fall, so a tail is
@@ -461,6 +461,16 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   bar's action where the profile has an assign group of knobs (the JUCE condition, a panel with `row:N`
   knobs, holds on no profile): `controllers` says which control moved, a part's level (or its M, a
   second stop on each strip while Learn waits), a scene or a knob is the target (`assignments.set`).
+- **The controls panel** (`play_controls.rs`, issue #513): a cell for each physical control the Performance assigns, and only
+  those, in the order of the profile's control groups and then by number: the control's name, what it plays, its value in the
+  target's own words and a bar of where that stands. The label is the target's name (a drawbar parameter's own, "16'"), the first
+  target's when a control has several, or the control's own when the target has none. The Performance keeps one choice, "Play view" in
+  the top bar's "More" (`play.set`): Mixer (the strips), Controls, or Both side by side; with none made it is Both when it assigns a
+  fader and Mixer otherwise. A press on a cell (or a tap) asks for a label of its own, kept with the Performance; a blank one brings
+  the automatic label back. The cells follow the master on pane 1's cursor, which goes back up out of the first one; Up and Down go
+  by the panel's rows; a panel longer than its place scrolls with the cursor, and has the shared scroll bar. While Learn is on the
+  strips show, as they are what it is told to play. Values come by `params.changed` (subscribed only while a cell shows a parameter)
+  and `controls.changed`; the meters are not asked while no strips show.
 - **Nothing is handed over to the JUCE app from here any more:** Edit is a top bar action and opens the
   Parts list in this UI (the footer's "Edit, knob banks, Learn: Oscairn app" button is gone). Not ported
   either: a part's pan and sends have no control in Play (the JUCE Play has none; the Part screen has
@@ -913,6 +923,23 @@ the Library app, the Settings app, the Setlist and the Recorder are in this shel
 nothing hands the display over (the JUCE app's screens and the handover to it were removed, #285). A rail label of one word too wide for the rail at 70% of
 the type goes across two lines before it is cut; a list row keeps the theme's padding between its label and its value; the
 Catalog's rows are columns (name, version, publisher, state and summary) each shrunk and cut on its own.
+
+An installed app ([RFC 0022](rfcs/0022-apps-and-requests.md)) has a tile among them (issue #359; `home.rs`, `shell/home_glue.rs`),
+with its own name and icon (`apps/icon.rs`: up to 64 KB of plain SVG shapes, colored by the theme; anything else in the file and
+the shell draws its own app icon). While Home shows, the engine's package records (`packages.json`) are looked at once a second and
+read only when they changed, so a tile comes when an install finishes and goes when the package is removed. An app that draws only
+elsewhere (its `surfaces` without this product's, `desktop` or `panel`) has none. Opening one starts it, or asks the running one to come forward (`app.open`); on a
+device the shell says it opens on a computer instead (#158: no app but the shell can use the screen there yet). An app that is
+damaged, has no program for this system or did not start keeps its tile, marked with a quiet "!", and opening it says why.
+
+Home's own menu (the top bar's "More") has:
+
+- **Move apps:** a press picks up the tile under the cursor, the dial or the arrows carry it, a press puts it down; EXIT puts a
+  held tile back where it was, then ends moving, as Back does.
+- **Large tiles, Small tiles, List:** how the apps are shown; the one shown is ticked.
+
+The order and the view are kept in `home.json` in the configuration folder, a file of this UI's own that no update touches. An app
+installed since comes last, and one that is gone keeps its place for when it is back.
 
 ## On a computer
 

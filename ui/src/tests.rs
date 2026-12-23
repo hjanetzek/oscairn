@@ -1619,6 +1619,7 @@ fn next_edit(f: &mut Fixture) -> serde_json::Value {
             Some("parts.meters") => f.reply(&r, json!({"result": {"meters": []}})),
             Some("edit.history") => f.reply(&r, json!({"result": {"undo": "", "redo": ""}})),
             Some("controllers.view") => f.reply(&r, json!({"result": {"accepted": true}})), // what the knob row tells the engine
+            Some("assignments.get" | "play.get") => f.reply(&r, json!({"result": {}})), // what the controls panel shows
             // The JUCE strip commits after a level, solo or master edit; counted, answered.
             Some("graph.commit") => {
                 COMMITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1833,6 +1834,7 @@ mod apps_host;
 #[cfg(unix)]
 mod compositor;
 mod home_apps;
+mod play_controls;
 mod bar;
 mod play;
 mod row;
