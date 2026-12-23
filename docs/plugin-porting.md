@@ -1855,9 +1855,7 @@ The bundled plugins are working references ([plugins](../plugins/README.md)):
 
 ## Known limits
 
-- **The plugin's window** is a window of its own on macOS and Linux, beside the app's, never
-  inside it. On Windows the host makes no windows yet (#169), so only a plugin that floats its own
-  shows one. A plugin placed in the engine's process shows its window there: a menu or a drag that
+- **The plugin's window** is a window of its own beside the app's, never inside it. A plugin placed in the engine's process shows its window there: a menu or a drag that
   runs its own event loop holds the engine's requests, not its audio, until it ends.
 - **Instant sound switching** for plugins without native sound contexts uses a whole extra
   instance per prepared sound (up to eight), and only for instruments: note input, audio

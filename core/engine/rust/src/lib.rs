@@ -41,6 +41,8 @@ pub use worker_host::face::{
     set_answer, worker_failures, worker_requests, Answer, PlacementGroup, PlacementScope, ReplyBound, WorkerPlugin, load_in_worker,
 };
 pub use worker_host::{PlacementMode, PlacementPolicy};
+/// The window of a plugin placed in this process, for the engine's main loop each tick; a worker runs its own.
+pub use oscairn_clap_host::run_window_events;
 /// The messages between a worker and its host, for what answers a worker's asset requests (set_answer).
 pub use worker::wire;
 
