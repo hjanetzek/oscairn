@@ -705,3 +705,89 @@ fn an_opened_instance_is_restored_when_its_worker_restarts() -> Res {
     gone(&mut s)?;
     restored(&mut s, "taken over")
 }
+
+/// Imported (importPerformance), parts saved sharing an instance share one again, each its own sound, and sound as they
+/// did there; saved apart, as opened, each has its own.
+#[test]
+fn parts_saved_sharing_are_imported_sharing() -> Res {
+    let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
+    let home = begin("shared-imported")?;
+    let [synth] = bundle(&home, [synth])?;
+    for (name, worker, hosts) in placements() {
+        eprintln!("in {name}");
+        place(&worker, hosts);
+        let together = home.path(&format!("shared-{name}"));
+        let mut s = session(FRAMES)?;
+        build(&mut s, &synth, false)?;
+        s.save_performance(&together)?;
+        let mut s = open(&together)?;
+        settle(&mut s)?;
+        let reference = play(&mut s)?;
+        for bias in ["memory", "cpu"] {
+            std::env::set_var("OSCAIRN_SHARING", bias);
+            let mut s = session(FRAMES)?;
+            s.import_performance(&together, &[], &[])?;
+            settle(&mut s)?;
+            assert_eq!((engines(&s), shared(&s).len()), (1, 3), "sharing for {bias}: {:?}", shared(&s));
+            alike(&reference, &play(&mut s)?, "imported");
+        }
+        std::env::set_var("OSCAIRN_SHARING", "memory");
+    }
+    Ok(())
+}
+
+/// A synth playing alone here is joined by an imported part's and by a Sound's, where parts share; apart, neither is.
+#[test]
+fn an_import_and_a_sound_join_the_synth_playing_alone() -> Res {
+    let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
+    let home = begin("shared-joined")?;
+    let [synth] = bundle(&home, [synth])?;
+    for (name, worker, hosts) in placements() {
+        eprintln!("in {name}");
+        place(&worker, hosts);
+        // The second part of `separately`: its keys and values.
+        let one = home.path(&format!("one-{name}"));
+        let mut s = session(FRAMES)?;
+        separately(&mut s, &synth, 3)?;
+        let second = part_id(&s, 1)?;
+        let sound = s.save_part_as_sound(second, &format!("One {name}"), false)?.id;
+        remove_first(&mut s, 1)?;
+        let (last, node) = (part_id(&s, 1)?, synth_of(&s, 1)?);
+        s.remove_part(last)?;
+        s.remove(node, false)?;
+        s.commit()?;
+        s.save_performance(&one)?;
+
+        let first = |sharing: &str| -> Res<Rig> {
+            let mut s = session(FRAMES)?;
+            separately(&mut s, &synth, 1)?;
+            let part = part_id(&s, 0)?;
+            s.set_part_input(part, keys_of(0, 3))?;
+            s.commit()?;
+            settle(&mut s)?;
+            std::env::set_var("OSCAIRN_SHARING", sharing);
+            Ok(s)
+        };
+        for how in ["imported", "a Sound"] {
+            let mut heard = Vec::new();
+            for sharing in ["cpu", "memory"] {
+                let mut s = first(sharing)?;
+                if how == "imported" {
+                    s.import_performance(&one, &[], &[])?;
+                } else {
+                    let seat = s.add_part("Seat", keys_of(1, 3), None)?;
+                    s.commit()?;
+                    s.load_sound(seat, &sound)?;
+                }
+                settle(&mut s)?;
+                let expected = if sharing == "memory" { (1, 2, 1) } else { (0, 0, 2) };
+                assert_eq!((engines(&s), shared(&s).len(), instances(&mut s)), expected, "{how}, sharing for {sharing}: {:?}", shared(&s));
+                heard.push(play(&mut s)?);
+            }
+            let [apart, joined] = heard.as_slice() else { return Err("two ways".into()) };
+            alike(apart, joined, &format!("{how}, on the instance and on one of its own"));
+        }
+    }
+    std::env::set_var("OSCAIRN_SHARING", "memory");
+    Ok(())
+}

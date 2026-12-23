@@ -140,6 +140,7 @@ pub struct SessionStatus {
     pub audio_device_list: u64,
     pub midi_port_list: u64,
     pub refused_loads: u64,
+    pub ring_out: performance::RingOut,
     pub refusal: String,
     pub graph_event_drops: u64,
     pub midi_event_drops: u64,
@@ -219,6 +220,7 @@ impl Session {
             audio_device_list: h.device_list,
             midi_port_list: h.port_list,
             refused_loads: self.performance.refused_loads,
+            ring_out: self.performance.ring_out,
             refusal: self.performance.refusal.clone(),
             graph_event_drops: self.graph.event_drops(),
             midi_event_drops: h.midi_drops + self.midi_event_drops(),
@@ -1145,6 +1147,7 @@ impl Session {
             None => self.graph.add_effect_context(source)?, // its refusal names the node
         };
         self.nodes.insert(id, name.to_owned());
+        self.within_budget(id, name)?;
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
             self.observed.extend(values);
@@ -1226,6 +1229,7 @@ impl Session {
         self.modes.retain(|(n, _), _| *n != node);
         self.disabled.remove(&node);
         self.rung_out.remove(&node);
+        self.budget.loaded_bytes.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);

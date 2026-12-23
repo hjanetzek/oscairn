@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
 pub(super) const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
-const RETIRING_SLOT: u8 = 255; // Session::retiringSlot: the last Performance's fade
+pub(super) const RETIRING_SLOT: u8 = 255; // Session::retiringSlot: the last Performance's fade
 pub(super) const ZONE_CAPACITY: usize = 8; // NoteZones::capacity
 const RING_OUT_PORT: u32 = 0xFFFF_FFFE; // Graph::ringOutPort
 const MAX_SOURCES: u8 = 64; // note_zone.h's maxSources

@@ -37,6 +37,31 @@ impl PollFd {
     }
 }
 
+/// The bytes of whole pages a 64-bit ELF file's loadable segments take; None when it is not one.
+#[cfg(any(target_os = "linux", test))]
+fn elf_code_bytes(mut f: impl std::io::Read + std::io::Seek, page: u64) -> Option<u64> {
+    let mut header = [0u8; 64];
+    f.read_exact(&mut header).ok()?;
+    let word = |b: &[u8], at: usize| b.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_ne_bytes);
+    let half = |at: usize| header.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_ne_bytes);
+    if !header.starts_with(b"\x7fELF\x02") || half(54)? != 56 || page == 0 {
+        return None; // e_ident's class: 64-bit; e_phentsize
+    }
+    let (table, count) = (word(&header, 32)?, half(56)?); // e_phoff, e_phnum
+    let mut bytes = 0u64;
+    for i in 0..u64::from(count) {
+        let mut segment = [0u8; 56];
+        f.seek(std::io::SeekFrom::Start(table.checked_add(i * 56)?)).ok()?;
+        f.read_exact(&mut segment).ok()?;
+        let (offset, size) = (word(&segment, 8)?, word(&segment, 32)?); // p_offset, p_filesz
+        if segment.starts_with(&1u32.to_ne_bytes()) && size != 0 {
+            let end = offset.checked_add(size)?.div_ceil(page).checked_mul(page)?;
+            bytes = bytes.checked_add(end - offset / page * page)?; // PT_LOAD
+        }
+    }
+    Some(bytes)
+}
+
 /// The longest endpoint path, its terminating NUL left out: sun_path's size less one.
 pub const MAX_PATH_BYTES: usize = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd")) { 103 } else { 107 };
 
@@ -295,6 +320,22 @@ mod unix {
             let resident: u64 = statm.split_whitespace().nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
             // SAFETY: sysconf has no preconditions.
             resident * u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+        }
+    }
+
+    /// plugin_host.cpp's workerCodeBytes: on Linux the loadable segments of the worker binary, which every worker holds and
+    /// shares; 0 on macOS, whose figure for a process leaves clean code out.
+    pub fn worker_code_bytes(program: &std::path::Path) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: sysconf has no preconditions.
+            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
+            std::fs::File::open(program).ok().and_then(|f| super::elf_code_bytes(f, page)).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = program;
+            0
         }
     }
 
@@ -702,6 +743,11 @@ mod windows {
         counters.WorkingSetSize as u64
     }
 
+    /// As on macOS: 0 (plugin_host.cpp).
+    pub fn worker_code_bytes(_program: &Path) -> u64 {
+        0
+    }
+
     /// Available bytes (for the caller) and total capacity of the filesystem holding `path`
     /// (`std::filesystem::space`).
     pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
@@ -930,5 +976,28 @@ mod tests {
     #[test]
     fn a_process_has_resident_bytes() {
         assert!(super::resident_bytes(std::process::id()) > 1 << 20);
+    }
+
+    // plugin_host.cpp's workerCodeBytes: whole pages of the loadable segments, other segments left out.
+    #[test]
+    fn an_elf_binarys_code_is_its_loadable_segments_pages() {
+        let file = |count: u16| {
+            let mut f = b"\x7fELF\x02".to_vec();
+            f.resize(32, 0);
+            f.extend(64u64.to_ne_bytes()); // e_phoff
+            f.resize(54, 0);
+            f.extend(56u16.to_ne_bytes()); // e_phentsize
+            f.extend(count.to_ne_bytes()); // e_phnum
+            f.resize(64, 0);
+            for (kind, offset, size) in [(1u64, 0u64, 5000u64), (6, 0, 9000), (1, 0x2100, 0x1000), (1, 0x5000, 0)] {
+                // p_type and p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+                f.extend([kind, offset, 0, 0, size, size, 0].iter().flat_map(|v| v.to_ne_bytes()));
+            }
+            std::io::Cursor::new(f)
+        };
+        // 0 to 5000 is two pages; 0x2100 to 0x3100 touches two; a segment of another kind, or with nothing in the file, none.
+        assert_eq!(super::elf_code_bytes(file(4), 4096), Some(4 * 4096));
+        assert_eq!(super::elf_code_bytes(file(5), 4096), None, "a table past the end of the file");
+        assert_eq!(super::elf_code_bytes(std::io::Cursor::new(b"#!/bin/sh".repeat(20)), 4096), None);
     }
 }
