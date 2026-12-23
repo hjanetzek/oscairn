@@ -261,7 +261,8 @@ pub fn load_snapshot(
 /// The state files of the folder `from` copied into the folder `to`: what a snapshot, a saved sound or a state holds
 /// (instance.rs, more.rs), nothing else in it. A plugin's user may own `from` and change it meanwhile: each part is opened
 /// from its folder's descriptor, links never followed, and is a plain file, at most a state's size; with an `owner`, that
-/// user's own (a hard link to root's is not). Holding neither a state nor a snapshot, it is refused.
+/// user's own (a hard link to root's is not). One that is gone, or holds neither a state nor a snapshot, is a missing file
+/// in `read`'s words.
 #[cfg(target_os = "linux")]
 pub fn copy_bundle(from: &Path, to: &Path, owner: Option<u32>) -> Result<(), Failure> {
     use std::os::fd::AsRawFd;
@@ -272,6 +273,7 @@ pub fn copy_bundle(from: &Path, to: &Path, owner: Option<u32>) -> Result<(), Fai
     #[cfg(not(target_arch = "aarch64"))]
     const O_NOFOLLOW: c_int = 0o400000;
     let refused = || Failure::runtime(format!("Cannot read state directory: {}", from.display()));
+    let missing = || fs_error("file_size", &std::io::Error::from_raw_os_error(2), &[&from.join("snapshot")]); // ENOENT
     let open = |path: &Path| match std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -300,9 +302,9 @@ pub fn copy_bundle(from: &Path, to: &Path, owner: Option<u32>) -> Result<(), Fai
         }
         Ok(found)
     };
-    let folder = open(from)?.ok_or_else(refused)?;
+    let folder = open(from)?.ok_or_else(missing)?;
     if copy(&folder, to, &["state.clap", "snapshot"])? == 0 {
-        return Err(refused());
+        return Err(missing());
     }
     copy(&folder, to, &["plugin.id"])?;
     if let Some(state) = open(Path::new(&format!("/proc/self/fd/{}/state", folder.as_raw_fd())))? {
@@ -351,7 +353,7 @@ mod tests {
         let copy = || copy_of(None);
         std::fs::create_dir_all(from.join("state")).unwrap();
         std::fs::write(top.join("secret"), "secret").unwrap();
-        assert!(copy().is_err(), "nothing saved");
+        assert!(copy().is_err_and(|e| e.contains("filesystem error") && e.contains("No such file")), "nothing saved: a missing file");
         for (name, text) in [("snapshot", "state 1\n"), ("state/plugin.id", "a.b"), ("state/state.clap", "bytes"), ("other", "left")] {
             std::fs::write(from.join(name), text).unwrap();
         }
