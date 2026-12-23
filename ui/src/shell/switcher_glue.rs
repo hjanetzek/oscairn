@@ -10,6 +10,12 @@ use crate::switcher::{Entry, Outcome, Switcher};
 impl App {
     /// Opens the switcher, or puts it away when it is open. A question or the text keyboard is answered first.
     pub(super) fn switch_apps(&mut self) {
+        // Under an app's surface on the device's compositor (#263) nobody would see it: this UI comes back first.
+        #[cfg(unix)]
+        if self.app_in_front() {
+            self.compositor.show(0);
+            self.close_switcher();
+        }
         if self.switcher.is_some() {
             return self.close_switcher();
         }

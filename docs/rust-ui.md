@@ -982,7 +982,8 @@ by the same option as the UI.
   picture. When it ends, the UI is there again.
 - **The way back, without touch too.** EXIT on the panel (the Super key on a computer's keyboard), or a
   press on the top bar, brings the UI back; the app stays open as a tile at the end of Home, which
-  brings it to the front again. The panel's other navigation reaches the app in front as keys.
+  brings it to the front again. A panel button mapped to `apps` brings the UI back with the
+  [app switcher](#the-app-switcher) open. The panel's other navigation reaches the app in front as keys.
 - **What the UI and it say to each other** goes over a private socket the UI inherits
   (`OSCAIRN_COMPOSITOR_FD`, JSON, `ui/compositor/src/control.rs`): the top bar's height, the frame rate,
   which window is in front, a key; and back, the open windows. No app has it.
