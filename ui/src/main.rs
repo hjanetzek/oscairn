@@ -50,6 +50,7 @@ mod places;
 mod row;
 mod parts;
 mod play;
+mod play_controls;
 mod profile;
 mod recorder;
 mod routing;

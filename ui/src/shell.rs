@@ -293,6 +293,8 @@ pub struct App {
     popup: slint::Timer,
     /// Whether `controls.changed` is subscribed now.
     subscribed_controls: bool,
+    /// Play's controls panel has params.changed subscribed.
+    play_params: bool,
     /// The profile's textEntry is onScreen: the keyboard shows its keys.
     text_on_screen: bool,
     /// Repeats Del, Left and Right while one is held.
@@ -534,6 +536,16 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     play.on_solo_tapped(move |i| with_app(id, |a| a.on_play(|p| p.tap_solo(i))));
     play.on_level(move |i, f| with_app(id, |a| a.on_play(|p| p.level(i, f))));
     play.on_held(move |i, down| with_app(id, |a| a.on_play(|p| p.hold(i, down))));
+    play.on_cell_tapped(move |i| {
+        with_app(id, |a| {
+            let mut outcome = play::Outcome::Stay;
+            a.on_play(|p| outcome = p.tap_cell(i));
+            if outcome == play::Outcome::Label {
+                a.ask_label();
+            }
+        })
+    });
+    play.on_panel_scrolled(move |to| with_app(id, |a| a.on_play(|p| p.scroll_cells(to))));
     play.on_step(move |by| with_app(id, |a| a.on_setlist(|s| s.step_by(by as i64))));
     play.on_resized(move || with_app(id, |a| a.on_play(play::Screen::shown)));
     play.on_hint_keys(move || with_app(id, |a| a.hint_tap(0)));
@@ -748,6 +760,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             popup_first: false,
             popup: slint::Timer::default(),
             subscribed_controls: false,
+            play_params: false,
             text_on_screen: profile.text_on_screen,
             repeat: slint::Timer::default(),
             play_from: Screen::Home,
@@ -1069,6 +1082,8 @@ impl App {
                 if has_actions(self.screen) {
                     self.ask(Request::History, "edit.history");
                 }
+                self.play_params = false; // a new connection follows nothing yet
+                self.follow_play_params();
             }
             Event::Lost(why) => {
                 self.show(|s| s.recording = None); // what the engine is doing is not known now
@@ -1831,6 +1846,7 @@ impl App {
                     }
                     play::Outcome::Step(by) => self.on_setlist(|s| s.step_by(by)),
                     play::Outcome::Open(id) => self.open_part(id),
+                    play::Outcome::Label => self.ask_label(),
                     play::Outcome::Keys => self.open_piano(""),
                     play::Outcome::Dismiss => self.keep_hint_dismissed(),
                     play::Outcome::Stay => {}
@@ -1937,6 +1953,24 @@ impl App {
         self.popup_first = want;
         let method = if want { "subscribe" } else { "unsubscribe" };
         self.send(Request::Subscribe, method, json!({"topics": ["controls.changed"]}));
+    }
+
+    /// Play follows params.changed only while its controls panel shows a parameter's value (issue #513).
+    fn follow_play_params(&mut self) {
+        self.follow_params(self.screen == Screen::Play && self.play.follows_params());
+    }
+
+    fn follow_params(&mut self, want: bool) {
+        if want != self.play_params {
+            self.play_params = want;
+            self.send(Request::Subscribe, if want { "subscribe" } else { "unsubscribe" }, json!({"topics": ["params.changed"]}));
+        }
+    }
+
+    /// The keyboard for the label of the control pressed on Play.
+    fn ask_label(&mut self) {
+        let (title, text) = self.play.label_prompt();
+        self.open_keyboard(Screen::Play, &title, &text);
     }
 
     /// Whether the title is the Performance's name in a field (Play's): a stop of the bar's cursor, Save As New.
@@ -2062,7 +2096,10 @@ impl App {
         let recording = self.shown.recording.clone();
         list.push(topbar::Act { what: topbar::Do::Record, label: if recording.is_some() { "Stop recording" } else { "Record" }.into(), enabled: true, on: recording.is_some(), menu_only: false });
         list.push(topbar::Act { what: topbar::Do::Capture, label: "Capture".into(), enabled: self.retro > 0., on: false, menu_only: false });
-        // Reload fresh is only in "More", never a button, whatever the width.
+        // Play view and Reload fresh are only in "More", never buttons, whatever the width.
+        if self.screen == Screen::Play {
+            list.push(topbar::Act { what: topbar::Do::PlayView, label: "Play view".into(), enabled: true, on: false, menu_only: true });
+        }
         if has_actions(self.screen) {
             list.push(topbar::Act { what: topbar::Do::Reload, label: "Reload fresh".into(), enabled: true, on: false, menu_only: true });
         }
@@ -2190,6 +2227,10 @@ impl App {
                 self.send(Request::RecordDo("capture"), "record.start", json!({"name": format!("{name} capture"), "from": {"secondsAgo": seconds}}));
             }
             topbar::Do::Learn => self.on_play(|p| p.learn_toggle()),
+            topbar::Do::PlayView => {
+                self.bar_at = None; // the dial is on the screen at once after the choice
+                self.open_menu(Screen::Play, "Play view", self.play.view_items());
+            }
             topbar::Do::Edit => self.go(Screen::Parts),
             topbar::Do::Play => self.go(Screen::Play),
             topbar::Do::Tool(i) => self.run_tool(i),
@@ -2459,7 +2500,12 @@ impl App {
 
     /// Something for Play, then what it asks the engine sent.
     fn on_play(&mut self, f: impl FnOnce(&mut play::Screen)) {
+        let strips = self.play.strips_shown();
         f(&mut self.play);
+        if !strips && self.play.strips_shown() {
+            self.wake_meters(); // they slept while the controls showed alone
+        }
+        self.follow_play_params();
         for (request, method, params) in std::mem::take(&mut self.play.out) {
             self.send(Request::Play(request), method, params);
         }
@@ -2657,6 +2703,9 @@ impl App {
                 }
                 if !self.edit_adds.is_empty() {
                     return self.edit_add(id);
+                }
+                if screen == Some(Screen::Play) {
+                    self.on_play(|p| p.choose_view(id));
                 }
                 if screen == Some(Screen::Setlist) {
                     self.on_setlist(|s| s.chosen(id));
@@ -3116,6 +3165,7 @@ impl App {
             return;
         }
         match (screen, typed) {
+            (Screen::Play, Some(text)) => self.on_play(|p| p.labeled(&text)),
             (Screen::Part, Some(text)) => self.on_part(|p| p.entered(&text)),
             (Screen::Part, None) => self.on_part(part::Screen::not_entered),
             (Screen::Controls, Some(text)) => self.on_controls(|p| p.entered(&text)),
@@ -3199,6 +3249,12 @@ impl App {
 
     /// The meters, asked unless the last answer is still out: a slow engine never piles them up.
     fn poll_meters(&mut self) {
+        if self.screen == Screen::Play && !self.play.strips_shown() {
+            // Play shows its controls alone: asleep until what wakes them, when the strips may show again.
+            self.meters.stop();
+            self.meters_asleep = true;
+            return;
+        }
         if self.screen == Screen::Routing {
             if self.client.waiting(|r| matches!(r, Request::Routing(routing::Request::Meters))).is_none() {
                 self.send(Request::Routing(routing::Request::Meters), "wires.meters", json!({}));
@@ -3262,6 +3318,7 @@ impl App {
                 self.library_from = None;
                 self.on_library(library::Screen::hidden);
             }
+            self.follow_params(false);
             // A cursor drops when its screen goes, as on focus loss in the JUCE lists.
             self.home.arrange(false);
             self.home.cursor = self.home.cursor.clear();
@@ -3412,7 +3469,7 @@ impl App {
         if was != Screen::Play && screen == Screen::Play {
             self.ask_performance();
             self.follow();
-            self.play.shown();
+            self.on_play(play::Screen::shown);
             self.start_meters(play::METER_INTERVAL);
         }
         self.show_bar();
