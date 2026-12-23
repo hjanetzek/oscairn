@@ -173,8 +173,7 @@ fn main() {
     std::fs::create_dir_all(home.join("assets")).unwrap();
     std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
     std::env::set_var("TMPDIR", &home); // and its instances' work folders, no other test's
-    // The plugins bundled, copied: a Performance's plugin loads from there or the store alone (#646), and the Asset Synth
-    // calls the first host its module had, which must be the instance's, not the library's below.
+    // The plugins bundled, copied: a Performance's plugin loads from there, the store or a build this process added (#646).
     let bundle = home.join("bundled");
     std::fs::create_dir_all(&bundle).unwrap();
     for plugin in [synth, delay, asset_synth, sequencer, transpose] {
