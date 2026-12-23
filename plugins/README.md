@@ -95,6 +95,8 @@ See [RFC 0007](../docs/rfcs/0007-effect-contexts.md) for retirement and measurem
 
 ## Step Sequencer 0.2.0
 
+It is moving to a repository of its own (#441). The host's tests use a copy of it, `core/engine/tests/test_sequencer.cpp`.
+
 Two tracks and A/B patterns share transport; each pattern has a 1–16-step length per track.
 Tracks have separate MIDI channels and mutes. Track 2 defaults muted, channels default to
 MIDI 1 and 2. A launch request waits for the next bar (CLAP time signature, 4/4 fallback),
