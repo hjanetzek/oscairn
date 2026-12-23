@@ -2501,7 +2501,7 @@ mod tests {
                 })
                 .collect();
             std::fs::write(dir.join("performance.json"), format!(r#"{{"nodes":[{}],"parts":[]}}"#, nodes.join(","))).map_err(|e| e.to_string())?;
-            Ok(s.estimate_with(&dir.to_string_lossy(), share)?.memory)
+            Ok(s.estimate_with(&dir.to_string_lossy(), share, false)?.0.memory)
         };
         let (apart, shared, sound) = (["node-1", "node-2", "node-3"], ["node-1"; 3], r#"{"channel":0,"bus":0}"#);
         assert_eq!(memory(apart, "null", false)?, 300 * MIB, "an instance each");

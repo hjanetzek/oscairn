@@ -1523,7 +1523,7 @@ pub(crate) mod pool {
         pub hosts: Vec<Arc<Process>>,
         pub costs: BTreeMap<Vec<u8>, f64>,
         pub spares: Vec<Arc<Process>>,
-        pub groups: BTreeMap<Vec<u8>, Weak<Process>>,
+        pub groups: BTreeMap<Vec<u8>, (Weak<Process>, Weak<()>)>, // the second: its Member, gone with its last plugin
     }
     /// all, crashed: a restart, under its control, records here, so this lock is taken last and alone.
     #[derive(Default)]
@@ -1588,14 +1588,28 @@ pub(crate) mod pool {
     fn usable(p: &Process, program: &str, rate: f64, frames: u32, limit: u64) -> bool {
         p.program == program && p.frames == frames && p.policy_limit == limit && p.rate() == rate
     }
-    /// RFC 0045's plugin groups: the group's process, while it holds the group's plugins. Under HOSTS.
-    fn grouped(h: &mut Hosts, key: &[u8], program: &str, rate: f64, frames: u32, limit: u64) -> Option<Arc<Process>> {
+    /// Held by a group's plugins (Node::member) and by a load under way: the pool's hosts outlast their plugins, so the
+    /// process alone does not tell when a group is gone. None: no group.
+    pub type Member = Option<Arc<()>>;
+    type Placed = (Arc<Process>, Member);
+    /// `key`'s process from here on, and its first member.
+    fn group(h: &mut Hosts, key: &[u8], p: &Arc<Process>) -> Member {
         if key.is_empty() {
             return None;
         }
-        h.groups.retain(|_, g| g.strong_count() > 0);
-        let p = h.groups.get(key)?.upgrade()?;
-        (!p.failed.load(SeqCst) && !p.gave_up.load(SeqCst) && usable(&p, program, rate, frames, limit)).then_some(p)
+        let member = Arc::new(());
+        h.groups.insert(key.to_vec(), (Arc::downgrade(p), Arc::downgrade(&member)));
+        Some(member)
+    }
+    /// RFC 0045's plugin groups: the group's process, while it holds the group's plugins. Under HOSTS.
+    fn grouped(h: &mut Hosts, key: &[u8], program: &str, rate: f64, frames: u32, limit: u64) -> Option<Placed> {
+        if key.is_empty() {
+            return None;
+        }
+        h.groups.retain(|_, (p, member)| p.strong_count() > 0 && member.strong_count() > 0);
+        let (p, member) = h.groups.get(key)?;
+        let (p, member) = (p.upgrade()?, member.upgrade()?);
+        (!p.failed.load(SeqCst) && !p.gave_up.load(SeqCst) && usable(&p, program, rate, frames, limit)).then_some((p, Some(member)))
     }
     /// A new pooled process started without the pool's lock (a process start, its first reply): listed first, so a pick
     /// meanwhile may choose it and waits for the start on its control; on a failed start unlisted again.
@@ -1620,32 +1634,32 @@ pub(crate) mod pool {
         Ok(p)
     }
     /// `chain`: the group's own process, made for its first plugin and gone with its last.
-    pub fn chain(key: &[u8], program: &str, rate: f64, frames: u32, limit: u64) -> R<Arc<Process>> {
+    pub fn chain(key: &[u8], program: &str, rate: f64, frames: u32, limit: u64) -> R<Placed> {
         let mut h = lock(&HOSTS);
-        if let Some(p) = grouped(&mut h, key, program, rate, frames, limit) {
-            return Ok(p);
+        if let Some(placed) = grouped(&mut h, key, program, rate, frames, limit) {
+            return Ok(placed);
         }
         if let Some(p) = spare(&mut h, program, rate, frames, limit, false, true) {
-            h.groups.insert(key.to_vec(), Arc::downgrade(&p));
+            let member = group(&mut h, key, &p);
             drop(h);
             p.supervise_from_now();
             track(&p);
-            return Ok(p);
+            return Ok((p, member));
         }
         let p = Process::new(program, rate, frames, false, limit)?;
         p.pooled.store(true, SeqCst);
         p.slot.store(SLOTS.fetch_add(1, SeqCst), SeqCst);
-        let key = key.to_vec();
-        started(p, h, |h, p| drop(h.groups.insert(key.clone(), Arc::downgrade(p))), |h, _| drop(h.groups.remove(&key)))
+        let member = group(&mut h, key, &p);
+        Ok((started(p, h, |_, _| (), |h, _| drop(h.groups.remove(key)))?, member))
     }
     /// The host for one more instance: a new one while there are fewer than the policy's `count`, else the one that costs
     /// least (then holds fewest nodes); None when every one is failed. A group placed alone takes a new host while there are
     /// fewer than the policy's; the others pass over such a host while one not alone is there. A group is never split.
-    pub fn pick(program: &str, rate: f64, frames: u32, limit: u64, count: u32, key: &[u8], alone: bool) -> R<Option<Arc<Process>>> {
+    pub fn pick(program: &str, rate: f64, frames: u32, limit: u64, count: u32, key: &[u8], alone: bool) -> R<Option<Placed>> {
         let mut h = lock(&HOSTS);
         h.hosts.retain(|p| !p.gave_up.load(SeqCst)); // its nodes keep it; a new host takes its place
-        if let Some(p) = grouped(&mut h, key, program, rate, frames, limit) {
-            return Ok(Some(p));
+        if let Some(placed) = grouped(&mut h, key, program, rate, frames, limit) {
+            return Ok(Some(placed));
         }
         let size = |p: &Process| lock(&p.nodes).len();
         for p in &h.hosts {
@@ -1680,20 +1694,18 @@ pub(crate) mod pool {
                 if alone && fewest == 0 && others {
                     b.alone.store(true, SeqCst); // empty and others left for the rest
                 }
-                if !key.is_empty() {
-                    h.groups.insert(key.to_vec(), Arc::downgrade(b));
-                }
             }
-            return Ok(best);
+            return Ok(best.map(|b| {
+                let member = group(&mut h, key, &b);
+                (b, member)
+            }));
         }
         let p = Process::new(program, rate, frames, false, limit)?;
         p.pooled.store(true, SeqCst);
         p.alone.store(alone, SeqCst);
         p.slot.store(SLOTS.fetch_add(1, SeqCst), SeqCst);
-        if !key.is_empty() {
-            h.groups.insert(key.to_vec(), Arc::downgrade(&p));
-        }
-        started(p, h, |h, p| h.hosts.push(p.clone()), |h, p| h.hosts.retain(|q| !Arc::ptr_eq(q, p))).map(Some)
+        let member = group(&mut h, key, &p);
+        Ok(Some((started(p, h, |h, p| h.hosts.push(p.clone()), |h, p| h.hosts.retain(|q| !Arc::ptr_eq(q, p)))?, member)))
     }
 }
 
@@ -1723,9 +1735,9 @@ pub(crate) fn load_plugin(
     place: &Placement,
     assets: Option<oscairn_clap_host::oscairn_clap_assets>,
 ) -> R<Box<Node>> {
-    let mut process: Option<Arc<Process>> = None;
+    let mut placed = None;
     if !offline && (place.hosts != 0 || place.chain) && !place.own && !pool::crashed(id) {
-        process = if place.hosts != 0 {
+        placed = if place.hosts != 0 {
             pool::pick(program, rate, frames, memory_limit, place.hosts, place.group, place.alone)?
         } else if place.group.is_empty() {
             None
@@ -1733,6 +1745,7 @@ pub(crate) fn load_plugin(
             Some(pool::chain(place.group, program, rate, frames, memory_limit)?)
         };
     }
+    let (mut process, member) = placed.map_or((None, None), |(p, member)| (Some(p), member));
     if process.as_ref().is_some_and(|p| {
         let _control = p.lock_control();
         p.failed.load(SeqCst)
@@ -1762,7 +1775,7 @@ pub(crate) fn load_plugin(
         }
         let r = process.load(path, id, memory_room)?;
         let engine = Arc::new(Engine { path: path.to_vec(), id: id.to_vec(), description: r.data.get(r.at + 4..).unwrap_or_default().to_vec() });
-        let host = Node::attach(process.clone(), r, engine, true)?;
+        let host = Node::attach(process.clone(), r, engine, true, if pooled { member.clone() } else { None })?;
         process.name_log(host.id());
         say(&format!("oscairn: worker {} runs plugin {}", process.pid.load(Relaxed), String::from_utf8_lossy(host.id())));
         process.fit_limit(!pooled)?;
