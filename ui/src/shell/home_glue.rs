@@ -199,6 +199,7 @@ impl App {
     pub(super) fn installed_opened(&mut self, token: u64, answer: &Result<String, String>) -> bool {
         let Some(id) = self.installed.opening.remove(&token) else { return token >= TOKENS };
         match answer {
+            Ok(a) if a == crate::apps::CANCELED => {}
             Ok(_) => {
                 self.installed.failed.remove(&id);
                 self.front = None; // the shell's app shown next is in front again

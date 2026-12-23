@@ -260,12 +260,32 @@ fn an_app_that_cannot_open_keeps_its_tile_and_says_why() {
     f.drain();
     ui.global::<HomeState>().invoke_tapped(tile_of(&ui, "Fine"));
     let mut host = FakeEngine::new(f._listener.accept().unwrap().0);
+    let launch = |host: &mut FakeEngine, r: serde_json::Value, admitted: bool| {
+        assert_eq!((r["method"].as_str(), &r["params"]["app"]), (Some("memory.launch"), &json!("com.example.fine")));
+        host.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": r["id"], "result": {"admitted": admitted, "offerNext": !admitted, "reason": "needs more"}})));
+    };
+    // Room only if the next song goes, which the person does not want: no fault, and the app is not said to be in front.
+    let request = host.request();
+    launch(&mut host, request, false);
+    until("the offer", &mut f, |ui| notice(ui).0);
+    assert_eq!(notice(&ui).1, "Let the next song go to open Fine?");
+    panel.go(&mut f, "cancel", 1);
+    let again = (0..100).find_map(|_| {
+        f.drain();
+        ui.global::<HomeState>().invoke_tapped(tile_of(&ui, "Fine")); // nothing until the host has said it is canceled
+        host.try_request(Duration::from_millis(50))
+    });
+    launch(&mut host, again.expect("asked again"), true);
     let request = host.request();
     assert_eq!((request["method"].as_str(), &request["params"]["app"]), (Some("apps.connect"), &json!("com.example.fine")));
+    f.drain();
+    assert!(!tile_named(&ui, "Fine").fault);
     host.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32005, "message": "no room for it"}})));
     until("the refusal", &mut f, |ui| notice(ui).0);
     assert_eq!(notice(&ui), (true, "Fine did not open".into(), "the engine made no connection for Fine: no room for it".into()));
     assert!(tile_named(&ui, "Fine").fault);
+    while f.engine.try_request(Duration::from_millis(200)).is_some() {} // apps.front is set aside as it is read
+    assert!(!f.engine.fronts.contains(&"com.example.fine".to_string()), "{:?}", f.engine.fronts);
     panel.go(&mut f, "cancel", 1);
     // Repaired: no mark is left.
     place.unpack("com.example.broken", "Broken", json!({}));

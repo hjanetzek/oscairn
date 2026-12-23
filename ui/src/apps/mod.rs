@@ -49,6 +49,8 @@ pub const SETLIST: &str = "oscairn.setlist";
 /// What the shell asks an app that is already running when its tile on Home is chosen: its window brought forward. One
 /// that is not running is started, and asked nothing.
 pub const OPEN: &str = "app.open";
+/// The answer to OPEN when the person chose not to open it after all (host.rs, let_next_go); any other is empty.
+pub const CANCELED: &str = "canceled";
 
 /// The actions the shell's own apps answer, by app, with its name: only those the shell routes through the choice (a
 /// built-in offer the shell could not hand to another app would make the choice a lie).
