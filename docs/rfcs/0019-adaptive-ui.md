@@ -376,8 +376,8 @@ third-party GUI), in a process that runs headless. So:
 - **A device's display: the Wayland shell** ([RFC 0022](0022-apps-and-requests.md#what-an-app-is),
   decided 2026-11-07) gives a worker showing a plugin's own window a surface of its own, as it
   gives apps: natively for plugins that speak Wayland (`CLAP_WINDOW_API_WAYLAND`), and through an
-  X server of the worker's own for X11 plugins. That part comes with the shell (#263). On Windows,
-  until #169, only plugins that float their own window show one. A plugin's own window adds to its generated
+  X server of the worker's own for X11 plugins. That part comes with the shell (#263). On Windows
+  an editor opens in a window of the host's own too, at the monitor's scale (#169). A plugin's own window adds to its generated
   pages and declared widgets, never replacing them: the device's knobs and encoders always reach
   its parameters.
 
@@ -655,7 +655,7 @@ their own editors in a worker's window, titled as asked, and Odin 2's came back 
 worker was killed and restarted.
 
 Verified 2026-12-22 (#126):
-- `worker-host` edits a plugin from its window (floating, nothing drawn) while an audio thread
+- `worker-window-editing` edits a plugin from its window (floating, nothing drawn) while an audio thread
   plays it: the edit is heard and read, no block is silent while the window opens, edits and
   closes, and it goes on editing after its worker is killed and restarted. macOS and Linux.
 - `engine-plugin-window` (Linux, on an Xvfb of its own) does it through the engine's socket with an
