@@ -55,6 +55,31 @@ fn read(name: &str) -> Option<String> {
     std::fs::read_to_string(config_dir()?.join(name)).ok()
 }
 
+/// The settings this app reads at its start, of the ones a backup holds.
+const RESTORED: [&str; 7] = ["appearance.txt", "keyboard.txt", "library-view.txt", "routing-view.txt", "start.txt", "tab-placement.txt", "top-bar.json"];
+
+/// A restore waiting for this start (RFC 0038): the engine puts it in place at its own start, but this app reads its settings
+/// and themes before then, so it takes those itself, by the same rule (core/package/rust/src/backup/apply.rs): the ones here
+/// are replaced only when the restore says so. The engine takes what is left, a theme to be replaced among it.
+pub fn take_restored(data: &std::path::Path, config: &std::path::Path) {
+    let stage = data.join(".restore");
+    let ready = std::fs::read(stage.join("ready.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let Some(ready) = ready else { return };
+    let _ = std::fs::create_dir_all(config.join("themes"));
+    for name in RESTORED {
+        let to = config.join(name);
+        if ready["settings"] == true || !to.exists() {
+            let _ = std::fs::rename(stage.join("files/Settings").join(name), to); // most are not in the backup
+        }
+    }
+    for theme in std::fs::read_dir(stage.join("files/themes")).into_iter().flatten().flatten() {
+        let to = config.join("themes").join(theme.file_name());
+        if !to.exists() {
+            let _ = std::fs::rename(theme.path(), to);
+        }
+    }
+}
+
 /// The theme the user chose, by its id; empty: none chosen.
 pub fn chosen_theme() -> String {
     read("appearance.txt").unwrap_or_default().trim().to_string()

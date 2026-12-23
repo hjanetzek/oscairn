@@ -63,6 +63,7 @@ mod settings;
 mod settings_app;
 mod settings_apps;
 mod settings_audio;
+mod settings_backup;
 mod settings_controllers;
 mod settings_diagnostics;
 mod settings_keys;
@@ -157,6 +158,9 @@ fn main() -> Result<(), slint::PlatformError> {
     if !profile.on_device {
         windows::dress(&ui, "Oscairn");
         windows::keep_places(&ui);
+    }
+    if let (Some(data), Some(config)) = (settings::data_dir(), settings::config_dir()) {
+        settings::take_restored(&data, &config);
     }
     let places = theme::Places::found();
     theme::attach(&ui);
