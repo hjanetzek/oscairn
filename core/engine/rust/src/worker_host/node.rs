@@ -2,7 +2,7 @@
 //! A plugin node in a worker (WorkerHost.cpp's WorkerHost): its shared block, its description, and its control requests;
 //! the recovery record a restart gives back. Its audio path is audio.rs's.
 use super::audio::Audio;
-use super::{expect, lock, os, read_pod, record, Engine, Error, Held, Process, R};
+use super::{expect, lock, os, pool, read_pod, record, Engine, Error, Held, Process, R};
 use crate::bindings::oscairn_worker_shared as Shared;
 use crate::worker::sys;
 use crate::worker::wire::{self, Reader, Writer};
@@ -86,6 +86,7 @@ pub(crate) struct Node {
     proc_: AtomicPtr<Process>,
     engine: Arc<Engine>,
     root: bool,
+    member: pool::Member,       // its placement group, there while a plugin of it is
     pub(super) node: AtomicU32, // the worker's index for this node; written under control
     pub(super) description: Vec<u8>,
     id: Vec<u8>,
@@ -208,7 +209,7 @@ fn sum_channels(ports: &[u32]) -> R<u32> {
 impl Node {
     /// Attaches a node the worker just described (index, description), of the engine a plugin loaded (root) or one an effect
     /// context was made from. Under process control.
-    pub(super) fn attach(worker: Arc<Process>, mut r: Reader, engine: Arc<Engine>, root: bool) -> R<Box<Node>> {
+    pub(super) fn attach(worker: Arc<Process>, mut r: Reader, engine: Arc<Engine>, root: bool, member: pool::Member) -> R<Box<Node>> {
         let node = r.u32()?;
         let at = r.at;
         let _path = r.raw()?;
@@ -295,6 +296,7 @@ impl Node {
             owner: UnsafeCell::new(worker),
             engine,
             root,
+            member,
             node: AtomicU32::new(node),
             description,
             id,
@@ -842,7 +844,7 @@ impl Node {
         p.ctl().making = Arc::as_ptr(&self.engine);
         let made = (|| {
             let r = self.ask(&self.header(wire::CREATE_EFFECT_CONTEXT))?;
-            let context = Node::attach(self.owner().clone(), r, self.engine.clone(), false)?;
+            let context = Node::attach(self.owner().clone(), r, self.engine.clone(), false, self.member.clone())?;
             p.fit_limit(false)?;
             Ok(context)
         })();
