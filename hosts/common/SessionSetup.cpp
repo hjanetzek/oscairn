@@ -48,12 +48,12 @@ namespace oscairn::standalone
             budget.floor = uint64_t( profile.compute.performanceMemory ) * MiB;
             budget.margin = profile.memoryMargin();
             budget.appCap = uint64_t( profile.compute.reservedAppMemory ) * MiB;
-            // An app that is a process, at its manifest's reservation; Oscairn's in-process apps at their placeholders.
+            // An app that is a process, at its manifest's reservation; the UI's own apps run inside it, in the memory it says itself (setShellMemory).
             const auto manifests = findApps( appsFolder() );
             for( const auto& a : profile.alwaysAvailable )
             {
                 const auto m = std::find_if( manifests.begin(), manifests.end(), [&]( const AppManifest& x ) { return x.id == a; } );
-                always.push_back( { a, ( m != manifests.end() ? m->reserve : uint64_t( Profile::appMemory( a ) ) ) * MiB } );
+                always.push_back( { a, m != manifests.end() ? m->reserve * MiB : 0 } );
             }
             if( budget.system + shell + budget.floor + budget.margin > budget.device )
             {
