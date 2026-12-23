@@ -1364,7 +1364,7 @@ fn field_name(field: u32) -> String {
         32..=39 => format!("time{}", field - 31),
         40..=47 => format!("rate{}", field - 39),
         64..=74 => at(&MAPS, 64),
-        80..=86 => at(&FM, 80),
+        96..=102 => at(&FM, 96),
         _ => String::new(),
     }
 }
