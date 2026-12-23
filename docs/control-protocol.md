@@ -1984,7 +1984,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   installs, only the blobs it lacks into `.download/` in the data folder, each checked as it arrives and
   resumed by the next attempt; parts this device has are not fetched. The cache holds one package's
   downloads: it is cleared once the install succeeds or is canceled, before another package's install, when the
-  reader refuses what is in it, and when nothing was added to it for 7 days (checked when the library is read and as an install starts). The Rust
+  reader refuses what is in it (but not for want of room), and when nothing was added to it for 7 days (checked when the library is read and as an install starts). The Rust
   control layer fetches up to 4 blobs at once from the web (one from a folder), and copies a file or a chunk this device
   has, in the asset store or in an installed part by its kept listing, instead of fetching it, checked by its hash; the
   C++ one fetches one at a time and reuses only whole parts. Each part's listing is kept in `Parts/<sha256>.json`. A plugin's asset libraries
