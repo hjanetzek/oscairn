@@ -142,6 +142,8 @@ const GRANTS: &[(&str, u32)] = &[
     ("assignments.controls", PLAY | EDIT),
     ("input.get", PLAY | EDIT),
     ("input.set", EDIT),
+    ("play.get", PLAY | EDIT),
+    ("play.set", EDIT),
     ("harmony.get", PLAY | EDIT),
     ("parts.meters", PLAY | EDIT),
     ("wires.meters", PLAY | EDIT),
@@ -455,7 +457,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -837,6 +839,36 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             }
             if p.member("controls").is_some() {
                 session.set_input_controls(boolean(p.member("controls"))?);
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "play.get" => {
+            fields(p, &[])?;
+            let play = session.play_view();
+            let view = if play.view.is_empty() { "null".to_owned() } else { json::quote(&play.view) };
+            let labels: Vec<String> = play.labels.iter().map(|(control, label)| format!("{}:{}", json::quote(control), json::quote(label))).collect();
+            Ok(format!(r#"{{"view":{view},"labels":{{{}}}}}"#, labels.join(",")))
+        }
+        "play.set" => {
+            fields(p, &["view", "control", "label"])?;
+            if p.member("control").is_some() != p.member("label").is_some() {
+                return Err(invalid("control and label go together"));
+            }
+            // The view is checked before the label is set: a refused request changes nothing.
+            let view = match p.member("view") {
+                None => None,
+                Some(Value::Null) => Some(""),
+                view => match string(view)? {
+                    view @ ("mixer" | "controls" | "both") => Some(view),
+                    _ => return Err(invalid("a Play view is mixer, controls or both")),
+                },
+            };
+            if p.member("control").is_some() {
+                let (control, label) = (string(p.member("control"))?, string(p.member("label"))?);
+                session.set_play_label(control, label).map_err(|e| invalid(&e))?;
+            }
+            if let Some(view) = view {
+                session.set_play_view(view).map_err(|e| invalid(&e))?;
             }
             Ok(r#"{"accepted":true}"#.to_owned())
         }

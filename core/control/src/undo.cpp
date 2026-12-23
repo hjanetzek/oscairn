@@ -113,7 +113,7 @@ namespace oscairn
 
     Session::Model Session::model() const
     {
-        Model m{parts_, wires_, scenes_, untouched_, macros_, padMap_, assignments_, graph_.mappings(), {}, disabled_, offModes_, key_, {masterLevel_, masterPan_}, roles_, unlinked_, momentary_, polyAftertouch_.load(), controls_.load(), itemChoices_};
+        Model m{parts_, wires_, scenes_, untouched_, macros_, padMap_, assignments_, graph_.mappings(), {}, disabled_, offModes_, key_, {masterLevel_, masterPan_}, roles_, unlinked_, momentary_, polyAftertouch_.load(), controls_.load(), itemChoices_, play_};
         for(const auto& [id, name] : nodes_) m.nodes.emplace(id, std::pair{name, graph_.node(id)});
         return m;
     }
@@ -127,7 +127,7 @@ namespace oscairn
         const auto& b = *baseline_;
         const bool same = b.parts == now->parts && userWires(b.wires) == userWires(now->wires) && partWires(b.wires) == partWires(now->wires) &&
                           b.scenes == now->scenes && b.untouched == now->untouched && sameMacros(b.macros, now->macros) &&
-                          b.pads == now->pads && b.assignments == now->assignments && b.unlinked == now->unlinked && b.momentary == now->momentary && b.polyAftertouch == now->polyAftertouch && b.controls == now->controls && sameMappings(b.mappings, now->mappings) && sameNodes(b.nodes, now->nodes) && b.disabled == now->disabled && b.offModes == now->offModes && b.key == now->key && b.master == now->master && b.roles == now->roles && b.itemChoices == now->itemChoices;
+                          b.pads == now->pads && b.assignments == now->assignments && b.unlinked == now->unlinked && b.momentary == now->momentary && b.polyAftertouch == now->polyAftertouch && b.controls == now->controls && sameMappings(b.mappings, now->mappings) && sameNodes(b.nodes, now->nodes) && b.disabled == now->disabled && b.offModes == now->offModes && b.key == now->key && b.master == now->master && b.roles == now->roles && b.itemChoices == now->itemChoices && b.play == now->play;
         if(!same)
         {
             Step step;
@@ -413,6 +413,7 @@ namespace oscairn
             if(from.momentary != to.momentary) { momentary_ = to.momentary; controllers_->invalidate(); }
             polyAftertouch_.store(to.polyAftertouch);
             controls_.store(to.controls);
+            play_ = to.play;
             if(!sameMappings(from.mappings, to.mappings))
             {
                 for(const auto& m : graph_.describe().mappings) graph_.unmapParamTarget(m.source, m.lane);
@@ -540,6 +541,7 @@ namespace oscairn
             if(a.assignments != b.assignments || a.unlinked != b.unlinked || a.momentary != b.momentary) return {"Physical controls", ""};
             if(a.polyAftertouch != b.polyAftertouch) return {"Aftertouch", ""};
             if(a.controls != b.controls) { if(a.controls) return {"Controls off", ""}; return {"Controls on", ""}; }
+            if(!(a.play == b.play)) return {"Play view", ""};
             return {"Parameter mapping", ""};
         }
     }

@@ -1146,6 +1146,18 @@ namespace oscairn
         // notes, pedals and wheels still play. On (true) is the default.
         virtual bool controls() const = 0;
         virtual void setControls( bool on ) = 0;
+        // What the Play screen shows for the Performance (issue #513, its `play`): view is mixer, controls or both, empty for the default (both when the Performance
+        // assigns a fader, else mixer); labels name controls in place of what they play ("fader:1": "16'"). For the UI alone: nothing here changes a sound. An edit, saved.
+        struct PlayView
+        {
+            std::string view;
+            std::map<std::string, std::string> labels;
+            bool operator==( const PlayView& ) const = default;
+        };
+        static constexpr size_t MaxPlayLabels = 256, MaxPlayLabel = 64; // labels, and the bytes of one
+        virtual PlayView playView() const { throw std::invalid_argument( "not supported here" ); }
+        virtual void setPlayView( const std::string& view ) { ( void )view; throw std::invalid_argument( "not supported here" ); }
+        virtual void setPlayLabel( const std::string& control, const std::string& label ) { ( void )control; ( void )label; throw std::invalid_argument( "not supported here" ); } // empty: the control's own again
         virtual void assign( const std::string& control, const Assignment& target, uint32_t part = 0, bool passes = false ) = 0; // part: that part's Sound's own assignment, which replaces the control's function (pitch bend, CC 1...) for that part's instruments unless passes
         // The Performance's assignment of a control added to the ones it has (not replacing them): the control plays every target, so one slider can drive the same parameter
         // of two plugin instances; a target already assigned stays once. Refused as assign() refuses; assign() still replaces all. Not for a Sound's own assignment.

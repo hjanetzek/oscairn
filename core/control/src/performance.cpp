@@ -1322,7 +1322,11 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
         for(const auto& at:untouched_)if(keys.count(at.node))parameters.push_back("{\"node\":"+quote(keys.at(at.node))+",\"param\":"+std::to_string(at.param)+'}');
         head="{\"format\":\"oscairn.performance\",\"version\":14,\"info\":";tail=",\"libraries\":"+join(named)+",\"dependencies\":"+itemDependenciesJson(itemDependencies)+",\"transport\":{\"tempo\":"+numeric(tempo_.load())+",\"clockSource\":"+quote(clockSource_.load()==Transport::ClockSource::Internal?"internal":"midi")+"},\"audioInputs\":"+ports(graph.audioLayout.inputs)+",\"audioOutputs\":"+ports(graph.audioLayout.outputs)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"parts\":"+join(parts)+",\"mappings\":"+join(mappings)+",\"pads\":"+padsText(padMap_)+",\"key\":"+keyText(key_)+",\"master\":"+masterText(masterLevel_,masterPan_)+",\"scenes\":"+join(scenes)+",\"sceneUntouched\":"+join(parameters)+",\"scene\":"+std::to_string(scene_)+",\"controls\":"+join(controls)+",\"assignments\":"+join(assigned)+(unlinked_.empty()?std::string():",\"unlinked\":"+join([&]{std::vector<std::string> u;for(const auto& c:unlinked_)u.push_back(quote(c));return u;}()))
             +(momentary_.empty()?std::string():",\"physicalControls\":{"+[&]{std::string o;for(const auto& c:momentary_)o+=(o.empty()?"":",")+quote(c)+":{\"latch\":false}";return o;}()+'}')
-            +[&]{std::string fields;if(!polyAftertouch_.load())fields+="\"aftertouch\":\"channel\"";if(!controls_.load()){if(!fields.empty())fields+=',';fields+="\"controls\":false";}return fields.empty()?std::string():",\"input\":{"+fields+"}";}()+",\"lock\":"+lockText+"}\n";
+            +[&]{std::string fields;if(!polyAftertouch_.load())fields+="\"aftertouch\":\"channel\"";if(!controls_.load()){if(!fields.empty())fields+=',';fields+="\"controls\":false";}return fields.empty()?std::string():",\"input\":{"+fields+"}";}()+
+            [&]{std::string o;for(const auto& [c,l]:play_.labels)o+=(o.empty()?"":",")+quote(c)+":"+quote(l);
+                if(!o.empty())o="\"labels\":{"+o+"}";
+                if(!play_.view.empty())o="\"view\":"+quote(play_.view)+(o.empty()?"":",")+o;
+                return o.empty()?std::string():",\"play\":{"+o+"}";}()+",\"lock\":"+lockText+"}\n";
     }
     info.hash=contentHash(head+tail,bundle.temporary.path/"nodes");
     const auto out=head+infoText()+tail;
@@ -1829,7 +1833,7 @@ std::vector<bool> Session::performanceWarmth(const std::vector<std::string>& dir
 std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vector<Free> free,const Sharing& sharing) {
     Timing::Open stats;const auto loads=pluginInstancesLoaded();const auto began=std::chrono::steady_clock::now();
     validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","play","lock"});
     const auto pads=padsFrom(field(d,"pads"));const auto key=keyFrom(field(d,"key"));const auto master=masterFrom(field(d,"master"));
     if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
     checkItemDependencies(d);
@@ -2434,6 +2438,15 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     bool polyAftertouch=true; // poly, and controls on, unless the Performance says channel / off
     bool controls=true;
     if(const V in=member(d,"input")){fields(in,{"aftertouch","controls"});if(const V a=member(in,"aftertouch")){const auto mode=text(a);if(mode!="channel" && mode!="poly")bad("input.aftertouch is channel or poly");polyAftertouch=mode=="poly";}if(const V c=member(in,"controls"))controls=boolean(c);}
+    PlayView play; // what the Play screen shows, kept to the rules of setPlayView and setPlayLabel
+    if(const V in=member(d,"play")){
+        fields(in,{"view","labels"});
+        if(const V v=member(in,"view")){play.view=text(v);if(play.view!="mixer" && play.view!="controls" && play.view!="both")bad("play.view is mixer, controls or both");}
+        if(const V l=member(in,"labels")){
+            if(l->type!=json_type_object)bad("play.labels is an object of controls");
+            for(auto* e=static_cast<const json_object_s*>(l->payload)->start;e;e=e->next){
+                std::string name(e->name->string,e->name->string_size);auto label=text(e->value);
+                if(!validPhysicalControl(name) || label.empty() || label.size()>MaxPlayLabel || std::any_of(label.begin(),label.end(),[](char c){return static_cast<unsigned char>(c)<0x20 || c==0x7f;}) || play.labels.size()>=MaxPlayLabels || !play.labels.emplace(std::move(name),std::move(label)).second)bad("play.labels names up to 256 controls once each, in up to 64 bytes");}}}
     std::set<std::pair<NodeId,uint32_t>> mappings;
     for(auto m:array(field(d,"mappings"),4096)){fields(m,{"from","lane","to","param"});const auto from=node(field(m,"from")),lane=integer(field(m,"lane"));if(!mappings.emplace(from,lane).second)bad("duplicate parameter mapping");next->mapParamTarget(from,lane,node(field(m,"to")),integer(field(m,"param")));}
     // Last, once the whole document has been read: the playing instances taken over get their state. A plugin that refuses
@@ -2453,7 +2466,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     auto prepared=std::make_unique<Prepared>(Prepared{root,stamp(root),std::move(next),pads,info,std::move(lock),tempo,clock=="internal"?Transport::ClockSource::Internal:Transport::ClockSource::MidiClock,
         std::move(disabled),std::move(offModes),std::move(names),std::move(wires),std::move(parts),nextPart,nextWire,std::move(scenes),std::move(untouched),nextScene,selectedScene,mappingScene,std::move(macros),nextMacro,std::move(assignments),key,master.first,master.second,std::move(roles),std::move(notices),std::move(taken),std::move(warm),std::move(origins),reused,kept,{}});
     prepared->itemChoices=std::move(itemChoices);
-    prepared->unlinked=std::move(unlinked);prepared->momentary=std::move(momentary);prepared->polyAftertouch=polyAftertouch;prepared->controls=controls;
+    prepared->unlinked=std::move(unlinked);prepared->momentary=std::move(momentary);prepared->polyAftertouch=polyAftertouch;prepared->controls=controls;prepared->play=std::move(play);
     prepared->beside=std::move(beside);prepared->claimed.contexts.swap(onPlaying.contexts);prepared->claimed.sounds.swap(onPlaying.sounds);prepared->held=std::move(held);
     // RFC 0025: the saved state each node opened with, which measure() ties to the key its figures are kept under (estimate).
     if(budget_.cpu>0)for(const auto& [k,n]:ids)if(n!=graphInput && n!=graphOutput)prepared->states[n]=stateDigest(root/"nodes"/k);
@@ -2550,7 +2563,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
         for(auto& c:p.claimed.contexts)try{if(!c->select())std::fprintf(stderr,"oscairn: an incoming shared sound not selected: the plugin's queue is full\n");}
             catch(const std::exception& e){std::fprintf(stderr,"oscairn: an incoming shared sound not selected: %s\n",e.what());}
         p.claimed.sounds.clear();
-        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);memoryOrdered_={};nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);itemChoices_.swap(p.itemChoices);pickers_.clear();choiceStates_.clear();modes_.clear();notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
+        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);memoryOrdered_={};nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);itemChoices_.swap(p.itemChoices);pickers_.clear();choiceStates_.clear();modes_.clear();notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);play_=p.play;nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
         // The Performance's tempo is the default; with keep-tempo (issue #471) a switch keeps the tempo now.
         tempo_.store(keepTempo_ ? tempo_.load() : p.tempo);clockSource_.store(p.clock);playing_.store(false);loaded_.swap(loaded);reused_+=p.reused;keptStates_+=p.kept;
         ++revision_;sequence_+=2;history_.swap(history);
@@ -2971,7 +2984,7 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     record(); // an edit waiting for its step comes first: the import is a step of its own
     if(directory.empty() || directory.find('\0')!=std::string::npos)bad("invalid directory");
     const auto root=fs::canonical(directory);validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","play","lock"});
     mergeLock(readLock(d));
     if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
     checkItemDependencies(d);

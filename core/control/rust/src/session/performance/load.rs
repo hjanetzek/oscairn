@@ -199,6 +199,7 @@ pub(super) struct Sections {
     pub(super) momentary: Vec<String>,
     pub(super) poly_aftertouch: bool,
     pub(super) controls: bool,
+    pub(super) play: super::super::assignments::PlayView,
 }
 
 /// state_files::TemporaryDirectory: a folder of its own, removed with everything in it when dropped.
@@ -1655,6 +1656,7 @@ impl Session {
                 "unlinked",
                 "physicalControls",
                 "input",
+                "play",
                 "lock",
             ],
         )?;
@@ -3250,6 +3252,21 @@ impl Session {
                 out.controls = boolean(c)?;
             }
         }
+        if let Some(play) = d.member("play") {
+            fields(play, &["view", "labels"])?;
+            if play.member("view").is_some() {
+                out.play.set_view(Some(text(play.member("view"))?).filter(|v| !v.is_empty()).ok_or_else(|| bad("play.view is mixer, controls or both"))?).map_err(|_| bad("play.view is mixer, controls or both"))?;
+            }
+            if let Some(labels) = play.member("labels") {
+                let Value::Object(members) = labels else { return Err(bad("play.labels is an object of controls")) };
+                for (control, v) in members {
+                    let label = text(Some(v))?;
+                    if label.is_empty() || out.play.labels.contains_key(control) || out.play.set_label(control, label).is_err() {
+                        return Err(bad("play.labels names up to 256 controls once each, in up to 64 bytes"));
+                    }
+                }
+            }
+        }
         let mut mappings = BTreeSet::new();
         for m in array(field(d, "mappings")?, 4096)? {
             fields(m, &["from", "lane", "to", "param"])?;
@@ -3616,7 +3633,7 @@ impl Session {
         self.roles = std::mem::take(&mut p.roles);
         self.item_choices = std::mem::take(&mut p.item_choices);
         (self.pickers, self.choice_states, self.modes) = Default::default();
-        self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
+        self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary, play: x.play };
         self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();
         self.controller.opened();
