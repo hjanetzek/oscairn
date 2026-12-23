@@ -194,6 +194,11 @@ fn a_waiting_restores_settings_are_taken_at_the_start() {
         crate::settings::take_restored(&data, &config);
         assert_eq!(read(config.join("start.txt")), None, "a stage with no mark is not a restore");
         put(stage.join("ready.json"), &json!({"settings": replace}).to_string());
+        // A factory reset waits too: the engine does it first, so what was taken now would be removed again.
+        oscairn_factory_reset::request(&data, Some(oscairn_factory_reset::Mode::Settings)).unwrap();
+        crate::settings::take_restored(&data, &config);
+        assert!(stage.join("files/Settings/start.txt").is_file() && !config.join("start.txt").exists());
+        oscairn_factory_reset::request(&data, None).unwrap();
         crate::settings::take_restored(&data, &config);
         assert_eq!(read(config.join("appearance.txt")).as_deref(), Some(theme));
         assert_eq!(read(config.join("start.txt")).as_deref(), Some("library"));
