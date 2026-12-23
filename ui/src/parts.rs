@@ -222,18 +222,10 @@ pub(crate) fn boxes(chain: &Value, part: &Value, nodes: &HashMap<u64, &Value>, d
 }
 
 /// Whether a part's devices find an input that is connected, as `resolveDevices` does for a part
-/// with devices (the built-in keys are always there). A regular expression cannot be tried here, so
-/// a part named by one is taken as found.
+/// with devices (the built-in keys are always there).
 fn devices_found(rules: &Value, inputs: &[Value]) -> bool {
     let Some(rules) = rules.as_array().filter(|r| !r.is_empty()) else { return true };
-    let named = |rule: &Value, name: &str| {
-        let (pattern, name) = (rule["pattern"].as_str().unwrap_or_default().to_lowercase(), name.to_lowercase());
-        match rule["match"].as_str() {
-            Some("contains") => name.contains(&pattern),
-            Some("regex") => true,
-            _ => name == pattern,
-        }
-    };
+    let named = crate::piano::rule_names;
     rules.iter().any(|r| match r["kind"].as_str() {
         Some("all" | "builtIn") => true,
         Some("external") => inputs.iter().any(|e| e["kind"] != "builtIn"),
@@ -1218,6 +1210,23 @@ mod tests {
         assert!(devices_found(&rule(json!({"kind": "network", "pattern": "lan"})), &[json!({"kind": "network", "name": "LAN"})]));
         assert!(!devices_found(&rule(json!({"kind": "network", "pattern": "x"})), &[json!({"kind": "network", "name": "LAN"})]));
         assert!(!devices_found(&rule(json!({"kind": "unknown"})), &usb));
+    }
+
+    // The name rules are the engine's (piano.rs `rule_names`): contains by default, a regex tried, ASCII case only.
+    #[test]
+    fn devices_found_names_a_device_as_the_engine_does() {
+        let usb = [json!({"kind": "usb", "name": "Clavier ÉTÉ", "port": 0})];
+        let found = |pattern: &str, matching: Option<&str>| {
+            let mut rule = json!({"kind": "usbNamed", "pattern": pattern});
+            if let Some(m) = matching {
+                rule["match"] = json!(m);
+            }
+            devices_found(&json!([rule]), &usb)
+        };
+        assert!(found("clavier", None), "no match given: a part of the name");
+        assert!(!found("clavier", Some("equals")));
+        assert!(found("^clav", Some("regex")) && !found("^nano", Some("regex")), "a regex is tried");
+        assert!(!found("été", Some("contains")), "é is not É");
     }
 
     #[test]
