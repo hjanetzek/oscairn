@@ -15,8 +15,7 @@ Checked when built and tested; the sections below say how.
 
   `OSCAIRN_CONTROL` defaults to `rust` (2026-12-23): `oscairn-engine` (still the C++ shell, #23 stage 7), the DAW plugin in
   every format and `control-replay` are on the Rust `Session`. `cpp` stays as a way back until step 5, and is still the
-  default on Windows, where the engine cannot hand a socket to the Rust yet (`hosts/engine/RustEngine.h`), and in a sanitizer
-  build, whose fixtures the Rust cannot load. The box is ticked when the flip's conditions below hold everywhere. Left:
+  default in a sanitizer build, whose fixtures the Rust cannot load. The box is ticked when the flip's conditions below hold everywhere. Left:
   - the FANTOM: the timing below, on the unit, and the owner playing it;
   - the corpus and tests on Linux aarch64 and Windows with the Rust `Session` in the engine;
   - what the Rust `Session` still does less than the C++ (#819): some adds past the budget, memory left out of the estimate,

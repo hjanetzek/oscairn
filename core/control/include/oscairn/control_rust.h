@@ -91,8 +91,13 @@ void oscairn_session_set_controller_host( OscairnSession* session, OscairnJsonCa
 OscairnServer* oscairn_server_new( void );
 void oscairn_server_free( OscairnServer* server );
 bool oscairn_server_listen( OscairnServer* server, const char* path, char* error, size_t size );
-/// The server takes `socket` (one end of a socket pair) and closes it.
-bool oscairn_server_adopt( OscairnServer* server, int socket );
+#ifdef _WIN32
+typedef uintptr_t OscairnSocket; // a SOCKET
+#else
+typedef int OscairnSocket;
+#endif
+/// The server takes `socket` (one end of a socket pair) and closes it, also when it refuses it (false).
+bool oscairn_server_adopt( OscairnServer* server, OscairnSocket socket );
 /// `wake(context)` from the server's thread when a request comes; the loop then calls oscairn_server_poll.
 bool oscairn_server_watch( OscairnServer* server, void ( *wake )( void* ), void* context );
 void oscairn_server_poll( OscairnServer* server, OscairnSession* session, uint64_t now );

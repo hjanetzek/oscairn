@@ -13,13 +13,12 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
-#ifdef _WIN32
 #include "local_transport.h"
+#ifdef _WIN32
 #include <thread>
 #else
 #include "EngineProcess.h"
 #include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 namespace
@@ -30,6 +29,25 @@ namespace
 #else
     constexpr const char* executableSuffix="";
 #endif
+
+    /// The Performance last open (performance.reopen), asked of `server` (LocalServer or RustServer) as a client would, over a
+    /// socket pair whose one end it takes, so it answers the others while it loads (Long requests in docs/control-protocol.md).
+    template <typename Server> void reopenLast(Server& server)
+    {
+        namespace local=oscairn::local;
+        static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
+        local::Socket ends[2]{local::none,local::none};
+        try{local::socketPair(ends);}
+        catch(const std::exception& e){std::cerr<<"oscairn-engine: the last Performance is not reopened: "<<e.what()<<'\n';return;}
+        if(!server.adopt(ends[0])){local::closeSocket(ends[1]);return;}
+        if(local::sendBytes(ends[1],request,sizeof request-1)!=std::ptrdiff_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
+        // A half-close: the server answers, then lets the connection go; the reply is not read (the engine logs why one did not open).
+#ifdef _WIN32
+        ::shutdown(ends[1],SD_SEND);
+#else
+        ::shutdown(ends[1],SHUT_WR);
+#endif
+    }
 }
 int main(int argc,char** argv)
 {
@@ -113,18 +131,7 @@ int main(int argc,char** argv)
         server.listen(socket,[&audio]{audio.wake();});
         audio.setServiced([&server]{server.poll();}); // what changed goes out after each service tick
         std::cout<<"oscairn-engine: listening on "<<socket<<std::endl;
-        if(!managed && !startup && !play)
-        {
-            int ends[2];
-            if(::socketpair(AF_UNIX,SOCK_STREAM,0,ends)!=0)std::cerr<<"oscairn-engine: the last Performance is not reopened: no socket pair\n";
-            else if(server.adopt(ends[0]))
-            {
-                static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
-                if(::write(ends[1],request,sizeof request-1)!=ssize_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
-                ::shutdown(ends[1],SHUT_WR); // as below
-            }
-            else ::close(ends[1]);
-        }
+        if(!managed && !startup && !play)reopenLast(server);
         if(play)audio.session().setPlaying(true);
         audio.run(stopping);
         audio.setServiced({});
@@ -135,34 +142,8 @@ int main(int argc,char** argv)
         oscairn::host::Pump pump(server,managed,stopping,[&audio]{audio.wake();});
         audio.setServiced([&pump]{pump.poll();}); // what changed goes out after each service tick
         std::cout<<"oscairn-engine: listening on "<<socket<<std::endl;
-        // The Performance last open (performance.reopen), asked as a client would, so the server answers the others while it
-        // loads (Long requests in docs/control-protocol.md). A desktop app that started this engine asks it itself.
-        if(!managed && !startup && !play)
-        {
-#ifdef _WIN32
-            namespace local=oscairn::local;
-            static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
-            local::Socket ends[2]{local::none,local::none};
-            try{local::socketPair(ends);}
-            catch(const std::exception& e){std::cerr<<"oscairn-engine: the last Performance is not reopened: "<<e.what()<<'\n';}
-            if(ends[0]!=local::none && server.adopt(ends[0]))
-            {
-                if(local::sendBytes(ends[1],request,sizeof request-1)!=std::ptrdiff_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
-                ::shutdown(ends[1],SD_SEND); // a half-close, as below
-            }
-            else local::closeSocket(ends[1]);
-#else
-            int ends[2];
-            if(::socketpair(AF_UNIX,SOCK_STREAM,0,ends)!=0)std::cerr<<"oscairn-engine: the last Performance is not reopened: no socket pair\n";
-            else if(server.adopt(ends[0]))
-            {
-                static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
-                if(::write(ends[1],request,sizeof request-1)!=ssize_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
-                ::shutdown(ends[1],SHUT_WR); // a half-close: the server answers, then lets the connection go; the reply is not read (the engine logs why one did not open)
-            }
-            else ::close(ends[1]);
-#endif
-        }
+        // A desktop app that started this engine asks for the last Performance itself.
+        if(!managed && !startup && !play)reopenLast(server);
         if(play)audio.control().setPlaying(true); // the startup instrument's sequencer, which an open would stop
         audio.run(stopping); // sleeps until a request or the next 5 ms tick; a signal ends it
         audio.setServiced({});

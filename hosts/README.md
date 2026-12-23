@@ -39,7 +39,7 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
 - `engine/`: `oscairn-engine`, a console process that owns that audio/MIDI adapter and a
   local JSON-RPC server, on the Rust `Session` (`RustSession.h`, `RustEngine.h`). `-DOSCAIRN_CONTROL=cpp` builds it, the DAW
   plugin and `control-replay` on the C++ one instead, until [RFC 0049](../docs/rfcs/0049-control-layer-in-rust.md)'s step 5
-  deletes that; it is still the default on Windows and in a sanitizer build. A build folder configured before the default
+  deletes that; it is still the default in a sanitizer build. A build folder configured before the default
   changed keeps `cpp` in its cache. No JUCE GUI modules are linked. Closing a connected controller
   does not close the audio engine or reset its transport/held notes.
 - `plugin-core/`: the DAW plugin's core ([RFC 0047](../docs/rfcs/0047-daw-plugin.md) step 1),
