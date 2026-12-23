@@ -199,6 +199,15 @@ namespace oscairn::assets
             if(s != SP_OK) fail("its trailer does not read: " + status(s));
             return out;
         }
+        // Full verification of a pack that opens: every record's checksums and ID.
+        sp_status verifyAll(const Mapping& m)
+        {
+            size_t entries = 0;
+            sp_pack_rebuild_index(m.data, m.size, nullptr, 0, &entries); // its records and tombstones, for the table verification needs
+            std::vector<sp_index_entry> table(std::max<size_t>(entries, 1));
+            const auto scratch = std::make_unique<sp_verify_scratch>();
+            return sp_pack_verify(m.data, m.size, scratch.get(), table.data(), table.size());
+        }
         // The test suite stops a process in the middle of an append here (OSCAIRN_TEST_KILL_SAMPLE_APPEND=records|trailer).
         bool killAt(const char* point) { const char* at = std::getenv("OSCAIRN_TEST_KILL_SAMPLE_APPEND"); return at && !std::strcmp(at, point); }
 #ifdef _WIN32
@@ -290,12 +299,40 @@ namespace oscairn::assets
         return out;
     }
 
-    SamplePacks::Pack& SamplePacks::create()
+    fs::path SamplePacks::next() const
     {
         unsigned number = 1;
         if(!packs_.empty()) number = unsigned(std::stoul(packs_.back().path.filename().string().substr(5, 6))) + 1;
         char name[32]; std::snprintf(name, sizeof name, "pack-%06u.osp", number);
-        const auto file = folder_ / name, temporary = folder_ / ("." + std::string(name));
+        return folder_ / name;
+    }
+
+    bool SamplePacks::adopt(const fs::path& file)
+    {
+        Pack pack{{}, 0, {}};
+        {
+            auto refuse = [&](const std::string& why) { fail("the sample pack " + file.filename().string() + " is refused: " + why); };
+            Mapping m(file);
+            sp_pack_info info{};
+            if(const auto s = sp_pack_open(m.data, m.size, &info); s != SP_OK) refuse("it is not a whole sample pack: " + status(s));
+            if(const auto s = verifyAll(m); s != SP_OK) refuse("it does not pass verification: " + status(s));
+            pack.length = m.size;
+            pack.index = indexOf(m.data, m.size);
+        }
+        std::lock_guard lock(mutex_);
+        FolderLock folder(folder_);
+        refresh();
+        if(std::all_of(pack.index.begin(), pack.index.end(), [&](const auto& e) { return lookup(hex(e.id)).has_value(); })) return false;
+        pack.path = next();
+        fs::rename(file, pack.path);
+        syncFolder(folder_);
+        packs_.push_back(std::move(pack));
+        return true;
+    }
+
+    SamplePacks::Pack& SamplePacks::create()
+    {
+        const auto file = next(), temporary = folder_ / ("." + file.filename().string());
         // An empty pack (its header alone), made whole under another name and renamed into place.
         {
             Fd fd{::open(temporary.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
@@ -353,7 +390,6 @@ namespace oscairn::assets
         // mapped at a time; the commit copies each record from its file through a fixed buffer.
         struct Verified { fs::path file; sp_index_entry entry; };
         std::vector<Verified> verified;
-        auto scratch = std::make_unique<sp_verify_scratch>();
         for(const auto& file : files)
         {
             const auto name = file.filename().string();
@@ -363,10 +399,7 @@ namespace oscairn::assets
             sp_pack_info info{};
             if(const auto s = sp_pack_open(m.data, m.size, &info); s != SP_OK) refuse("it is not a whole sample pack: " + status(s));
             if(info.records != 1) refuse("it holds " + std::to_string(info.records) + " samples, not one");
-            size_t entries = 0;
-            sp_pack_rebuild_index(m.data, m.size, nullptr, 0, &entries); // its records and tombstones, for the table full verification needs
-            std::vector<sp_index_entry> table(std::max<size_t>(entries, 1));
-            if(const auto s = sp_pack_verify(m.data, m.size, scratch.get(), table.data(), table.size()); s != SP_OK) refuse("it does not pass verification: " + status(s));
+            if(const auto s = verifyAll(m); s != SP_OK) refuse("it does not pass verification: " + status(s));
             const auto index = indexOf(m.data, m.size);
             if(index.size() != 1 || hex(index[0].id) != name.substr(0, 64)) refuse("its record's id is not its name");
             verified.push_back({file, index[0]});

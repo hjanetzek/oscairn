@@ -172,6 +172,9 @@ if(Python3_Interpreter_FOUND)
             $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:oscairn-growing-synth>)
         set_tests_properties(engine-memory-floor PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endif()
+    # RFC 0038: a backup made by one engine restored by another's next start, whichever control layer it is built with.
+    add_test(NAME engine-backup-restore COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/backup_restore.py" $<TARGET_FILE:oscairn_engine_host>)
+    set_tests_properties(engine-backup-restore PROPERTIES TIMEOUT 120)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)

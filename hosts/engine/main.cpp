@@ -2,6 +2,7 @@
 #include "../audio/AudioEngine.h"
 #include "../common/Executable.h"
 #include "../common/SessionSetup.h"
+#include "oscairn/backup.h"
 #include "oscairn/local_socket.h"
 #include "Pump.h"
 #ifdef OSCAIRN_CONTROL_RUST
@@ -134,6 +135,8 @@ int main(int argc,char** argv)
         // The factory reset asked for (system.reset, RFC 0038), before anything reads or opens what it removes.
         const auto data=oscairn::dataHome().u8string(),config=oscairn::standalone::configurationFolder().u8string();
         rust_reset_apply(reinterpret_cast<const char*>(data.c_str()),reinterpret_cast<const char*>(config.c_str()));
+        // RFC 0038: a restore staged before this start is moved into place before anything reads the data folder.
+        for(const auto& missed : oscairn::backup::applyRestore())std::cerr<<"oscairn-engine: restore: "<<missed<<'\n';
 #ifdef OSCAIRN_CONTROL_RUST
         // RFC 0049 step 4: AudioEngine on the Rust Session, the Rust LocalServer on its socket (RustSession.h says what they do not do yet).
         oscairn::host::AudioEngine audio(plugins,std::move(audioConfig));

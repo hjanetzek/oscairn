@@ -34,6 +34,10 @@ namespace oscairn::assets
         // anything is written. Those not held already are appended in the order given, one
         // commit per pack. Returns how many were added.
         size_t install(const std::vector<std::filesystem::path>& files);
+        // A whole pack of another folder like this one, of any number of samples (a backup's), moved in as the next pack
+        // once every record passes full verification; one that does not is refused, naming it. Returns whether it held a
+        // sample that was not here; when not, it stays where it is.
+        bool adopt(const std::filesystem::path& file);
         // A held sample as a one-record pack at `to`, its record copied byte for byte.
         void exportSample(const std::string& id, const std::filesystem::path& to);
         struct PackInfo { std::filesystem::path path; uint64_t bytes = 0; size_t samples = 0; };
@@ -48,6 +52,7 @@ namespace oscairn::assets
         void refresh(); // under mutex_ and the folder's lock
         std::optional<Location> lookup(const std::string& id) const;
         void commit(Pack& pack, std::vector<Record>& records);
+        std::filesystem::path next() const; // the next pack's file
         Pack& create();
     };
 
