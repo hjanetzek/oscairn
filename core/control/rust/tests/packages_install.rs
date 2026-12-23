@@ -1446,6 +1446,7 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
     write_file(&home.path.join("assets/store").join(sha(&d)), &d)?;
     let altered = tree.join("1.0.0/b.wav");
     let mut unlocked = fs::metadata(&altered).map_err(|e| e.to_string())?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)] // a test's own file, soon gone
     unlocked.set_readonly(false); // an installed library's files are read-only
     fs::set_permissions(&altered, unlocked).map_err(|e| e.to_string())?;
     fs::write(&altered, noise(77, mib + 1)).map_err(|e| e.to_string())?;
