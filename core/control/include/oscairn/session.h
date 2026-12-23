@@ -475,6 +475,7 @@ namespace oscairn
             const std::map<std::pair<uint32_t, uint32_t>, uint8_t>* sends = nullptr;
             std::set<uint32_t> staticFaders, staticPans, passed;
             std::set<std::pair<uint32_t, uint32_t>> staticSends;
+            std::set<std::pair<uint32_t, uint32_t>> lanes; // laneFaders: their routes stay at level 0
             bool staticMaster = false;
         };
         static void compileWires(Graph& graph, std::vector<Wire>& wires, const std::set<NodeId>& off, const std::set<NodeId>& rungOut, const std::set<NodeId>& leaving, double masterLevel, double masterPan, const std::map<NodeId, OffMode>& offModes, Live* live = nullptr);
@@ -491,6 +492,7 @@ namespace oscairn
         std::map<std::pair<uint32_t, uint32_t>, uint8_t> sendSlots_;
         std::set<uint32_t> staticPans_;
         std::set<std::pair<uint32_t, uint32_t>> staticSends_;
+        std::set<std::pair<uint32_t, uint32_t>> laneFaders_; // laneFaders as the wires were last compiled
         bool staticMaster_ = true, liveEdit_ = false, liveMute_ = false; // liveMute_: a live edit changed a mute (the views' wires show it)
         void assignSlots();
         void assignTo( const std::string& control, const Assignment& target, uint32_t part, bool passes, bool stack ); // assign(); stack: keep the control's other Performance targets
@@ -767,12 +769,18 @@ namespace oscairn
         void driveMacro(uint32_t id, double value, bool& faders); // sets it and its targets
         // The controls driven by plugin lanes, flattened for the graph: each lane's final parameters,
         // the curves on the way and the summing rule's rest there (Graph::ControlTarget).
-        static Graph::ControlTargets flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene);
+        // Each part level, mute and send a lane can move in the audio thread, by destination: its live
+        // gain (Graph::ControlTarget's param) and its base, what it is now less the controls' offsets.
+        using LaneGains = std::map<Destination, std::pair<uint32_t, double>>;
+        LaneGains laneGains() const;
+        static std::set<std::pair<uint32_t, uint32_t>> laneFaders(const std::vector<Macro>& macros); // the part levels (their bus 0) and sends under the controls lanes drive
+        void compileLaneFaders(); // the wires again when those changed: one at 0 has a route only while a lane may raise it
+        static Graph::ControlTargets flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains);
         bool stageControls(); // into the graph when they changed (at the next commit); true then
         // Marks each target's delivery (MacroTarget::delivery) from the graph and returns the
         // controls flattened for it: a relative parameter target is modulation where the parameter
         // takes it, carried by a lane where one reaches that parameter as modulation.
-        static Graph::ControlTargets deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene);
+        static Graph::ControlTargets deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains);
         // The sum of the relative targets' offsets modulating t's parameter, each at its control's value.
         static double modulation(const std::vector<Macro>& macros, uint32_t mappingScene, const MacroTarget& t);
         // Sends each parameter's modulation from the controls (Delivery::Modulation) where it changed,

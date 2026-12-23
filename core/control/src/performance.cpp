@@ -2548,7 +2548,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
     // A resync for the values, and the graph itself changed: a graph.changed subscriber hears the load too.
     while(history.size()+2>historyCapacity)history.pop_front();
     history.push_back({sequence_+1,ChangeKind::Resync,0,0,0,false});history.push_back({sequence_+2,ChangeKind::Graph,0,0,0,false});
-    next->setControlTargets(deliver(*next,p.macros,p.mappingScene)); // the lanes' controls (RFC 0011)
+    next->setControlTargets(deliver(*next,p.macros,p.mappingScene,{})); // the lanes' controls (RFC 0011)
     graph_.publishReplacement(*next,[&]() noexcept {
         // Their channels select the incoming sounds, queued for the plugin's next block: the plan's first,
         // or the last before it if one runs between here and the hand-over.
@@ -2584,12 +2584,13 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
     // Its parts' faders as live gains (RFC 0011's instant controls): the wires are built again
     // aside to work out which faders scale each, the wires read from the file keep everything
     // else, and they are compiled again with the slots.
+    bool rebuilt=false;
     try{
         auto read=wires_;const auto next=nextWire_;buildParts();
         for(auto& w:read)for(const auto& b:wires_)
             if(w.owner==WireOwner::Part && b.owner==WireOwner::Part && w.part==b.part && w.kind==b.kind && w.from==b.from && w.to==b.to && w.fromPort==b.fromPort && w.toPort==b.toPort &&
                w.send==b.send && w.split==b.split && w.lane==b.lane && w.fader==b.fader){w.faders=b.faders;w.fixed=b.fixed;w.unsent=b.unsent;w.fixedMute=b.fixedMute;w.live=b.live;break;}
-        wires_.swap(read);nextWire_=next;syncWires();graph_.commit();staged_=false;
+        wires_.swap(read);nextWire_=next;syncWires();graph_.commit();staged_=false;rebuilt=true;
     }catch(const std::exception&){}
     info_=p.info;
     lock_=std::move(p.lock);
@@ -2597,13 +2598,14 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
     controllers_->opened();
     noteBases();
     settleLanes(std::vector<Macro>(macros_));
+    if(rebuilt && stageControls())graph_.commit(); // the faders lanes move, which have their live gains only now
 }
 
 // Saving never captures modulation (RFC 0011): a lane's absolute targets, saved wherever the lane
 // had them, load where the controls' own values put them, and the lane drives them again; the
 // controls' relative targets modulate again from their saved values.
 void Session::settleLanes(const std::vector<Macro>& arriving) {
-    deliver(graph_,macros_,mappingScene_);
+    deliver(graph_,macros_,mappingScene_,{});
     for(const auto& m:arriving)if(m.sourceNode){try{Quiet quiet(*this);settle(m.id);}catch(const std::exception&){}}
     syncModulation();
 }

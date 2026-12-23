@@ -15,6 +15,7 @@ mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
+mod gain_lanes;
 #[cfg(feature = "lv2")]
 pub mod lv2;
 pub mod math;
@@ -540,6 +541,26 @@ pub unsafe extern "C" fn rust_core_audio_finish(audio: *mut Audio, step: u32, fr
     unsafe { &mut *audio }.finish(step as usize, frames as usize, processed, asleep, fade);
 }
 
+/// # Safety
+/// `audio` is live, its block done; `gain` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn rust_core_audio_lane_gain(audio: *const Audio, index: u32, gain: *mut f32) -> u32 {
+    // SAFETY: the caller's contract.
+    let Some((slot, now)) = (unsafe { &*audio }).lanes.nth(index as usize) else { return 0 };
+    // SAFETY: the caller's contract.
+    unsafe { *gain = now };
+    u32::from(slot)
+}
+
+/// # Safety
+/// `audio` is live, its block done; what is returned lasts until its next block.
+#[no_mangle]
+pub unsafe extern "C" fn rust_core_audio_lane_curve(audio: *const Audio, slot: u32) -> *const f32 {
+    // SAFETY: the caller's contract.
+    let lanes = unsafe { &(*audio).lanes };
+    u8::try_from(slot).ok().and_then(|s| lanes.curve(s)).map_or(std::ptr::null(), <[f32]>::as_ptr)
+}
+
 // oscairn_plugins: the C++ plugin hosts' calls for the run (engine_core.h), every one set. What a call
 // returns lives until that step renders again.
 macro_rules! calls {
@@ -678,6 +699,9 @@ pub unsafe extern "C" fn rust_core_run_new(
                 .map(|c| Control { path: slice(c.path, c.count).iter().map(control_curve).collect(), origin: c.origin, modulate: c.modulate })
                 .collect();
         let (notes, audio) = (NonNull::new(notes).expect("notes"), NonNull::new(audio).expect("audio"));
+        for r in slice(steps, count).iter().flat_map(|s| slice(s.lane_routes, s.lane_route_count)).filter(|r| r.target < 0) {
+            (*audio.as_ptr()).add_lane(r.param as u8, r.stepped);
+        }
         let contexts = |s: usize| slice(steps, count)[s].context_count as usize;
         Box::into_raw(Box::new(Run::new(notes, audio, steps_in, slice(waves, wave_count), parts, taps, controls, contexts)))
     }
@@ -708,6 +732,7 @@ pub unsafe extern "C" fn rust_core_run_adopt(
     unsafe {
         let (next, current) = (&mut *next, &*current);
         next.adopt(current, &mut Routes(()), next.notes.as_ref(), current.notes.as_ref(), slice_mut(midi, 1024), &mut *midi_count, AtomicU64::from_ptr(drops));
+        (*next.audio.as_ptr()).lanes.carry(&current.audio.as_ref().lanes);
         if ramp {
             (*next.audio.as_ptr()).carry(current.audio.as_ref(), ramp_frames);
         }
@@ -742,6 +767,7 @@ pub unsafe extern "C" fn rust_core_run_block(run: *mut Run, block: *const oscair
             worth: b.worth,
             live_from: slice(b.live_from, 256),
             live_to: slice(b.live_to, 256),
+            live_set: slice(b.live_set, 256),
             next_id: &mut *b.next_id,
             drops: AtomicU64::from_ptr(b.drops),
             midi: slice_mut(b.midi, 1024),

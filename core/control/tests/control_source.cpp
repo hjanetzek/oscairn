@@ -316,6 +316,87 @@ namespace
         check(std::none_of(got.out[0].begin(), got.out[0].end(), [](float v) { return v == 0; }), "the full target is never reset: its note sounds throughout");
     }
 
+    // Issue 812: a lane's control moves a part's level (its post-fader send with it), its mute and its
+    // send, a send at 0 too, each from the lane's own sample over the same 3 ms whatever the block;
+    // the part's own values stay. Loaded with the Performance; a fader moved by hand holds until the
+    // lane's next point; and the lane gone, the part's own level plays again.
+    void laneFaders(const char* sequencer, const char* fixture, const std::filesystem::path& root)
+    {
+        constexpr size_t ramp = 144;
+        using Kind = MacroTarget::Kind;
+        using Gain = double (*)(double);
+        const Gain level = [](double x) { return .2 + .4 * x; }, open = [](double x) { return x >= .5 ? 0.0 : 1.0; };
+        struct Faded { uint32_t part, control; };
+        auto faded = [&](Session& s, Kind kind, double start, double end, double send) {
+            const auto seq = s.add("seq", sequencer), a = s.add("a", fixture);
+            const auto part = s.addPart("Keys"), bus = s.addPart("Bus", {PartInput::Kind::Bus});
+            s.insertIntoPart(part, 0, a); s.setPartOutput(bus, 0, 1); s.setSend(part, bus, send); s.commit();
+            const auto control = s.addMacro("Lock");
+            s.setMacroTargets(control, {MacroTarget{.kind = kind, .part = part, .bus = kind == Kind::SendLevel ? bus : 0, .start = start, .end = end}});
+            s.setMacroSource(control, seq, 0); s.commit();
+            return Faded{part, control};
+        };
+        auto fades = [&](const Take& got, int o, Gain gain, const std::string& what) {
+            size_t checked = 0; double from = 0;
+            for(size_t k = 0; k * step + step <= got.out[0].size(); ++k, ++checked)
+            {
+                const double to = .5 * gain(locks[k % locks.size()]);
+                for(size_t i = k ? 0 : ramp; i < step; ++i)
+                {
+                    const double expected = from + (to - from) * std::min(1.0, double(i + 1) / ramp), v = got.at(o, k * step + i);
+                    if(std::abs(v - (k ? expected : to)) < 1e-5) continue;
+                    check(false, what + ": " + std::to_string(i) + " samples into step " + std::to_string(k) + ", output " + std::to_string(o) + " is " + std::to_string(v) + ", not " + std::to_string(k ? expected : to));
+                    return;
+                }
+                from = to;
+            }
+            check(checked >= 5, what + ": steps checked");
+        };
+        struct Case { const char* name; Kind kind; double start, end, send; Gain main, bus; };
+        for(const auto& c : {Case{"level", Kind::PartLevel, .2, .6, .5, level, [](double x) { return .5 * (.2 + .4 * x); }},
+                             Case{"mute", Kind::PartMute, 0, 1, 1, open, open},
+                             Case{"send", Kind::SendLevel, 0, 1, 0, [](double) { return 1.0; }, [](double x) { return x; }}})
+            for(const uint32_t block : {256u, 37u})
+            {
+                const std::string what = std::string("a lane on a part's ") + c.name + ", blocks of " + std::to_string(block);
+                Session s(rate, maxFrames, {}, twoOutputs);
+                faded(s, c.kind, c.start, c.end, c.send);
+                s.setPlaying(true);
+                size_t position = 0;
+                const auto got = render(s, block, position, 1, true);
+                fades(got, 0, c.main, what); fades(got, 1, c.bus, what);
+                const auto p = s.graphState().parts.front();
+                check(!p.mute && near(p.level, 1), what + ": the part's own values stay");
+                check(s.sessionStatus().graphEventDrops == 0, what + ": nothing dropped");
+                if(c.kind == Kind::PartLevel && block == 256)
+                    for(const auto& m : s.partMeters()) if(m.part == p.id) check(m.peak > .1 && m.peak < .3, what + ": its meter shows what the lane lets through: " + std::to_string(m.peak));
+            }
+
+        Session s(rate, maxFrames, {}, twoOutputs);
+        const auto r = faded(s, Kind::PartLevel, .2, .6, .5);
+        s.savePerformance((root / "faders").string());
+        {
+            Session t(rate, maxFrames, {}, twoOutputs);
+            t.loadPerformance((root / "faders").string());
+            t.setPlaying(true);
+            size_t position = 0;
+            fades(render(t, 256, position, 1, true), 0, level, "a lane on a part's level, loaded");
+        }
+        s.setPlaying(true);
+        size_t position = 0;
+        render(s, 256, position, .02, true);
+        s.setPartLevel(r.part, .9, false); s.commit();
+        auto got = render(s, 256, position, .2);
+        check(near(got.at(0, got.start + 256), .45), "a fader moved by hand holds: " + std::to_string(got.at(0, got.start + 256)));
+        check(near(got.at(0, step + ramp), .5 * level(locks[1])), "until the lane's next point: " + std::to_string(got.at(0, step + ramp)));
+        s.setMacroSource(r.control, 0, 0); s.commit();
+        got = render(s, 256, position, .05);
+        check(near(got.out[0].back(), .5 * s.graphState().parts.front().level), "the lane gone, the part's own level plays: " + std::to_string(got.out[0].back()));
+        float click = 0;
+        for(size_t i = 1; i < got.out[0].size(); ++i) click = std::max(click, std::abs(got.out[0][i] - got.out[0][i - 1]));
+        check(click < .01f, "back without a click: " + std::to_string(click));
+    }
+
     // The Basic Synth's Brightness modulated through a relative target: the sound changes, the
     // parameter does not.
     void synthBrightness(const char* lfo, const char* synth)
@@ -509,6 +590,7 @@ int main(int argc, char** argv)
         state_files::TemporaryDirectory temp;
         setLane(argv[1], argv[2], temp.path);
         tableLane(argv[1], argv[2], temp.path);
+        laneFaders(argv[1], argv[2], temp.path);
         lfoModulates(argv[3], argv[2]);
         lfoBandLimited(argv[3], argv[2]);
         lfoThinned(argv[3], argv[2]);

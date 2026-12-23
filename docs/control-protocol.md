@@ -433,8 +433,11 @@ setting it. A control with a `source` is also driven by that plugin lane ([RFC 0
 in the audio thread at the lane's samples: a SET event's value becomes the control's, a
 MODULATE event's amount is added to its value. Its absolute parameter targets are set; its
 relative ones get CLAP parameter modulation on top of the parameter's value, which stays as it
-is. A lane reaches the parameters under the control (part levels, mutes, send levels and morphs follow only
-its knob). Whatever drives a control, a relative target on a parameter that takes modulation
+is. A lane reaches the parameters, part levels, mutes and send levels under the control (morphs follow only
+its knob): a level, mute or send ramps from the lane's sample over 3 ms, whatever the block. The part's own
+values stay (`graph.get`), the last of the lane and the fader to move is heard, and the part's own level comes back when
+the lane stops driving. A level whose lane comes from a plugin that hears that part, and one that has no live gain
+(RFC 0011's instant controls), follow only the knob. Whatever drives a control, a relative target on a parameter that takes modulation
 (`CLAP_PARAM_IS_MODULATABLE`) is CLAP parameter modulation, never the parameter's value: left
 out of the summing rule's stored value, the value `params.get` reads and the saved Performance.
 Several on one parameter add up into one amount. On a parameter that does not take modulation,
