@@ -5,7 +5,7 @@
 //! connection the engine made for it, never the socket.
 
 use super::*;
-use crate::apps::{host::Host, platform, Registry, SEND_PERFORMANCE};
+use crate::apps::{host::Host, platform, Registry, OPEN, SEND_PERFORMANCE};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -29,6 +29,8 @@ for line in s.makefile("r"):
         with open(os.path.join(data, "added.txt"), "a") as f:
             f.write(p["argument"] + "\n")
         send("apps.answer", {"request": p["request"], "result": "Gig"})
+    elif m.get("method") == "apps.requested":
+        print("asked " + p["action"], flush=True)
 "#;
 
 /// The asking app: told `go`, it asks its host for a Performance to be added and answers `go` with what came back.
@@ -95,13 +97,19 @@ fn the_host_starts_the_app_chosen_and_relays_requests_both_ways() {
     let added = || std::fs::read_to_string(data.join("AppData/com.example.gig/added.txt")).unwrap_or_default();
     let mut registry = Registry::load(Some(&apps), Some(&config));
     let gig = registry.app("com.example.gig").unwrap().clone();
-    // The shell's own request: the app is started with its connection and answers.
+    // Its tile chosen on Home: it is started and asked nothing. Chosen again while it runs: asked to come forward, which is
+    // done once asked, whatever the app says of it (this one says nothing).
+    host.ask(gig.clone(), OPEN, "", 10);
+    assert_eq!(answer(&rx, || log("com.example.gig")), (10, Ok(String::new())));
+    host.ask(gig.clone(), OPEN, "", 11);
+    assert_eq!(answer(&rx, || log("com.example.gig")), (11, Ok(String::new())));
+    // The shell's own request: the app answers on the connection it was started with.
     host.ask(gig.clone(), SEND_PERFORMANCE, "p1", 1);
     assert_eq!(answer(&rx, || log("com.example.gig")), (1, Ok("Gig".into())));
     host.ask(gig, SEND_PERFORMANCE, "p2", 2);
     assert_eq!(answer(&rx, || log("com.example.gig")), (2, Ok("Gig".into())));
     assert_eq!(added(), "p1\np2\n");
-    assert_eq!(log("com.example.gig"), "gig started\n", "started once, its output in its log");
+    assert_eq!(log("com.example.gig"), "gig started\nasked app.open\n", "started once, asked to come forward once, its output in its log");
     // An app's own request: with the shell's Setlist and the gig app both taking Performances and none chosen, it is
     // canceled; once the gig app is chosen, it is the one that answers.
     let asker = registry.app("com.example.asker").unwrap().clone();
