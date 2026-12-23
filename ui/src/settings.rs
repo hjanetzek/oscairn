@@ -56,7 +56,7 @@ fn read(name: &str) -> Option<String> {
 }
 
 /// The settings this app reads at its start, of the ones a backup holds.
-const RESTORED: [&str; 7] = ["appearance.txt", "keyboard.txt", "library-view.txt", "routing-view.txt", "start.txt", "tab-placement.txt", "top-bar.json"];
+const RESTORED: [&str; 8] = ["appearance.txt", "home.json", "keyboard.txt", "library-view.txt", "routing-view.txt", "start.txt", "tab-placement.txt", "top-bar.json"];
 
 /// A restore waiting for this start (RFC 0038): the engine puts it in place at its own start, but this app reads its settings
 /// and themes before then, so it takes those itself, by the same rule (core/package/rust/src/backup/apply.rs): the ones here

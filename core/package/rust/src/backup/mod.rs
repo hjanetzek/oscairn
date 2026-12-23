@@ -92,12 +92,13 @@ const MAX_SETTING: u64 = 4 << 20;
 
 /// Settings in the data folder, and in the configuration folder (the same folder on macOS and Windows).
 const DATA_SETTINGS: [&str; 6] = ["audio.json", "capture-buffer", "controllers.json", "keep-tempo", "measurements.json", "take-number"];
-const CONFIG_SETTINGS: [&str; 11] = [
+const CONFIG_SETTINGS: [&str; 12] = [
     "appearance.txt",
     "apps.json",
     "capture",
     "control-popup.txt",
     "controller-profiles.json",
+    "home.json",
     "keyboard.txt",
     "library-view.txt",
     "routing-view.txt",
@@ -110,7 +111,7 @@ const MERGED_SETTINGS: [(&str, &str); 3] = [("user.json", "library/user.json"), 
 /// Settings that fit only the model they were made on (RFC 0038, "Restoring").
 const MODEL_SETTINGS: [&str; 5] = ["audio.json", "controller-profiles.json", "controllers.json", "measurements.json", "top-bar.json"];
 /// What the data folder holds that a backup leaves out, known to be caches, logs or what packages installed.
-const LEFT_OUT: [&str; 15] = [
+const LEFT_OUT: [&str; 16] = [
     "AppOwners",
     "Apps",
     "AssetLibraries",
@@ -122,6 +123,7 @@ const LEFT_OUT: [&str; 15] = [
     "Repositories",
     "Types",
     "app-memory.json",
+    "factory-reset",
     "packages.json",
     "parameter-revision",
     "preinstalled.json",
