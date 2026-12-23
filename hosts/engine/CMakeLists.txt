@@ -166,6 +166,12 @@ if(Python3_Interpreter_FOUND)
     endif()
     add_test(NAME engine-factory-reset COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/factory_reset.py" $<TARGET_FILE:oscairn_engine_host>)
     set_tests_properties(engine-factory-reset PROPERTIES TIMEOUT 120)
+    if(TARGET oscairn-growing-synth AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize") # a sanitizer's shadow memory is past every declared size
+        # RFC 0025 step 11. OSCAIRN_CGROUP, a delegated cgroup v2 subtree, adds the kernel's side (docs/developer-guide.md).
+        add_test(NAME engine-memory-floor COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_floor.py"
+            $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:oscairn-growing-synth>)
+        set_tests_properties(engine-memory-floor PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+    endif()
     if(OSCAIRN_CONTROL STREQUAL "rust")
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
