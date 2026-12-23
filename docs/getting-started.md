@@ -1,7 +1,8 @@
 # Getting started
 
 How to run Oscairn on a computer, in a DAW and on a keyboard. Oscairn is alpha software with no public
-release to download yet, so today every way starts with building it from source.
+release to download yet, so today every way starts with building it from source. The releases will come with
+[installers](desktop-installer.md) for the app and the DAW plugin.
 
 | Where | State today |
 | --- | --- |
