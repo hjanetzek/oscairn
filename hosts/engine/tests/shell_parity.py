@@ -119,6 +119,10 @@ def answers(engine):
     """What a client is told of the host, and how the engine ends."""
     with Engine(engine, "--device-profile", profile) as e:
         assert until(lambda: e.call("session.status").get("audioReady") and len(e.call("session.status")["workers"]) == 3), "the null device plays, its plugins with it"
+        # A worker's allowance is half its longest block until the running length has come twice: compared once it has.
+        def paced(status):
+            return all(abs(w["allowance"] - .5e6 * status["bufferSize"] / status["sampleRate"]) < 1 for w in status["workers"])
+        assert until(lambda: paced(e.call("session.status"))), ("each worker's allowance follows the block length", e.call("session.status")["workers"])
         told = {method: e.call(method) for method in ("session.status", "audio.devices", "controllers.get", "controllers.inputs")}
         told["timing"] = sorted(e.call("engine.timing"))
         told["set"] = e.call("audio.set", {"bufferSize": 256})
