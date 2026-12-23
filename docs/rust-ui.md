@@ -126,7 +126,7 @@ profile, through one shared function; only what is a UI's own is sent by that UI
 | What the screen shows: `controllers.view` | the UI's lists, part and page | each UI (Engine.cpp; the Rust shell's `lists`) |
 | The engine's options and environment: the audio device, panel, keys, keyboard (`Profile::configureAudio`, Main.cpp), `OSCAIRN_RELIABILITY`, the audio cores and worker settings (Main.cpp) | the profile | the JUCE app for the engine it starts; for the engine alone, os/scripts/engine-args.py and the start script, as before |
 | On reconnecting (`Engine::attach`, Engine.cpp): `engine.attach` (a managed engine), `record.retro` when the length differs, `controllers.set`, `controllers.view` | the app's own state | the JUCE app; the budget, classes and repositories were never sent again, which an engine started with the profile now applies itself |
-| Opening an app: `memory.launch`, `memory.closed` (Launcher.cpp); a process app's `apps.connect` | Home's tiles, the Apps menu, `--app` | the JUCE app; not at start. The Rust Setlist does not ask a reservation yet. A launch is now let go when the connection that asked it closes without `memory.closed` (a shell killed), as an app's own connections are |
+| Opening an app: `memory.launch`, `memory.closed`; a process app's `apps.connect` | an app that runs as a program of its own, when it is first asked for something | the Rust UI's apps host (ui/src/apps/host.rs), not at start: `memory.launch` with the manifest's `memory.reserve` before the app is connected and started (refused, it does not start and the asker is told why), `memory.closed` when it ends; the engine's `app.close` and `app.kill` stop one let go to make room. The shell's own screens reserve nothing. A launch is now let go when the connection that asked it closes without `memory.closed` (a shell killed), as an app's own connections are |
 
 After a Rust-path start (the engine started by the start script with the profile, then the Rust
 shell) the engine reports the budget, memory classes, capture and repositories the JUCE-path
@@ -914,7 +914,8 @@ the todo list, including window structure"); none of this is built:
 6. **Menus**: the JUCE menu bar (removed, #285) had: Performance (Save, Save As New,
    Export, Color, Save to Folder, Open Folder), Edit (Undo, Redo), View
    (layouts, input mode), Plugins, Appearance (themes, Manage themes), Apps (Recordings). The Part menu (Update from
-   Library, Save Sound, Save Sound As New) went with the JUCE views (#285). The Rust UI has no menu bar.
+   Library, Save Sound, Save Sound As New) went with the JUCE views (#285). On macOS the Rust UI has
+   Settings... in the app menu, Edit (Undo, Redo) and Window (Close, Minimize and the windows); the other menus are not built.
 7. **File dialogs** for import and export: the JUCE app's `juce::FileChooser`s (Save to Folder, Open
    Folder, Export) are removed (#285).
 8. **Drag and drop**: neither UI takes dropped files yet (no `FileDragAndDropTarget` in the JUCE
@@ -923,9 +924,8 @@ the todo list, including window structure"); none of this is built:
 10. **The Mac's audio and MIDI device choice**: the Rust Settings app's Audio and MIDI controllers
     pages (settings_audio.rs, settings_controllers.rs; AudioPage.cpp the reference) are not yet
     tried on a computer with the Rust UI as the interface.
-11. **Multiple monitors**: the JUCE app places its windows by the displays (DesktopProfile.cpp,
-    DeviceScreen.cpp); the Rust window opens where winit puts it, its place
-    and size not kept.
+11. **Multiple monitors**: each window's place and size are kept in `windows.json` in the configuration folder
+    (`places.rs`), and a window no display shows is brought back when it takes the focus. Not yet tried with two displays.
 12. **Screens still JUCE**: Recordings and the Plugins window (above), handed over. (The JUCE Groovebox was removed, #358.)
 13. **Quitting**: the Rust UI has no question about unsaved changes of its own; the JUCE window
     asks it when the Rust window closes.

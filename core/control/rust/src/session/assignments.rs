@@ -77,6 +77,18 @@ pub fn valid_physical_control(control: &str) -> bool {
     KINDS.contains(&kind) && !number.is_empty() && number.len() <= 3 && !number.starts_with('0') && number.bytes().all(|c| c.is_ascii_digit())
 }
 
+/// validSceneSelect: a physical control but no button or footswitch, or empty.
+pub fn valid_scene_select(control: &str) -> bool {
+    control.is_empty() || (valid_physical_control(control) && !press_control(control))
+}
+
+/// The system-wide scene select the last engine saved (issue #15), beside the other persistent settings; a file that
+/// names no such control is none.
+pub(super) fn saved_scene_select() -> String {
+    let text = crate::files::data_home().and_then(|h| std::fs::read_to_string(h.join("scene-select")).map_err(|e| e.to_string())).unwrap_or_default();
+    text.split_ascii_whitespace().next().filter(|c| valid_scene_select(c)).unwrap_or_default().to_owned()
+}
+
 /// AssignmentLayer: where a control's target came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Layer {
@@ -88,6 +100,7 @@ pub enum Layer {
     Convention,
     Effects,
     Editor,
+    System,
 }
 /// layerName.
 fn layer_name(l: Layer) -> &'static str {
@@ -98,6 +111,7 @@ fn layer_name(l: Layer) -> &'static str {
         Layer::Convention => "convention",
         Layer::Effects => "effects",
         Layer::Editor => "editor",
+        Layer::System => "system",
         Layer::None => "",
     }
 }
@@ -138,6 +152,8 @@ pub struct AssignmentSource {
     pub(super) nodes: BTreeMap<u32, AssignableNode>,
     overrides: Vec<AssignmentOverride>,
     pub(super) momentary: Vec<String>,
+    /// The control selecting scenes by value in every Performance; empty: none.
+    pub(super) scene_select: String,
     pub(super) screen: ScreenPage,
 }
 
@@ -480,6 +496,13 @@ pub fn resolve_controls(s: &AssignmentSource, groups: &[ControlGroup], part: u32
     // function, each part's.
     let overridden = |r: &mut ResolvedControl| {
         for layer in [Layer::Override, Layer::Sound] {
+            // Between them the system-wide scene select, which with no scene to choose leaves the control to the layers below.
+            if layer == Layer::Sound && r.layer != Layer::Override && r.control == s.scene_select && !s.scenes.is_empty() {
+                r.target = Assignment { kind: AssignmentKind::Scene, node: 0, param: 0, id: 0 };
+                (r.layer, r.label) = (Layer::System, assignment_name(s, &r.target));
+                r.bank.clear();
+                return;
+            }
             for o in &s.overrides {
                 if layer == Layer::Sound && r.layer == Layer::Override {
                     return; // the Performance's replaces the Sounds'
@@ -718,6 +741,7 @@ impl Session {
             source.screen.clone_from(&self.controller.screen);
         }
         source.momentary.clone_from(&self.physical.momentary);
+        source.scene_select.clone_from(&self.scene_select);
         resolve_controls(&source, &self.controller.groups, part, &self.controller.positions)
     }
 
@@ -865,6 +889,19 @@ impl Session {
         Ok(())
     }
 
+    /// Session::setSceneSelect: the control that selects scenes by value in every Performance with scenes; empty: none.
+    /// System-wide, kept in the engine's data folder beside keep-tempo: not the Performance's, so no undo step.
+    /// `control` is a valid_scene_select.
+    pub fn set_scene_select(&mut self, control: &str) -> Result<(), String> {
+        crate::files::write_atomically(&crate::files::data_home()?.join("scene-select"), &format!("{control}\n"))?;
+        control.clone_into(&mut self.scene_select);
+        self.controller.invalidate();
+        Ok(())
+    }
+    pub fn scene_select(&self) -> &str {
+        &self.scene_select
+    }
+
     /// Session::resetControl: a control back to its defaults: no overrides, linked, latching.
     pub fn reset_control(&mut self, control: &str) -> Result<(), String> {
         if !valid_physical_control(control) {
@@ -958,6 +995,23 @@ mod tests {
         for bad in ["knob:0", "knob:01", "knob:1000", "knob:", "slider:1", "knob1", "knob:-1", "knob:1:2", "knob:\u{661}"] {
             assert!(!valid_physical_control(bad), "{bad}");
         }
+    }
+
+    /// The saved system-wide scene select (issue #15): read by a new Session, and a damaged file is none.
+    #[test]
+    fn the_scene_select_is_saved_and_a_damaged_one_is_none() -> Result<(), String> {
+        let home = std::env::temp_dir().join(format!("oscairn-scene-select-{}", std::process::id()));
+        crate::files::TEST_DATA_HOME.set(Some(home.clone()));
+        let mut session = Session::new(48000.0, 64)?;
+        assert_eq!(session.scene_select(), "");
+        session.set_scene_select("fader:8")?;
+        assert_eq!(Session::new(48000.0, 64)?.scene_select(), "fader:8");
+        for damaged in [&b"button:1\n"[..], b"../../x\n", b"", b"\xff\xfe fader:8\n"] {
+            std::fs::write(home.join("scene-select"), damaged).map_err(|e| e.to_string())?;
+            assert_eq!(Session::new(48000.0, 64)?.scene_select(), "", "{damaged:?}");
+        }
+        crate::files::TEST_DATA_HOME.set(None);
+        std::fs::remove_dir_all(home).map_err(|e| e.to_string())
     }
 
     // The banks' and rows' names each control resolves with (#667 item 10), as physical_controls.cpp checks them: no

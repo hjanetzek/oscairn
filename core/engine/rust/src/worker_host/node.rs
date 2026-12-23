@@ -19,6 +19,7 @@ const CLAP_INVALID_ID: u32 = u32::MAX;
 const CLAP_PARAM_IS_READONLY: u32 = clap_sys::ext::params::CLAP_PARAM_IS_READONLY;
 pub(super) const MAX_IDS: usize = 64; // shortcut: sounds past MAX_IDS are left out of voice limits; raise it if an instance holds more
 const QUIET_SERVICES: u32 = 25;
+const FEED_WAIT_MS: i32 = 50; // how long the control thread waits for a widget's numbers before going on without them
 const QUIET_FACTOR: i64 = 5; // see service
 
 /// An asset reference: library, path, sha256, and whether it is optional.
@@ -457,7 +458,7 @@ impl Node {
     /// Anything asked of the worker that changes it, not its service nor a plain question, ends the quiet that spaces the
     /// services out (service).
     fn header(&self, op: u8) -> Writer {
-        if op != wire::SERVICE && op != wire::SOUND_CONTEXTS && op != wire::PARAMETER_TEXT && op != wire::SOUND_VALUES {
+        if op != wire::SERVICE && op != wire::SOUND_CONTEXTS && op != wire::PARAMETER_TEXT && op != wire::SOUND_VALUES && op != wire::WIDGET_FEED {
             self.quiet.store(0, Relaxed);
         }
         let mut w = Writer(Vec::new());
@@ -670,7 +671,9 @@ impl Node {
             }
             m.serviced = now;
         }
-        let Ok(mut r) = self.request(wire::SERVICE, &[]) else { return };
+        // A worker late with a widget's numbers (ask_briefly) is asked once it has answered: its service would only wait for it.
+        let asked = self.control_for().and_then(|_lock| if self.process().owes()? { Ok(None) } else { self.ask(&self.header(wire::SERVICE)).map(Some) });
+        let Ok(Some(mut r)) = asked else { return };
         let m = self.main();
         m.pending.clear();
         m.next = 0;
@@ -1121,6 +1124,31 @@ impl Node {
             return Ok(None);
         }
         Ok(Some((r.raw()?, r.raw()?)))
+    }
+    /// A feed of oscairn.widget-data (RFC 0051). The worker's numbers are checked as the plugin's are: no more than a feed holds,
+    /// each finite. None: no such feed, or no answer within FEED_WAIT_MS.
+    pub fn widget_feed(&self, name: &[u8], known: Option<u32>) -> R<Option<oscairn_clap_host::FeedValues>> {
+        let _lock = self.control_for()?;
+        let mut w = self.header(wire::WIDGET_FEED);
+        w.str(name).u8(u8::from(known.is_some()));
+        if let Some(k) = known {
+            w.u32(k);
+        }
+        let Some(mut r) = self.process().ask_briefly(&w.0, FEED_WAIT_MS)? else { return Ok(None) };
+        let kind = r.u8()?;
+        if kind == 0 {
+            return Ok(None);
+        }
+        let revision = r.u32()?;
+        if kind == 1 {
+            return Ok(Some((revision, None)));
+        }
+        let n = r.count(4)?;
+        if n > oscairn_clap_sys::OSCAIRN_WIDGET_DATA_MAX_LENGTH {
+            return Err("Worker sent too many numbers".into());
+        }
+        let number = |b: &[u8]| b.try_into().ok().map(f32::from_ne_bytes).filter(|v| v.is_finite()).unwrap_or(0.);
+        Ok(Some((revision, Some(r.bytes(n as usize * 4)?.chunks_exact(4).map(number).collect()))))
     }
     pub fn show_window(&self, show: bool, title: &[u8]) -> R<()> {
         let _lock = self.control_for()?;

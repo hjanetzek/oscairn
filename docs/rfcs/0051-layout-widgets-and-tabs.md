@@ -1,7 +1,7 @@
 # RFC 0051: Custom widgets in layout files, and tabs the host places
 
 Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); steps
-1 and 4 built ([Progress](#progress)). Tracker: #620.
+1 to 5 built ([Progress](#progress)). Tracker: #620.
 Builds on the layout files of [RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)
 ([format](../layout-file.md)), its focus map and theme tokens ([input](0048-plugin-sdk.md#3-input-on-devices),
 [theming](0048-plugin-sdk.md#theming)) and its UI channel ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)),
@@ -24,17 +24,24 @@ Checked when built and tested; the sections below say how.
 - [x] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
       limits, fallback, focus stops, theme tokens, accessibility (#624): `ui/src/widgets.rs` and the parameter page
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
-      ctest); `data` is bound but empty until step 6 feeds it
-- [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
+      ctest)
+- [x] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625). Built:
       the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
       (`files.txt`, `layout_docs.py`); the check is the runtime's own compile, audit and trial, run as
       `oscairn-ui --check-widgets` in a child process ([As built](#the-contract-widget-api-version-1)); the deny list
-      now also catches elements the compiler resolved to native classes (a `FocusScope`, a `TextInput`, drag and drop,
-      which it had passed). Left: the allow list, the warnings on color literals and whole-rectangle repaints
+      became an allow list of elements and functions, read through the widget's globals too; a refusal names its file and
+      line; it warns of colors the widget's files write and of a change that repaints the whole widget; the plugin check
+      runs it on Windows too, where the check limits its own memory by a Job Object
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
-      workers; live positions through RFC 0048's UI channel (#626)
-- [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
+      workers; live positions through RFC 0048's UI channel (#626). Built: the extension, read in process and from a
+      worker, `widgets.data` in both control layers, and the widgets' `data`
+      ([As built](#data-from-the-plugin)). Left: live positions, which wait for the UI channel (#394)
+- [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627). Built: the runtime for several
+      windows in one process and the loader for a process that is not Oscairn's
+      ([The DAW plugin and desktop windows](#the-daw-plugin-and-desktop-windows)), tested headless
+      (`ui/src/tests/widget_windows.rs`). Left: both real windows, which do not exist yet (the DAW plugin's editor is
+      #304)
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
       example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
       "Tabs" and "Custom widgets", the example in the SDK's example instrument (`sdk/rust/examples/sine/Layouts/`),
@@ -343,8 +350,8 @@ host's own build, for the session, at most 8 of them (the owner, 2026-12-15), le
 lives while its page is shown. The compiler runs on the UI thread, because a compiled definition cannot leave it,
 and never when a page opens: the page draws each widget's fallback and queues the widget, and a timer of the shell's
 event loop compiles one queued widget a tick (every 100 ms), tries it (below) and lays the page out again with the
-widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
-of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session.
+widget in the fallback's place. The timer waits for input to stop
+([the compile rule](#the-contract-widget-api-version-1), below). A widget that fails is its fallback for the rest of the session.
 
 **At install (#625).** The shell checks the widgets in the plugin store that have no verdict yet, off the UI thread:
 each layout with a widget by its own `--check-widgets` (the check of [the layout check](#the-layout-check)) in a child
@@ -359,7 +366,8 @@ fallback from then on.
 its exact file and this host's build; without one (a host update not yet checked, a plugin outside the store such as a
 built-in one, a check still running) it is its fallback and is never compiled. What passed is compiled ahead of its
 page while the shell is idle, up to the cache's 8, so its page draws it at once. The idle compile runs only once the
-person has paused for a second (a key, the dial, a knob or a press counts; a touch on a page does not yet). What remains:
+person has paused for a second (a key, the dial, a knob, a press or a touch on
+a parameter page counts). What remains:
 a page whose widget was not compiled ahead (a ninth widget) shows the fallback until the next pause, when it is
 compiled; it is never compiled while input goes on.
 
@@ -370,7 +378,10 @@ compiled; it is never compiled while input goes on.
   can be set: the host sets each instance's `Theme` from its theme when the instance is made and again when the theme
   changes. The library's `Theme` names: `background`, `surface`, `raised`, `border`, `ink`, `muted`, `accent`,
   `on-accent`, `focus`, `positive`, `danger`, `operators` (eight colors), `stroke`, `hair`, `radius`, `small`, `body`,
-  `title`, `gap`, `pad`, `font-scale`, `spacing`, `dark`. The layout's `palette` is not passed yet.
+  `title`, `gap`, `pad`, `font-scale`, `spacing`, `dark`. The layout's `palette` sets `accent` (and `on-accent`, black or white
+  by the accent's brightness), `positive` and `danger` for its widgets, where the color is `#RRGGBB` and at least 3:1 on the
+  theme's background and surface; otherwise, and for every other name, the theme's own is drawn, so the theme's text
+  contrast and the cursor's color hold.
 - slint-interpreter 1.18.1 makes public only what the exported component declares itself, so a widget declares the
   contract's names it uses (`in property <[float]> values;`, `callback set(int, float);`...) and the host sets and
   handles only those. `adjust(stop, delta)` and `activate(stop)` are callbacks the widget declares and implements;
@@ -382,8 +393,17 @@ compiled; it is never compiled while input goes on.
   and the arrows move through them in the widget's order and the right screen knob changes a `value` stop's
   parameter in a gesture (an `adjust` stop's goes to `adjust`). A press is `activate`, then the dial changes the stop
   as a knob's tile. The widget's `set`, `begin`, `end` and `select` are applied after the event that caused them.
-- The stops are read once, when the widget is tried; stops that move with the values are not supported yet.
-- `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` is an empty list until step 6.
+- The stops may move with the values: they are read again when the widget's instance is made, after its inputs change and
+  after it asks something, and the page's tiles, cursor and accessible nodes follow. The cursor stays on the stop of the
+  parameter it was on, wherever that is listed now; when it is gone, on the stop in its place, and an open gesture or edit
+  ends rather than go on to another parameter. The trial checks the stops at each input it gives; while drawn, stops a
+  widget may not have (off it, without a label, too many) leave the last good ones.
+- A widget can build no text of more than 64 KiB: every text it could join, replace into or write a number as is bounded
+  on what it compiled to (`ui/src/widgets/texts.rs`), before it runs, because a text joined to itself doubles without a loop
+  and may do so only at a value the trial never gives. A text fed by its own longer self, or digits not written in the
+  file, is refused. A plugin's value text reaches a widget cut at 256 bytes. A path's commands written as a text have the
+  same limit; those written as elements are bounded by the file.
+- `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` follows the plugin's feeds ([step 6](#data-from-the-plugin)).
 - What a widget compiled to is read before it is tried (the interpreter's object tree, an internal API of the pinned
   Slint, so part of an upgrade's work), until step 5's check does it at install. A widget may not register a font
   (a font is the whole process's, so it would reach the host's own text: refused, not only confined), draw an image
@@ -394,9 +414,9 @@ compiled; it is never compiled while input goes on.
   2048 by 2048 pixels. The elements it can make are counted before any is made: each repeater by the count written
   in the file, an array's length, the contract's (64 parameters, 4,096 numbers a feed) or, for any other array, the
   longest the file writes, multiplied through every level of nesting and of its own components; more than 1,000
-  and it is refused. A count not written in the file is unbounded and refused. This list is a deny list over
-  Slint's built-in names: a Slint upgrade that adds a built-in that reaches out passes it until it is added here, so
-  the list is part of an upgrade's work, and step 5's allow list replaces it.
+  and it is refused. A count not written in the file is unbounded and refused. This was a deny list over
+  Slint's built-in names; step 5's allow list ([the widgets guide](../layout-widgets.md#what-a-widget-may-be-made-of))
+  replaced it, so a built-in a Slint upgrade adds is refused until it is allowed.
 - A widget's `source` is resolved by `oscairn_layout::widget_file` (#702): a path under its own layout folder's
   `widgets/` (`Layouts/widgets/` for the plain layouts, `Layouts/<id>/widgets/` for a plugin's own), and that
   `widgets/` folder is the widget's folder: the loader and the source read serve only regular files whose canonical
@@ -463,6 +483,24 @@ Two kinds of numbers, two paths, neither new in kind:
 
 A widget gets each feed as one `[float]` in `data`, in its `data` order. How it reads them (pairs, frames) is
 the plugin's and the widget's agreement; the host does not interpret them.
+
+**As built (step 6, #626), feeds only.**
+
+- `core/clap-ext/include/oscairn-clap/widget-data.h`: `feed_count`, `feed`, `feed_read` and the host's `feed_changed`.
+  A plugin has at most 16 feeds of at most 4,096 numbers, 16,384 together, so an answer stays within the control
+  socket's queue. The host asks for the list once, after `init`; a feed past those limits, unnamed, or with a name or
+  an id another has is left out, and a number that is not finite is 0.
+- The CLAP host keeps each feed's last numbers and reads the plugin at most 30 times a second, however many ask: a feed
+  that follows the parameters whenever it is asked for, one that follows the state only after `feed_changed`. Their
+  `revision` is a hash of the numbers, so it holds across a worker's restart, and unchanged numbers are not sent again.
+- From a worker a read has 50 ms, not the 30 s an ordinary request has: past it the feed is left out of the answer and its late
+  reply is dropped when it comes, so a slow feed neither stops the worker nor is taken for another request's answer.
+  Another request to that worker waits for the slow read to end first, as it would for any slow call. In process
+  there is no timeout: a plugin that stalls there stalls the control thread, as in any other call.
+- `widgets.data` ([control protocol](../control-protocol.md)) asks for up to 16 feeds of a node by name. The parameter
+  page asks for what its drawn widgets name, one request at a time, 34 ms after an answer that brought new numbers and
+  up to 250 ms after ones that did not; a value that moves makes it 34 ms again. It asks nothing when its page is not
+  shown.
 
 ### Input without touch
 
@@ -706,6 +744,21 @@ opens separate windows on the desktop, and both draw layout pages with the same 
 file drawn the same way in Part Edit on the FANTOM, in a plugin's desktop window and inside a DAW. The scale
 factor comes through `width`, `height` and `Theme`'s density. Step 7 tests that: the example widget in each of the
 three, and the interpreter's file loader in the DAW's process, which must not read the DAW's own files.
+
+As built (#627), ahead of the two windows themselves:
+
+- **Several windows, one runtime.** Each window keeps the widgets its page waits for when another window opens a page,
+  every window's page is laid out again when a widget is ready or refused, and a widget takes its own window's theme.
+- **The loader ignores its process.** Slint's compiler takes defaults from environment variables. The host sets them
+  itself: the style, no fixed scale factor, no experimental syntax, no embedding of resources. With
+  `SLINT_EMBED_RESOURCES` set in the DAW's environment, the compiler would read images from any folder, past the audit.
+  Imports and images named as files in the DAW's working folder are refused.
+- **Tests.** The guide's example in three windows open at once (Part Edit at the FANTOM's size and scale, a desktop
+  window at scale 2, an editor's size at 1.25), each compared with the widget drawn alone at that scale; the loader in a
+  child process with those variables set and another program's files in its working folder.
+
+For the DAW plugin's editor (#304): the install check runs the program it is in (`current_exe`, or
+`OSCAIRN_WIDGET_CHECK`), which in a DAW is the DAW, so the editor must name `oscairn-ui` for it.
 
 ## Plugin developer documentation (step 8)
 

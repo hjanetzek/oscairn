@@ -20,6 +20,8 @@ struct Desk {
     events: mpsc::Receiver<(usize, Event<Request>)>,
     /// What the app windows asked their engines, in order: method and params.
     asked: Vec<(String, Value)>,
+    /// What the app windows' engines answer `edit.history`, `edit.undo` and `edit.redo`.
+    history: Value,
 }
 
 impl Desk {
@@ -33,7 +35,7 @@ impl Desk {
         let (tx, events) = mpsc::channel();
         windows::post_to(tx);
         windows::set_up(path, &crate::profile::Profile::load(None).unwrap(), &s.ui());
-        Desk { s, listener, engines: vec![], events, asked: vec![] }
+        Desk { s, listener, engines: vec![], events, asked: vec![], history: json!({"undo": "", "redo": ""}) }
     }
 
     fn home(&self) -> Shell {
@@ -62,7 +64,10 @@ impl Desk {
                 while let Some(r) = e.try_request(Duration::from_millis(20)) {
                     busy = true;
                     self.asked.push((r["method"].as_str().unwrap_or_default().to_string(), r["params"].clone()));
-                    let result = answer(r["method"].as_str().unwrap_or_default());
+                    let result = match r["method"].as_str().unwrap_or_default() {
+                        "edit.history" | "edit.undo" | "edit.redo" => self.history.clone(),
+                        method => answer(method),
+                    };
                     e.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": r["id"], "result": result})));
                 }
             }
@@ -81,7 +86,6 @@ fn answer(method: &str) -> Value {
     match method {
         "graph.get" => play_graph(),
         "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
-        "edit.history" => json!({"undo": "", "redo": ""}),
         "performance.reopen" => json!({"notice": ""}),
         "library.query" => json!({"items": [], "total": 0}),
         "packages.installed" => json!({"packages": []}),
@@ -306,4 +310,52 @@ fn a_hidden_window_stops_following_the_status() {
     assert_eq!(status(&mut d), ["unsubscribe"], "hidden");
     d.tap("Library");
     assert_eq!(status(&mut d), ["subscribe"], "shown again");
+}
+
+// Each window opens at the size it was left at, from the places' file; one with no place kept opens as before, and what a
+// window is kept at is its own.
+#[test]
+fn a_window_opens_where_it_was_left() {
+    let mut d = Desk::new("win-places");
+    windows::places_from(r#"{"oscairn.library": {"x": 40, "y": 60, "width": 1111, "height": 777}, "oscairn.settings": {"width": 1, "height": 1}}"#);
+    for name in ["Library", "Settings", "Setlist"] {
+        d.tap(name);
+    }
+    let size = |id| {
+        let ui = windows::window(id).unwrap();
+        let s = ui.window().size().to_logical(ui.window().scale_factor());
+        (s.width, s.height)
+    };
+    assert_eq!(size(2), (1111., 777.));
+    assert_eq!(size(4), windows::LEAST, "no smaller than the least size");
+    assert!(size(3) != size(2) && size(3) != size(4), "the Setlist has no place of its own");
+}
+
+// The Edit menu's Undo and Redo are the window in front's: offered as its top bar offers them, and sent on its connection.
+#[test]
+fn the_edit_menu_is_the_window_in_fronts() {
+    let mut d = Desk::new("win-edit");
+    d.history = json!({"undo": "Volume", "redo": ""});
+    d.tap("Performance");
+    let performance = windows::window(1).unwrap();
+    let undone = |d: &mut Desk| {
+        d.serve();
+        d.asked.drain(..).map(|(m, _)| m).filter(|m| m == "edit.undo" || m == "edit.redo").collect::<Vec<_>>()
+    };
+    windows::history(false);
+    assert!(!windows::offers_history(false) && undone(&mut d).is_empty(), "no window has the focus");
+    windows::focused(1, &performance.as_weak(), true);
+    assert_eq!((windows::offers_history(false), windows::offers_history(true)), (true, false));
+    windows::history(true);
+    assert!(undone(&mut d).is_empty(), "nothing to redo");
+    windows::history(false);
+    assert_eq!(undone(&mut d), ["edit.undo"]);
+    // Home takes the focus, whose bar has neither; the Performance window losing it after that changes nothing.
+    windows::focused(0, &d.home().as_weak(), true);
+    windows::focused(1, &performance.as_weak(), false);
+    assert!(!windows::offers_history(false));
+    windows::focused(1, &performance.as_weak(), true);
+    assert!(windows::offers_history(false));
+    windows::focused(1, &performance.as_weak(), false);
+    assert!(!windows::offers_history(false), "none in front");
 }

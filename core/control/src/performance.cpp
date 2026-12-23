@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "oscairn/session.h"
+#include "oscairn/controller_input.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include "sheredom/json.h"
 #include "JsonInput.h"
@@ -2583,6 +2584,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
     info_=p.info;
     lock_=std::move(p.lock);
     clearHistory(); // undo does not reach back into another Performance
+    controllers_->opened();
     noteBases();
     settleLanes(std::vector<Macro>(macros_));
 }

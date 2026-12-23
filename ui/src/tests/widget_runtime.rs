@@ -21,7 +21,7 @@ fn fixtures() -> PathBuf {
 }
 
 /// The layout folder whose `widgets/` the fixtures are.
-fn layouts() -> PathBuf {
+pub(super) fn layouts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
@@ -30,7 +30,7 @@ fn param(id: u32, name: &str, index: u64) -> serde_json::Value {
         "defaultValue": 0.5, "stepped": false, "flags": 0, "widget": "auto", "priority": 0, "group": 0})
 }
 
-fn list() -> serde_json::Value {
+pub(super) fn list() -> serde_json::Value {
     json!({"parameters": [param(1, "Attack time", 0), param(2, "Decay time", 1), param(3, "Sustain level", 2), param(4, "Release time", 3), param(5, "Level", 4)]})
 }
 
@@ -39,7 +39,7 @@ fn reference(index: u64) -> serde_json::Value {
 }
 
 /// A page with a widget over the envelope's four parameters (its fallback a knob for the first) and a knob under it.
-fn layout(source: &str, component: &str, api: u32) -> String {
+pub(super) fn layout(source: &str, component: &str, api: u32) -> String {
     layout_bound(source, component, api, vec![reference(0), reference(1), reference(2), reference(3)])
 }
 
@@ -60,7 +60,7 @@ fn layout_bound(source: &str, component: &str, api: u32, bound: Vec<serde_json::
     .to_string()
 }
 
-type Page = Rc<RefCell<crate::params::Screen>>;
+pub(super) type Page = Rc<RefCell<crate::params::Screen>>;
 
 /// The page opened as the shell opens a plugin's (its folder, id and version, its layouts), with the grid's callbacks
 /// the shell gives it; in Part Edit's pane (the chain column beside it) or on a full page.
@@ -72,6 +72,11 @@ fn open(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: b
 fn open_with(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: bool, parameters: serde_json::Value) -> Page {
     #[cfg(feature = "widgets")]
     widgets::reset();
+    open_beside(s, folder, version, text, part_edit, parameters)
+}
+
+/// `open_with` in a window beside others whose widgets go on (the runtime is not reset).
+pub(super) fn open_beside(s: &mut Screen, folder: &Path, version: &str, text: String, part_edit: bool, parameters: serde_json::Value) -> Page {
     let tiles: Vec<crate::EditTile> = if part_edit {
         ["PART", "Synth"].iter().enumerate().map(|(k, n)| crate::EditTile { name: (*n).into(), kind: k as i32, ..Default::default() }).collect()
     } else {
@@ -107,7 +112,7 @@ fn open_with(s: &mut Screen, folder: &Path, version: &str, text: String, part_ed
 
 #[cfg(feature = "widgets")]
 /// The shell goes idle: the runtime compiles what the page asked for, and the page lays out again.
-fn idle(s: &mut Screen) {
+pub(super) fn idle(s: &mut Screen) {
     while widgets::idle() {}
     s.frame();
     s.frame();
@@ -117,7 +122,7 @@ fn tiles(ui: &Shell) -> Vec<crate::GridTile> {
     ui.global::<crate::GridState>().get_tiles().iter().collect()
 }
 
-fn stops(ui: &Shell) -> Vec<String> {
+pub(super) fn stops(ui: &Shell) -> Vec<String> {
     tiles(ui).into_iter().filter(|t| t.kind == 11).map(|t| t.name.to_string()).collect()
 }
 
@@ -174,7 +179,7 @@ fn touch(s: &Screen, kind: &str, x: f32, y: f32) {
 }
 
 #[cfg(feature = "widgets")]
-fn instance(p: &Page) -> slint_interpreter::ComponentInstance {
+pub(super) fn instance(p: &Page) -> slint_interpreter::ComponentInstance {
     p.borrow().widget_instance(0).expect("the widget is drawn")
 }
 
@@ -576,6 +581,101 @@ fn a_value_that_is_not_a_number_never_reaches_the_engine() {
     assert!(sent.is_empty(), "{sent:?}");
 }
 
+/// The answers to the requests of the control layer's own transcript (widget-data.txt, which the C++ and the Rust server
+/// both replay) that ask for these feeds: what the test plugin computed.
+#[cfg(feature = "widgets")]
+fn recorded(id: u64) -> serde_json::Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/control/tests/transcripts/widget-data.txt");
+    let text = std::fs::read_to_string(path).unwrap();
+    let answer = |l: &str| serde_json::from_str::<serde_json::Value>(l.strip_prefix("< ")?).ok().filter(|v| v["id"] == id);
+    text.lines().find_map(answer).unwrap()["result"].clone()
+}
+
+/// The `widgets.data` requests sent since the last time.
+#[cfg(feature = "widgets")]
+fn asked(p: &Page) -> Vec<serde_json::Value> {
+    std::mem::take(&mut p.borrow_mut().out).into_iter().filter(|o| o.1 == "widgets.data").map(|o| o.2).collect()
+}
+
+/// A plugin's feeds reach the widget that names them, asked for only while its page is shown and one request at a time;
+/// a feed left out of an answer (it did not answer in time) and a request that fails keep its last numbers (#626).
+#[test]
+#[cfg(feature = "widgets")]
+fn a_plugins_feeds_reach_the_widget() {
+    let mut s = Screen::sized(1280, 720);
+    let mut doc: serde_json::Value = serde_json::from_str(&layout("feeds.slint", "Feeds", 1)).unwrap();
+    doc["pages"][0]["elements"][0]["data"] = json!(["curve", "frames", "curve"]);
+    let p = open(&mut s, &layouts(), "1.0", doc.to_string(), false);
+    assert!(asked(&p).is_empty(), "the fallback draws no feed");
+    idle(&mut s);
+    assert_eq!(asked(&p), [json!({"node": 3, "feeds": [{"name": "curve"}, {"name": "frames"}]})]);
+    let shows = |name: &str| match instance(&p).get_property(name).unwrap() {
+        slint_interpreter::Value::Number(n) => n,
+        v => panic!("{name}: {v:?}"),
+    };
+    let all = || ["feeds", "length", "first", "second"].map(shows);
+    assert_eq!(all(), [3., 0., 0., 0.], "empty until the plugin answers");
+    p.borrow_mut().shown();
+    assert!(asked(&p).is_empty(), "one request at a time");
+
+    s.frame();
+    let empty = s.pixels.clone();
+    assert!(!p.borrow_mut().reply(Request::Data(3), Ok(recorded(5))));
+    assert_eq!(all(), [3., 3., 2., 1.]);
+    s.frame();
+    assert_ne!(empty, s.pixels, "the numbers are drawn");
+
+    // The revisions it has are sent; what an answer leaves out stays, and so does everything when there is no answer.
+    p.borrow_mut().ask_data();
+    let (curve, frames) = (&recorded(5)["feeds"][0]["revision"], &recorded(5)["feeds"][1]["revision"]);
+    assert_eq!(asked(&p), [json!({"node": 3, "feeds": [{"name": "curve", "revision": curve}, {"name": "frames", "revision": frames}]})]);
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "frames", "revision": 9, "values": [7]}]})));
+    assert_eq!(all(), [3., 3., 2., 7.], "a stalled feed keeps its last numbers");
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": curve}]})));
+    p.borrow_mut().reply(Request::Data(3), Err(crate::client::Error { code: -32000, message: "busy".into(), data: Default::default() }));
+    p.borrow_mut().reply(Request::Data(4), Ok(json!({"feeds": [{"name": "curve", "revision": 1, "values": [1, 1]}]})));
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": 2, "values": 5}, {"name": 5}, null]})));
+    assert_eq!(all(), [3., 3., 2., 7.], "no answer, another node's or a malformed one changes nothing");
+    s.frame();
+    assert!(!stops(&s.ui).is_empty(), "still drawn");
+
+    // Answers with nothing new are asked for less often, at most every 250 ms; a value that moves makes it soon again.
+    assert_eq!(p.borrow().data_wait().as_millis(), 250);
+    p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 0.9}]}));
+    assert_eq!(p.borrow().data_wait().as_millis(), 34);
+
+    // Another screen over it: nothing asked.
+    p.borrow_mut().out.clear();
+    s.ui.set_screen(0);
+    p.borrow_mut().ask_data();
+    assert!(asked(&p).is_empty(), "asked with its page not shown");
+    s.ui.set_screen(7);
+    p.borrow_mut().shown();
+    assert_eq!(asked(&p).len(), 1, "asked again when the page returns");
+}
+
+/// Stops that follow a feed: the page's stops move when its numbers arrive, with nothing else drawing the page (#624, #626).
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_moves_with_a_feed() {
+    let mut s = Screen::sized(1280, 720);
+    let mut doc: serde_json::Value = serde_json::from_str(&layout("led.slint", "Led", 1)).unwrap();
+    doc["pages"][0]["elements"][0]["data"] = json!(["curve"]);
+    let p = open(&mut s, &layouts(), "1.0", doc.to_string(), false);
+    idle(&mut s);
+    assert_eq!(stops(&s.ui), ["Low"]);
+    p.borrow_mut().reply(Request::Data(3), Ok(json!({"feeds": [{"name": "curve", "revision": 1, "values": [0.9]}]})));
+    s.frame();
+    assert_eq!(stops(&s.ui), ["High"]);
+}
+
+/// A 1x1 PNG.
+#[cfg(feature = "widgets")]
+pub(super) const PNG: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 /// A widget's resources stay in its folder: no font (a font is the whole process's), no image by an absolute path,
 /// through `..` or a symbolic link out of the folder; an image in the folder is drawn. A source that is a link out of
 /// the folder is not read.
@@ -586,13 +686,8 @@ fn a_widgets_resources_stay_in_its_folder() {
     let root = scratch("resources");
     let dir = root.join("Layouts");
     std::fs::create_dir_all(&dir).unwrap();
-    // A 1x1 PNG.
-    let png: [u8; 67] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
-        0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-    std::fs::write(dir.join("in.png"), png).unwrap();
-    std::fs::write(root.join("out.png"), png).unwrap();
+    std::fs::write(dir.join("in.png"), PNG).unwrap();
+    std::fs::write(root.join("out.png"), PNG).unwrap();
     std::fs::write(dir.join("face.ttf"), b"not really a font").unwrap();
     #[cfg(unix)]
     {
@@ -619,7 +714,7 @@ fn a_widgets_resources_stay_in_its_folder() {
     }
     // A small file of a huge picture: its header says 3,000 by 3,000, refused before it is decoded (PNG and JPEG); a file
     // of neither kind is refused.
-    let mut wide = png.to_vec();
+    let mut wide = PNG.to_vec();
     wide[16..24].copy_from_slice(&[0, 0, 0x0b, 0xb8, 0, 0, 0x0b, 0xb8]);
     std::fs::write(dir.join("wide.png"), wide).unwrap();
     std::fs::write(dir.join("wide.jpg"), [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0x0b, 0xb8, 0x0b, 0xb8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]).unwrap();
@@ -1159,4 +1254,168 @@ fn a_widget_choose_past_count_or_huge_is_refused() {
         p.borrow_mut().act(Action::Cancel(None));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fault while the page itself is feeding or calling the widget (`update`, `adjust`, `activate`), not only in its
+/// trial: the page is in use then, so the fallback is laid out after it.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_fault_while_the_page_feeds_or_calls_a_widget_shows_its_fallback() {
+    for at in ["update", "stops", "adjust", "activate"] {
+        let mut s = Screen::sized(1280, 720);
+        let p = open(&mut s, &layouts(), "1.0", layout("knobbed.slint", "Knobbed", 1), false);
+        idle(&mut s);
+        assert_eq!(stops(&s.ui), ["Both", "Second"]);
+        p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        widgets::FAULT.with(|f| f.set(Some(at)));
+        match at {
+            "update" | "stops" => p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 0.9}]})),
+            "adjust" => drop(p.borrow_mut().act(Action::Move { pane: Some(1), by: 1 })),
+            _ => drop(p.borrow_mut().act(Action::Confirm(None))),
+        }
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+        widgets::FAULT.with(|f| f.set(None));
+        s.frame();
+        assert!(stops(&s.ui).is_empty(), "{at}");
+        let message = s.ui.global::<crate::GridState>().get_message().to_string();
+        assert!(message.contains(&format!("failed in {at}")), "{at}: {message}");
+    }
+}
+
+/// Stops that move with the values: the cursor's box and the accessible node follow them (from the values the widget is
+/// made with), the knob still changes the stop it is on, stops may come and go with the cursor staying on its own.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_moves_with_the_values() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open(&mut s, &layouts(), "1.0", layout("moving.slint", "Moving", 1), false);
+    idle(&mut s);
+    s.frame();
+    let change = |s: &mut Screen, param: u32, value: f64| {
+        p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": param, "value": value}]}));
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+    };
+    // The first stop's left edge, as a share of the widget's width.
+    let share = |s: &Screen| {
+        let all = sliders(&s.ui);
+        let (_, _, (x, _, w, _)) = all.iter().find(|x| x.0 == "Left" || x.0 == "Right").unwrap().clone();
+        let (_, _, (second, ..)) = all.iter().find(|x| x.0 == "Second").unwrap().clone();
+        (x - (second - 0.4 * 0.8 * w * 5.)) / (w * 5.)
+    };
+    assert_eq!(stops(&s.ui), ["Left", "Second"]);
+    assert!((share(&s) - 0.16).abs() < 0.01, "at the page's own values from the start: {}", share(&s));
+    change(&mut s, 1, 0.75);
+    assert_eq!(stops(&s.ui), ["Right", "Second"], "its label follows");
+    assert!((share(&s) - 0.6).abs() < 0.01, "and its place: {}", share(&s));
+    // The right knob on the moving stop: its own parameter, the cursor still on it.
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Move { pane: Some(1), by: 5 });
+    s.frame();
+    assert_eq!(sets(&p).last(), Some(&(1, 0.8)));
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Right"));
+    assert!((share(&s) - 0.64).abs() < 0.01, "{}", share(&s));
+    // A third stop comes before it: the cursor stays on the stop it was on, and the dial reaches every one, then the
+    // page's own knob after them.
+    change(&mut s, 4, 0.9);
+    assert_eq!(stops(&s.ui), ["Third", "Right", "Second"]);
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Right"));
+    p.borrow_mut().act(Action::Move { pane: None, by: -1 });
+    let mut seen = vec![cursor(&s.ui).unwrap()];
+    for _ in 0..3 {
+        p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        seen.push(cursor(&s.ui).unwrap());
+    }
+    assert_eq!(seen, ["Third", "Right", "Second", "Level"]);
+    // It goes again: the cursor on the page's knob after the widget stays there.
+    change(&mut s, 4, 0.1);
+    assert_eq!((stops(&s.ui).len(), cursor(&s.ui).as_deref()), (2, Some("Level")));
+}
+
+/// The stop the cursor and an open gesture are on goes: the gesture ends, so the next turn is not the old parameter's, and
+/// the cursor is on the stop now in its place. Stops a widget may not have leave the last good ones.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_stop_that_goes_ends_its_gesture() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open(&mut s, &layouts(), "1.0", layout("moving.slint", "Moving", 1), false);
+    idle(&mut s);
+    let change = |s: &mut Screen, value: f64| {
+        p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 4, "value": value}]}));
+        p.borrow_mut().shown();
+        s.frame();
+        s.frame();
+    };
+    change(&mut s, 0.9);
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Third"));
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Confirm(None));
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    change(&mut s, 0.1);
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Left"));
+    let gestures: Vec<(u64, bool)> = p.borrow().out.iter().filter(|o| o.1 == "params.gesture").map(|o| (o.2["param"].as_u64().unwrap(), o.2["begin"].as_bool().unwrap())).collect();
+    assert_eq!(gestures, [(3, true), (3, false)]);
+    // The dial moves the cursor again: the edit was the stop's that went.
+    p.borrow_mut().out.clear();
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!((cursor(&s.ui).as_deref(), sets(&p)), (Some("Second"), vec![]));
+    // A stop off the widget (at a value the trial never gave): the last good stops stay.
+    p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 1.0}]}));
+    p.borrow_mut().shown();
+    s.frame();
+    s.frame();
+    assert_eq!(instance(&p).get_property("values").ok().and_then(|v| if let slint_interpreter::Value::Model(m) = v { m.row_data(0) } else { None }), Some(slint_interpreter::Value::Number(1.0)));
+    assert_eq!((stops(&s.ui), cursor(&s.ui).as_deref()), (vec!["Left".to_string(), "Second".to_string()], Some("Second")));
+}
+
+/// The layout's `palette` reaches the widget's `Theme` where the theme allows it: a color too close to the theme's grounds,
+/// one that is not a color and a name that is not the widget's to change are the theme's own, in every theme.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_layouts_palette_reaches_its_widget() {
+    let mut s = Screen::sized(1280, 720);
+    let mut text: serde_json::Value = serde_json::from_str(&layout("adsr.slint", "Adsr", 1)).unwrap();
+    text["palette"] = json!({"accent": "#d2e026", "positive": "green", "danger": "#1D2127", "ink": "#d2e026", "nothing": "#d2e026"});
+    let p = open(&mut s, &layouts(), "1.0", text.to_string(), false);
+    idle(&mut s);
+    let brush = |c: slint::Color| Some(slint_interpreter::Value::Brush(slint::Brush::SolidColor(c)));
+    let get = |name: &str| instance(&p).get_global_property("Theme", name).ok();
+    let (yellow, black) = (slint::Color::from_rgb_u8(0xd2, 0xe0, 0x26), slint::Color::from_rgb_u8(0, 0, 0));
+    let dark = all_themes().into_iter().find(|t| t.data.ink("background").red() < 40).expect("a dark theme");
+    let light = all_themes().into_iter().find(|t| t.data.ink("background").red() > 200).expect("a light theme");
+    theme::apply(&s.ui, &dark);
+    s.frame();
+    assert_eq!((get("accent"), get("on-accent")), (brush(yellow), brush(black)));
+    for (name, own) in [("positive", "positive"), ("danger", "danger"), ("ink", "text")] {
+        assert_eq!(get(name), brush(dark.data.ink(own)), "{name} is the theme's");
+    }
+    theme::apply(&s.ui, &light);
+    s.frame();
+    assert_eq!(get("accent"), brush(light.data.ink("accent")), "yellow on white is not allowed");
+    assert_eq!(get("on-accent"), brush(s.ui.global::<crate::Theme>().get_on_accent()));
+}
+
+/// A touch on a page holds the idle compile back, as a key and a knob do.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_touch_on_a_page_holds_the_idle_compile() {
+    let graph = super::part::part_graph();
+    let f = super::bar::play_on_the_shell("widget-touch", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph);
+    let g = f.screen.ui.global::<crate::GridState>();
+    let touches: [(&str, &dyn Fn()); 4] = [("tap", &|| g.invoke_tap(0, -1)), ("drag", &|| g.invoke_drag(0, 0, 0.5)), ("release", &|| g.invoke_release(0)), ("scroll", &|| g.invoke_scrolled(1.))];
+    for (name, touch) in touches {
+        widgets::forget_input();
+        assert!(widgets::quiet());
+        touch();
+        assert!(!widgets::quiet(), "{name}");
+    }
+    // The page laid out again is no touch.
+    widgets::forget_input();
+    g.invoke_resized();
+    assert!(widgets::quiet());
 }

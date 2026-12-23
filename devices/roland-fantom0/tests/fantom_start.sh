@@ -481,10 +481,21 @@ live=$bundle/liveproc
 mkdir -p "$live/sys/kernel" "$live/net"
 printf '7\t4\t1\t7\n' > "$live/sys/kernel/printk"
 printf '0: 00000002 0 0 0001 01 1 @oscairn-panel\n0: 00000002 0 0 0001 01 2 @/tmp/.X11-unix/X0\n' > "$live/net/unix"
+# The holder that runs is of another build (a different program); this bundle's stand-in takes the panel over while
+# $bundle/hands-over exists, and otherwise ends as when the running one keeps it.
+mkdir -p "$live/77" "$bundle/usr/bin"
+echo oscairn-panel-h > "$live/77/comm"
+echo 'an earlier build' > "$live/77/exe"
+echo 'this build' > "$bundle/usr/bin/oscairn-panel-holder"
+: > "$bundle/hands-over"
 cat > "$bundle/start-chroot.sh" <<'EOF'
 #!/bin/sh
 root=$(dirname "$0")
 case "$*" in
+*oscairn-panel-holder*)
+	echo "holder: $*" >> "$root/ran"
+	[ -e "$root/hands-over" ] || { echo "stand-in: it keeps the panel"; exit 1; }
+	echo "holding $OSCAIRN_PANEL_DEVICE; readers attach at a stand-in" ;;
 *oscairn-control-request*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
 *oscairn-tickgen-reset*)
 	echo tickgen-reset >> "$root/ran"
@@ -519,6 +530,7 @@ snap() { sums "$1"; ( cd "$1" && find . -type f -exec stat -c '%i' {} + | sort )
 before=$(snap "$data") content=$(sums "$data") times=$(mtimes "$data")
 out=$(OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-start" 2>&1); status=$?
 check "a start for real: the engine answers and the Rust UI runs" "[ $status = 0 ] && echo \"\$out\" | grep -q 'the Rust UI runs on the display'"
+check "a panel holder of another build: asked to hand the panel over, never stopped" "grep -q '^holder: /usr/bin/oscairn-panel-holder $OSCAIRN_PANEL_DEVICE --take-over$' '$bundle/ran' && grep -q 'the panel is held' '$log' && ! grep -q WARNING '$log'"
 check "the tickgen pids reset before the engine started, its output logged" "[ \"\$(grep -e tickgen-reset -e 'engine started' '$bundle/ran' | head -n 2 | tr '\\n' ' ')\" = 'tickgen-reset engine started ' ] && grep -q 'tickgen stand-in: reset' '$log'"
 check "the kernel's console quiet while it runs, the level it had recorded" "[ \"\$(cat '$live/sys/kernel/printk')\" = '4 4 1 7' ] && grep -q '^7.4.1.7$' '$bundle/var/oscairn/run/printk'"
 : > "$bundle/crash"
@@ -528,12 +540,20 @@ check "a crash loop: started three times more, then left ended" "[ \$(grep -c 'u
 out=$(OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-stop" 2>&1)
 check "the stop puts the kernel's console level back" "grep -q '^7.4.1.7$' '$live/sys/kernel/printk' && [ ! -e '$bundle/var/oscairn/run/printk' ]"
 : > "$bundle/engine-done"; sleep 1; rm -f "$bundle/crash" "$bundle/ran" "$bundle/engine-done"
-: > "$bundle/reset-fails"
+: > "$bundle/reset-fails"; rm "$bundle/hands-over"
 out=$(OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-start" 2>&1); status=$?
+check "a panel holder that cannot hand over is kept, with one warning, and the start goes on" "[ $status = 0 ] && [ \$(grep -c 'WARNING: the panel holder of an earlier build keeps the panel until the next power-on' '$log') = 1 ]"
 check "a failing tickgen reset is logged and the start goes on" "[ $status = 0 ] && grep -q 'oscairn-tickgen-reset failed (status 1); continuing' '$log' && echo \"\$out\" | grep -q 'the Rust UI runs on the display'"
 : > "$bundle/engine-done"; : > "$bundle/crash"
 OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-stop" > /dev/null 2>&1
 check "start, a UI crash loop, a stop and a start again left the bundle's data folder untouched" "[ \"\$(snap '$data')\" = \"\$before\" ]"
+cp "$bundle/usr/bin/oscairn-panel-holder" "$live/77/exe"
+out=$(OSCAIRN_PROC=$live "$bundle/oscairn-fantom-start" --dry-run 2>&1)
+check "a panel holder that is this bundle's own program is kept, nothing asked of it" "echo \"\$out\" | grep -q \"the panel holder already runs (pid 77, this bundle's): kept\" && ! echo \"\$out\" | grep -q /usr/bin/oscairn-panel-holder"
+printf '' > "$live/net/unix"; rm -r "$live/77"
+rm -f "$bundle/engine-done"
+OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-start" --engine-only > /dev/null 2>&1; status=$?
+check "no panel holder runs and this one does not take the panel: the start fails" "[ $status = 1 ] && tail -n 1 '$log' | grep -q 'the panel holder did not take $OSCAIRN_PANEL_DEVICE'"
 # The install as it is done by hand (docs/fantom-0.md): a new bundle unpacked beside the running one, the data folder
 # copied (cp -a) and compared (diff -rq), the swap, the old bundle deleted. The new bundle's start sees the same content.
 new=$bundle/new-bundle

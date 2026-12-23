@@ -622,7 +622,9 @@ its `/tmp`, which `stop-chroot.sh` unmounts):
    `oscairn-panel-holder`, and waits for its log (`var/oscairn/log/oscairn-panel-holder.log`) to
    say it holds the device. The holder checks again before each open and retries only a
    refused open, for two seconds ([The panel holder](#the-panel-holder)). A holder already
-   running is kept. Then it runs `oscairn-tickgen-reset` in the chroot, which clears the stale
+   running is never stopped: this bundle's own program is kept, and another build's is asked to
+   hand the panel over ([the handover](#the-panel-holder)); one that cannot is kept, with a
+   `WARNING` in the log. Then it runs `oscairn-tickgen-reset` in the chroot, which clears the stale
    pids Roland's `tickgen` module sends signal 42 to ([Signal 42](#signal-42)); a failure is
    logged and the start goes on.
 5. It sets every CPU's `scaling_governor` to `performance`, recording what each had in
@@ -1120,10 +1122,21 @@ left unheld ([With Roland's app stopped](#with-rolands-app-stopped)).
   the next message does. A reader going raises SIGIO too (each reader's socket is set to signal
   on its hang-up), and the holder drops it then and logs `a reader detached`; one that goes
   just before a wait begins is dropped at the next message, when sending to it fails, and costs
-  nothing meanwhile. After any wake the holder reads every message queued, so a wake for a
+  nothing meanwhile. Eight are kept at once. Before a ninth is turned away, those that have gone
+  are dropped, so an engine started again is never refused for the ones before it; a refusal is
+  logged once, until a reader next attaches. After any wake the holder reads every message queued, so a wake for a
   reader loses none of the device's. A reader that falls behind loses messages.
   `oscairn-panel-dump` is one reader: its first connection, which checks that a holder runs, is
   the one it reads from (on November 12 it showed as two, a check and then a reader).
+- **The handover.** A new build's holder takes the panel from the running one without the device
+  being closed, since closed it goes silent until the next power-on. Started with `--take-over`,
+  it asks over the socket (`OSCAIRN-PANEL-HANDOVER`) and gets the open device, the listening
+  socket and every reader's connection in one message (`SCM_RIGHTS`); it says `TAKEN`, the old
+  one says `DONE` and ends. Until `DONE` the old one goes on holding, so a new one that fails or
+  takes over five seconds changes nothing. Only a process of the same user is answered. A holder
+  from before the handover never answers: after three seconds the new one says so and ends with
+  1, and the old one keeps the panel until the next power-on. Not yet run on the unit: that
+  Roland's driver goes on delivering to the second process is expected, not seen.
 - **Stopping:** SIGTERM or SIGINT, handled with every signal unblocked, end the wait (it returns
   0) and the holder closes the device and ends. A signal that comes just before the wait begins
   is only seen at the next message; SIGKILL is as clean for the driver.
@@ -1133,7 +1146,9 @@ Tested off the unit, through a seam that stands in for the driver (`devices-pane
 another process has the file open (on Linux), SIGTERM ending a waiting holder within half a
 second, a reader attaching after another went while the device stays open, a reader that goes
 dropped at once with no message from the device, and the dump attached to a holder as one
-reader. On the unit (November 12) the C++ holder held the device from two seconds after Roland's app
+reader. On the Rust holder alone: eight dead readers not refusing a live one, a refusal said once,
+and the handover, broken off, completed with a reader attached throughout, unanswered, and with no
+holder there (`devices-fantom-start-start`: what the start script does with each answer). On the unit (November 12) the C++ holder held the device from two seconds after Roland's app
 stopped and passed the panel on to the engine and the dump; the prompt detaching is not yet run
 there. The second `oscairn-engine` process seen that night was the panel reader's forked helper
 of the time, a copy-on-write copy of the engine; the holder replaced that reader, and the second
@@ -1356,7 +1371,9 @@ has no uinput); not yet run on the unit. MENU held at power-on is still read on 
 
 ### What it does not do yet
 
-- **Lamps:** none is set; they go over `/dev/ttyGS0` (Lamps), which Oscairn only reads.
+- **The lamps of DEC and INC:** their numbers are not known. On the unit (2026-11-28) none of the
+  lamps 0 to 131 was theirs; higher numbers were tried too, but not watched closely enough to rule
+  out. The map gives them none, so `panel.lamps` answers `dec` and `inc` in `unknown`.
 - **Fixed controls** (the VALUE dial, cursor, ENTER, EXIT, transport and the rest) decode and show
   in the dump, and WRITE, MENU and TEMPO reach the engine from `gpio-keys`, but the engine has
   nothing to give most of them to: the controller layer plays assignable controls only. PLAY and

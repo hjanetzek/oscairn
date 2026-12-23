@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The host's own windows, each holding a plugin's embedded editor (CLAP gui, not floating): Cocoa on macOS, through the
-//! Objective-C runtime's C calls; none elsewhere yet, where only a plugin that floats its own window shows one. All on the
-//! main thread.
+//! Objective-C runtime's C calls; Win32 on Windows; none elsewhere yet, where only a plugin that floats its own window shows
+//! one. All on the main thread.
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -9,8 +9,20 @@ use std::ffi::{c_char, c_int, c_void};
 pub type Closing = unsafe extern "C" fn(context: *mut c_void);
 /// The person resized its content to width × height: the host asks the plugin, which may change them.
 pub type Resized = unsafe extern "C" fn(context: *mut c_void, width: *mut u32, height: *mut u32);
+/// The window moved to a monitor of another scale (2: 200%): the host tells the plugin and gives the size it then wants.
+#[cfg(windows)]
+pub type Scaled = unsafe extern "C" fn(context: *mut c_void, scale: f64, width: *mut u32, height: *mut u32);
+/// What a window calls back, each with `context`.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))] // no windows there
+pub struct Calls {
+    pub context: *mut c_void,
+    pub closing: Closing,
+    pub resized: Resized,
+    #[cfg(windows)]
+    pub scaled: Scaled,
+}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
     pub struct Window;
@@ -18,7 +30,7 @@ mod platform {
         std::ptr::null()
     }
     pub fn start() {}
-    pub unsafe fn create(_: *const c_char, _: u32, _: u32, _: bool, _: *mut c_void, _: Closing, _: Resized) -> *mut Window {
+    pub unsafe fn create(_: *const c_char, _: u32, _: u32, _: bool, _: Calls) -> *mut Window {
         std::ptr::null_mut()
     }
     pub unsafe fn view(_: *mut Window) -> *mut c_void {
@@ -143,9 +155,7 @@ mod platform {
 
     /// What the window's delegate calls back, kept at a fixed address (the delegate's owner ivar points here).
     struct Owner {
-        context: *mut c_void,
-        closing: Closing,
-        resized: Resized,
+        calls: Calls,
         resizing: Cell<bool>,
     }
     // owner is boxed: the delegate's ivar points into it while the Window moves.
@@ -188,7 +198,7 @@ mod platform {
         unsafe {
             send!(sender, "orderOut:", std::ptr::null_mut::<c_void>(); (), Id);
             if let Some(o) = owner(delegate) {
-                (o.closing)(o.context);
+                (o.calls.closing)(o.calls.context);
             }
         }
         NO // the host destroys the plugin's view, then the window
@@ -213,7 +223,7 @@ mod platform {
             };
             let (mut width, mut height) = (content.size.width.max(1.0) as u32, content.size.height.max(1.0) as u32);
             let asked = (width, height);
-            (o.resized)(o.context, &mut width, &mut height);
+            (o.calls.resized)(o.calls.context, &mut width, &mut height);
             if (width, height) != asked {
                 o.resizing.set(true);
                 send!(window, "setContentSize:", Size { width: width.into(), height: height.into() }; (), Size);
@@ -237,18 +247,10 @@ mod platform {
             send!(app(), "finishLaunching"; ());
         }
     }
-    pub unsafe fn create(
-        title: *const c_char,
-        width: u32,
-        height: u32,
-        resizable: bool,
-        context: *mut c_void,
-        closing: Closing,
-        resized: Resized,
-    ) -> *mut Window {
+    pub unsafe fn create(title: *const c_char, width: u32, height: u32, resizable: bool, calls: Calls) -> *mut Window {
         start();
         let (delegate_class, offset) = delegate_class();
-        let owner = Box::new(Owner { context, closing, resized, resizing: Cell::new(false) });
+        let owner = Box::new(Owner { calls, resizing: Cell::new(false) });
         // SAFETY: AppKit's calls on the main thread: a window and a delegate, each held once (released in free).
         unsafe {
             let pool = objc_autoreleasePoolPush();
@@ -384,6 +386,300 @@ mod platform {
                 }
             }
             objc_autoreleasePoolPop(pool);
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::CStr;
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
+
+    type Hwnd = *mut c_void;
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct Msg {
+        window: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        point: [i32; 2],
+    }
+    #[repr(C)]
+    struct Class {
+        size: u32,
+        style: u32,
+        procedure: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
+        class_extra: i32,
+        window_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu: *const u16,
+        name: *const u16,
+        small_icon: *mut c_void,
+    }
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    // A staticlib carries no #[link]: its consumers name user32 too (core/CMakeLists.txt).
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(class: *const Class) -> u16;
+        fn CreateWindowExW(
+            extended: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            parameter: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(window: Hwnd) -> i32;
+        fn SetWindowLongPtrW(window: Hwnd, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(window: Hwnd, index: i32) -> isize;
+        fn SetWindowTextW(window: Hwnd, text: *const u16) -> i32;
+        fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+        fn GetClientRect(window: Hwnd, rect: *mut Rect) -> i32;
+        fn AdjustWindowRectExForDpi(rect: *mut Rect, style: u32, menu: i32, extended: u32, dpi: u32) -> i32;
+        fn GetDpiForWindow(window: Hwnd) -> u32;
+        fn GetDpiForSystem() -> u32;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        fn ShowWindow(window: Hwnd, command: i32) -> i32;
+        fn SetForegroundWindow(window: Hwnd) -> i32;
+        fn LoadCursorW(instance: *mut c_void, name: usize) -> *mut c_void;
+        fn PeekMessageW(message: *mut Msg, window: Hwnd, first: u32, last: u32, remove: u32) -> i32;
+        fn TranslateMessage(message: *const Msg) -> i32;
+        fn DispatchMessageW(message: *const Msg) -> isize;
+        fn MsgWaitForMultipleObjectsEx(count: u32, handles: *const *mut c_void, milliseconds: u32, wake: u32, flags: u32) -> u32;
+    }
+    const WM_SIZE: u32 = 0x0005;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const SIZE_MINIMIZED: usize = 1;
+    const GWLP_USERDATA: i32 = -21;
+    const GWL_STYLE: i32 = -16;
+    /// WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+    const FIXED: u32 = 0x00C0_0000 | 0x0008_0000 | 0x0002_0000 | 0x0200_0000;
+    /// WS_THICKFRAME | WS_MAXIMIZEBOX
+    const RESIZABLE: u32 = 0x0004_0000 | 0x0001_0000;
+    /// SWP_NOZORDER | SWP_NOACTIVATE
+    const IN_PLACE: u32 = 0x0004 | 0x0010;
+    const NO_MOVE: u32 = 0x0002;
+    const FRAME_CHANGED: u32 = 0x0020;
+
+    /// What the window calls back, kept at a fixed address (the window's user data points here).
+    struct Owner {
+        calls: Calls,
+        resizing: Cell<bool>,
+    }
+    pub struct Window {
+        window: Hwnd,
+        owner: Box<Owner>,
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+    /// The content's size, in pixels.
+    fn content(window: Hwnd) -> (u32, u32) {
+        let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: our window, our rectangle.
+        unsafe { GetClientRect(window, &mut r) };
+        (r.right.max(1) as u32, r.bottom.max(1) as u32)
+    }
+    /// The whole window's size for a content of width x height (a plugin's numbers: held to what a window can be).
+    fn outer(style: u32, dpi: u32, width: u32, height: u32) -> (i32, i32) {
+        let mut r = Rect { left: 0, top: 0, right: width.clamp(1, 16384) as i32, bottom: height.clamp(1, 16384) as i32 };
+        // SAFETY: our rectangle.
+        unsafe { AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi) };
+        (r.right - r.left, r.bottom - r.top)
+    }
+    fn style(window: Hwnd) -> u32 {
+        // SAFETY: our window.
+        unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 }
+    }
+    /// The content made width x height where the window is.
+    fn fit(window: Hwnd, width: u32, height: u32, flags: u32) {
+        // SAFETY: our window.
+        unsafe {
+            let (w, h) = outer(style(window), GetDpiForWindow(window), width, height);
+            SetWindowPos(window, std::ptr::null_mut(), 0, 0, w, h, IN_PLACE | NO_MOVE | flags);
+        }
+    }
+
+    unsafe extern "system" fn procedure(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
+        // SAFETY: Windows' call on our window, on its thread; its user data is null or a live Window's Owner.
+        unsafe {
+            let Some(o) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Owner).as_ref() else {
+                return DefWindowProcW(window, message, wparam, lparam);
+            };
+            match message {
+                WM_CLOSE => {
+                    ShowWindow(window, 0);
+                    (o.calls.closing)(o.calls.context);
+                    0 // the host destroys the plugin's view, then the window
+                }
+                WM_SIZE => {
+                    if !o.resizing.get() && wparam != SIZE_MINIMIZED {
+                        let asked = content(window);
+                        let (mut width, mut height) = asked;
+                        (o.calls.resized)(o.calls.context, &mut width, &mut height);
+                        if (width, height) != asked {
+                            o.resizing.set(true);
+                            fit(window, width, height, 0);
+                            o.resizing.set(false);
+                        }
+                    }
+                    0
+                }
+                WM_DPICHANGED => {
+                    let (mut width, mut height) = content(window);
+                    (o.calls.scaled)(o.calls.context, (wparam & 0xFFFF) as f64 / 96.0, &mut width, &mut height);
+                    // At the place Windows suggests for the new monitor, which keeps the window under the pointer.
+                    let at = &*(lparam as *const Rect);
+                    let (w, h) = outer(style(window), GetDpiForWindow(window), width, height);
+                    SetWindowPos(window, std::ptr::null_mut(), at.left, at.top, w, h, IN_PLACE);
+                    0
+                }
+                _ => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
+    }
+
+    pub fn api() -> *const c_char {
+        c"win32".as_ptr()
+    }
+    /// This thread's windows, the plugin's within ours among them, drawn in real pixels at each monitor's scale.
+    pub fn start() {
+        // SAFETY: a plain call: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+        unsafe { SetThreadDpiAwarenessContext(-4) };
+    }
+    /// The scale a new window opens at (the primary monitor's); WM_DPICHANGED tells of another.
+    pub fn scale() -> f64 {
+        // SAFETY: a plain call.
+        f64::from(unsafe { GetDpiForSystem() }.max(1)) / 96.0
+    }
+    /// Null when Windows makes no window.
+    pub unsafe fn create(title: *const c_char, width: u32, height: u32, resizable: bool, calls: Calls) -> *mut Window {
+        start();
+        let class = wide("OscairnClapWindow");
+        static CLASS: Once = Once::new();
+        // SAFETY: plain calls with our own structures; the class's name outlives the calls that read it.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            CLASS.call_once(|| {
+                RegisterClassExW(&Class {
+                    size: size_of::<Class>() as u32,
+                    style: 0,
+                    procedure,
+                    class_extra: 0,
+                    window_extra: 0,
+                    instance,
+                    icon: std::ptr::null_mut(),
+                    cursor: LoadCursorW(std::ptr::null_mut(), 32512), // IDC_ARROW
+                    background: 6 as *mut c_void,                     // COLOR_WINDOW + 1
+                    menu: std::ptr::null(),
+                    name: class.as_ptr(),
+                    small_icon: std::ptr::null_mut(),
+                });
+            });
+            let style = if resizable { FIXED | RESIZABLE } else { FIXED };
+            let (w, h) = outer(style, GetDpiForSystem(), width, height);
+            let nil = std::ptr::null_mut();
+            let default = i32::MIN; // CW_USEDEFAULT
+            let window = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), style, default, default, w, h, nil, nil, instance, nil);
+            if window.is_null() {
+                return std::ptr::null_mut();
+            }
+            let owner = Box::new(Owner { calls, resizing: Cell::new(false) });
+            SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(&*owner) as isize);
+            let w = Box::into_raw(Box::new(Window { window, owner }));
+            self::title(w, title);
+            w
+        }
+    }
+    /// The parent to give the plugin: the window itself, whose client area is the content.
+    pub unsafe fn view(w: *mut Window) -> *mut c_void {
+        // SAFETY: create's live window.
+        unsafe { (*w).window }
+    }
+    pub unsafe fn title(w: *mut Window, title: *const c_char) {
+        // SAFETY: create's live window; title NUL-terminated.
+        unsafe { SetWindowTextW((*w).window, wide(&CStr::from_ptr(title).to_string_lossy()).as_ptr()) };
+    }
+    /// The content's size, in pixels.
+    pub unsafe fn size(w: *mut Window, width: u32, height: u32) {
+        // SAFETY: create's live window.
+        let w = unsafe { &*w };
+        w.owner.resizing.set(true);
+        fit(w.window, width, height, 0);
+        w.owner.resizing.set(false);
+    }
+    pub unsafe fn resizable(w: *mut Window, resizable: bool) {
+        // SAFETY: create's live window; its frame changes, its content's size does not.
+        unsafe {
+            let w = &*w;
+            let (width, height) = content(w.window);
+            let style = if resizable { style(w.window) | RESIZABLE } else { style(w.window) & !RESIZABLE };
+            w.owner.resizing.set(true);
+            SetWindowLongPtrW(w.window, GWL_STYLE, style as isize);
+            fit(w.window, width, height, FRAME_CHANGED);
+            w.owner.resizing.set(false);
+        }
+    }
+    pub unsafe fn show(w: *mut Window, show: bool) {
+        // SAFETY: create's live window. SW_SHOW, SW_HIDE.
+        unsafe {
+            ShowWindow((*w).window, if show { 5 } else { 0 });
+            if show {
+                SetForegroundWindow((*w).window);
+            }
+        }
+    }
+    pub unsafe fn free(w: *mut Window) {
+        // SAFETY: create's window, freed once: the owner let go of before the window ends.
+        unsafe {
+            let w = Box::from_raw(w);
+            SetWindowLongPtrW(w.window, GWLP_USERDATA, 0);
+            DestroyWindow(w.window);
+        }
+    }
+    /// For a process with no event loop of its own (a plugin worker) once a plugin window is open: this thread's window
+    /// messages handled, waiting up to `milliseconds` for the first. shortcut: the socket does not end the wait, so with a
+    /// window open a request waits up to `milliseconds`, and all of a drag of the window (Windows runs its own loop until
+    /// the button is released); a window thread of its own when that shows.
+    pub fn run_events(_: c_int, milliseconds: c_int) -> bool {
+        // SAFETY: plain calls with our own message. QS_ALLINPUT, MWMO_INPUTAVAILABLE, PM_REMOVE.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(0, std::ptr::null(), milliseconds.max(0) as u32, 0x04FF, 0x0004);
+            let until = Instant::now() + Duration::from_millis(milliseconds.max(0) as u64); // a flood of messages ends here
+            let mut m: Msg = std::mem::zeroed();
+            while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, 1) != 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+                if Instant::now() >= until {
+                    break;
+                }
+            }
         }
         true
     }

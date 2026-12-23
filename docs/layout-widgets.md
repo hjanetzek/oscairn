@@ -69,7 +69,7 @@ What the host sets; the widget only reads them.
 | `texts` | `[string]` | each one's value text, as the plugin writes it |
 | `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits (0 to 1), or -1 |
-| `data` | `[[float]]` | each of the element's `data` feeds; empty until the host feeds them (#626) |
+| `data` | `[[float]]` | the latest numbers of each of the element's `data` feeds, in that order ([Data feeds](#data-feeds)) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
 | `selected` | `int` | the entry chosen of the page's selection the widget shares, from 0, or -1 when it shares none ([A shared selection](#a-shared-selection)) |
 
@@ -77,10 +77,31 @@ The widget's `width` and `height` are the rectangle the host gives it: draw rela
 
 ### Data feeds
 
-The layout's `data` names plugin-computed feeds, and the contract's `data` property is `[[float]]`. In this host the runtime
-currently gives the widget an empty `data` model (`Contract::new` in `ui/src/widgets.rs`): plugin-computed feeds and live
-positions are not implemented yet (#626). Do not expect values or positions from it. `waiting` above is the physical-control
-wait indicator, not a plugin feed.
+A widget has arithmetic but not the plugin's laws. Numbers the plugin computes (an envelope's curve through its own segment
+law, a filter's response, a wavetable's frame) come as **feeds**: the plugin offers them by name with
+`oscairn.widget-data` ([porting guide](plugin-porting.md#data-feeds-for-widgets)), the element names the ones it draws
+(`"data": ["curve", "response"]`, at most 16), and the widget reads them as `data[0]`, `data[1]`. What the numbers mean is
+between the plugin and its widget.
+
+```slint
+in property <[[float]]> data;
+for i in 64: Rectangle {
+    x: parent.width * i / 64;
+    y: parent.height * (1 - root.data[0][i]);
+    width: 2px; height: 2px; background: Theme.accent;
+}
+```
+
+- A feed is empty until the plugin first answers, and a number past its end reads as 0: draw something sensible then.
+- The host asks for the feeds while the widget's page is shown: up to 30 times a second while they or the page's values
+  change, less often (every 250 ms at most) while they do not. A feed that does not answer in time keeps its last numbers.
+- A feed holds up to 4,096 numbers and a widget at most about 1,000 elements, so a repeater over the feed itself
+  (`for v in root.data[0]`) is refused by the check. Count to what you draw (`for i in 64`) and index the feed.
+- The check gives every feed 4,096 changing numbers, so a widget too slow with its feeds full is refused.
+
+Positions that move with the sound (a voice's place on its envelope, a playhead) are not feeds; the channel for them
+([RFC 0048](rfcs/0048-plugin-sdk.md#2-the-ui-to-dsp-channel)) is not built yet (#394). `waiting` above is the
+physical-control wait indicator, not a plugin feed.
 
 ### Out
 
@@ -123,7 +144,9 @@ highlight `focused`) and makes each an accessible node named by its label.
 | `index` | `int` | the bound parameter it names |
 
 With bound parameters, a widget that lists none gets one stop, its whole rectangle, on its first parameter; with no bound
-parameters it gets none. The check warns when it binds more parameters than it has stops. A parameter no stop reaches is
+parameters it gets none. The stops may follow the values (a handle's stop where the handle is), and may come and go: the
+cursor stays on the parameter it was on. Keep every stop inside the widget at every value; one that is not is refused by
+the check, or leaves the last good stops while the widget is drawn. The check warns when it binds more parameters than it has stops. A parameter no stop reaches is
 available only on the generated editor.
 
 ### A shared selection
@@ -160,6 +183,9 @@ names it in its `selection` ([layout-file.md](layout-file.md#a-shared-selection)
 
 `Theme` is a global the host keeps current with its theme and the device's density. Use it for every color and size
 that should follow the theme, and the widget looks right on every theme and screen without work of its own.
+
+The layout's `palette` sets `accent` (`on-accent` follows it), `positive` and `danger` for its widgets, as `#RRGGBB`. A color
+under 3:1 against the theme's background or surface is not used on that theme: the theme's own is.
 
 | Name | Type |
 | --- | --- |
@@ -200,6 +226,8 @@ the first eight widgets on one page; later ones draw their fallback with a messa
 | Bytes in one image | 2097152 |
 | Pixels in one image (PNG or JPEG, read from its header) | 4194304 |
 | Elements a widget can make, repeated ones counted through every level | 1000 |
+| Bytes in a text the widget builds (a path's `commands` too) | 65536 |
+| Bytes in a value text it is given (a longer one is cut) | 256 |
 | Bound parameters | 128 |
 | Focus stops | 64 |
 | Milliseconds for a frame at the widget's size | 33 |
@@ -286,11 +314,15 @@ grow an array (`push`, `insert`). It may not draw an image from a URL or from ou
 folder, or repeat over a count not written in the file (`for i in 10` is counted; `for i in some-property` is not, and
 is refused). Repeat over the contract's arrays (`for v in root.values`) or over arrays the file writes.
 
+A text may not be built from itself (`s = s + "x"`), and the digits of `to-fixed` and `to-precision` are a number written in
+the file: the check bounds every text before the widget runs.
+
 ## Testing a widget
 
 - **The check.** Build the UI with widgets (the default: `cmake -S . -B build -DOSCAIRN_UI=ON`, then
   `ninja -C build oscairn_ui`) and run `build/ui-cargo/release/oscairn-ui --check-widgets Layouts/sine.json`: one line for
-  each widget, `ok:`, `FAIL:` with the reason, or `warning:`. It compiles the widget with the host's own loader, checks
+  each widget, `ok:`, `FAIL:` with the reason and the file and line it is at, and any `warning:`
+  ([what it warns of](layout-file.md#what-the-check-refuses)). It compiles the widget with the host's own loader, checks
   what it compiled to, and draws it with every input the host gives it (each value changing, long value texts, the
   cursor on each stop), at its place's share of a 1280 by 720 screen.
 - **The plugin check.** `oscairn-plugin-check <plugin> <id> synth|effect` runs the same check on every layout with a
@@ -307,6 +339,8 @@ is refused). Repeat over the contract's arrays (`for v in root.values`) or over 
 
 - Every bound parameter is reachable from a stop, and every stop has a label.
 - Colors and sizes come from `Theme` (a fixed picture, such as a wood panel, may use its own).
+- A shape covers only what it draws: a path across the whole widget repaints all of it at every change, which a device
+  draws slowly. Split it, as the example does with a path for each half.
 - Meaning is not carried by color alone: a selected handle is larger or outlined, not only brighter.
 - A drag calls `begin`, then `set`, then `end`, also when it is cancelled.
 - The fallback lets the person play the sound without the widget.
@@ -350,15 +384,28 @@ export component Envelope inherits OscairnWidget {
     property <length> stop: root.half + root.inset + root.values[1] * root.span;
 
     Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    // A path for each half, so that a change repaints its half and not the whole widget. Each is a stroke wider than its
+    // half, because a path is drawn half a stroke inside its rectangle: the two meet at the middle.
     Path {
+        x: 0;
+        width: root.half + Theme.stroke;
         stroke: Theme.accent;
         stroke-width: Theme.stroke;
-        viewbox-width: root.width / 1px;
+        viewbox-width: self.width / 1px;
         viewbox-height: root.height / 1px;
         MoveTo { x: root.inset / 1px; y: root.bottom / 1px; }
         LineTo { x: root.peak / 1px; y: root.top / 1px; }
         LineTo { x: root.half / 1px; y: root.top / 1px; }
-        LineTo { x: root.stop / 1px; y: root.bottom / 1px; }
+    }
+    Path {
+        x: root.half - Theme.stroke;
+        width: root.half + Theme.stroke;
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: self.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: 0; y: root.top / 1px; }
+        LineTo { x: (root.stop - root.half + Theme.stroke) / 1px; y: root.bottom / 1px; }
     }
     // The handles: a touch takes the cursor to its stop, and a drag sets the value in one gesture.
     for h[i] in [{ x: root.peak, y: root.top }, { x: root.stop, y: root.bottom }]: Rectangle {
@@ -417,4 +464,5 @@ fallback for any other. A widget keeps importing the library of its version (`@o
 its Slint version, and a new host build checks every installed widget again after it starts. A widget several plugins want can
 become part of the host's vocabulary ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget)).
 
-Not yet: data feeds from the plugin (#626), widgets in the DAW plugin and in a plugin's own desktop window (#627).
+Not yet: live positions (#394); the DAW plugin's editor (#304) and a plugin's own desktop window with its layout pages,
+which will draw the same widgets (#627).

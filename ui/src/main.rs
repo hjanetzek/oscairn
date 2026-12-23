@@ -42,6 +42,7 @@ mod plugin_layout;
 mod tabs;
 mod piano;
 mod part;
+mod places;
 mod row;
 mod parts;
 mod play;
@@ -92,6 +93,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(layout) = arg("--check-widgets") {
         #[cfg(feature = "widgets")]
         {
+            #[cfg(windows)]
+            if let Err(e) = widgets::limit_memory() {
+                eprintln!("no memory limit for the widget check: {e}");
+                std::process::exit(2);
+            }
             let (passed, lines) = widgets::check_layout(std::path::Path::new(&layout));
             lines.iter().for_each(|l| println!("{l}"));
             std::process::exit(if passed { 0 } else { 1 });
@@ -129,6 +135,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = Shell::new()?;
     if !profile.on_device {
         windows::dress(&ui, "Oscairn");
+        windows::keep_places(&ui);
     }
     let places = theme::Places::found();
     theme::attach(&ui);
@@ -203,6 +210,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(feature = "widget-probe")]
     let _probe = probe.map(|set| widgets::probe(&ui, &set));
     let result = ui.run();
+    windows::write_places();
     #[cfg(unix)]
     drop(asked);
     #[cfg(target_os = "macos")]

@@ -1316,15 +1316,20 @@ impl Library {
         if safe.is_empty() {
             safe = t.name.clone();
         }
+        if reserved_name(&safe) {
+            safe.push('_');
+        }
         let root = self.home.join(&t.folder);
-        let mut folder = root.join(format!("{safe}{}", t.suffix));
-        // A dangling link counts as taken: an install's cleanup would remove it.
+        // Names that differ only in case are one folder on Windows and macOS: taken everywhere, so a library moves between
+        // them (RFC 0041). A dangling link counts as taken: an install's cleanup would remove it.
+        let there: BTreeSet<String> = std::fs::read_dir(&root).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect()).unwrap_or_default();
+        let mut name = format!("{safe}{}", t.suffix);
         let mut n = 2;
-        while std::fs::symlink_metadata(&folder).is_ok() {
-            folder = root.join(format!("{safe} {n}{}", t.suffix));
+        while there.contains(&name.to_ascii_lowercase()) || std::fs::symlink_metadata(root.join(&name)).is_ok() {
+            name = format!("{safe} {n}{}", t.suffix);
             n += 1;
         }
-        Ok(folder)
+        Ok(root.join(name))
     }
 
     fn read_user(&mut self) {
@@ -1489,6 +1494,13 @@ pub fn remove_stale_staging(home: &Path) {
     }
 }
 
+/// A name Windows keeps for a device, whatever follows its first dot: `CON`, `nul.txt`, `COM1`.
+pub(crate) fn reserved_name(component: &str) -> bool {
+    let upper = component.split('.').next().unwrap_or(component).to_ascii_uppercase();
+    let numbered = |device: &str| upper.strip_prefix(device).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
 /// A new folder name in the data folder for an install's or export's unpacked files (`kind`
 /// "install" or "export"): ".<kind>-<this process's ID>-<random>", nothing made yet.
 pub fn staging_folder(kind: &str) -> Result<PathBuf, String> {
@@ -1558,6 +1570,32 @@ mod tests {
     fn an_extractor_that_fails_costs_the_file_its_fields_and_identity_only() {
         let item = listed_by("fails", "#!/bin/sh\necho oops >&2\nexit 1\n").expect("listed");
         assert_eq!((item.id, item.fields.len()), (sha256(item.path.as_bytes()), 0));
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::files::item_types::built_in;
+
+    #[test]
+    fn a_new_folder_s_name_is_one_every_platform_can_hold() {
+        let home = std::env::temp_dir().join(format!("oscairn-folder-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let library = Library::new(&home, built_in(), "").unwrap();
+        let named = |name: &str| library.new_folder(name, "sound").unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let suffix = named("x").strip_prefix('x').unwrap().to_owned();
+        for (name, folder) in [("CON", "CON_"), ("nul", "nul_"), ("Com7", "Com7_"), ("LPT1", "LPT1_"), ("Console", "Console"), ("COM", "COM"), ("COM0", "COM0"), ("Com77", "Com77")] {
+            assert_eq!(named(name), format!("{folder}{suffix}"));
+        }
+        let made = library.new_folder("Warm Pad", "sound").unwrap();
+        std::fs::create_dir_all(&made).unwrap();
+        assert_eq!(named("warm PAD"), format!("warm PAD 2{suffix}"));
+        std::fs::create_dir_all(made.with_file_name(format!("WARM pad 2{suffix}"))).unwrap();
+        assert_eq!(named("warm PAD"), format!("warm PAD 3{suffix}"));
+        drop(library);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

@@ -131,6 +131,8 @@ pub enum Layer {
     Role,
     Convention,
     Effects,
+    /// The system-wide scene select (`controllers.sceneSelect`).
+    System,
 }
 
 /// A Performance override (`assignments.get`): the control's identity ("knob:1"), its target, and the part
@@ -196,6 +198,8 @@ pub struct Source {
     pub scenes: Vec<(u32, String)>,
     pub nodes: HashMap<u64, SNode>,
     pub overrides: Vec<Override>,
+    /// The control selecting scenes by value in every Performance (`controllers.sceneSelect`); empty: none.
+    pub scene_select: String,
 }
 
 /// The role a parameter's name suggests, for plugins that declare none (`roleFromName`): exact names only,
@@ -391,6 +395,7 @@ impl Source {
             Target::Control(id) => self.controls.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default(),
             Target::PartLevel(id) => self.part(id).map(|p| format!("{} level", p.name)).unwrap_or_default(),
             Target::PartMute(id) => self.part(id).map(|p| format!("{} mute", p.name)).unwrap_or_default(),
+            Target::Scene(0) => "Scene by value".into(),
             Target::Scene(id) => self.scenes.iter().find(|s| s.0 == id).map(|s| s.1.clone()).unwrap_or_default(),
             Target::Panic => "Panic".into(),
         }
@@ -458,6 +463,12 @@ impl Source {
     /// 1. Overrides, where what they name is still there; 2. the selected part's Sound's own.
     fn overridden(&self, r: &mut Slot, control: &str, part: u32, function: bool) {
         for layer in [Layer::Override, Layer::Sound] {
+            // Between them the system-wide scene select, which with no scene to choose leaves the control to the layers below.
+            if layer == Layer::Sound && control == self.scene_select && !self.scenes.is_empty() {
+                let target = Target::Scene(0);
+                *r = Slot { target, layer: Layer::System, label: self.name_of(&target), bank: String::new() };
+                return;
+            }
             for o in &self.overrides {
                 if o.control != control || (layer == Layer::Override) != (o.part == 0) || (o.part != 0 && self.part(o.part).is_none()) {
                     continue;
@@ -670,6 +681,27 @@ mod tests {
         assert_eq!((r[0].layer, r[2].target), (Layer::None, Target::None));
         let r = s.resolve(&modx, 1, 11, 0);
         assert_eq!((r[2].target, r[2].layer), (Target::Control(20), Layer::Sound));
+    }
+
+    #[test]
+    fn the_system_wide_scene_select_plays_under_the_performances_own_and_only_with_scenes() {
+        let mut s = source(&none);
+        let knobs = [group(Role::Assign, "knobs", 4)];
+        let first = |s: &Source| {
+            let r = s.resolve(&knobs, 0, 11, 0);
+            (r[0].target, r[0].layer, r[0].label.clone())
+        };
+        let by_value = (Target::Scene(0), Layer::System, "Scene by value".to_string());
+        s.scenes = vec![];
+        let default = first(&s);
+        s.scene_select = "knob:1".into();
+        assert_eq!(first(&s), default, "no scene to choose: the control's default");
+        s.scenes = vec![(1, "Verse".into())];
+        assert_eq!(first(&s), by_value);
+        s.overrides = vec![Override { control: "knob:1".into(), target: Target::Control(20), part: 11 }];
+        assert_eq!(first(&s), by_value, "over a Sound's own");
+        s.overrides.push(Override { control: "knob:1".into(), target: Target::Panic, part: 0 });
+        assert_eq!(first(&s).1, Layer::Override, "under the Performance's own");
     }
 
     #[test]

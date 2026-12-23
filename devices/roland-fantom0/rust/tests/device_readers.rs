@@ -188,6 +188,14 @@ fn panel_lamps_resolution_is_equal() {
     ];
     differential("the C++ panel_lamp_test cases", &sets);
 
+    // DEC and INC: no lamp of theirs is known (docs/fantom-0.md, "What it does not do yet"), so they are answered
+    // unknown and nothing is guessed at. When their numbers are found, the map gains them and this goes.
+    let (mut dec, mut inc) = (lamp("dec"), lamp("inc"));
+    (dec.on, inc.on) = (true, true);
+    let map = PanelMap::parse(&std::fs::read_to_string(map_path()).unwrap()).unwrap();
+    assert_eq!(resolve_lamps(&map, &[dec.clone(), inc.clone()]), (vec![], vec!["dec".to_string(), "inc".to_string()]));
+    differential("DEC and INC", &[vec![dec, inc]]);
+
     // At least 200 generated hostile inputs: garbage controls, out-of-range numbers and levels, colors
     // on controls with and without colored lamps, and the empty set, all against the real map. The C++
     // BmcLamps bucket starts full at 200 and refills on the steady clock; the calls run in microseconds,

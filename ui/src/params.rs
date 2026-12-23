@@ -140,6 +140,9 @@ pub enum Request {
     View,
     /// assets.chosen: what each item picker of the layout plays (RFC 0052).
     Chosen(ChosenRequest),
+    /// widgets.data of this node: the feeds the page's widgets draw (RFC 0051).
+    #[cfg(feature = "widgets")]
+    Data(u64),
     /// assets.choose for one picker, scoped to the page and layout generation that asked for it.
     Choose(ChooseRequest),
 }
@@ -334,6 +337,16 @@ pub struct Screen {
     /// The page's widgets waiting for the idle compile (`LayoutPage::widgets` order).
     #[cfg(feature = "widgets")]
     waits: Vec<Option<(crate::widgets::Key, std::path::PathBuf)>>,
+    /// The plugin's feeds as last answered (`widgets.data`): each one's revision and numbers.
+    #[cfg(feature = "widgets")]
+    feeds: HashMap<String, (u64, crate::widgets::Numbers)>,
+    /// The next time the feeds are asked for (while a request is out, when it is given up as lost), and how long after an answer.
+    #[cfg(feature = "widgets")]
+    feed_timer: slint::Timer,
+    #[cfg(feature = "widgets")]
+    feed_out: bool,
+    #[cfg(feature = "widgets")]
+    feed_wait: std::time::Duration,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
     grid: bool,
@@ -345,6 +358,17 @@ const BUTTONS_MOST: usize = 8;
 
 /// How many params.text requests a page has out at once.
 const TEXTS_AT_ONCE: usize = 32;
+
+/// How soon the feeds the page's widgets draw are asked for again after an answer that brought new numbers (at most 30 a
+/// second, RFC 0051). An answer that brought none doubles it, up to `FEED_LATE`; a value that moves makes it soon again.
+/// shortcut: the feeds are polled, four times a second at rest; a notification from the engine if that shows on a device.
+#[cfg(feature = "widgets")]
+const FEED_SOON: std::time::Duration = std::time::Duration::from_millis(34);
+#[cfg(feature = "widgets")]
+const FEED_LATE: std::time::Duration = std::time::Duration::from_millis(250);
+/// A request for the feeds with no answer this long is taken for lost (one the engine's full queue dropped has none).
+#[cfg(feature = "widgets")]
+const FEED_LOST: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A heading and the parameters under it.
 type Group = (String, Vec<usize>);
@@ -473,6 +497,14 @@ impl Screen {
             epoch: 0,
             #[cfg(feature = "widgets")]
             waits: vec![],
+            #[cfg(feature = "widgets")]
+            feeds: HashMap::new(),
+            #[cfg(feature = "widgets")]
+            feed_timer: slint::Timer::default(),
+            #[cfg(feature = "widgets")]
+            feed_out: false,
+            #[cfg(feature = "widgets")]
+            feed_wait: FEED_SOON,
             #[cfg(test)]
             grid: false,
         }
@@ -513,7 +545,7 @@ impl Screen {
         self.layout_texts = texts;
         // A page opened: each of its widgets is compiled at most once while it is shown.
         #[cfg(feature = "widgets")]
-        crate::widgets::page_opened();
+        crate::widgets::page_opened(&self.ui);
     }
 
     /// The plugin whose layouts these are: its id, its version and its `Layouts` folder (a widget's file is there).
@@ -570,10 +602,11 @@ impl Screen {
                 };
                 match look {
                     Look::Ready(ready) => {
-                        self.stops[w] = Some(ready.stops.clone());
-                        if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key) {
-                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len()));
+                        let palette = self.picked.map_or(&[][..], |k| &self.layouts[k].palette);
+                        if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key || !l.has_palette(palette)) {
+                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len(), widget.data.len(), palette.to_vec()));
                         }
+                        self.stops[w] = self.lives[w].as_ref().map(Live::stops);
                     }
                     Look::Waiting(key, folder) => {
                         self.lives[w] = None;
@@ -596,7 +629,7 @@ impl Screen {
         for (w, widget) in widgets.iter().enumerate() {
             if let (Some((key, folder)), Some(r)) = (self.waits.get(w).cloned().flatten(), self.laid.widgets.get(w)) {
                 let choices = widget.selection.as_deref().and_then(|id| self.entries_of(id)).unwrap_or(0) as usize;
-                crate::widgets::want(&ui, key, folder, (r.w, r.h), widget.params.len(), choices);
+                crate::widgets::want(&ui, key, folder, (r.w, r.h), widget.params.len(), widget.data.len(), choices);
             }
         }
         let places: Vec<crate::WidgetPlace> = self
@@ -753,16 +786,34 @@ impl Screen {
         if !(1..=count).contains(&row) || self.selected_row(id) == row {
             return;
         }
-        let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
         self.selected.insert((self.current_page(), id.to_owned()), row);
+        self.relayout_in_place();
+    }
+
+    /// The page laid out again, the cursor and an edit staying on the tile they were on. A widget's stop is found by the
+    /// parameter it names, wherever it is listed now, else by its place in the widget's list; a gesture and an edit never
+    /// go on to another parameter.
+    fn relayout_in_place(&mut self) {
+        self.apply_drag(); // a drag waiting to be sent names its tile by its place on the page as it was
+        let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
         let old = self.cursor;
         self.relayout();
-        self.cursor = at.and_then(|at| self.laid.tiles.iter().position(|t| (t.param, t.stop) == at));
+        let widget = |stop: Option<(usize, usize)>| stop.map(|s| s.0);
+        let find = |same: &dyn Fn(&grid::Tile) -> bool| self.laid.tiles.iter().position(same);
+        self.cursor = at.and_then(|(param, stop)| {
+            find(&|t| (t.param, t.stop) == (param, stop))
+                .or_else(|| find(&|t| t.param == param && widget(t.stop) == widget(stop)))
+                .or_else(|| find(&|t| stop.is_some() && t.stop == stop))
+        });
+        let held = self.cursor.filter(|&c| at.is_some_and(|at| self.laid.tiles[c].param == at.0));
         self.edit = match self.edit {
-            Edit::Value(e, part) if Some(e) == old => self.cursor.map_or(Edit::None, |c| Edit::Value(c, part)),
-            Edit::List(e) if Some(e) == old => self.cursor.map_or(Edit::None, Edit::List),
+            Edit::Value(e, part) if Some(e) == old => held.map_or(Edit::None, |c| Edit::Value(c, part)),
+            Edit::List(e) if Some(e) == old => held.map_or(Edit::None, Edit::List),
             edit => edit,
         };
+        if at.is_some() && held.is_none() {
+            self.end_gestures();
+        }
     }
 
     /// How many entries a selection on the page drawn has, or rows a table on it, by its id.
@@ -1326,6 +1377,11 @@ impl Screen {
                 self.out.push(next);
             }
         }
+        #[cfg(feature = "widgets")]
+        if let Request::Data(node) = request {
+            self.data_arrived(node, result.ok());
+            return false;
+        }
         match (request, result) {
             (Request::List, Ok(r)) => self.listed(&r),
             (Request::Values, Ok(r)) => {
@@ -1377,6 +1433,10 @@ impl Screen {
             return;
         }
         let moved = self.values.insert(param, value) != Some(value);
+        #[cfg(feature = "widgets")]
+        if moved {
+            self.data_soon();
+        }
         self.ask_text(param, value);
         // A layout's visibility rule on it: the page shows what it now says.
         if self.picked.is_some_and(|k| self.params.iter().position(|p| p.id == param).is_some_and(|i| self.layouts[k].watches(i))) {
@@ -1655,6 +1715,14 @@ impl Screen {
             self.gap = gap;
             self.relayout();
         }
+        // The widgets' inputs first: their stops may move with them, and the page's tiles are where the stops are.
+        #[cfg(feature = "widgets")]
+        {
+            self.feed_widgets();
+            if self.restop() {
+                self.feed_widgets(); // a stop that went took the cursor with it
+            }
+        }
         self.follow_row();
         self.follow(g.get_view_height());
         g.set_name(self.name.as_str().into());
@@ -1714,7 +1782,9 @@ impl Screen {
             g.set_panels(m);
         }
         #[cfg(feature = "widgets")]
-        self.feed_widgets();
+        if !self.feed_timer.running() {
+            self.ask_data();
+        }
         g.set_list_rows(self.lists());
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
@@ -1847,8 +1917,92 @@ impl Screen {
             let focused = self.cursor.and_then(|c| self.laid.tiles.get(c)?.stop).filter(|s| s.0 == w).map_or(-1, |s| s.1 as i32);
             // The entry of the selection it shares, from 0 (-1: it shares none).
             let selected = widget.selection.as_deref().map_or(-1, |id| self.selected_row(id) as i32 - 1);
-            live.update(&values, &texts, &steps, &waiting, focused, selected);
+            let data: Vec<crate::widgets::Numbers> = widget.data.iter().take(crate::widgets::MOST_FEEDS).map(|f| self.feeds.get(f).map_or_else(|| Rc::new([]) as _, |f| f.1.clone())).collect();
+            live.update(&values, &texts, &steps, &waiting, &data, focused, selected);
         }
+    }
+
+    /// The page laid out again when its widgets' stops moved with their inputs: whether they did.
+    #[cfg(feature = "widgets")]
+    fn restop(&mut self) -> bool {
+        let moved = self.lives.iter().flatten().fold(false, |moved, l| l.restop() | moved);
+        if moved {
+            self.relayout_in_place();
+        }
+        moved
+    }
+
+    /// `widgets.data` asked for the feeds the page's drawn widgets name: only while the page is shown, and never while a
+    /// request is out.
+    #[cfg(feature = "widgets")]
+    pub fn ask_data(&mut self) {
+        self.feed_out = false;
+        self.feed_timer.stop();
+        if self.local || self.ui.upgrade().is_none_or(|ui| ui.get_screen() != crate::shell::Screen::Params as i32) {
+            return;
+        }
+        let mut names: Vec<String> = vec![];
+        for (widget, _) in self.page_widgets().into_iter().zip(&self.lives).filter(|(_, l)| l.is_some()) {
+            for name in widget.data {
+                if names.len() < crate::widgets::MOST_FEEDS && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let feeds: Vec<Value> = names.iter().map(|n| self.feeds.get(n).map_or_else(|| json!({"name": n}), |f| json!({"name": n, "revision": f.0}))).collect();
+        self.out.push((Request::Data(self.node), "widgets.data", json!({"node": self.node, "feeds": feeds})));
+        self.feed_out = true;
+        self.data_later(FEED_LOST);
+    }
+
+    /// The feeds' numbers arrived. One left out (its plugin did not answer in time), or no answer at all, keeps its last.
+    #[cfg(feature = "widgets")]
+    fn data_arrived(&mut self, node: u64, answer: Option<Value>) {
+        if node != self.node {
+            return; // an answer for a page left
+        }
+        let mut new = false;
+        for f in answer.iter().flat_map(|r| r["feeds"].as_array().into_iter().flatten()) {
+            if let (Some(name), Some(revision), Some(values)) = (f["name"].as_str(), f["revision"].as_u64(), f["values"].as_array()) {
+                let values = values.iter().take(crate::widgets::MOST_NUMBERS).map(|v| v.as_f64().unwrap_or(0.)).collect();
+                self.feeds.insert(name.to_string(), (revision, values));
+                new = true;
+            }
+        }
+        self.feed_out = false;
+        self.feed_wait = if new { FEED_SOON } else { (self.feed_wait * 2).min(FEED_LATE) };
+        self.data_later(self.feed_wait);
+        if new {
+            self.feed_widgets();
+            if self.restop() {
+                self.show();
+            }
+        }
+    }
+
+    /// How long after an answer the feeds are asked for again.
+    #[cfg(all(test, feature = "widgets"))]
+    pub fn data_wait(&self) -> std::time::Duration {
+        self.feed_wait
+    }
+
+    /// A value moved: a feed that follows it is asked for soon.
+    #[cfg(feature = "widgets")]
+    fn data_soon(&mut self) {
+        if self.feed_wait > FEED_SOON {
+            self.feed_wait = FEED_SOON;
+            if self.feed_timer.running() && !self.feed_out {
+                self.data_later(FEED_SOON);
+            }
+        }
+    }
+
+    #[cfg(feature = "widgets")]
+    fn data_later(&self, wait: std::time::Duration) {
+        self.feed_timer.start(slint::TimerMode::SingleShot, wait, crate::shell::later(|a| a.on_params(|p| p.ask_data())));
     }
 
     fn begin(&mut self, id: u32) {
@@ -1876,6 +2030,8 @@ impl Screen {
             return;
         }
         self.values.insert(p.id, to);
+        #[cfg(feature = "widgets")]
+        self.data_soon();
         self.message.clear();
         self.out.push((Request::Set, "params.set", json!({"values": [{"node": self.node, "param": p.id, "value": to}]})));
         self.ask_text(p.id, to);
@@ -2100,15 +2256,18 @@ impl Screen {
     fn step(&mut self, by: i32) {
         self.placed();
         let n = self.laid.tiles.len();
+        let (above, below) = (self.above(), self.below());
         let Some(mut at) = self.at() else {
+            let mut rows = above.iter().chain(&below);
             if n > 0 {
                 self.cursor = Some(if by > 0 { 0 } else { n - 1 });
+            } else if let Some(&row) = if by > 0 { rows.next() } else { rows.next_back() } {
+                self.go(self.selected(row));
             }
             return;
         };
-        let (above, below) = (self.above(), self.below());
-        // Reading order, the tiles (None) among the rows.
-        let order: Vec<Option<Stop>> = above.iter().copied().map(Some).chain([None]).chain(below.iter().copied().map(Some)).collect();
+        // Reading order, the tiles (None) among the rows; a page without tiles (labels only) has the rows alone.
+        let order: Vec<Option<Stop>> = above.iter().copied().map(Some).chain((n > 0).then_some(None)).chain(below.iter().copied().map(Some)).collect();
         for _ in 0..by.abs() {
             let forward = by > 0;
             at = match at {
@@ -2140,7 +2299,7 @@ impl Screen {
                         let next = if forward { order.get(place + 1) } else { place.checked_sub(1).and_then(|p| order.get(p)) };
                         match next {
                             Some(&Some(next)) => self.selected(next),
-                            Some(None) if n > 0 => At::Tile(if forward { 0 } else { n - 1 }),
+                            Some(None) => At::Tile(if forward { 0 } else { n - 1 }),
                             _ => at,
                         }
                     }
@@ -2152,12 +2311,12 @@ impl Screen {
 
     /// The cursor across (dx) or up and down (dy): over the tiles by rows and columns; off their edge onto the innermost row
     /// of tabs on that side (top, left, bottom, right); along a row (across a strip, up and down a rail); across it toward
-    /// the tiles to the next row on its side or the tiles, away from them to the row outer to it.
+    /// the tiles to the next row on its side or the tiles, away from them to the row outer to it. On a page without tiles
+    /// the arrow toward them goes on to the next side with a row (top, left, bottom, right, and round), so each is reached.
     fn arrow(&mut self, dx: i32, dy: i32) {
         self.placed();
         let Some(mut at) = self.at() else {
-            self.cursor = (!self.laid.tiles.is_empty()).then_some(0);
-            return;
+            return self.step(1); // onto the page as the dial goes
         };
         // Each side's rows, outermost first: top, left, bottom, right.
         let stacks: [Vec<Stop>; 4] = [0, 1, 2, 3].map(|side| self.stack(side));
@@ -2166,8 +2325,6 @@ impl Screen {
         let outer = |stop: Stop| place(stop).checked_sub(1).map(|k| stacks[side_of(stop)][k]);
         let inner = |stop: Stop| stacks[side_of(stop)].get(place(stop) + 1).copied();
         let last_tile = self.laid.tiles.len().checked_sub(1).map(At::Tile);
-        let no_tiles = self.laid.tiles.is_empty();
-        let first_tile = |me: At| if no_tiles { me } else { At::Tile(0) };
         let (mut dx, mut dy) = (dx, dy);
         while dx != 0 || dy != 0 {
             let (sx, sy) = if dx != 0 { (dx.signum(), 0) } else { (0, dy.signum()) };
@@ -2196,8 +2353,10 @@ impl Screen {
                         // The next row in, then the tiles: from under them the last, else the first.
                         match inner(stop) {
                             Some(next) => self.selected(next),
-                            None if side == 2 => last_tile.unwrap_or(at),
-                            None => first_tile(at),
+                            None => match last_tile {
+                                Some(last) => if side == 2 { last } else { At::Tile(0) },
+                                None => (1..4).find_map(|k| stacks[(side + k) % 4].last()).map_or(at, |&row| self.selected(row)),
+                            },
                         }
                     } else {
                         outer(stop).map_or(at, |up| self.selected(up))

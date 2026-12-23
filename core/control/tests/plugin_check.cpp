@@ -272,7 +272,7 @@ namespace
     }
     // A layout's widgets (RFC 0051 step 5, #625), checked by the Rust widget checker (oscairn-ui --check-widgets: the
     // runtime's own loader, audit and limits) in a child process: 5 s for each widget file in the folder, at most 256 MiB
-    // of data (enforced on Linux), its stderr kept for the report. Its lines are this check's: ok, FAIL or warning.
+    // of memory, its stderr kept for the report. Its lines are this check's: ok, FAIL or warning.
     void widgetCheck(const fs::path& layout)
     {
         const std::string name = layout.filename().string();
@@ -283,9 +283,51 @@ namespace
         for(fs::recursive_directory_iterator it(layout.parent_path() / "widgets", e), end; !e && it != end; it.increment(e))
             if(it->path().extension() == ".slint") ++files;
         const int seconds = 5 * int(std::max<std::size_t>(1, std::min<std::size_t>(files, 32)));
+        std::string said, errors, how; // how: the way it ended, when not by an exit of its own
+        bool late = false, big = false;
+        int code = 0;
 #ifdef _WIN32
-        // shortcut: no child process with a timeout on Windows yet; check a plugin's widgets on macOS or Linux.
-        std::printf("warning: widgets of %s not checked: the widget check runs on macOS and Linux\n", name.c_str());
+        // Its output goes to files, which never fill and stop it as a pipe nobody reads would. It limits its own memory
+        // (ui/src/widgets.rs `limit_memory`).
+        const fs::path kept[2] = {fs::temp_directory_path() / ("oscairn-widget-check-" + std::to_string(GetCurrentProcessId()) + ".out"),
+                                  fs::temp_directory_path() / ("oscairn-widget-check-" + std::to_string(GetCurrentProcessId()) + ".err")};
+        SECURITY_ATTRIBUTES inherited{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE to[2];
+        for(int i = 0; i < 2; ++i) to[i] = CreateFileW(kept[i].c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        STARTUPINFOW start{};
+        start.cb = sizeof start;
+        start.dwFlags = STARTF_USESTDHANDLES;
+        start.hStdOutput = to[0];
+        start.hStdError = to[1];
+        PROCESS_INFORMATION child{};
+        std::wstring command = L"\"" + ui.wstring() + L"\" --check-widgets \"" + layout.wstring() + L"\"";
+        const bool started = to[0] != INVALID_HANDLE_VALUE && to[1] != INVALID_HANDLE_VALUE
+            && CreateProcessW(ui.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &child);
+        const DWORD error = started ? 0 : GetLastError();
+        for(const HANDLE h : to) if(h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if(started)
+        {
+            late = WaitForSingleObject(child.hProcess, DWORD(seconds) * 1000) != WAIT_OBJECT_0;
+            if(late) { TerminateProcess(child.hProcess, 1); WaitForSingleObject(child.hProcess, INFINITE); }
+            DWORD status = 0;
+            GetExitCodeProcess(child.hProcess, &status);
+            code = int(status);
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+        }
+        for(int i = 0; i < 2; ++i)
+        {
+            std::ifstream in(kept[i], std::ios::binary);
+            std::string text(1u << 20, '\0'); // at most 1 MiB of each, as from the pipes
+            in.read(text.data(), std::streamsize(text.size()));
+            text.resize(std::size_t(in.gcount()));
+            std::erase(text, '\r');
+            (i == 0 ? said : errors) = std::move(text);
+            in.close();
+            std::error_code gone;
+            fs::remove(kept[i], gone);
+        }
+        if(!started) { check(false, "widgets of " + name + ": the widget check could not start (error " + std::to_string(error) + ")"); return; }
 #else
         int out[2], err[2];
         if(pipe(out) != 0 || pipe(err) != 0) { check(false, "widgets of " + name + ": no pipe for the widget check"); return; }
@@ -304,9 +346,7 @@ namespace
         }
         close(out[1]);
         close(err[1]);
-        std::string said, errors;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-        bool late = false, big = false;
         constexpr uint64_t most = 256u << 20;
         pollfd fds[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
         while(fds[0].fd >= 0 || fds[1].fd >= 0)
@@ -337,6 +377,9 @@ namespace
         for(const auto& f : fds) if(f.fd >= 0) close(f.fd);
         int status = 0;
         waitpid(pid, &status, 0);
+        if(WIFEXITED(status)) code = WEXITSTATUS(status);
+        else how = "signal " + std::to_string(WTERMSIG(status));
+#endif
         std::istringstream lines(said);
         bool failed = false, answered = false;
         for(std::string line; std::getline(lines, line);)
@@ -348,10 +391,9 @@ namespace
         const auto tail = errors.substr(errors.size() > 600 ? errors.size() - 600 : 0);
         if(big) check(false, "widgets of " + name + ": the widget check used more than 256 MiB");
         else if(late) check(false, "widgets of " + name + ": the widget check took longer than " + std::to_string(seconds) + " s");
-        else if(!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !failed))
-            check(false, "widgets of " + name + ": the widget check ended abnormally (" + (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) : "status " + std::to_string(WEXITSTATUS(status))) + "): " + tail);
+        else if(!how.empty() || (code != 0 && !failed))
+            check(false, "widgets of " + name + ": the widget check ended abnormally (" + (how.empty() ? "status " + std::to_string(code) : how) + "): " + tail);
         else if(!answered) check(false, "widgets of " + name + ": the widget check said nothing of them");
-#endif
     }
     struct Picker { std::string id, type; };
 

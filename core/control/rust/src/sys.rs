@@ -669,9 +669,19 @@ mod windows {
         unsafe { WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT }
     }
 
-    /// Extractors do not run on Windows (isolated.rs): nothing to measure.
-    pub fn resident_bytes(_pid: u32) -> u64 {
-        0
+    /// Its working set, as the C++ residentBytes; 0 when it cannot be read.
+    pub fn resident_bytes(pid: u32) -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle opened here and closed by Handle.
+        let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of_val(&counters) as u32;
+        // SAFETY: an open handle; our structure and its size.
+        if process.0.is_null() || unsafe { K32GetProcessMemoryInfo(process.0, &mut counters, size) } == 0 {
+            return 0;
+        }
+        counters.WorkingSetSize as u64
     }
 
     /// Available bytes (for the caller) and total capacity of the filesystem holding `path`
@@ -894,4 +904,13 @@ extern "C" {
     fn dispatch_resume(source: *mut std::ffi::c_void);
     fn dispatch_source_cancel(source: *mut std::ffi::c_void);
     fn dispatch_release(source: *mut std::ffi::c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    /// An extractor's memory limit reads this of another process; 0 would switch the limit off.
+    #[test]
+    fn a_process_has_resident_bytes() {
+        assert!(super::resident_bytes(std::process::id()) > 1 << 20);
+    }
 }

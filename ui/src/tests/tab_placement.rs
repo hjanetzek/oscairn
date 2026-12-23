@@ -422,6 +422,49 @@ fn a_layout_places_its_own_tabs_on_three_sides() {
     }
 }
 
+// A page with no control to put the cursor on (labels only) between levels on three sides: every row is still reached
+// without touch, by the dial in reading order both ways and by the arrows in a round, also from no cursor.
+#[test]
+fn rows_on_every_side_are_reached_over_a_page_without_controls() {
+    let list = super::tabs::five_pages();
+    let text = |id: &str| json!({"id": id, "title": id, "elements": [{"element": "label", "text": id}]});
+    let layout = |levels: serde_json::Value| {
+        json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 200, "height": 100}}, "tabs": {"levels": levels},
+            "pages": [{"id": "about", "title": "About", "pages": [{"id": "a", "title": "A", "pages": [text("One"), text("Two")]}, text("B")]}, text("Help")]})
+        .to_string()
+    };
+    let (s, mut p) = open(&list, vec![layout(json!([{"placement": "left"}, {"placement": "bottom"}, {"placement": "right"}]))], FANTOM, false);
+    let ui = s.ui.clone_strong();
+    assert_eq!((ui.get_grid_page_side(), ui.get_grid_tab_side(), ui.get_grid_sub_side()), (1, 2, 3));
+    assert_eq!(ui.global::<GridState>().get_tiles().row_count(), 0, "nothing on the page takes the cursor");
+    let mut walk = |action: fn(i32) -> Action, by: &[i32]| -> Vec<On> {
+        by.iter()
+            .map(|&b| {
+                p.act(action(b));
+                on(&ui)
+            })
+            .collect()
+    };
+    let dial = |by| Action::Move { pane: None, by };
+    assert_eq!(walk(dial, &[1, 1, 1, 1, 1, 1, 1]), [On::Page(0), On::Page(1), On::Sub(0), On::Sub(1), On::Tab(0), On::Tab(1), On::Tab(1)], "the dial on, from no cursor");
+    assert_eq!(walk(dial, &[-1, -1, -1, -1]), [On::Tab(0), On::Sub(0), On::Page(0), On::Page(0)], "and back");
+    let across = |dx| Action::Arrow { dx, dy: 0 };
+    let down = |dy| Action::Arrow { dx: 0, dy };
+    assert_eq!(walk(across, &[1]), [On::Tab(0)], "the arrows: from the left rail");
+    assert_eq!(walk(down, &[-1]), [On::Sub(0)], "from the strip along the bottom");
+    assert_eq!(walk(across, &[-1]), [On::Page(0)], "from the right rail");
+    p.act(Action::Cancel(None));
+    assert_eq!(on(&ui), On::Nothing);
+    p.act(Action::Arrow { dx: 0, dy: 1 });
+    assert_eq!(on(&ui), On::Page(0), "an arrow from no cursor");
+    // Every level on one side: the arrow toward the page has nowhere to go and stays.
+    let (s, mut p) = open(&list, vec![layout(json!([{"placement": "bottom"}]))], FANTOM, false);
+    p.act(Action::Move { pane: None, by: 1 });
+    assert_eq!(on(&s.ui), On::Sub(0), "the innermost strip");
+    p.act(Action::Arrow { dx: 0, dy: -1 });
+    assert_eq!(on(&s.ui), On::Sub(0));
+}
+
 // Pictures in the segmented style too (the keyboard's theme draws folder tabs: the rail at the right reaching left, to the
 // page), at both sizes.
 #[test]

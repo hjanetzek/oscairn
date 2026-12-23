@@ -82,6 +82,12 @@ fn has_extension(path: &Path, extension: &str) -> bool {
 pub fn default_search_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> =
         std::env::var_os("CLAP_PATH").map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default();
+    if cfg!(windows) {
+        let folder = |variable: &str, rest: &str| std::env::var_os(variable).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(rest));
+        paths.extend(folder("LOCALAPPDATA", "Programs/Common/CLAP"));
+        paths.extend(folder("COMMONPROGRAMFILES", "CLAP"));
+        return paths;
+    }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         paths.push(home.join(".clap"));
         if cfg!(target_os = "macos") {
@@ -837,6 +843,11 @@ mod exports {
     #[no_mangle]
     pub extern "C" fn rust_clap_watch_parent_pipe() {
         watch_parent_pipe();
+    }
+    #[cfg(windows)]
+    #[no_mangle]
+    pub extern "C" fn rust_clap_confine_helper(memory: u64) -> bool {
+        crate::isolated::confine(memory)
     }
 }
 

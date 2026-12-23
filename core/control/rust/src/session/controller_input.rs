@@ -991,6 +991,11 @@ impl ControllerInput {
     pub(super) fn invalidate(&mut self) {
         self.compiled = None;
     }
+    /// ControllerInput::opened: another Performance is open: the scenes chosen by value were the last one's, so the next
+    /// move chooses again.
+    pub(super) fn opened(&mut self) {
+        self.mapping.by_value.clear();
+    }
     /// ControllerInput::setUnlinked: the Performance's unlinked controls; what each held starts afresh.
     pub(super) fn set_unlinked(&mut self, unlinked: &[String]) {
         self.unlinked = unlinked.iter().cloned().collect();
@@ -1857,6 +1862,7 @@ impl Session {
         let c = &mut self.controller;
         source.screen.clone_from(&c.screen);
         source.momentary.clone_from(&self.physical.momentary);
+        source.scene_select.clone_from(&self.scene_select);
         c.source = source;
         // A value played since the moves were taken is newer than the model's.
         for k in &c.unapplied {

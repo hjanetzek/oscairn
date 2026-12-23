@@ -81,7 +81,7 @@ pub struct EffectResources {
     pub prepared: u32,
     pub tail_active: bool,
 }
-pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
+pub use assignments::{role_name, valid_scene_select, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use audition::{Audition, AuditionError, Compared};
 pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, AppRunningCallback, Budget, Cost, Estimate, MemoryState, Released};
 pub use controller_input::InputKind as ControlInputKind;
@@ -687,6 +687,8 @@ pub struct Session {
     ramp_gains: bool,
     // Physical controls (assignments.rs) and the device's control groups (controller_input.rs).
     physical: assignments::Physical,
+    /// The system-wide scene select's control (issue #15); empty: none.
+    scene_select: String,
     controller: controller_input::ControllerInput,
     // The host's MIDI inputs (the host status's midiInputs).
     midi_inputs: Vec<parts::MidiEndpoint>,
@@ -995,6 +997,7 @@ impl Session {
             controls: controls::Controls::default(),
             ramp_gains: false,
             physical: assignments::Physical::default(),
+            scene_select: String::new(),
             controller: controller_input::ControllerInput::default(),
             midi_inputs: Vec::new(),
             midi_outputs: Vec::new(),
@@ -1027,6 +1030,7 @@ impl Session {
             workers: workers::State::new(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
+        session.scene_select = assignments::saved_scene_select();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
         session.set_assets(None); // the list's items, with no store until the host lends one
@@ -1856,6 +1860,11 @@ impl Session {
             return Err("parameter value must be finite".into());
         }
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
+    }
+    /// Session::widgetFeed: a feed of oscairn.widget-data, its numbers left out when `known` is their revision. None: no such
+    /// feed, or its worker did not answer in time.
+    pub fn widget_feed(&self, node: u32, name: &str, known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        self.graph.node(node)?.host.widget_feed(name, known)
     }
     /// Session::sounds: a node's sound context capacity, mode and current contexts.
     #[allow(clippy::unnecessary_cast)]

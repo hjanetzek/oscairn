@@ -35,6 +35,12 @@ expect(result.returncode == 0 and "oscairn_qemu_aarch64_defconfig (qemu-aarch64)
        and "oscairn_fantom_bundle_defconfig (fantom-07)" in result.stdout,
        "every product defconfig agrees with the profile its overlay names")
 
+# The experiments' images start the same session, so they need its UI too (their Bluetooth has no profile yet).
+checked, problems = check.check_defconfigs(str(here.parent / "buildroot/configs/experiments"),
+                                           str(here.parents[1] / "hosts/common/profiles"), str(here.parent / "buildroot"))
+problems = [p for p in problems if ": display " in p]
+expect(len(checked) == 3 and not problems, f"every experiment's image has what its screen needs ({problems})")
+
 # Every profile present, each feature read from it without an error.
 for path in sorted((here.parents[1] / "hosts/common/profiles").glob("*.json")):
     profile = json.loads(path.read_text())
@@ -91,9 +97,13 @@ with tempfile.TemporaryDirectory(prefix="oscairn-image-") as temporary:
     fails("FANTOM keys without the reader", profile={**pedal, "keyboard": {"protocol": "roland-bmc-stock", "device": "/dev/ttyGS0"}},
           needle="BR2_PACKAGE_OSCAIRN_ROLAND_FANTOM0 is not set")
     fails("a screen without the app", profile={**pedal, "screens": [{"width": 800, "height": 480, "surface": "panel", "layout": "x"}]},
+          br2={"BR2_PACKAGE_OSCAIRN_UI": "y"},
           kernel_extra={"CONFIG_DRM": "y", "CONFIG_DRM_FBDEV_EMULATION": "y", "CONFIG_FB_DEVICE": "y"}, needle="BR2_PACKAGE_OSCAIRN_STANDALONE is not set")
+    fails("a screen without the Rust UI", profile={**pedal, "screens": [{"width": 800, "height": 480, "surface": "panel", "layout": "x"}]},
+          br2={"BR2_PACKAGE_OSCAIRN_STANDALONE": "y"},
+          kernel_extra={"CONFIG_DRM": "y", "CONFIG_DRM_FBDEV_EMULATION": "y", "CONFIG_FB_DEVICE": "y"}, needle="BR2_PACKAGE_OSCAIRN_UI is not set")
     fails("a touch screen without touch input", profile={**pedal, "screens": [{"width": 800, "height": 480, "touch": True, "surface": "panel", "layout": "x"}]},
-          br2={"BR2_PACKAGE_OSCAIRN_STANDALONE": "y"}, kernel_extra={"CONFIG_DRM": "y", "CONFIG_DRM_FBDEV_EMULATION": "y", "CONFIG_FB_DEVICE": "y"},
+          br2={"BR2_PACKAGE_OSCAIRN_STANDALONE": "y", "BR2_PACKAGE_OSCAIRN_UI": "y"}, kernel_extra={"CONFIG_DRM": "y", "CONFIG_DRM_FBDEV_EMULATION": "y", "CONFIG_FB_DEVICE": "y"},
           needle="lacks CONFIG_INPUT_TOUCHSCREEN")
     fails("Bluetooth declared, not built", profile={**pedal, "bluetooth": {"midi": True}}, kernel_extra={"CONFIG_BT": "y"},
           needle="BR2_PACKAGE_OSCAIRN_BLUETOOTH is not set")

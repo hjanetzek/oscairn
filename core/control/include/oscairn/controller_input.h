@@ -42,6 +42,8 @@ namespace oscairn
         void setUnlinked(std::set<std::string> unlinked);
         // The Session's assignments changed: the snapshot the controls resolve from is compiled again at the next service().
         void invalidate() { std::lock_guard lock(lock_); dirty_ = true; }
+        // Another Performance is open (ControllerMapping::opened).
+        void opened() { std::lock_guard lock(lock_); mapping_.opened(); }
         void view(const Control::ControlView& view);
         // What the controls resolve to for `part` at the groups' positions, from the Session as it is now; defaults: with only the Sounds' own assignments, not the Performance's, and no editor page.
         std::vector<ResolvedControl> resolved(uint32_t part, bool defaults) const;

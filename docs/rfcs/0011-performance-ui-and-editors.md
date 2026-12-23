@@ -315,7 +315,10 @@ banks, its faders part levels, its wheels pitch and modulation, exactly as a pan
 
 Assignments resolve in layers. Each layer fills only what the layers above it left empty.
 
-1. **Performance overrides** set by the musician (below).
+1. **Performance overrides** set by the musician (below). Under them, one system-wide choice: the
+   control that selects scenes by its position in every Performance that has scenes
+   (`controllers.sceneSelect`, off by default), so it plays unless the Performance gives that
+   control something else.
 2. **The sound's own assignments**, saved with the sound by its author: Assign 1–8 and
    named macros, and controls assigned by identity (`wheel:2` to the filter, say) to its own
    parameters and controls. They travel with the sound to another performance or device.

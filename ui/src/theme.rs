@@ -184,6 +184,14 @@ fn contrast(x: Color, y: Color) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// A layout's `palette` color where the theme allows it: `#RRGGBB`, at least 3:1 (WCAG's threshold for a drawn shape) on
+/// each of `grounds`. Else none, and the theme's own is drawn.
+#[cfg(feature = "widgets")]
+pub(crate) fn palette_color(text: &str, grounds: &[Color]) -> Option<Color> {
+    let c = hex(Some(&Value::String(text.into()))).ok()?;
+    grounds.iter().all(|g| contrast(c, *g) >= 3.).then_some(c)
+}
+
 /// JUCE's `Colour::getPerceivedBrightness`.
 fn brightness(c: Color) -> f64 {
     let f = |v: u8| f64::from(v) / 255.;
@@ -518,7 +526,7 @@ fn most_readable(c: Color) -> Color {
     if l > 0.179 { Color::from_rgb_u8(0, 0, 0) } else { Color::from_rgb_u8(255, 255, 255) }
 }
 
-fn contrasting(c: Color) -> Color {
+pub(crate) fn contrasting(c: Color) -> Color {
     if brightness(c) >= 0.5 {
         Color::from_rgb_u8(0, 0, 0)
     } else {

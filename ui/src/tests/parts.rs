@@ -644,9 +644,13 @@ fn the_parts_list_walks_from_home_without_touch() {
                 "parts.meters" => json!({"meters": []}),
                 "session.status" => json!({"midiInputs": [], "midiOutputs": []}),
                 "harmony.get" => json!({"key": {"root": 2, "scale": [0, 2, 3, 5, 7, 8, 10], "name": "Minor"}, "parts": [], "scales": ["Major", "Minor"]}),
-                "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
+                "performance.info" => {
+                    seen.push((method, json!({})));
+                    json!({"id": "p1", "name": "Grand", "unsaved": false})
+                }
                 "library.query" => json!({"items": [], "total": 0}),
                 "edit.history" | "edit.undo" | "edit.redo" => json!({"undo": "", "redo": ""}),
+                "assignments.controls" => json!({"controls": [{"control": "fader:1", "status": "default"}]}),
                 "subscribe" | "unsubscribe" | "controllers.view" | "record.get" | "memory.state" | "transport.get" | "performance.reopen" | "packages.installed" | "presets.list" | "window.info" => json!({}),
                 _ => {
                     seen.push((method, r["params"].clone()));
@@ -835,6 +839,14 @@ fn the_parts_list_walks_from_home_without_touch() {
                     shell::act(Action::Confirm(None));
                     assert_eq!(ui.get_screen(), crate::shell::Screen::Panel as i32, "the Panel tool goes to its page");
                     settle(&mut f);
+                    // Its last row, Scene select, by the dial: sent, and the Performance is read again, as Play's knobs show it.
+                    shell::act(Action::Move { pane: None, by: 1 });
+                    shell::act(Action::Move { pane: None, by: 99 });
+                    shell::act(Action::Confirm(None));
+                    shell::act(Action::Move { pane: None, by: 1 });
+                    let seen = settle(&mut f);
+                    let at = seen.iter().position(|(m, p)| m == "controllers.sceneSelect" && p["control"] == "fader:1").unwrap_or_else(|| panic!("the choice reaches the engine: {seen:?}"));
+                    assert!(seen[at..].iter().any(|(m, _)| m == "performance.info"), "the Performance is read again: {seen:?}");
                     shell::act(Action::Cancel(None));
                     assert_eq!(ui.get_screen(), 9);
                     settle(&mut f);

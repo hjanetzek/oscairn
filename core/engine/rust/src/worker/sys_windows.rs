@@ -85,6 +85,12 @@ extern "system" {
     fn MapViewOfFile(h: Handle, access: u32, high: u32, low: u32, bytes: usize) -> *mut c_void;
     fn UnmapViewOfFile(view: *const c_void) -> i32;
     fn VirtualQuery(address: *const c_void, info: *mut [usize; 6], length: usize) -> usize;
+    fn VirtualLock(address: *const c_void, bytes: usize) -> i32;
+    fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
+    fn GetProcessWorkingSetSize(process: Handle, least: *mut usize, most: *mut usize) -> i32;
+    fn SetProcessWorkingSetSize(process: Handle, least: usize, most: usize) -> i32;
+    fn SetProcessInformation(process: Handle, class: c_int, information: *const c_void, size: u32) -> i32;
+    fn GetLastError() -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn DuplicateHandle(from_process: Handle, from: Handle, to_process: Handle, to: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
     fn GetCurrentProcess() -> Handle;
@@ -405,15 +411,28 @@ pub fn die_of(number: c_int) {
 pub fn ignore_tick_signal() {}
 #[cfg(test)]
 pub fn ignore_broken_pipes() {}
-/// No error dialog for a crash or a missing file (the engine sees the exit and restarts the worker); the system timer at
-/// 1 ms for this process's life (Windows 10 2004 on: per process), not 15.6: a worker only renders, and its waits and its
-/// plugins' sleeps otherwise round up to the tick, several block periods.
+/// No error dialog for a crash or a missing file (the engine sees the exit and restarts the worker).
 pub fn prepare() {
-    // SAFETY: plain calls. SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX.
-    unsafe {
-        SetErrorMode(0x0001 | 0x0002 | 0x8000);
-        timeBeginPeriod(1);
-    }
+    // SAFETY: a plain call. SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX.
+    unsafe { SetErrorMode(0x0001 | 0x0002 | 0x8000) };
+}
+/// The system timer at 1 ms for this process's life (Windows 10 2004 on: per process), not 15.6: the engine's waits for its
+/// workers, theirs for it and a plugin's sleeps otherwise round up to the tick, several block periods. And neither that nor
+/// the processor's speed is taken back from a process without a window in sight (Windows 11; refused by an older one, which
+/// takes nothing back).
+fn fine_timer() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // PROCESS_POWER_THROTTLING_STATE: version 1, the bits decided here, their state (off). Apart, since a Windows that
+        // does not know the second refuses the whole call. EXECUTION_SPEED, then IGNORE_TIMER_RESOLUTION.
+        for bit in [1u32, 4] {
+            let state = [1u32, bit, 0];
+            // SAFETY: this process, our structure and its size; ProcessPowerThrottling (4).
+            unsafe { SetProcessInformation(GetCurrentProcess(), 4, state.as_ptr().cast(), size_of_val(&state) as u32) };
+        }
+        // SAFETY: a plain call.
+        unsafe { timeBeginPeriod(1) };
+    });
 }
 fn startup() -> Result<(), String> {
     static STARTED: OnceLock<c_int> = OnceLock::new();
@@ -458,14 +477,89 @@ pub fn engine_socket(path: &str) -> Result<Socket, String> {
     Ok(s)
 }
 pub fn disable_transparent_huge_pages(_: &str) {}
-/// plugin_host.cpp's applyMemoryPolicy: Linux's alone.
+/// The process's minimum working set, which bounds what it can lock, raised (or lowered) by `bytes`.
+fn grow_working_set(bytes: isize) -> bool {
+    let (mut least, mut most) = (0usize, 0usize);
+    // SAFETY: this process, our words.
+    unsafe {
+        if GetProcessWorkingSetSize(GetCurrentProcess(), &mut least, &mut most) == 0 {
+            return false;
+        }
+        SetProcessWorkingSetSize(GetCurrentProcess(), least.saturating_add_signed(bytes), most.saturating_add_signed(bytes)) != 0
+    }
+}
+/// Read and set in two calls: one thread at a time.
+static WORKING_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const PAGE: usize = 4096; // x86-64's
+
+/// `ranges` (address, bytes) kept in memory, as mlock's; the bytes that could not be, and the last error. Off the audio
+/// thread.
+fn lock_ranges(ranges: &[(usize, usize)]) -> (usize, u32) {
+    let _held = WORKING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let room = |bytes: usize| (bytes + 2 * PAGE) as isize; // the pages its ends are in
+    let all: isize = ranges.iter().map(|r| room(r.1)).sum();
+    let grown = grow_working_set(all);
+    let (mut missed, mut error) = (0, 0);
+    for &(address, bytes) in ranges {
+        // SAFETY: VirtualLock only faults in and pins pages, and refuses those that are not there.
+        if unsafe { VirtualLock(address as *const c_void, bytes) } == 0 {
+            // SAFETY: a plain call.
+            error = unsafe { GetLastError() };
+            missed += bytes;
+            if grown {
+                grow_working_set(-room(bytes));
+            }
+        }
+    }
+    (missed, error)
+}
+/// mlock: `data` kept in memory; whether it is. Off the audio thread.
+pub fn lock_memory<T>(data: &[T]) -> bool {
+    size_of_val(data) == 0 || lock_ranges(&[(data.as_ptr() as usize, size_of_val(data))]).0 == 0
+}
+/// munlock, for what `lock_memory` locked.
+pub fn unlock_memory<T>(data: &[T]) {
+    let bytes = size_of_val(data);
+    let _held = WORKING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: pages of our own.
+    if bytes != 0 && unsafe { VirtualUnlock(data.as_ptr().cast(), bytes) } != 0 {
+        grow_working_set(-((bytes + 2 * PAGE) as isize));
+    }
+}
+/// The process's own memory now: its committed private pages and its programs' and libraries' (not mapped files or shared
+/// blocks), those that can be read.
+fn own_memory() -> Vec<(usize, usize)> {
+    const SYSTEM: std::ops::Range<usize> = 0x7FFE_0000..0x7FFF_0000; // the kernel's shared data, in every process: always there
+    let mut found = Vec::new();
+    let (mut at, mut m) = (0usize, [0usize; 6]); // MEMORY_BASIC_INFORMATION: base .. size (3), state and protection (4), type (5)
+    // SAFETY: a query takes any address; our structure, its size.
+    while unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<[usize; 6]>()) } != 0 {
+        let (base, size, state, protection, kind) = (m[0], m[3], m[4] as u32, (m[4] >> 32) as u32, m[5] as u32);
+        let own = kind == 0x2_0000 || kind == 0x100_0000; // MEM_PRIVATE, MEM_IMAGE
+        // MEM_COMMIT, neither PAGE_NOACCESS nor PAGE_GUARD
+        if state == 0x1000 && own && protection & 0x101 == 0 && !SYSTEM.contains(&base) {
+            found.push((base, size));
+        }
+        match base.checked_add(size) {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    found
+}
+/// plugin_host.cpp's applyMemoryPolicy: at reliability instrument and above, the memory there is now locked. What could not
+/// be done: Windows has no MCL_FUTURE and no out-of-memory order. The engine and each worker call this once at their start,
+/// so `fine_timer` is here, whatever the level.
 pub fn apply_memory_policy(_: i32) -> String {
     let _ = steady_ns();
+    fine_timer();
     let level = std::env::var("OSCAIRN_RELIABILITY").unwrap_or_default();
     if level != "instrument" && level != "pass-through" {
         return String::new();
     }
-    "memory locking and the out-of-memory order are Linux only".into()
+    let (missed, error) = lock_ranges(&own_memory());
+    let now = if missed == 0 { String::new() } else { format!("{} KiB of memory not locked (error {error}); ", missed >> 10) };
+    format!("{now}future memory not locked and no out-of-memory order: Windows has neither")
 }
 
 // ---- The engine's side, for the replay (WorkerHost.cpp's on Windows) ----
@@ -547,5 +641,25 @@ impl Drop for Mapping {
         close_event(self.event);
         // SAFETY: ours.
         unsafe { CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_buffer_past_the_default_working_set_is_locked_and_let_go() {
+        let data = vec![1u8; 16 << 20]; // the default minimum, which bounds what can be locked, is 50 pages
+        assert!(lock_memory(&data));
+        unlock_memory(&data);
+        assert!(lock_memory::<u8>(&[]));
+    }
+    #[test]
+    fn the_process_s_own_memory_is_found() {
+        let (heap, local) = (vec![1u8; 1 << 20], 1u8);
+        let own = own_memory();
+        let held = |at: usize| own.iter().any(|&(base, size)| (base..base + size).contains(&at));
+        assert!(held(heap.as_ptr() as usize) && held(&local as *const u8 as usize) && held(own_memory as fn() -> Vec<(usize, usize)> as usize));
+        assert!(!held(0x7FFE_0000));
     }
 }
