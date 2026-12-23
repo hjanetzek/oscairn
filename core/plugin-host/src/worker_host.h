@@ -85,6 +85,8 @@ bool oscairn_worker_host_set_item(const oscairn_worker_node* node, const char* p
                                   const char* type, size_t type_size, const oscairn_item_t* item);
 int oscairn_worker_host_get_item(const oscairn_worker_node* node, const char* picker, size_t picker_size,
                                  char id[65], char sha256[65]);
+int oscairn_worker_host_widget_feed(const oscairn_worker_node* node, const char* name, size_t name_size, const uint32_t* known,
+                                    uint32_t* revision, float* values, uint32_t* count); /* as rust_clap_widget_feed; 0 too when it did not answer in time */
 bool oscairn_worker_host_show_window(const oscairn_worker_node* node, bool show, const char* title, size_t size);
 bool oscairn_worker_host_reconfigure(const oscairn_worker_node* node, double rate, uint32_t frames);
 double oscairn_worker_host_parameter_value(const oscairn_worker_node* node, uint32_t id);
@@ -122,6 +124,9 @@ int64_t oscairn_worker_host_service_interval(void);
 void oscairn_worker_host_set_plugin_cost(const char* id, size_t size, double share);
 size_t oscairn_worker_host_check_workers(void);
 void oscairn_worker_host_prestart(const char* program, size_t size, double rate, uint32_t frames, uint64_t memory_limit, bool chain, size_t count);
+#ifdef _WIN32
+void oscairn_worker_host_apply_memory_policy(int32_t oom_score_adj, oscairn_worker_keep keep, void* to); /* applyMemoryPolicy: what it could not do */
+#endif
 void oscairn_worker_host_drop_spares(void);
 void oscairn_worker_host_plugin_hosts(void (*each)(void*, int64_t pid, bool pooled, double cost), void (*each_plugin)(void*, const char*, size_t), void* to);
 }

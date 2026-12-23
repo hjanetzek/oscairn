@@ -100,7 +100,8 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
 cells an element's `place` counts in (1 to 64 each way).
 
 The format is **strict**: a field this document does not define, at any level, is refused (a
-typo is an error, never silently ignored). `palette` maps a name to a color the theme
+typo is an error, never silently ignored). `palette` (for the layout's
+[widgets](layout-widgets.md#theme); the host's own controls keep the theme's colors) maps a name to a color the theme
 already allows; the host shows a color it does not know in the theme default. `logo` and an `image`
 element's `source` are paths within the plugin's package.
 
@@ -151,7 +152,8 @@ themed.
 Without touch every level is reached as the others are: the dial reads the rows on top and at the
 left before the controls and those along the bottom and at the right after them; an arrow off the
 controls' edge goes to the row on that side; a press opens the tab under the cursor; the page keys
-step through every page of elements in order.
+step through every page of elements in order. On a page with nothing to put the cursor on (labels only)
+the dial goes from row to row, and an arrow toward the page goes to the next side that has a row.
 
 **How placed controls are drawn.** The rows of cells run down to the last one a page uses, each as high
 as the controls on it need, and share the height left: a row of drawbars or upright sliders all of its
@@ -223,7 +225,7 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
   "selection": "operator",                 // optional: the id of a selection or table on the page
   "knobs": [                               // optional (#736): per entry of `selection`, indices into `parameters`
     [0, 1], [2, 3] ],                      //   the screen knobs play for the chosen entry
-  "data": [],                              // optional: the names of plugin-computed feeds (not drawn yet, #626)
+  "data": [],                              // optional: the names of plugin-computed feeds, at most 16 fed (oscairn.widget-data)
   "fallback": { "element": "view", "name": "envelope" },  // required: drawn wherever the widget cannot be
   "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }           // required
 ```
@@ -423,7 +425,8 @@ the JSON path and the problem, when:
 Each `widget` of a valid file is then compiled and tried by the widget check, the UI's own runtime run as
 `oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of memory,
 its stderr kept). It refuses, with a `FAIL:` naming the layout file, the element's JSON path, the widget file and the
-component:
+component, then the file and line of the problem (`envelope.slint:12: a widget may not run a timer`; for one of
+std-widgets' elements, the line that uses it):
 
 - a widget file (or a file it imports) over 16 KiB, a file outside its `widgets/` folder, a link, or one that does
   not compile or does not export `component`;
@@ -440,9 +443,10 @@ component:
 - a `widgets/` folder of more than 32 widget files or 2 MiB of other files (images), or with a link in it.
 
 It warns when a widget binds more parameters than it has focus stops (the rest are reached only on the generated
-editor), and when its `api` is one the host does not draw (its fallback is drawn). Without an `oscairn-ui` built
-with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked; on
-Windows it does not run them yet.
+editor), when its `api` is one the host does not draw (its fallback is drawn), when its files write colors of their own
+(`#rrggbb`, `red`, `Colors.red`; each is named with its line), and when a change of one bound parameter repaints the
+whole widget (nine tenths of its rectangle or more), which is slow on a device. Without an `oscairn-ui` built
+with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked.
 
 The schema below is the same set, machine-readable; the check enforces it directly (and the
 resolution, which the schema cannot, because it depends on the plugin's parameters), so a plugin

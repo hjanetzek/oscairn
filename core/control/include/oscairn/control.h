@@ -8,6 +8,7 @@
 #include "oscairn/recorder.h"
 #include "oscairn/transport.h"
 #include <oscairn-clap/ui.h>
+#include <oscairn-clap/widget-data.h>
 
 #include <array>
 #include <functional>
@@ -1030,6 +1031,9 @@ namespace oscairn
         virtual ParamInfo parameterInfo( NodeId node, uint32_t param ) const = 0;
         virtual double parameter( NodeId node, uint32_t param ) const = 0;
         virtual std::string parameterText( NodeId node, uint32_t param, double value ) const = 0;
+        // A feed the plugin computes for its layout's widgets (oscairn.widget-data, RFC 0051), its numbers
+        // left out when `known` is their revision. Nothing: no such feed, or its worker did not answer in time.
+        virtual std::optional<WidgetFeed> widgetFeed( NodeId /*node*/, const std::string& /*name*/, std::optional<uint32_t> /*known*/ ) const { return {}; }
         /// Accepted values coalesce until service(), then retry if the plugin is busy.
         /// False means the bounded pending-command store refused this new command.
         virtual bool setParameter( NodeId node, uint32_t param, double value ) = 0;
@@ -1246,6 +1250,11 @@ namespace oscairn
         // Performance's own `transport.tempo` is the default when it is off.
         virtual void setKeepTempo( bool keep ) = 0;
         virtual bool keepTempo() const = 0;
+        // The control that selects scenes by value in every Performance with scenes (issue #15): "fader:8", or empty for none, the default.
+        // System-wide, saved in the engine's config; a Performance's own assignment of that control plays instead. A button or footswitch
+        // has no position to select by and is refused.
+        virtual void setSceneSelect( const std::string& control ) { ( void )control; throw std::invalid_argument( "not supported here" ); }
+        virtual std::string sceneSelect() const { throw std::invalid_argument( "not supported here" ); }
     };
 
     // RFC 0011's target editor: target `target` of control `macro` starts (or ends) where its

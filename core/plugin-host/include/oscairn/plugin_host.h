@@ -39,6 +39,7 @@ namespace oscairn
     enum class PropertyType { Unknown, Bool, Int, Long, Float, Double, String, Path };
     struct PropertyInfo { std::string uri, name; PropertyType type=PropertyType::Unknown; bool readable=false, writable=false; };
     struct PresetInfo { std::string uri, name; };
+    struct WidgetFeed { uint32_t revision = 0; std::optional<std::vector<float>> values; }; // see PluginHost::widgetFeed
 
     // Shared graph host contract. Events and metadata retain the existing CLAP-shaped
     // representation; format adapters translate at their boundary. Control methods
@@ -116,6 +117,9 @@ namespace oscairn
         virtual bool hasItemChoice() const noexcept { return false; }
         virtual void setItem(const std::string& /*picker*/, const std::string& /*type*/, const oscairn_item_t* /*item*/) { throw std::invalid_argument("Plugin does not support item choice"); }
         virtual std::optional<std::pair<std::string, std::string>> getItem(const std::string& /*picker*/) const { return {}; }
+        // Main thread. The numbers the plugin computes for a layout's widgets (oscairn.widget-data/draft-1, RFC 0051): the feed
+        // `name`, its values left out when they are still those of `known`. Empty: no such feed, or its worker did not answer in time.
+        virtual std::optional<WidgetFeed> widgetFeed(const std::string& /*name*/, std::optional<uint32_t> /*known*/) const { return {}; }
         virtual void saveState(const std::string&) { throw std::runtime_error("Plugin state saving is unsupported"); }
         virtual void loadState(const std::string&) { throw std::runtime_error("Plugin state restoration is unsupported"); }
         virtual std::vector<PresetInfo> presets() { return {}; }
@@ -276,12 +280,13 @@ namespace oscairn
     // bytes its loadable segments map from `program`, page-rounded; 0 on macOS (its footprint leaves clean code
     // out) or where the file cannot be read.
     uint64_t workerCodeBytes(const std::string& program);
-    // RFC 0025, Linux only: what the reliability level in OSCAIRN_RELIABILITY (set by the app from
+    // RFC 0025, Linux and Windows: what the reliability level in OSCAIRN_RELIABILITY (set by the app from
     // its profile; workers inherit it) asks of an Oscairn process at its start. At instrument and
     // pass-through: every page locked (mlockall; future pages too only under an unlimited
     // RLIMIT_MEMLOCK, since a finite one would turn later allocations into failures), and the process's place in
     // the out-of-memory killer's order (oom_score_adj: the engine -999, a worker 300). Returns what
-    // could not be done, empty when everything asked was done or nothing was asked.
+    // could not be done, empty when everything asked was done or nothing was asked. On Windows: the memory there is at
+    // the call, and at every level the process's timer held at 1 ms.
     std::string applyMemoryPolicy(int oomScoreAdj);
     // Linux only: ignores signal 42 (SIGRTMIN + 8), first thing in an Oscairn process's main. See
     // docs/fantom-0.md, "Signal 42": Roland's tickgen module keeps sending it to a stale pid.

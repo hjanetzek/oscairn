@@ -487,6 +487,7 @@ development; rebuild against the current headers.
 | Harmony (`oscairn.harmony`, `oscairn.harmony/draft`) | For harmonizers, chord memories and scripts: the part's key, scale and held chord | [harmony](https://github.com/oscairn/oscairn-clap/blob/main/docs/harmony.md) | Test fixture (`follower_fixture.cpp`) |
 | Sound assets (`oscairn.assets/draft-5`, `oscairn.asset-dependencies/draft-2`, `oscairn.item-choice/draft-1`) | For samplers and model plugins: the host resolves sample files, and Performances list their samples so they can be checked and moved between machines; draft 4 adds samples in Oscairn Sample Packs and waveforms by id (`sample:<id>`, `waveform:<id>`), a sample resolved to its pack and record offset by `resolve_sample` ([library archive](library-archive.md#samples-and-waveforms)); draft 5 lists the installed library items of a type (`item_count`, `item_get`: [models as library items](#models-as-library-items)); `oscairn.item-choice/draft-1` lets the host's picker hand a chosen item (or NULL for the built-in choice) to the plugin per picker on the main thread while audio runs (`set_item`, `get_item`) | [assets](https://github.com/oscairn/oscairn-clap/blob/main/docs/assets.md) | Legacy Sampler; asset libraries' preset providers (Oscairn Analog's factory patches); the sample fixture (`core/engine/tests/sample_fixture.cpp`) for draft 4; the stepped fixture (`core/clap-host/tests/Fixture.cpp`) for `item-choice` |
 | Hardware backends (`oscairn.hardware/draft`) | A backend of your own for a device's DSP, FPGA region or sound chip, with your CPU path for every other device, offline rendering and failures. Draft | The header, `core/clap-ext/include/oscairn-clap/hardware.h`; [below](#hardware-backends-draft) | Test fixture (`core/hardware/tests/hardware_fixture.cpp`) |
+| Data feeds for widgets (`oscairn.widget-data/draft-1`) | Numbers only the plugin can compute (a curve through its own law, a filter's response) for the custom widgets of its layout files | [widget-data](https://github.com/oscairn/oscairn-clap/blob/main/docs/widget-data.md); [below](#data-feeds-for-widgets) | Stepped fixture (`core/clap-host/tests/Fixture.cpp`) |
 | CLAP preset discovery | Presets listed in Oscairn's sound lists and prepared as instant-switch sounds | SDK [preset-discovery-plugin](https://github.com/oscairn/oscairn-clap/blob/main/docs/preset-discovery-plugin.md) | Basic Synth |
 
 The sections below are what the host does around them, which no single extension's page covers.
@@ -901,7 +902,7 @@ adds the parameters of its family (`fm`, `envelope`, `keymap`) to the page, whic
 editor's rich view then draws (a plugin without any is refused as unreadable; `waveform` is not
 drawn). The top bar's "Generated editor" toggle switches a plugin with a layout to the generated
 editor and back, for the time the screen is open (not yet remembered per device). Not yet drawn
-(#430): `image`, `logo`, `palette`, a detail's elements that are not controls, and layout-assigned
+(#430): `image`, `logo`, `palette` (a widget gets it), a detail's elements that are not controls, and layout-assigned
 screen knobs beyond that order. A plain parameter is referenced as its module with `field` `""` and
 `index` 0; where two plain parameters share a module that is ambiguous and the install check refuses
 it, so name one by its CLAP parameter id instead (`{ "id": 42 }`). On a layout page and on the
@@ -923,6 +924,45 @@ Use a vocabulary element or view first. When none draws what the plugin is, a ve
 ships, a `.slint` file in the layout folder's `widgets/`, with a fallback element drawn wherever the widget cannot be. For a whole custom
 editor, use [the plugin's window](#the-plugins-window), the escape hatch. The contract, library and `Theme`, data feeds,
 allow list and limits, testing, checklist, example and upstreaming: [Writing a widget](layout-widgets.md).
+
+### Data feeds for widgets
+
+A widget draws; it does not know the plugin's laws. `oscairn.widget-data/draft-1`
+(`core/clap-ext/include/oscairn-clap/widget-data.h`) lets the plugin compute numbers for it: named lists of floats, which a
+layout's `widget` element names in `data` and the widget reads as `data[0]`, `data[1]`...
+
+```cpp
+static const oscairn_plugin_widget_data_t feeds{
+    [](const clap_plugin_t*) -> uint32_t { return 1; },
+    [](const clap_plugin_t*, uint32_t, oscairn_feed_info_t* info) {
+        *info = {};
+        info->id = 1;
+        std::strcpy(info->name, "curve"); // the layout's "data": ["curve"]
+        info->max_length = 64;
+        info->follows = OSCAIRN_FEED_FOLLOWS_PARAMETERS;
+        return true;
+    },
+    [](const clap_plugin_t* p, clap_id, float* out, uint32_t capacity) -> uint32_t {
+        return self(p).envelopeCurve(out, capacity); // its own segment law
+    }};
+```
+
+- **All three functions are the main thread's.** `feed_read` may run beside `process()`, so numbers `process()` writes need
+  your own hand-over (an atomic, a triple buffer), never a lock the audio thread takes.
+- **The list is fixed.** The host asks `feed_count` and `feed` once, after `init`: at most 16 feeds, 1 to 4,096 floats
+  each, 16,384 in all. It leaves out a feed over a limit, without a name, or with another's name or id, and refuses a
+  plugin whose table lacks a function.
+- **What it follows.** A feed that follows the parameters is read again while it is shown, with no call from you. One that
+  follows the state is read again only after `feed_changed(host, id)` (from `clap_host.get_extension`), which any
+  thread may call, `process()` included: it sets a flag.
+- **It costs nothing unseen.** The host reads a feed at most 30 times a second and only while something asks for it: a page
+  showing a widget that names it.
+- **Be quick.** A plugin in a worker has 50 ms for a read. Past that the widget keeps its last numbers, and other
+  main-thread requests to the plugin wait for the read to end; the sound goes on. Compute what is slow elsewhere and hand over the result.
+- **Not for state or for positions.** What a Performance must keep is a parameter or in the state. A voice's place on
+  its envelope or a playhead moves with every block; the channel for those is not built yet (#394).
+
+To test one, ask for it with `widgets.data` ([control protocol](control-protocol.md)) and look at the numbers.
 
 ### Rich views for Oscairn's engines
 

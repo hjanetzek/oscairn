@@ -29,15 +29,28 @@ export component Envelope inherits OscairnWidget {
     property <length> stop: root.half + root.inset + root.values[1] * root.span;
 
     Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    // A path for each half, so that a change repaints its half and not the whole widget. Each is a stroke wider than its
+    // half, because a path is drawn half a stroke inside its rectangle: the two meet at the middle.
     Path {
+        x: 0;
+        width: root.half + Theme.stroke;
         stroke: Theme.accent;
         stroke-width: Theme.stroke;
-        viewbox-width: root.width / 1px;
+        viewbox-width: self.width / 1px;
         viewbox-height: root.height / 1px;
         MoveTo { x: root.inset / 1px; y: root.bottom / 1px; }
         LineTo { x: root.peak / 1px; y: root.top / 1px; }
         LineTo { x: root.half / 1px; y: root.top / 1px; }
-        LineTo { x: root.stop / 1px; y: root.bottom / 1px; }
+    }
+    Path {
+        x: root.half - Theme.stroke;
+        width: root.half + Theme.stroke;
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: self.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: 0; y: root.top / 1px; }
+        LineTo { x: (root.stop - root.half + Theme.stroke) / 1px; y: root.bottom / 1px; }
     }
     // The handles: a touch takes the cursor to its stop, and a drag sets the value in one gesture.
     for h[i] in [{ x: root.peak, y: root.top }, { x: root.stop, y: root.bottom }]: Rectangle {

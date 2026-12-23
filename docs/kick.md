@@ -16,7 +16,7 @@ it on an emulator or an EVK, and what to expect, as of November 8, 2026.
   front panel drawn on a computer screen (with the geometry of chillbeast's KickEM simulator
   board), for trying the KICK's flow on a desktop.
 - **A Linux image** ([os/](../os/README.md)) built with Buildroot for QEMU's generic ARM64
-  machine. It boots straight into Oscairn full screen under X11. It is **not** built for the
+  machine. It boots straight into the Rust UI, full screen, with no X server. It is **not** built for the
   KICK's board.
 - **An image for the i.MX8M Mini EVK** (`oscairn_imx8mm_evk_defconfig`,
   [os/](../os/README.md#imx8m-mini-evk)), NXP's reference board for the KICK's SoC: the same
@@ -50,7 +50,7 @@ sequencer through the Basic Synth and the Delay.
   touchscreen as a pointer, MIDI inputs ALSA lists (every one plays), and a mouse or keyboard. On a computer, the `kick` layout's
   drawn controls work with the mouse.
 - **The KICK's audio codec, display and touch controller:** nothing is specific to them; the app
-  uses what ALSA and X11 provide. It opens ALSA's default device; the profile asks for
+  uses what ALSA, KMS and libinput provide. It opens ALSA's default device; the profile asks for
   128-frame blocks, the device may choose another size (the log says which), and the profile's
   `rates` are not applied (a profile's `audio.device` can name the device and force its rate,
   as the FANTOM-07's does; the KICK's does not yet).

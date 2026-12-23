@@ -18,7 +18,8 @@ Checked when built and tested; the sections below say how.
   plugin workers as separate processes again, the control socket over a named pipe with
   per-user access (#167)
 - [ ] 4. Real-time audio on Windows: MMCSS thread priority, timer resolution, page locking (#167)
-- [ ] 5. Plugin windows embedded by HWND, and the scanner's isolated helper processes (#169)
+- [ ] 5. Plugin windows embedded by HWND, and the scanner's isolated helper processes (#169): built, with tests in
+  kick-clap-host; to check on a Windows 11 machine with a real plugin's editor
 - [ ] 6. `windows-x86_64` builds in packages and plugin CI; the Windows CI job green, including
   the Dexed, Surge XT and sfizz forks building CLAP for Windows (#169)
 
@@ -136,30 +137,37 @@ documentation, which gains a Windows paragraph.
 
 `makeRealtime` (`core/plugin-host/src/Worker.cpp:60-71`) gains its third branch:
 `AvSetMmThreadCharacteristics` with the `Pro Audio` task, and `AvSetMmThreadPriority` above the
-pool threads. The engine's and worker's block pacing asks Windows to hold the system timer at
-1 ms while playing (`timeBeginPeriod`; how that behaves on current Windows 11, where the
-kernel's timer granularity changed, is to check at step 4). Page locking (`mlockall`,
-`core/plugin-host/src/plugin_host.cpp:254-262`, and the recorder's `mlock`) becomes best-effort
-`VirtualLock`, reported as "memory not locked" exactly as today when it fails. `oom_score_adj`
-has no Windows equivalent and is reported as not done, which the code's existing
-return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
-`core/plugin-host/include/oscairn/plugin_host.h:171`).
+pool threads.
+
+Built, not yet run on a Windows machine (#167): the engine and each worker hold the system timer
+at 1 ms from their start (`timeBeginPeriod`, per process since Windows 10 2004), and tell Windows
+not to take that or the processor's speed back from a process with no window in sight
+(`SetProcessInformation`, `ProcessPowerThrottling`), which Windows 11 otherwise may. At the
+reliability levels that ask for it, `applyMemoryPolicy` locks the memory the process has then
+(`VirtualLock`, the working set's minimum raised for it, since that bounds what can be locked) and
+says what it could not lock; Windows has no `mlockall` for memory allocated later and no
+`oom_score_adj`, and it says that too. The Rust recorder's ring is locked the same way, at every
+level and best effort, as with `mlock`. All of it is in `core/engine/rust/src/worker/sys_windows.rs`.
 
 ### Plugin loading, scanning and windows
 
 - Loading: `LoadLibraryW` + `clap_entry` from `GetProcAddress` is already built
   (`core/clap-host/src/Internal.h:48-50`); step 1 runs it for real.
-- Scanning: `runHelper` becomes the job-object child of the new layer — timeout, stderr tail and
-  the never-outlive-the-host rule — and the `#ifdef` at
-  `core/clap-host/src/Discovery.cpp:281` goes away. The scanner tools' `RLIMIT_AS` becomes the
-  job's memory limit (`core/plugin-host/src/scan.cpp:23-24`).
+- Scanning: the helper (`oscairn-plugin-scan`) puts itself in a Job Object of its own before it
+  loads anything (`confine`, `core/clap-host/rust/src/isolated.rs`): 1 GiB committed per process in
+  place of `RLIMIT_AS`, and `KILL_ON_JOB_CLOSE` with the helper holding the only handle, so what a
+  plugin started ends with the helper however it ends. The helper does it, not its launcher: no plugin
+  code can run before it, and the engine's launcher and the UI's (`ui/src/scan.rs`) need nothing. The
+  timeout and the stderr tail are the POSIX run's; the helper ends itself when its stdin pipe breaks.
 - Windows: `CLAP_WINDOW_API_WIN32` and floating windows already work; what is missing is the
   host's own window with an `HWND` for `gui->set_parent`, the Windows peer of `Window.mm`. JUCE
   already owns such windows in the desktop app, so this is a `Window` implementation whose
   `view()` is the content `HWND`, handed to the plugin through `gui->set_parent` as CLAP's `gui.h` describes for `win32`, which
   embeds its window with [`SetParent`](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setparent).
-  Resize, scale and the DPI difference between logical and physical pixels follow CLAP's
-  `win32` (logical size) API.
+  CLAP's `win32` sizes are physical pixels (`gui.h`): the window is per-monitor DPI aware, the plugin
+  is told the scale (`gui->set_scale`) before it gives its size and again on `WM_DPICHANGED`. Built in
+  `core/clap-host/rust/src/window.rs`. While the person drags or resizes such a window, Windows runs its
+  own loop on the worker's main thread: audio plays on, requests to that worker wait until the button is up.
 
 ### Paths, names, line endings and the `windows-x86_64` platform
 
@@ -167,7 +175,8 @@ return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
   (`SHGetKnownFolderPath(FOLDERID_RoamingAppData)`), with `OSCAIRN_DATA_HOME` still winning
   (`core/control/src/library.cpp:95`). `%LOCALAPPDATA%` for the plugin store would split one
   library across two roots; it stays one folder.
-- Names: `Library::newFolder` already maps everything outside letters, digits, space, `-` and
+- Names (the Rust Library does all of this; the C++ one, which the shipped engine still uses, only
+  the mapping): `Library::newFolder` already maps everything outside letters, digits, space, `-` and
   `_` to `_` (`core/control/src/library.cpp:371-372`), so no Sound or Performance folder made by
   Oscairn holds a Windows-forbidden character. Three gaps remain and are fixed at the same place:
   Windows reserved device names (`CON`, `PRN`, `NUL`, `COM1`… case-insensitive) collide with the
@@ -219,8 +228,10 @@ return-what-could-not-be-done shape already handles (`applyMemoryPolicy`,
 - Whether to enable JUCE's ASIO support in the desktop app (the ASIO SDK has its own license
   terms, to check against the AGPL), and what the Settings app's Audio page shows
   when a device offers both WASAPI and ASIO.
-- Whether the job-object commit limit or a per-allocation cap matches RFC 0025's resident-memory
-  budget better; measure against `worker-bench` at step 3.
+- How well the supervisor's reading of a worker's commit matches RFC 0025's resident-memory
+  budget; measure with `worker-bench`. The supervisor holds a worker to its limit. A Job Object of
+  the worker's own refuses what it commits past four times that, for allocations faster than the
+  supervisor; it follows the limit as the plugins' declarations move it.
 - 32-bit and ARM64 Windows: only x86_64 is planned; whether ARM64 matters enough to keep the
   layer free of x86 assumptions costs one extra CI job, not a design change.
 

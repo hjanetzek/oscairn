@@ -1,0 +1,12 @@
+// Stops that follow the values: each handle's stop is where its value draws it, named by its side, and a third is there
+// while the last value is over a half. Past 0.96 (which the trial's values never reach) the first is off the widget.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Moving inherits OscairnWidget {
+    in property <[float]> values;
+    property <float> first: root.values[0] > 0.96 ? 2 : root.values[0] * 0.8;
+    property <Stop> a: { x: root.first, y: 0, w: 0.2, h: 0.5, label: root.values[0] < 0.5 ? "Left" : "Right", kind: "value", index: 0 };
+    property <Stop> b: { x: root.values[1] * 0.8, y: 0.5, w: 0.2, h: 0.5, label: "Second", kind: "value", index: 1 };
+    property <Stop> c: { x: 0, y: 0, w: 0.2, h: 0.5, label: "Third", kind: "value", index: 2 };
+    out property <[Stop]> stops: root.values[3] > 0.5 ? [root.c, root.a, root.b] : [root.a, root.b];
+    Rectangle { x: root.first * root.width; width: root.width / 5; height: root.height / 2; background: Theme.accent; }
+}

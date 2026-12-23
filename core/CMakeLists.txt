@@ -139,9 +139,10 @@ add_dependencies(oscairn_engine_core oscairn_engine_core_build)
 if(APPLE)
     set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "-framework AppKit;-framework Foundation;-framework CoreFoundation;-lobjc")
 elseif(WIN32)
-    # Rust's standard library on windows-msvc (rustc --print native-static-libs), and the plugin worker's MMCSS and timer
-    # resolution (avrt, winmm): the library is one object, so every program linking it resolves them.
-    set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "kernel32;advapi32;ntdll;userenv;ws2_32;dbghelp;avrt;winmm")
+    # Rust's standard library on windows-msvc (rustc --print native-static-libs), the plugin worker's MMCSS and timer
+    # resolution (avrt, winmm), and the CLAP host's windows for editors (user32): the library is one object, so every program
+    # linking it resolves them.
+    set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "kernel32;advapi32;ntdll;userenv;ws2_32;dbghelp;avrt;winmm;user32")
 endif()
 if(OSCAIRN_LV2 AND OSCAIRN_LV2_HOST STREQUAL "rust")
     # The staticlib holds rust_lv2_* when enabled, which reference lilv_*; staticlibs do not carry #[link].
@@ -167,8 +168,7 @@ target_compile_options(oscairn-local-transport-test PRIVATE "$<IF:$<CXX_COMPILER
 add_test(NAME control-local-transport COMMAND oscairn-local-transport-test)
 set_tests_properties(control-local-transport PROPERTIES TIMEOUT 30)
 
-# The plugin host and the engine build with MSVC too (RFC 0041 steps 3 and 7), the plugin worker with them; the scan
-# helper is POSIX's so far.
+# The plugin host and the engine build with MSVC too (RFC 0041 steps 3, 5 and 7), the plugin worker and the scan helper with them.
 find_package(Threads REQUIRED)
 add_library(oscairn_plugin_host STATIC plugin-host/src/plugin_host.cpp plugin-host/src/unavailable_plugin.cpp plugin-host/src/discovery.cpp plugin-host/src/assets.cpp
     plugin-host/src/samples.cpp plugin-host/src/worker_common.cpp plugin-host/src/rust_worker_host.cpp)
@@ -284,11 +284,9 @@ function(oscairn_worker_transcripts)
         ENVIRONMENT "OSCAIRN_WORKER_RECORD=${transcripts}|${CMAKE_BINARY_DIR}/worker-vectors/${target}|$<TARGET_FILE:oscairn-plugin-worker>|${CMAKE_BINARY_DIR}|${PROJECT_SOURCE_DIR}")
 endfunction()
 
-if(NOT WIN32) # RFC 0041 step 9
 add_executable(oscairn-plugin-scan plugin-host/src/scan.cpp plugin-host/src/extract.cpp)
 target_link_libraries(oscairn-plugin-scan PRIVATE oscairn_plugin_host)
 install(TARGETS oscairn-plugin-scan RUNTIME DESTINATION bin)
-endif()
 
 add_library(oscairn_engine STATIC
     engine/src/chain.cpp
@@ -529,6 +527,11 @@ target_include_directories(oscairn-item-choice-test PRIVATE clap-host/tests)
 target_link_libraries(oscairn-item-choice-test PRIVATE oscairn_plugin_host)
 add_test(NAME item-choice COMMAND oscairn-item-choice-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(item-choice PROPERTIES TIMEOUT 30)
+add_executable(oscairn-widget-data-test engine/tests/widget_data.cpp)
+target_include_directories(oscairn-widget-data-test PRIVATE clap-host/tests)
+target_link_libraries(oscairn-widget-data-test PRIVATE oscairn_plugin_host)
+add_test(NAME widget-data COMMAND oscairn-widget-data-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(widget-data PROPERTIES TIMEOUT 30)
 # A worker writing huge sizes into the shared block: the engine keeps its own.
 oscairn_rust_worker(oscairn-size-hostile-worker oscairn_size_hostile_worker_main)
 add_test(NAME worker-host COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker>

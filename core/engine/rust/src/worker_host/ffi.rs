@@ -442,6 +442,21 @@ pub unsafe extern "C" fn oscairn_worker_host_get_item(
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_widget_feed(
+    n: *const Node,
+    name: *const c_char,
+    size: usize,
+    known: *const u32,
+    revision: *mut u32,
+    values: *mut f32,
+    count: *mut u32,
+) -> c_int {
+    // SAFETY: the face's node and name, and its revision or null.
+    let feed = unsafe { node(n).widget_feed(bytes(name, size), known.as_ref().copied()) }.ok().flatten();
+    // SAFETY: the face's revision, count and OSCAIRN_WIDGET_DATA_MAX_LENGTH floats.
+    unsafe { oscairn_clap_host::feed_out(feed, revision, values, count) }
+}
+#[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_show_window(n: *const Node, show: bool, title: *const c_char, size: usize) -> bool {
     // SAFETY: the face's node and string.
     ok(unsafe { node(n).show_window(show, bytes(title, size)) }, |_| {})
@@ -715,6 +730,16 @@ pub unsafe extern "C" fn oscairn_worker_host_prestart(
     // SAFETY: the caller's string.
     let program = String::from_utf8_lossy(unsafe { bytes(program, size) }).into_owned();
     super::prestart(&program, rate, frames, memory_limit, chain, count);
+}
+/// applyMemoryPolicy on Windows: what could not be done goes to `to`.
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_apply_memory_policy(oom_score_adj: i32, to: Keep, context: *mut c_void) {
+    let missed = crate::worker::sys::apply_memory_policy(oom_score_adj);
+    if let Some(to) = to {
+        // SAFETY: the caller's callback; our bytes for the call.
+        unsafe { to(context, missed.as_ptr(), missed.len()) };
+    }
 }
 #[no_mangle]
 pub extern "C" fn oscairn_worker_host_drop_spares() {

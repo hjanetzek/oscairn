@@ -206,6 +206,13 @@ namespace oscairn
         // or for a control with a function, each part's.
         auto overridden = [&](ResolvedControl& r) {
             for(const auto layer : {AssignmentLayer::Override, AssignmentLayer::Sound})
+            {
+                // Between them the system-wide scene select, which with no scene to choose leaves the control to the layers below.
+                if(layer == AssignmentLayer::Sound && r.layer != AssignmentLayer::Override && r.control == s.sceneSelect && !s.scenes.empty())
+                {
+                    r.target = {Assignment::Kind::Scene, 0, 0, 0}; r.layer = AssignmentLayer::System; r.label = assignmentName(s, r.target); r.bank.clear();
+                    return;
+                }
                 for(const auto& o : s.overrides)
                 {
                     if(layer == AssignmentLayer::Sound && r.layer == AssignmentLayer::Override) return; // the Performance's replaces the Sounds'
@@ -218,6 +225,7 @@ namespace oscairn
                     r.target = o.target; r.layer = layer; r.label = name; r.bank.clear(); r.passes = o.passes && layer == AssignmentLayer::Override;
                     if(layer == AssignmentLayer::Sound) return;
                 }
+            }
         };
         std::map<std::string, uint32_t> numbers; // per identity, across groups
         const auto order = faderOrder(s);
@@ -439,6 +447,17 @@ namespace oscairn
         if(part && !(inputFor(findPart(part), assignments_) == before)) { buildParts(); syncWires(); } // the part's zones follow which controllers a Sound's assignment replaces
     }
 
+    bool validSceneSelect(const std::string& control) { return control.empty() || (validPhysicalControl(control) && !pressControl(control)); }
+
+    // System-wide, kept in the engine's data folder beside keep-tempo: not the Performance's, so no undo step.
+    void Session::setSceneSelect(const std::string& control)
+    {
+        if(!validSceneSelect(control)) throw std::invalid_argument("scenes are selected by value: a physical control other than a button or footswitch, or none");
+        writeAtomically(dataHome() / "scene-select", control + "\n");
+        sceneSelect_ = control;
+        controllers_->invalidate();
+    }
+
     void Session::resetControl(const std::string& control)
     {
         if(!validPhysicalControl(control)) throw std::invalid_argument("not a physical control");
@@ -464,6 +483,7 @@ namespace oscairn
             case AssignmentLayer::Convention: return "convention";
             case AssignmentLayer::Effects: return "effects";
             case AssignmentLayer::Editor: return "editor";
+            case AssignmentLayer::System: return "system";
             case AssignmentLayer::None: break;
             }
             return "";

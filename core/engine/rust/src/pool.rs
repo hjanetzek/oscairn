@@ -642,6 +642,14 @@ impl Host {
             Host::Context(c) => c.engine.host.get_item(picker),
         }
     }
+    /// A feed for the layout's widgets (RFC 0051), of the sound that plays now as the pickers are.
+    pub fn widget_feed(&self, name: &str, known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        match self {
+            Host::Direct(h) => h.widget_feed(name, known),
+            Host::Pool(p) => p.selected_host().widget_feed(name, known),
+            Host::Context(c) => c.engine.host.widget_feed(name, known),
+        }
+    }
 
     pub fn load_state(&self, path: &str) -> Result<(), Failure> {
         match self {

@@ -19,7 +19,7 @@ use super::performance::{assets_root, missing_items_of, saved_item_dependencies,
 use super::{samples, Session};
 use crate::files::info::{self, Origin};
 use crate::files::item_types::{self, ItemType};
-use crate::files::library::{remove_stale_staging, staging_folder};
+use crate::files::library::{remove_stale_staging, reserved_name, staging_folder};
 use crate::files::packages::{self, Lists, Withdrawal};
 use crate::files::repository::{self, Seen};
 use crate::files::setlist;
@@ -842,18 +842,6 @@ const MAX_ITEMS_PER_PART: usize = 65_536;
 const MAX_DORMANT_PATH_DEPTH: usize = 8;
 const MAX_DORMANT_ITEM_FILES: usize = 1024;
 const MAX_DORMANT_FILE_BYTES: u64 = 64 << 20;
-
-fn reserved_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    let bytes = upper.as_bytes();
-    bytes.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && matches!(bytes.get(3), Some(b'1'..=b'9'))
-}
 
 fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files: &[(String, String)], known_types: &[ItemType]) -> Result<StagedLibrary, String> {
     if part.items.len() > MAX_ITEMS_PER_PART {

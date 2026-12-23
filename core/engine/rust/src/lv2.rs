@@ -326,6 +326,9 @@ impl Lv2Plugin {
     pub fn get_item(&self, _picker: &str) -> Result<Option<(String, String)>, Failure> {
         Ok(None)
     }
+    pub fn widget_feed(&self, _name: &str, _known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        None
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         Vec::new()
     }

@@ -36,11 +36,10 @@ option(OSCAIRN_ROLAND_FANTOM0 "Read a Roland FANTOM-0's panel and keys in the en
 # over the toolchain's -O2: the device's cores run the engine thread's code about 2.4 times faster. The app's
 # own sources and the plugins keep the build's level; no floating-point option changes.
 option(OSCAIRN_AUDIO_O3 "Compile the audio path at -O3" OFF)
-# Everything that still needs POSIX (RFC 0041): the plugin worker and scanner, the control library with its tests and
-# tools, the CLAP tools, hosts/ and devices/. Off, the build is what builds with MSVC so far, as the Windows CI job builds
-# it: the Rust CLAP host and engine core, the plugin host and engine (plugins in the engine's process) with their tests,
-# the hardware services, samplepack and the first-party plugins. On by default; off only until RFC 0041 ports these.
-option(OSCAIRN_POSIX_HOST "Build the parts not yet ported to Windows (RFC 0041): the plugin worker, control, hosts/ and devices/" ON)
+# Everything that still needs POSIX (RFC 0041): the control tests that use the plugin worker or POSIX processes, the CLAP
+# tools, hosts/' POSIX tests, the Rust SDK's and devices/. Off, the build is what builds with MSVC so far, as the Windows CI
+# job builds it (.github/workflows/ci.yml lists it). On by default; off only until RFC 0041 ports these.
+option(OSCAIRN_POSIX_HOST "Build the parts not yet ported to Windows (RFC 0041): the CLAP tools, the POSIX tests and devices/" ON)
 set(OSCAIRN_LV2_EXAMPLE_DIR "" CACHE PATH "Optional upstream LV2 example bundles for integration tests")
 set(OSCAIRN_LV2_SOURCE_DIR "" CACHE PATH "Optional LV2 source checkout for unmodified eg-sampler Worker tests")
 

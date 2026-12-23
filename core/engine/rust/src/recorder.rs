@@ -158,10 +158,14 @@ fn munlock_slice(data: &[AtomicU32]) {
     }
 }
 
-#[cfg(not(unix))]
-fn mlock_slice(_data: &[AtomicU32]) {}
-#[cfg(not(unix))]
-fn munlock_slice(_data: &[AtomicU32]) {}
+#[cfg(windows)]
+fn mlock_slice(data: &[AtomicU32]) {
+    crate::worker::sys::lock_memory(data); // best effort, as above
+}
+#[cfg(windows)]
+fn munlock_slice(data: &[AtomicU32]) {
+    crate::worker::sys::unlock_memory(data);
+}
 
 struct Ring {
     data: Box<[AtomicU32]>,         // interleaved f32 bits, `capacity` frames; frame t at t % capacity

@@ -52,6 +52,7 @@ fn answer(play: &mut crate::play::Screen, values: &[(u64, u32, f64)]) {
             let result = match (m, &k) {
                 ("params.list", Request::List(node)) => list(*node),
                 ("assignments.get", _) => json!({"assignments": [], "unlinked": [], "physicalControls": {}}),
+                ("controllers.sceneSelect", _) => json!({"control": ""}),
                 ("params.get", _) => json!({"values": values.iter().map(|(n, id, v)| json!({"node": n, "param": id, "value": v})).collect::<Vec<_>>()}),
                 ("params.text", Request::Text(..)) => json!({"text": format!("{:.2}", p["value"].as_f64().unwrap())}),
                 _ => json!({}),
@@ -321,6 +322,24 @@ fn the_knobs_are_reached_and_changed_without_touch() {
     assert_eq!(cursors(&rig).1, Some(1), "back up into the row at its last knob");
     rig.play.act(Action::Cancel(None));
     assert_eq!(cursors(&rig), (None, None, None), "Cancel drops the cursor");
+}
+
+// The control that selects scenes in every Performance (`controllers.sceneSelect`, #15), chosen on the Panel screen, is
+// what its tile says; None gives the knob back. The FANTOM's own row is a screen group's, so this is a row of assign knobs.
+#[test]
+fn the_scene_select_shows_on_its_knob() {
+    let mut rig = Rig::new();
+    rig.play.knobs(vec![]);
+    rig.play.graph(&graph());
+    assert!(rig.asked().iter().any(|a| a.0 == Some(Request::SceneSelect) && a.1 == "controllers.sceneSelect" && a.2 == json!({})));
+    let mut first = |control: &str| {
+        rig.play.reply(PlayRequest::Knobs(Request::SceneSelect), Ok(json!({"control": control})));
+        rig.frame();
+        rig.tiles()[0].name.to_string()
+    };
+    assert_eq!(first(""), "Super");
+    assert_eq!(first("knob:1"), "Scene by value");
+    assert_eq!(first(""), "Super");
 }
 
 // Learn (A11): the top bar's action turns it on; a control moved on the panel (the engine's `controllers`

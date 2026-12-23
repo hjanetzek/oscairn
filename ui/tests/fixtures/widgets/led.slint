@@ -1,0 +1,7 @@
+// A widget whose stop follows a feed.
+import { OscairnWidget, Stop } from "@oscairn/widget-1.slint";
+export component Led inherits OscairnWidget {
+    in property <[[float]]> data;
+    property <bool> high: data[0][0] > 0.5;
+    out property <[Stop]> stops: [{ x: high ? 0.5 : 0, y: 0, w: 0.5, h: 1, label: high ? "High" : "Low", kind: "value", index: 0 }];
+}

@@ -18,6 +18,8 @@ pub enum Request {
     /// params.list of a node.
     List(u64),
     Assignments,
+    /// controllers.sceneSelect: the control selecting scenes in every Performance.
+    SceneSelect,
     Values,
     /// params.text of a node's parameter at a value (its bits).
     Text(u64, u32, u64),
@@ -68,6 +70,7 @@ pub struct Row {
     can_learn: bool,
     graph: Value,
     overrides: Vec<Override>,
+    scene_select: String,
     /// A node's parameters, and the revision they were read at; the revisions asked for.
     lists: HashMap<u64, (u64, Vec<Param>)>,
     asked: HashMap<u64, u64>,
@@ -128,6 +131,7 @@ impl Row {
             can_learn,
             graph: Value::Null,
             overrides: vec![],
+            scene_select: String::new(),
             lists: HashMap::new(),
             asked: HashMap::new(),
             source: Source::default(),
@@ -199,6 +203,7 @@ impl Row {
     fn rebuild(&mut self) {
         let lists = &self.lists;
         self.source = Source::from_graph(&self.graph, self.overrides.clone(), &|n| lists.get(&n).map(|(_, l)| knobs::assignable(l)));
+        self.source.scene_select.clone_from(&self.scene_select);
     }
 
     /// graph.get: the parts, controls and scenes; each plugin's parameters read when new or changed; the
@@ -219,6 +224,7 @@ impl Row {
         }
         if self.overridable() {
             self.out.push((Request::Assignments, "assignments.get", json!({})));
+            self.out.push((Request::SceneSelect, "controllers.sceneSelect", json!({})));
         }
         self.rebuild();
         self.resolve();
@@ -296,6 +302,14 @@ impl Row {
                 let overrides = Override::parse(&r);
                 if overrides != self.overrides {
                     self.overrides = overrides;
+                    self.rebuild();
+                    self.resolve();
+                }
+            }
+            (Request::SceneSelect, Ok(r)) => {
+                let control = r["control"].as_str().unwrap_or_default();
+                if control != self.scene_select {
+                    self.scene_select = control.into();
                     self.rebuild();
                     self.resolve();
                 }

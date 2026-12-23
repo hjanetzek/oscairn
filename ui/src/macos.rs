@@ -3,7 +3,7 @@
 //! started left running; the delegate winit makes has no `applicationShouldTerminate:`, so one is added to its class that cancels
 //! the termination and asks (shell.rs); the UI ends itself, and its engine with it, once the question is answered.
 
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, msg_send, sel};
 
 /// What the system's terminate gets back: `NSTerminateCancel` while the UI is there to ask and end itself, else `NSTerminateNow`.
@@ -49,6 +49,46 @@ extern "C" fn open_window(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) 
     });
 }
 
+extern "C" fn edit_history(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    // SAFETY: the sender is the menu item whose action this is.
+    let tag: isize = if sender.is_null() { return } else { unsafe { msg_send![sender, tag] } };
+    let _ = slint::invoke_from_event_loop(move || crate::windows::history(tag == 1));
+}
+
+/// AppKit asks as a menu opens or its key is pressed: Undo and Redo are dimmed where the window in front does not offer them.
+extern "C" fn validate_item(_this: &AnyObject, _cmd: Sel, item: *mut AnyObject) -> Bool {
+    if item.is_null() {
+        return Bool::NO;
+    }
+    // SAFETY: the item is the menu item asked about.
+    let (action, tag): (Option<Sel>, isize) = unsafe { (msg_send![item, action], msg_send![item, tag]) };
+    Bool::new(action != Some(sel!(editHistory:)) || crate::windows::offers_history(tag == 1))
+}
+
+/// The Edit menu, after the app's: Undo and Redo of the window in front.
+unsafe fn add_edit_menu(delegate: *mut AnyObject, main: *mut AnyObject) -> bool {
+    if !add_action(delegate, sel!(editHistory:), edit_history) {
+        return false;
+    }
+    let validate: unsafe extern "C" fn() = std::mem::transmute(validate_item as extern "C" fn(&AnyObject, Sel, *mut AnyObject) -> Bool);
+    objc2::ffi::class_addMethod((*delegate).class() as *const _ as *mut _, sel!(validateMenuItem:).as_ptr(), Some(validate), c"B@:@".as_ptr());
+    let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+    let menu: *mut AnyObject = msg_send![menu, initWithTitle: ns_string(c"Edit")];
+    // (A capital letter is the key with Shift.)
+    for (tag, title, key) in [(0isize, c"Undo", c"z"), (1, c"Redo", c"Z")] {
+        let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+        let item: *mut AnyObject = msg_send![item, initWithTitle: ns_string(title), action: sel!(editHistory:), keyEquivalent: ns_string(key)];
+        let _: () = msg_send![item, setTarget: delegate];
+        let _: () = msg_send![item, setTag: tag];
+        let _: () = msg_send![menu, addItem: item];
+    }
+    let holder: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+    let holder: *mut AnyObject = msg_send![holder, initWithTitle: ns_string(c"Edit"), action: None::<Sel>, keyEquivalent: ns_string(c"")];
+    let _: () = msg_send![holder, setSubmenu: menu];
+    let _: () = msg_send![main, insertItem: holder, atIndex: 1isize];
+    true
+}
+
 /// The Window menu's items in multi-window mode: Home's window and each app's (Settings is the app menu's).
 const WINDOW_MENU: [(&std::ffi::CStr, Option<&str>); 5] =
     [(c"Home", None), (c"Performance", Some("oscairn.performance")), (c"Library", Some("oscairn.library")), (c"Setlist", Some("oscairn.setlist")), (c"Recordings", Some("oscairn.recordings"))];
@@ -64,14 +104,17 @@ unsafe fn ns_string(text: &std::ffi::CStr) -> *mut AnyObject {
     msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()]
 }
 
-/// Multi-window mode: a Window menu (AppKit's own, which lists the open windows too) with Minimize and each window to open
-/// or bring forward.
+/// Multi-window mode: a Window menu (AppKit's own, which lists the open windows too) with Close (the window's close box: an app's
+/// window hides, Home's asks the quit question), Minimize and each window to open or bring forward.
 unsafe fn add_window_menu(app: *mut AnyObject, delegate: *mut AnyObject, main: *mut AnyObject) -> bool {
     if !add_action(delegate, sel!(openWindow:), open_window) {
         return false;
     }
     let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
     let menu: *mut AnyObject = msg_send![menu, initWithTitle: ns_string(c"Window")];
+    let close: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+    let close: *mut AnyObject = msg_send![close, initWithTitle: ns_string(c"Close"), action: sel!(performClose:), keyEquivalent: ns_string(c"w")];
+    let _: () = msg_send![menu, addItem: close];
     let minimize: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
     let minimize: *mut AnyObject = msg_send![minimize, initWithTitle: ns_string(c"Minimize"), action: sel!(performMiniaturize:), keyEquivalent: ns_string(c"m")];
     let _: () = msg_send![menu, addItem: minimize];
@@ -92,9 +135,11 @@ unsafe fn add_window_menu(app: *mut AnyObject, delegate: *mut AnyObject, main: *
     true
 }
 
-/// The app menu's "Settings…" (Command-comma), after About and its separator: the Settings window; in multi-window mode also
-/// the Window menu (`add_window_menu`). The delegate the winit
-/// event loop made takes the action; false until the menu and the delegate are there.
+/// The app menu's "Settings…" (Command-comma), after About and its separator: the Settings window; the Edit menu
+/// (`add_edit_menu`); in multi-window mode also the Window menu (`add_window_menu`). The delegate the winit
+/// event loop made takes the action; false until the menu and the delegate are there. Slint makes a default menu bar for each
+/// window and puts it up as the window takes the focus, so this is done again then (windows.rs `follow_window`); a menu bar
+/// that has the items is left as it is.
 pub fn install_menu() -> bool {
     // SAFETY: AppKit's shared application, its main menu and delegate on the main thread (a Slint timer's); the method added has
     // the signature of an action, `void (id, SEL, id)`; the title and key are autoreleased NSStrings AppKit copies.
@@ -120,6 +165,10 @@ pub fn install_menu() -> bool {
         {
             return false;
         }
+        let there: isize = msg_send![app_menu, indexOfItemWithTarget: delegate, andAction: sel!(openSettings:)];
+        if there >= 0 {
+            return true;
+        }
         let title: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"Settings…".as_ptr()];
         let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c",".as_ptr()];
         let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
@@ -129,6 +178,7 @@ pub fn install_menu() -> bool {
         // Command is the key equivalent's default modifier.
         let _: () = msg_send![app_menu, insertItem: item, atIndex: 2isize];
         let _: () = msg_send![app_menu, insertItem: separator, atIndex: 3isize];
+        add_edit_menu(delegate, menu);
         if crate::windows::multi() {
             add_window_menu(app, delegate, menu);
         }

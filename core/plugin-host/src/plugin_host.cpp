@@ -3,6 +3,7 @@
 #include "StateFiles.h"
 #include "clap_host.h"
 #include <kick_clap/Discovery.h>
+#include <oscairn-clap/widget-data.h>
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
@@ -20,6 +21,7 @@
 #include <thread>
 #ifdef _WIN32
 #include "posix_win32.h"
+#include "worker_host.h"
 #include <psapi.h>
 #else
 #include <unistd.h>
@@ -195,6 +197,14 @@ namespace oscairn
                 char id[65]{}, sha256[65]{};
                 if (!checked(rust_clap_get_item(host, picker.c_str(), id, sha256))) return {};
                 return std::pair<std::string, std::string>{id, sha256};
+            }
+            std::optional<WidgetFeed> widgetFeed(const std::string& name, std::optional<uint32_t> known) const override {
+                std::vector<float> values(OSCAIRN_WIDGET_DATA_MAX_LENGTH); uint32_t revision = 0, count = 0;
+                const int got = rust_clap_widget_feed(host, name.c_str(), known ? &*known : nullptr, &revision, values.data(), &count);
+                if (got <= 0) return {};
+                if (got == 1) return WidgetFeed{revision, {}};
+                values.resize(count);
+                return WidgetFeed{revision, std::move(values)};
             }
             void saveSnapshot(const std::string& directory) override {
                 if(soundContextCapacity() && !rust_clap_supports_sound_snapshot(host))throw std::runtime_error("Native engine has no complete sound-context snapshot interface");
@@ -429,6 +439,12 @@ namespace oscairn
         // The vDSO's clock data page cannot be locked and is mapped into the process at its first read: a
         // worker whose first clock read was its audio thread's took a fault there. Read now, at the start.
         (void)std::chrono::steady_clock::now();
+#ifdef _WIN32
+        // The Rust worker's, which holds the process's timer at 1 ms too, at any level.
+        std::string notDone;
+        oscairn_worker_host_apply_memory_policy(oomScoreAdj, [](void* to, const char* bytes, size_t size) { static_cast<std::string*>(to)->assign(bytes, size); }, &notDone);
+        return notDone;
+#else
         const char* level=std::getenv("OSCAIRN_RELIABILITY");
         if(!level || (std::string(level)!="instrument" && std::string(level)!="pass-through"))return {};
 #ifdef __linux__
@@ -482,6 +498,7 @@ namespace oscairn
 #else
         (void)oomScoreAdj;
         return "memory locking and the out-of-memory order are Linux only";
+#endif
 #endif
     }
 

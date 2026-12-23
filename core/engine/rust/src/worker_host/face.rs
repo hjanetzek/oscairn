@@ -550,6 +550,10 @@ impl WorkerPlugin {
         let s = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         Ok(self.node.get_item(picker.as_bytes()).map_err(failure)?.map(|(i, h)| (s(i), s(h))))
     }
+    /// None too when the worker did not answer in time: the caller keeps the numbers it has.
+    pub fn widget_feed(&self, name: &str, known: Option<u32>) -> Option<oscairn_clap_host::FeedValues> {
+        self.node.widget_feed(name.as_bytes(), known).ok().flatten()
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         self.try_sound_contexts().unwrap_or_default()
     }

@@ -231,7 +231,7 @@ fn the_panel_holder_holds_the_same_device_as_the_cpp() {
             &device_for_thread,
             &socket_for_thread,
             move |line| logs.lock().unwrap().push(line.to_string()),
-            PanelDevice { open: Some(open), wait: Some(wait), patience: 200 },
+            PanelDevice { open: Some(open), wait: Some(wait), patience: 200, take_over: false },
         )
     });
     assert!(wait_log(&holder_logs, |l| count_log(l, "holding ") == 1), "the holder holds the device");
@@ -251,7 +251,7 @@ fn the_panel_holder_holds_the_same_device_as_the_cpp() {
         &device_text,
         &socket_text,
         move |line| second_logs.lock().unwrap().push(line.to_string()),
-        PanelDevice { open: Some(second_open), wait: Some(Box::new(|_| Ok(0))), patience: 200 },
+        PanelDevice { open: Some(second_open), wait: Some(Box::new(|_| Ok(0))), patience: 200, take_over: false },
     );
     assert_eq!(second, 1, "a second holder is refused");
     bell_write.write_all(b"!").expect("rings the bell for the probe");

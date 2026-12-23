@@ -38,6 +38,11 @@ IsolatedRun runIsolated(const std::vector<std::string>& arguments, uint32_t time
 // exit when its launcher dies, so a hung provider never leaves the helper running on alone.
 // Call at the start of a --worker/--presets run.
 void watchParentPipe();
+#ifdef _WIN32
+// The rest of it on Windows, before the helper loads anything: a Job Object of its own with at most
+// `memory` bytes committed per process, which ends what a plugin started with the helper. False: not done.
+bool confineHelper(uint64_t memory);
+#endif
 // Each binary is inspected by a fresh helper process with timeout/crash isolation; one whose
 // library offers preset discovery has its presets indexed by a second helper process with its
 // own timeout (presetTimeoutMilliseconds), so a failed index leaves its plugins listed.

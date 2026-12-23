@@ -9,6 +9,13 @@
 //! make of it by the musician's choice (`Registry::answerer`): a request goes to the app chosen, which is started if it
 //! is not running, and its answer goes back to the asker.
 //!
+//! Every start is admitted by the engine first (`memory.launch` with the manifest's `memory.reserve`; RFC 0025): refused,
+//! nothing starts and the asker hears why. The reservation is let go (`memory.closed`) when the app ends. One the engine
+//! lets go to make room (`app.close`, then `app.kill`, asked of this host) is stopped, answered when it has ended, and
+//! is no crash.
+//! shortcut: the reservation is the manifest's, not the most the app was measured to use (RFC 0025's app-memory.json),
+//! and a refusal that letting the next song go would lift only says so: a choice there when apps have a display path.
+//!
 //! It supervises them (RFC 0022, "Containment"; #632), as the JUCE supervisor did before #285:
 //! - **Crash:** an app that ends other than by exiting 0 is reported (`report`) and started again when next asked; past
 //!   3 crashes in a minute it is not started until its crashes leave the minute.
@@ -118,6 +125,8 @@ enum To {
 }
 
 enum Pending {
+    /// The app's reservation: admitted, its connection is asked for.
+    Launch(String),
     Connect(String),
     Request(To),
     Fire,
@@ -209,7 +218,7 @@ struct Worker {
     fds: VecDeque<OwnedFd>,
     /// Requests waiting for their app to start.
     waiting: HashMap<String, Vec<(String, String, To)>>,
-    /// The apps whose connection is asked for, to start when it comes.
+    /// The apps whose reservation or connection is asked for, to start when it comes.
     starting: HashMap<String, Manifest>,
     children: HashMap<String, Proc>,
     /// When each app crashed, within the last minute.
@@ -234,6 +243,8 @@ struct Proc {
     readings: VecDeque<(Instant, u64)>,
     /// Why the host stopped it, said as its crash.
     why: Option<String>,
+    /// The engine let it go to make room: its request to close it, answered when it has ended.
+    letting_go: Option<u64>,
     /// The end of its output, and the reader's end (a message when it has read all).
     tail: Arc<Mutex<Vec<u8>>>,
     read_all: Receiver<()>,
@@ -327,11 +338,31 @@ impl Worker {
             return self.fail_waiting(&app.id, &format!("{} has no build for this computer", app.name));
         }
         self.children.remove(&app.id);
-        let (id, params) = (app.id.clone(), json!({"app": app.id, "permissions": app.permissions}));
+        let (id, params) = (app.id.clone(), json!({"app": app.id, "reserve": app.reserve.saturating_mul(1 << 20)}));
         self.starting.insert(id.clone(), app);
-        if let Err(e) = self.send("apps.connect", params, Pending::Connect(id.clone())) {
+        if let Err(e) = self.send("memory.launch", params, Pending::Launch(id.clone())) {
             self.fail_waiting(&id, &e);
         }
+    }
+
+    /// The engine's answer on `app`'s reservation: admitted, its connection is asked for.
+    fn launched(&mut self, app: &str, error: Option<String>, result: &Value) {
+        let Some(manifest) = self.starting.get(app) else { return };
+        if error.is_some() || result["admitted"] != true {
+            let why = error.unwrap_or_else(|| format!("it {}", result["reason"].as_str().unwrap_or("was refused by the engine")));
+            let text = format!("{} did not open: {why}", manifest.name);
+            return self.fail_waiting(app, &text);
+        }
+        let params = json!({"app": app, "permissions": manifest.permissions});
+        if let Err(e) = self.send("apps.connect", params, Pending::Connect(app.into())) {
+            self.fail_waiting(app, &e);
+        }
+    }
+
+    /// An app admitted that did not start: its reservation is let go.
+    fn not_started(&mut self, app: &str, why: &str) {
+        self.fail_waiting(app, why);
+        let _ = self.send("memory.closed", json!({"app": app}), Pending::Fire);
     }
 
     fn request(&mut self, app: &str, action: String, argument: String, to: To) {
@@ -388,14 +419,15 @@ impl Worker {
                 }
                 (e, _) => self.answer(to, Err(e.unwrap_or_else(|| "the engine's answer has no request".into()))),
             },
+            Pending::Launch(app) => self.launched(&app, error, &doc["result"]),
             Pending::Connect(app) => {
                 // Only a reply that made a connection carries one: a refusal takes none, so the next app's is not
                 // paired with this reply.
                 let fd = if error.is_none() { self.fds.pop_front() } else { None };
                 let Some(manifest) = self.starting.remove(&app) else { return };
                 match (error, fd) {
-                    (Some(e), _) => self.fail_waiting(&app, &format!("the engine made no connection for {}: {e}", manifest.name)),
-                    (None, None) => self.fail_waiting(&app, "the engine's connection for the app did not come"),
+                    (Some(e), _) => self.not_started(&app, &format!("the engine made no connection for {}: {e}", manifest.name)),
+                    (None, None) => self.not_started(&app, "the engine's connection for the app did not come"),
                     (None, Some(fd)) => match self.spawn(&manifest, fd) {
                         Ok(mut proc) => {
                             proc.connection = doc["result"]["connection"].as_u64();
@@ -404,7 +436,7 @@ impl Worker {
                                 self.request(&app, action, argument, to);
                             }
                         }
-                        Err(e) => self.fail_waiting(&app, &format!("{} did not start: {e}", manifest.name)),
+                        Err(e) => self.not_started(&app, &format!("{} did not start: {e}", manifest.name)),
                     },
                 }
             }
@@ -415,6 +447,10 @@ impl Worker {
     fn requested(&mut self, p: &Value) {
         let Some(request) = p["request"].as_u64() else { return };
         let (asker, action, argument) = (p["app"].as_str().unwrap_or_default(), p["action"].as_str().unwrap_or_default(), p["argument"].as_str().unwrap_or_default());
+        // The engine's own (no asker): an app let go to make room.
+        if asker.is_empty() && matches!(action, "app.close" | "app.kill") {
+            return self.let_go(request, argument, if action == "app.kill" { libc::SIGKILL } else { libc::SIGTERM });
+        }
         let registry = (self.registry)();
         let target = match registry.answerer(action) {
             Answerer::One(o) if !o.built_in && o.app != asker => registry.app(&o.app).cloned(),
@@ -426,6 +462,18 @@ impl Worker {
                 self.ask(app, action.into(), argument.into(), To::App(request))
             }
             _ => self.answer(To::App(request), Ok(String::new())),
+        }
+    }
+
+    /// Stops `app` with `signal` for the engine's `request`, answered when it has ended (`ended`), now if it is not running.
+    fn let_go(&mut self, request: u64, app: &str, signal: libc::c_int) {
+        self.reap();
+        match self.children.get_mut(app) {
+            Some(p) => {
+                p.letting_go = Some(request);
+                kill_group(&p.child, signal);
+            }
+            None => self.answer(To::App(request), Ok(String::new())),
         }
     }
 
@@ -443,7 +491,7 @@ impl Worker {
         for p in pending {
             match p {
                 Pending::Request(To::Shell(t)) => (self.post)(t, Err(why.into())),
-                Pending::Connect(app) => {
+                Pending::Launch(app) | Pending::Connect(app) => {
                     self.starting.remove(&app);
                     for (_, _, to) in self.waiting.remove(&app).unwrap_or_default() {
                         if let To::Shell(t) = to {
@@ -524,7 +572,7 @@ impl Worker {
             })
             .map_err(|e| e.to_string())?;
         let trial = app.trial.then(|| (app.version.clone(), Instant::now()));
-        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup, trial, folder: app.folder.clone() })
+        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, letting_go: None, tail, read_all, cgroup, trial, folder: app.folder.clone() })
     }
 
     /// The watcher, started with the first app (see WATCHER): no app may run without it.
@@ -620,6 +668,11 @@ impl Worker {
             let _ = std::fs::remove_dir(c);
         }
         let Some(status) = status else { return };
+        let _ = self.send("memory.closed", json!({"app": id}), Pending::Fire);
+        if let Some(request) = p.letting_go {
+            // Stopped to make room: no crash, and an update on trial stays on trial.
+            return self.answer(To::App(request), Ok(String::new()));
+        }
         let crashed = p.why.is_some() || status.code() != Some(0);
         let rolled_back = p.trial.take().and_then(|(version, _)| {
             let method = if crashed { "apps.failed" } else { "apps.started" };

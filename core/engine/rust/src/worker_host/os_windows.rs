@@ -115,24 +115,37 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Held around each spawn, as on POSIX: only the standard handles are inherited (the handle list), the rest never.
 pub static DESCRIPTORS: Mutex<()> = Mutex::new(());
+/// A worker's process handle, and the Job Object of its own that limits its memory (0: none).
+#[derive(Clone, Copy)]
+struct Child {
+    process: usize,
+    job: usize,
+}
 /// The workers started here by pid, each with its handle, which reap, kill and usage go through (so a pid is never taken for
 /// another process's once reaped); reap closes it.
-static CHILDREN: Mutex<BTreeMap<Pid, usize>> = Mutex::new(BTreeMap::new());
-fn children() -> std::sync::MutexGuard<'static, BTreeMap<Pid, usize>> {
+static CHILDREN: Mutex<BTreeMap<Pid, Child>> = Mutex::new(BTreeMap::new());
+fn children() -> std::sync::MutexGuard<'static, BTreeMap<Pid, Child>> {
     CHILDREN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A job's extended limits (JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes: LimitFlags at byte 16, ProcessMemoryLimit at
+/// 112): those of `flags`, a process's commit at most `memory` where they say so.
+fn set_limits(job: Handle, flags: u32, memory: u64) -> bool {
+    let mut limits = [0u8; 144];
+    limits[16..20].copy_from_slice(&flags.to_ne_bytes());
+    limits[112..120].copy_from_slice(&memory.to_ne_bytes());
+    // SAFETY: our job, our structure, its size.
+    unsafe { SetInformationJobObject(job, 9, limits.as_ptr().cast(), 144) != 0 }
+}
 /// Every worker in one Job Object, which ends them as the engine ends (its handle, never closed, closes with the engine).
 fn worker_job() -> Handle {
     static JOB: OnceLock<usize> = OnceLock::new();
     *JOB.get_or_init(|| {
-        // SAFETY: a new job, its extended limits (JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes: LimitFlags at byte 16,
-        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) set.
+        // SAFETY: a new job, ours to close.
         unsafe {
             let mut j = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-            let mut limits = [0u8; 144];
-            limits[16..20].copy_from_slice(&0x2000u32.to_ne_bytes());
-            if !j.is_null() && SetInformationJobObject(j, 9, limits.as_ptr().cast(), 144) == 0 {
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if !j.is_null() && !set_limits(j, 0x2000, 0) {
                 CloseHandle(j);
                 j = std::ptr::null_mut();
             }
@@ -142,6 +155,33 @@ fn worker_job() -> Handle {
             j as usize
         }
     }) as Handle
+}
+/// A Job Object of `process`'s own, within the workers' (which it is in already: the outer job comes first), for
+/// `limit_memory`; 0, said, when there is none.
+fn own_job(process: Handle, pid: u32) -> usize {
+    // SAFETY: a new job, ours to close; the child's handle.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if !job.is_null() && AssignProcessToJobObject(job, process) != 0 {
+            return job as usize;
+        }
+        eprintln!("oscairn: no memory limit from Windows for plugin worker {pid} (error {}): the supervisor's reading alone limits it", GetLastError());
+        if !job.is_null() {
+            CloseHandle(job);
+        }
+        0
+    }
+}
+/// The worker's commit refused past four times `limit` (0: none), as Linux's address-space backstop: for allocations faster
+/// than the supervisor, which holds it to the limit itself and says why it ended.
+pub fn limit_memory(pid: Pid, limit: u64) {
+    let c = children(); // the job stays open while it is set
+    let Some(job) = c.get(&pid).map(|c| c.job).filter(|&job| job != 0) else { return };
+    let flags = if limit != 0 { 0x100 } else { 0 }; // JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    if !set_limits(job as Handle, flags, limit.saturating_mul(4)) {
+        // SAFETY: a plain call.
+        eprintln!("oscairn: plugin worker {pid}'s memory limit not set (error {})", unsafe { GetLastError() });
+    }
 }
 /// Started suspended, put in the job, then let go; its first argument the path it connects to. Inherits only its standard
 /// handles. shortcut: the paths go through UTF-16 from UTF-8, as the worker's argv comes back: an ASCII install and
@@ -317,7 +357,8 @@ pub fn spawn(program: &str, limit: &str, slot: &str) -> Result<(Socket, Pid), St
     };
     blocking(socket, true);
     let pid = started.pid as Pid;
-    children().insert(pid, started.process as usize);
+    let child = Child { process: started.process as usize, job: own_job(started.process, started.pid) };
+    children().insert(pid, child);
     Ok((socket, pid))
 }
 
@@ -389,7 +430,7 @@ pub fn send_mapping(socket: Socket, fd: i64, event: sys::Event) -> Result<(), St
 
 /// waitpid's: the pid when it ended (its exit code the status), 0 while it runs, -1 for none.
 pub fn reap(pid: Pid, wait: bool) -> (Pid, c_int) {
-    let Some(&process) = children().get(&pid) else { return (-1, 0) };
+    let Some(Child { process, job }) = children().get(&pid).copied() else { return (-1, 0) };
     // SAFETY: the child's handle, which only reap closes, under the lock below.
     if unsafe { WaitForSingleObject(process as Handle, if wait { sys::INFINITE } else { 0 }) } != WAIT_OBJECT_0 {
         return (0, 0);
@@ -403,13 +444,16 @@ pub fn reap(pid: Pid, wait: bool) -> (Pid, c_int) {
     unsafe {
         GetExitCodeProcess(process as Handle, &mut code);
         CloseHandle(process as Handle);
+        if job != 0 {
+            CloseHandle(job as Handle);
+        }
     }
     (pid, code as c_int)
 }
 /// Ended at once (TerminateProcess with 128 + the signal, as posix_win32.h's kill).
 pub fn kill_process(pid: Pid, signal: c_int) -> bool {
     let c = children();
-    let Some(&process) = c.get(&pid) else { return false };
+    let Some(&Child { process, .. }) = c.get(&pid) else { return false };
     // SAFETY: the child's handle, held open under the lock.
     unsafe { TerminateProcess(process as Handle, 128 + signal as u32) != 0 }
 }
@@ -430,7 +474,7 @@ pub fn exit_of(status: c_int) -> c_int {
 pub fn usage(pid: Pid, _start_file: u64) -> (u64, f64) {
     let per_cycle = sys::seconds_per_cycle(); // measured before the lock: the first call takes 5 ms
     let c = children(); // the handle stays open while it is read (reap closes it under the same lock)
-    let Some(&process) = c.get(&pid) else { return (0, 0.0) };
+    let Some(&Child { process, .. }) = c.get(&pid) else { return (0, 0.0) };
     let mut m = [0usize; 10]; // PROCESS_MEMORY_COUNTERS_EX: cb, then PrivateUsage last
     m[0] = size_of::<[usize; 10]>();
     let mut cycles = 0u64;
@@ -443,4 +487,38 @@ pub fn usage(pid: Pid, _start_file: u64) -> (u64, f64) {
 }
 pub fn usable_cores() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern "system" {
+        fn VirtualAlloc(address: *const c_void, bytes: usize, kind: u32, protection: u32) -> *mut c_void;
+        fn VirtualFree(address: *mut c_void, bytes: usize, kind: u32) -> i32;
+    }
+    /// Whether this process can commit `bytes` more now.
+    fn commits(bytes: usize) -> bool {
+        // SAFETY: MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE; then let go, MEM_RELEASE.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), bytes, 0x3000, 0x04);
+            !p.is_null() && VirtualFree(p, 0, 0x8000) != 0
+        }
+    }
+    /// This process as its own child, limited to far more than the other tests use.
+    #[test]
+    fn a_worker_s_commit_is_refused_past_four_times_its_limit() {
+        // SAFETY: plain calls.
+        let (process, pid) = unsafe { (GetCurrentProcess(), GetCurrentProcessId()) };
+        let job = own_job(process, pid);
+        assert_ne!(job, 0);
+        children().insert(pid as Pid, Child { process: process as usize, job });
+        assert!(commits(3 << 30));
+        limit_memory(pid as Pid, 512 << 20);
+        assert!(!commits(3 << 30), "past 2 GiB");
+        assert!(commits(64 << 20));
+        limit_memory(pid as Pid, 1 << 30); // a plugin that declares more
+        assert!(commits(3 << 30));
+        limit_memory(pid as Pid, 0);
+        children().remove(&(pid as Pid));
+    }
 }

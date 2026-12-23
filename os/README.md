@@ -11,6 +11,8 @@ Buildroot itself stays unmodified and easy to upgrade.
 | NXP i.MX8M Mini EVK (`imx8mm-evk`), the KICK's SoC | `oscairn_imx8mm_evk_defconfig` | Builds; never booted (no board here). See [i.MX8M Mini EVK](#imx8m-mini-evk) |
 | Roland FANTOM-0: not an image but a root filesystem for a chroot on its stock Linux (`os/fantom-bundle.sh`) | `oscairn_fantom_bundle_defconfig` | Builds; ran on a FANTOM-07 on November 12 and 13, 2026 (the Rust UI not yet run on the unit). See [running on a FANTOM-0](../docs/fantom-0.md#running-in-a-chroot-on-rolands-linux) |
 
+The KICK, the Ignite and the MODX have [device profiles](../hosts/common/profiles) but no image yet.
+
 QEMU has no model of the RK3588 or the KICK's i.MX8M Mini, so the QEMU image uses the
 generic `virt` machine with a Cortex-A76 CPU (code is built for the RK3588's
 Cortex-A76/A55). It tests the toolchain, packaging and startup, not board-specific parts
@@ -55,8 +57,7 @@ image is built for the Cortex-A53. See [running on a KICK](../docs/kick.md).
 When the profile has no screen, or the board shows no display, the session runs the engine alone:
 no UI. A display is a DRM output whose status is `connected` (an HDMI port with no
 monitor is not one), or a framebuffer where there is no DRM; the session waits up to 10 s for
-one, for its driver to load. It also goes headless when X does not start, or exits within a
-second of making its socket (as it does in QEMU with no display device). It says why once on the
+one, for its driver to load. It says why once on the
 console (`oscairn-session: headless: ...`) and then runs `oscairn-engine` with its control
 socket at `/run/oscairn/engine.sock`, restarting it if it exits; its log is
 `/var/log/oscairn-engine.log`. The engine keeps the session's setup: the unlimited
@@ -185,7 +186,7 @@ build, so a mismatch fails the build. For each feature, from the profile:
 
 | Feature | Declared by | Declared: the image must have | Not declared: the image must not have |
 | --- | --- | --- | --- |
-| Display | `screens` | `BR2_PACKAGE_OSCAIRN_STANDALONE`; DRM, fbdev emulation, `/dev/fb` | that option, X.org, the Rust UI (`BR2_PACKAGE_OSCAIRN_UI`); DRM, framebuffers; `Oscairn`, `Xorg`, `libX11`, the themes, `oscairn-ui`, any file naming `libX11.so` |
+| Display | `screens` | `BR2_PACKAGE_OSCAIRN_STANDALONE`, the Rust UI (`BR2_PACKAGE_OSCAIRN_UI`); DRM, fbdev emulation, `/dev/fb` | those options, X.org; DRM, framebuffers; `Oscairn`, `Xorg`, `libX11`, the themes, `oscairn-ui`, any file naming `libX11.so` |
 | Touch | a screen's `touch` | `CONFIG_INPUT_TOUCHSCREEN` | the same |
 | Bluetooth | `bluetooth` (RFC 0036) | `BR2_PACKAGE_OSCAIRN_BLUETOOTH` (not built yet), `CONFIG_BT` | BlueZ, BlueALSA; `CONFIG_BT`; `bluetoothd`, BlueALSA's files, `libbluetooth`, Bluetooth firmware, any file naming `libbluetooth.so` |
 | Wi-Fi | `network.wifi` | `CONFIG_CFG80211` | `wpa_supplicant`, iwd, hostapd, iw, wireless tools, the regulatory database; `cfg80211`, `mac80211`; their files and Wi-Fi firmware |

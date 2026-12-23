@@ -174,6 +174,8 @@ bool rust_clap_asset_dependencies(const oscairn_clap_host* host, void (*each)(vo
 bool rust_clap_has_item_choice(const oscairn_clap_host* host);
 bool rust_clap_set_item(oscairn_clap_host* host, const char* picker, const char* type, const oscairn_item_t* item);
 int rust_clap_get_item(const oscairn_clap_host* host, const char* picker, char id[65], char sha256[65]);
+/* oscairn.widget-data (RFC 0051): 0 no such feed, 1 still `known` (null: none), 2 its values, at most OSCAIRN_WIDGET_DATA_MAX_LENGTH. */
+int rust_clap_widget_feed(const oscairn_clap_host* host, const char* name, const uint32_t* known, uint32_t* revision, float* values, uint32_t* count);
 bool rust_clap_show_window(oscairn_clap_host* host, bool show, const char* title);
 bool rust_clap_presets(oscairn_clap_host* host, void (*each)(void* context, const oscairn_clap_preset* preset), void* context);
 bool rust_clap_load_preset(oscairn_clap_host* host, const oscairn_clap_preset* preset);
@@ -242,6 +244,8 @@ int rust_clap_run_isolated(const char* const* arguments, uint32_t count, uint32_
 void rust_clap_search_paths(oscairn_clap_text each, void* context);
 void rust_clap_find_binaries(const char* const* roots, uint32_t count, const char* extension, oscairn_clap_text each, void* context);
 void rust_clap_watch_parent_pipe(void);
+/* confineHelper, on Windows only: the calling helper in a Job Object of its own, `memory` bytes per process; false: not done. */
+bool rust_clap_confine_helper(uint64_t memory);
 
 /* What the process gives every host (core/clap-host/rust/src/services.rs), each set once, before any plugin loads: its
  * accelerators (null: none; the table kept until after the last plugin is unloaded), and the observer told of each

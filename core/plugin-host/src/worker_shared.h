@@ -146,7 +146,8 @@ enum oscairn_worker_op
     OSCAIRN_WORKER_EVENT,            /* one event to the plugin at its next block (PluginHost::sendEvent) */
     OSCAIRN_WORKER_SET_ITEM,         /* oscairn.item-choice/draft-1's set_item (RFC 0052) */
     OSCAIRN_WORKER_GET_ITEM,         /* oscairn.item-choice/draft-1's get_item (RFC 0052) */
-    OSCAIRN_WORKER_HAS_ITEM_CHOICE   /* whether the plugin implements oscairn.item-choice/draft-1 */
+    OSCAIRN_WORKER_HAS_ITEM_CHOICE,  /* whether the plugin implements oscairn.item-choice/draft-1 */
+    OSCAIRN_WORKER_WIDGET_FEED       /* oscairn.widget-data/draft-1's feed_read (RFC 0051), its reply awaited only briefly */
 };
 /* The first byte of every message from the worker: a reply, or a request to the engine made while the worker
  * serves one (the plugin resolving a sound asset or finding an asset library; a node about to activate, with

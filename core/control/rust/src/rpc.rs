@@ -6,7 +6,7 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
+    functions_from, pedals_from, pedals_json, role_name, valid_scene_select, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
     PartInput, PartMidiOut, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
@@ -132,6 +132,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("params.list", PLAY | EDIT),
     ("params.get", PLAY | EDIT),
     ("params.text", PLAY | EDIT),
+    ("widgets.data", PLAY | EDIT),
     ("pads.get", PLAY | EDIT),
     ("assignments.get", PLAY | EDIT),
     ("assignments.link", EDIT),
@@ -322,6 +323,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("controllers.inputs", SYSTEM),
     ("controllers.choose", SYSTEM),
     ("controllers.ignore", SYSTEM),
+    ("controllers.sceneSelect", SYSTEM),
     ("engine.attach", SYSTEM),
     ("engine.release", SYSTEM),
     ("budget.set", SYSTEM),
@@ -451,7 +453,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
@@ -740,6 +742,20 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             Ok(controllers::state(session))
         }
         "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(session, method, p),
+        // The system-wide scene select (issue #15): the control that selects scenes by value in every Performance. With
+        // `control` it saves the choice (empty: none); without one it answers it.
+        "controllers.sceneSelect" => {
+            let set = p.member("control").is_some();
+            fields(p, if set { &["control"] } else { &[] })?;
+            if set {
+                let control = string(p.member("control"))?;
+                if !valid_scene_select(control) {
+                    return Err(Failure::new(-32003, "scenes are selected by value: a physical control other than a button or footswitch, or none"));
+                }
+                session.set_scene_select(control).map_err(|_| Failure::new(-32603, "Internal error"))?;
+            }
+            Ok(format!(r#"{{{}"control":{}}}"#, if set { r#""accepted":true,"# } else { "" }, crate::json::quote(session.scene_select())))
+        }
         // A Settings-level option (issue #471): keep the current tempo when switching Performances. With `keep` it saves
         // the choice; without one it answers it.
         "settings.keepTempo" => {
@@ -853,6 +869,27 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let id = parameter(session, n, p.member("param"))?;
             let text = session.parameter_text(n, id, number(p.member("value"))?).map_err(|e| invalid(&e))?;
             Ok(format!(r#"{{"text":{}}}"#, json::quote(&text)))
+        }
+        // RFC 0051: the numbers a plugin computes for its layout's widgets.
+        "widgets.data" => {
+            fields(p, &["node", "feeds"])?;
+            let n = node(session, p.member("node"))?;
+            let mut asked: Vec<(&str, Option<u32>)> = Vec::new();
+            for f in array(p.member("feeds"), oscairn_clap_sys::OSCAIRN_WIDGET_DATA_MAX_FEEDS as usize, 1)? {
+                fields(f, &["name", "revision"])?;
+                let name = string(f.member("name"))?;
+                if asked.iter().any(|a| a.0 == name) {
+                    return Err(invalid("Duplicate feed"));
+                }
+                asked.push((name, f.member("revision").map(|v| integer(Some(v), u32::MAX)).transpose()?));
+            }
+            let mut out = Vec::new();
+            for (name, known) in asked {
+                let Some((revision, values)) = session.widget_feed(n, name, known) else { continue };
+                let values = values.map(|v| format!(r#","values":{}"#, join(&v.iter().map(f32::to_string).collect::<Vec<_>>())));
+                out.push(format!(r#"{{"name":{},"revision":{revision}{}}}"#, json::quote(name), values.unwrap_or_default()));
+            }
+            Ok(format!(r#"{{"feeds":{}}}"#, join(&out)))
         }
         "performance.save" => {
             fields(p, &["directory"])?;
