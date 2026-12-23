@@ -2429,7 +2429,7 @@ impl App {
             self.show_bar();
         }
         if std::mem::take(&mut self.setlist.import) {
-            self.import_from(Screen::Setlist);
+            self.library_for(Screen::Setlist, library::Screen::import_for);
         }
         // DEC and INC step the banks: lit where a bank lies that way (the engine does nothing for a map with no lamp for them).
         let (p, n) = self.setlist.banks_around();
@@ -2683,6 +2683,10 @@ impl App {
                 self.go(Screen::Routing);
             }
             parts::Outcome::Page(parts::Page::Mixer) => self.go(Screen::Mixer),
+            parts::Outcome::Page(parts::Page::Missing) => {
+                let names = self.parts.missing();
+                self.library_for(Screen::Parts, |l| l.missing_for(names));
+            }
             parts::Outcome::Page(parts::Page::Controls) => self.go(Screen::Controls),
             parts::Outcome::Page(parts::Page::Panel) => {
                 self.panel.open();

@@ -482,7 +482,9 @@ Play toggle). Not handed over: the whole screen is Rust.
   (M), and a send slider per bus on parts. A bus says who feeds it, a shared row "Fed by ... in Routing".
   The line under the list says the first failed plugin ("X is silent: why") unless an edit was refused.
   Under the rows: Mixer, Controls, Routing (disabled until those screens exist: pressing says so),
-  + Part and + Bus, named "Part N" and "Bus A" as the JUCE view names them (`parts.add`, `graph.commit`).
+  + Part and + Bus, named "Part N" and "Bus A" as the JUCE view names them (`parts.add`, `graph.commit`), and, while a
+  plugin is not on this device, Find missing: which of the repositories' packages bring it, to install
+  (`ui/LIBRARY-APP.md` D15).
   The scenes row of the JUCE page is Play's (A1 to A4). A part has no remove here: the JUCE page has it
   on the part's own page, as the Part screen does.
 - **Layout:** columns by the room: the controls (level, mute, sends) take up to 60% of the width and

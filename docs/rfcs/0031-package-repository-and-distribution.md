@@ -180,7 +180,10 @@ Checked when built and tested; the sections below say how.
       (built 2026-12-22 in the Rust engine only: `packages.lookup` with `plugins` and `refresh`, and
       `packages.install`'s `locked`; `packages_install.rs`. Not yet: hints and `look` (step 10),
       `playing`, `failures[].plugin`, `missing` in installs, prepares and the library) (#89)
-- [ ] 12. Offering the install: the Library, the Parts view, a hinted repository, the Setlist (#89)
+- [ ] 12. Offering the install: the Library, the Parts view, a hinted repository, the Setlist
+      (built 2026-12-22 in the Rust UI: the Parts list's Missing plugins page for the open Performance,
+      `ui/LIBRARY-APP.md` D15. Not yet: the same from the Library's list, after an install and in the
+      Setlist, a hinted repository) (#89)
 - [ ] 13. Newer versions whose publisher says they open the saved state (`opensStateFrom`,
       [RFC 0043](0043-moving-sounds-to-newer-plugin-versions.md#the-publishers-claim)); decided
       2026-11-12 that a newer version is offered only with the claim, never by guessing

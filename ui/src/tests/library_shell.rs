@@ -40,8 +40,8 @@ impl Shelf {
                 quiet += 1;
                 continue;
             };
-            quiet = 0;
             let method = request["method"].as_str().unwrap_or_default().to_string();
+            quiet = if method == "parts.meters" { quiet + 1 } else { 0 }; // the Parts list asks on and on
             let result = match method.as_str() {
                 "graph.get" => json!({"scene": 0, "scenes": [], "parts": [], "nodes": []}),
                 "edit.history" => json!({"undo": "", "redo": ""}),

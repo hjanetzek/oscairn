@@ -26,6 +26,7 @@ mod install;
 mod item;
 mod jobs;
 mod libraries;
+pub(crate) mod missing;
 mod open;
 mod pick;
 pub(crate) mod setlist;
@@ -119,6 +120,8 @@ pub enum Outcome {
     Prompt(String, String),
     /// The picker's choice (pick.rs): an item's id and hash, both empty for the built-in.
     Picked(String, String),
+    /// The open Performance is to be loaded again, its missing plugins installed; its screen is the one that asked.
+    Reload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,6 +170,8 @@ enum Mode {
     Catalog(Box<catalog_flow::Catalog>),
     /// One package of the Catalog.
     Package(Box<catalog::Offer>),
+    /// The open Performance's missing plugins (missing.rs).
+    Missing(Box<missing::Missing>),
 }
 
 /// What the keyboard is open for.
@@ -217,6 +222,8 @@ enum NoticeFor {
     Replace(Box<catalog::Offer>),
     /// Code this device does not trust: the install and the question.
     Code(catalog_flow::Ctx, Box<catalog::CodeQuestion>),
+    /// A missing plugin whose publisher does not recommend it is ticked (missing.rs).
+    Yanked,
     /// The install prompt (#710): the install it holds back, and the prompt at the page shown.
     Apps(AppsAfter, Box<crate::apps::prompt::Prompt>),
 }
@@ -353,6 +360,8 @@ pub struct Screen {
     trusting_left: usize,
     /// The job of the package install under way, while it can be canceled.
     installing: Option<u64>,
+    /// The lookups of missing plugins asked for so far (missing.rs).
+    lookups: u64,
     /// The Performance whose parts and scenes are being read: its name and folder.
     importing: Option<(String, String)>,
     pub out: Vec<Out>,
@@ -424,6 +433,7 @@ impl Screen {
             want_scan: false,
             trusting_left: 0,
             installing: None,
+            lookups: 0,
             importing: None,
             out: vec![],
         }
@@ -622,6 +632,7 @@ impl Screen {
             Mode::Import(i) => path.extend([self.kind.plural().to_string(), format!("Import from {}", if i.name.is_empty() { "Untitled" } else { &i.name })]),
             Mode::Catalog(_) => path.push("Catalog".into()),
             Mode::Package(o) => path.extend(["Catalog".to_string(), o.title().to_string()]),
+            Mode::Missing(_) => path.push("Missing plugins".into()),
         }
         path
     }
@@ -753,6 +764,7 @@ impl Screen {
             Mode::Import(i) => i.rows().into_iter().enumerate().map(|(k, r)| (Row::Page(k), r)).collect(),
             Mode::Catalog(c) => c.rows().into_iter().enumerate().map(|(i, r)| (Row::Page(i), r)).collect(),
             Mode::Package(o) => Screen::package_rows(o).into_iter().enumerate().map(|(i, r)| (Row::Page(i), r.0)).collect(),
+            Mode::Missing(m) => m.rows().into_iter().enumerate().map(|(k, r)| (Row::Page(k), r)).collect(),
             Mode::Files(f) => f.rows().into_iter().enumerate().map(|(i, r)| (Row::Page(i), r)).collect(),
             Mode::Install(i) => i.rows().into_iter().enumerate().map(|(k, r)| (Row::Page(k), r)).collect(),
             Mode::Export(e) => e.rows().into_iter().enumerate().map(|(k, r)| (Row::Page(k), r)).collect(),
@@ -806,6 +818,7 @@ impl Screen {
             Mode::Import(i) => return i.info(),
             Mode::Catalog(c) => return c.info_at(self.b.cursor.at),
             Mode::Package(o) => return self.package_info(o),
+            Mode::Missing(m) => return m.info(),
             Mode::Files(f) => return f.info(),
             Mode::Install(i) => return i.info(),
             Mode::Export(e) => return e.info(),
@@ -1009,7 +1022,7 @@ impl Screen {
             Mode::Import(_) => "Choices",
             Mode::Catalog(_) => "Packages",
             Mode::Package(_) => "Details",
-            Mode::Install(_) | Mode::Export(_) | Mode::ExportLibrary(_) => "Choices",
+            Mode::Install(_) | Mode::Export(_) | Mode::ExportLibrary(_) | Mode::Missing(_) => "Choices",
         };
         let info = self.info();
         let title = self.path().last().cloned().unwrap_or_default();
@@ -1257,6 +1270,7 @@ impl Screen {
         match &self.mode {
             Mode::Files(_) => return self.files_press(at),
             Mode::Import(_) => self.import_press(at),
+            Mode::Missing(_) => return self.missing_press(at),
             Mode::Catalog(_) => self.catalog_press(at),
             Mode::Package(_) => self.package_press(at),
             Mode::Install(_) => self.install_press(at),
@@ -1308,7 +1322,7 @@ impl Screen {
                 self.b.reset_cursor();
                 Outcome::Stay
             }
-            Mode::Files(_) | Mode::Install(_) | Mode::Export(_) | Mode::ExportLibrary(_) | Mode::Import(_) | Mode::Catalog(_) | Mode::Package(_) => {
+            Mode::Files(_) | Mode::Install(_) | Mode::Export(_) | Mode::ExportLibrary(_) | Mode::Import(_) | Mode::Catalog(_) | Mode::Package(_) | Mode::Missing(_) => {
                 self.leave();
                 Outcome::Stay
             }
@@ -1558,7 +1572,10 @@ impl Screen {
                     self.start_job(jobs::Kind::Install, "library.install", params, "Installing...");
                 }
             },
-            Answer::Declined => self.say("Nothing installed."),
+            Answer::Declined => {
+                self.say("Nothing installed.");
+                self.missing_next(false);
+            }
         }
     }
 

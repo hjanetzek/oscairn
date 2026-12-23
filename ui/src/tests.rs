@@ -1863,6 +1863,7 @@ mod library_install;
 mod library_manage;
 mod library_catalog;
 mod library_import;
+mod library_missing;
 mod library_shots;
 mod library_shell;
 #[cfg(unix)]
