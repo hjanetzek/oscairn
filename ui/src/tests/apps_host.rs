@@ -92,7 +92,7 @@ fn the_host_starts_the_app_chosen_and_relays_requests_both_ways() {
     let (a, c) = (apps.clone(), config.clone());
     let host = Host::start(engine.socket.clone(), Some(data.clone()), move || Registry::load(Some(&a), Some(&c)), move |t, r| {
         let _ = tx.send((t, r));
-    }, |_| {});
+    }, |_| {}, |_| {});
     let log = |id: &str| std::fs::read_to_string(data.join(format!("Logs/apps/{id}.log"))).unwrap_or_default();
     let added = || std::fs::read_to_string(data.join("AppData/com.example.gig/added.txt")).unwrap_or_default();
     let mut registry = Registry::load(Some(&apps), Some(&config));
@@ -207,7 +207,7 @@ fn an_app_from_a_package_is_installed_started_updated_and_removed() {
             let _ = tx.send((t, r));
         }, move |r: crate::apps::host::Report| {
             let _ = rtx.send(r.text);
-        });
+        }, |_| {});
         (host, rx, reports)
     };
     let log = || std::fs::read_to_string(data.join("Logs/apps/com.example.gig.log")).unwrap_or_default();
@@ -445,7 +445,7 @@ fn the_host_asks_for_exactly_the_manifests_permissions_and_its_apps_end_when_it_
     });
     let gig = Registry::load(Some(&apps), None).app("com.example.gig").unwrap().clone();
     assert_eq!(gig.permissions, ["library"]);
-    let host = Host::start(socket, Some(data.clone()), Registry::default, |_, _| {}, |_| {});
+    let host = Host::start(socket, Some(data.clone()), Registry::default, |_, _| {}, |_| {}, |_| {});
     host.ask(gig, SEND_PERFORMANCE, "p1", 1);
     let (params, _app_end, _engine_end) = engine.join().unwrap();
     assert_eq!(params, json!({"app": "com.example.gig", "permissions": ["library"]}), "exactly the manifest's grants");
@@ -504,7 +504,7 @@ fn a_refused_connection_does_not_take_the_next_apps_descriptor() {
     let (tx, rx) = mpsc::channel();
     let host = Host::start(socket, Some(data.clone()), Registry::default, move |t, r| {
         let _ = tx.send((t, r));
-    }, |_| {});
+    }, |_| {}, |_| {});
     host.ask(registry.app("com.example.first").unwrap().clone(), SEND_PERFORMANCE, "p1", 1);
     host.ask(registry.app("com.example.second").unwrap().clone(), SEND_PERFORMANCE, "p2", 2);
     let (token, result) = answer(&rx, String::new);
@@ -521,6 +521,9 @@ fn a_refused_connection_does_not_take_the_next_apps_descriptor() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The engine's reason when only the next song is in the way (budget.rs).
+const NEXT_IN_THE_WAY: &str = "needs 60 MiB; letting the next entry, prepared ahead, go would make room (it then loads when you go to it)";
+
 /// A stand-in engine for the supervision tests (no OSCAIRN_ENGINE needed): it makes a connection for each
 /// apps.connect (counted), gives each apps.request a number, and sends what a test gives it.
 struct StandIn {
@@ -533,6 +536,8 @@ struct StandIn {
     calls: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     /// Why memory.launch is refused; None admits.
     refuse: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    /// The next song is prepared, and in the way of any launch that does not let it go (`dropNext`).
+    next: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StandIn {
@@ -540,9 +545,9 @@ impl StandIn {
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::AsRawFd;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default(), calls: Default::default(), refuse: Default::default() };
+        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default(), calls: Default::default(), refuse: Default::default(), next: Default::default() };
         let (stream, connects, answers, requests, calls) = (me.stream.clone(), me.connects.clone(), me.answers.clone(), me.requests.clone(), me.calls.clone());
-        let refuse = me.refuse.clone();
+        let (refuse, next) = (me.refuse.clone(), me.next.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             *stream.lock().unwrap() = Some(s.try_clone().unwrap());
@@ -559,7 +564,9 @@ impl StandIn {
                     Some("memory.launch") => {
                         calls.lock().unwrap().push(("memory.launch".into(), doc["params"].clone()));
                         let refused = *refuse.lock().unwrap();
-                        let result = json!({"admitted": refused.is_none(), "offerNext": false, "reason": refused.unwrap_or_default()});
+                        let offer = refused.is_none() && next.load(std::sync::atomic::Ordering::SeqCst) && doc["params"]["dropNext"] != true;
+                        let refused = if offer { Some(NEXT_IN_THE_WAY) } else { refused };
+                        let result = json!({"admitted": refused.is_none(), "offerNext": offer, "reason": refused.unwrap_or_default()});
                         let _ = (&s).write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": result})).as_bytes());
                     }
                     Some("apps.answer") => answers.lock().unwrap().push((doc["params"]["request"].as_u64().unwrap_or_default(), doc["params"]["result"].as_str().unwrap_or_default().into())),
@@ -617,16 +624,24 @@ type Answers = mpsc::Receiver<(u64, Result<String, String>)>;
 
 /// A host on a stand-in engine, its answers and reports each on a channel of their own.
 fn supervising(root: &Path) -> (Host, StandIn, Answers, mpsc::Receiver<crate::apps::host::Report>) {
+    let (host, engine, answers, reports, _) = offering(root);
+    (host, engine, answers, reports)
+}
+/// The same, and its offers to let the next song go.
+fn offering(root: &Path) -> (Host, StandIn, Answers, mpsc::Receiver<crate::apps::host::Report>, mpsc::Receiver<crate::apps::host::Offer>) {
     let socket = root.join("engine.sock");
     let engine = StandIn::start(&socket);
     let (tx, answers) = mpsc::channel();
     let (rtx, reports) = mpsc::channel();
+    let (otx, offers) = mpsc::channel();
     let host = Host::start(socket, Some(root.join("data")), Registry::default, move |t, r| {
         let _ = tx.send((t, r));
     }, move |r| {
         let _ = rtx.send(r);
+    }, move |o| {
+        let _ = otx.send(o);
     });
-    (host, engine, answers, reports)
+    (host, engine, answers, reports, offers)
 }
 
 /// The app's process ID, which the test scripts write to `pid` in their data folder.
@@ -705,6 +720,148 @@ fn an_app_starts_only_when_the_engine_admits_its_reservation() {
     assert_eq!(calls, ["memory.launch", "memory.launch", "memory.closed"], "refused holds nothing to let go");
     assert_eq!(engine.called("memory.launch"), Some(json!({"app": "com.example.gig", "reserve": 60 << 20})));
     drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue 818: an app that fits only if the next song, prepared ahead, is let go is offered to the person, with the engine's
+/// reason, and nothing starts or fails until they answer; no is a cancel, yes asks again with `dropNext` and starts it.
+#[test]
+fn an_app_only_the_next_song_keeps_out_is_offered_to_the_person() {
+    let (root, mut gig) = supervised("offer", SLEEPER);
+    gig.reserve = 60;
+    let (host, engine, answers, _reports, offers) = offering(&root);
+    let wait = std::time::Duration::from_secs(10);
+    engine.next.store(true, std::sync::atomic::Ordering::SeqCst);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    let offer = offers.recv_timeout(wait).expect("an offer");
+    assert_eq!((offer.app.as_str(), offer.name.as_str(), offer.reason.as_str()), ("com.example.gig", "gig", NEXT_IN_THE_WAY));
+    assert!(answers.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "no answer before the person's");
+    assert_eq!(engine.connects(), 0);
+    host.let_next_go("com.example.gig", false);
+    assert_eq!(answer(&answers, String::new), (1, Ok(String::new())), "no: canceled, not a failure");
+    host.let_next_go("com.example.gig", true); // a second answer to a question gone is nothing
+    host.ask(gig, SEND_PERFORMANCE, "p", 2);
+    offers.recv_timeout(wait).expect("offered again");
+    assert_eq!(engine.connects(), 0, "declined, nothing started");
+    host.let_next_go("com.example.gig", true);
+    app_pid(&root);
+    let launches: Vec<_> = engine.calls.lock().unwrap().iter().filter(|c| c.0 == "memory.launch").map(|c| c.1.clone()).collect();
+    let plain = json!({"app": "com.example.gig", "reserve": 60 << 20});
+    assert_eq!(launches, [plain.clone(), plain, json!({"app": "com.example.gig", "reserve": 60 << 20, "dropNext": true})]);
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The engine gone while an offer is out: what was asked fails, and the person's late answer starts nothing.
+#[test]
+fn an_offer_ends_with_the_engines_connection() {
+    let (root, gig) = supervised("offer-lost", SLEEPER);
+    let (host, engine, answers, _reports, offers) = offering(&root);
+    engine.next.store(true, std::sync::atomic::Ordering::SeqCst);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    offers.recv_timeout(std::time::Duration::from_secs(10)).expect("an offer");
+    engine.close();
+    assert!(answer(&answers, String::new).1.is_err());
+    host.let_next_go("com.example.gig", true);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(engine.calls.lock().unwrap().iter().filter(|c| c.0 == "memory.launch").count(), 1);
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue 818 on the screen: the offer is a question answered without touch: the dial reaches its first choice and a press
+/// lets the next song go; Cancel does not. A question already up is not lost to it, and the offer comes after that one.
+#[test]
+fn letting_the_next_song_go_is_chosen_with_the_dial() {
+    use crate::nav::Action;
+    let (root, gig) = supervised("offer-screen", SLEEPER);
+    let (host, engine, answers, _reports, offers) = offering(&root);
+    engine.next.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut f = super::bar::play_on_the_shell("offer", json!({"id": "p1", "name": "Grand", "unsaved": true}), json!({}));
+    let ui = f.screen.ui.clone_strong();
+    let notice = || ui.global::<crate::NoticeState>();
+    let offered = || {
+        let o = offers.recv_timeout(std::time::Duration::from_secs(10)).expect("an offer");
+        crate::shell::dispatch(crate::client::Event::Notification { method: "oscairn.app.offer".into(), params: json!({"app": o.app, "name": o.name, "reason": o.reason}) });
+    };
+    let title = "Let the next song go to open gig?";
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 2);
+    crate::shell::set_apps_host(host);
+
+    // Behind the quit question, which keeps its place and its answer.
+    crate::shell::quit_requested();
+    let r = super::bar::next_for(&mut f, "performance.info");
+    f.reply(&r, json!({"result": {"id": "p1", "name": "Grand", "unsaved": true}}));
+    offered();
+    assert_eq!(notice().get_title().as_str(), "Save changes to Grand before quitting?");
+    crate::shell::act(Action::Cancel(None));
+    crate::shell::dispatch(crate::client::Event::Notification { method: "status".into(), params: json!({}) });
+    assert!(notice().get_open());
+    assert_eq!(notice().get_title().as_str(), title);
+    assert!(notice().get_message().contains("needs 60 MiB; letting the next entry, prepared ahead, go would make room"));
+    crate::shell::act(Action::Cancel(None));
+    assert!(!notice().get_open());
+    for token in [1, 2] {
+        assert_eq!(answer(&answers, String::new), (token, Ok(String::new())), "both that waited are canceled");
+    }
+    assert_eq!(engine.connects(), 0);
+
+    crate::shell::with_apps_host(|h| h.ask(gig, SEND_PERFORMANCE, "p", 3));
+    offered();
+    assert_eq!(notice().get_title().as_str(), title);
+    crate::shell::act(Action::Move { pane: None, by: 1 });
+    crate::shell::act(Action::Confirm(None));
+    assert!(!notice().get_open());
+    app_pid(&root);
+    assert_eq!(engine.connects(), 1);
+    crate::shell::drop_apps_host();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue 818: what an app used throughout 3 s past its reservation is kept in the data folder, and its next start reserves
+/// that, up to its maximum. A file that is no such file is nothing.
+#[test]
+fn an_app_reserves_the_most_it_was_measured_to_use() {
+    if std::process::Command::new("python3").arg("-c").arg("pass").status().map_or(true, |s| !s.success()) {
+        eprintln!("an_app_reserves_the_most_it_was_measured_to_use: skipped, no python3");
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    let script = "#!/usr/bin/env python3\nimport time\nb = b'x' * (120 << 20)\ntime.sleep(60)\n";
+    let (root, mut gig) = supervised("measured", script);
+    (gig.reserve, gig.maximum) = (20, 400);
+    let file = root.join("data/app-memory.json");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(&file, "not a file of ours").unwrap();
+    let reserved = |engine: &StandIn| engine.called("memory.launch").unwrap()["reserve"].as_u64().unwrap();
+    let (host, engine, _answers, _reports) = supervising(&root);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    assert_eq!(reserved(&engine), 20 * MIB, "its manifest's, before it is measured");
+    let measured = || std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["com.example.gig"].as_u64());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while measured().is_none() {
+        assert!(std::time::Instant::now() < until, "its use is kept");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let used = measured().unwrap();
+    assert!((120 * MIB..200 * MIB).contains(&used), "{} MiB", used / MIB);
+    drop(host);
+    // The next run of the shell; the engine's stand-in listens again.
+    let start = |gig: &crate::apps::Manifest, text: String| {
+        std::fs::write(&file, text).unwrap();
+        let _ = std::fs::remove_file(root.join("engine.sock"));
+        let (host, engine, _answers, _reports) = supervising(&root);
+        host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+        let got = reserved(&engine);
+        drop(host);
+        got
+    };
+    assert_eq!(start(&gig, std::fs::read_to_string(&file).unwrap()), used, "what it was measured to use");
+    let kept = |v: serde_json::Value| json!({"com.example.gig": v}).to_string();
+    assert_eq!(start(&gig, kept(json!(5 * MIB))), 20 * MIB, "never below its manifest's");
+    assert_eq!(start(&gig, kept(json!(u64::MAX))), 400 * MIB, "never past its maximum");
+    assert_eq!(start(&gig, kept(json!("many"))), 20 * MIB);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -836,7 +993,7 @@ fn the_host_passes_on_at_most_4_requests_to_one_app() {
     let socket = root.join("engine.sock");
     let engine = StandIn::start(&socket);
     let apps = root.join("apps");
-    let host = Host::start(socket, Some(root.join("data")), move || Registry::load(Some(&apps), None), |_, _| {}, |_| {});
+    let host = Host::start(socket, Some(root.join("data")), move || Registry::load(Some(&apps), None), |_, _| {}, |_| {}, |_| {});
     let gig = Registry::load(Some(&root.join("apps")), None).app("com.example.gig").unwrap().clone();
     host.ask(gig, "com.example.take", "", 1); // the host connects; the app starts
     let pid = app_pid(&root);

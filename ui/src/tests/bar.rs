@@ -507,7 +507,7 @@ fn the_bar_has_no_literal_colors_or_durations() {
 }
 
 /// The next request for `method`; the others the shell asks meanwhile are answered empty.
-fn next_for(f: &mut Fixture, method: &str) -> serde_json::Value {
+pub fn next_for(f: &mut Fixture, method: &str) -> serde_json::Value {
     loop {
         let r = f.engine.request();
         if r["method"] == method {

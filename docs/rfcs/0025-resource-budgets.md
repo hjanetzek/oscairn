@@ -478,6 +478,10 @@ against a session with memory classes: refused on a 1 GiB device with the reason
 reserved; admitted on 2 GiB holding exactly 60 MiB; leaking 100 MB, measured at 118 MiB and
 kept in the data folder; closed, nothing reserved; started again, reserving the 118 MiB.
 
+The Rust UI's apps host does the same since 2026-12-22 (#818, `ui/src/apps/host.rs`): the reservation, the measuring and
+`app-memory.json` as above, and **Let the next song go** as a question the dial reaches, put when no other question, menu or
+keyboard is over the screen. Not letting it go cancels what was asked of the app.
+
 **Linux** (step 10 in part, 2026-11-01; Linux only, guarded): with `OSCAIRN_CGROUP` naming a
 delegated cgroup v2 subtree, the engine moves itself into `engine/` at its first worker and puts
 each worker in `workers/<pid>` before it loads anything: `memory.max` the worker's limit,

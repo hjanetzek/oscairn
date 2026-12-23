@@ -273,6 +273,9 @@ pub struct App {
     reload_asking: bool,
     /// The screen that opened the Library for one thing, which its Back goes to.
     library_from: Option<Screen>,
+    /// Apps that open only if the next song is let go: the ID, the name and the engine's reason; and whether the question up is the first's.
+    app_offers: std::collections::VecDeque<(String, String, String)>,
+    app_offer_asking: bool,
     /// Tests: the memory memory.shell says instead of this process's (a test binary holds every test's windows: far more than a shell).
     memory_override: Option<u64>,
     /// Whether the plugin scanner has been started (the first time the chain is opened).
@@ -748,6 +751,8 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             settings: settings_app::Screen::new(ui, profile),
             recorder: recorder::Screen::new(ui),
             question: None,
+            app_offers: Default::default(),
+            app_offer_asking: false,
             reload_asking: false,
             library_from: None,
             memory_override: None,
@@ -870,7 +875,24 @@ pub fn dispatch(event: Event<Request>) {
 
 /// An event of the engine's, for window `id`'s app.
 pub fn dispatch_in(id: usize, event: Event<Request>) {
-    with_app(id, |a| a.event(event))
+    with_app(id, |a| {
+        a.event(event);
+        a.ask_app_offer();
+    })
+}
+
+/// Tests: a host of their own for apps that run as programs, on a stand-in engine.
+#[cfg(all(test, unix))]
+pub fn set_apps_host(host: crate::apps::host::Host) {
+    with_app(0, |a| a.apps_host = Some(host));
+}
+#[cfg(all(test, unix))]
+pub fn with_apps_host(f: impl FnOnce(&crate::apps::host::Host)) {
+    with_app(0, |a| f(a.apps_host.as_ref().expect("set_apps_host")));
+}
+#[cfg(all(test, unix))]
+pub fn drop_apps_host() {
+    with_app(0, |a| a.apps_host = None);
 }
 
 /// App window `id` came to the front (brought forward, clicked): the engine is told its app is the one used last again, as
@@ -1099,6 +1121,7 @@ impl App {
                 #[cfg(unix)]
                 apps_glue::SURFACES => self.surfaces(&params),
                 apps_glue::STOPPED => self.app_stopped(&params),
+                apps_glue::OFFER => self.app_offered(&params),
                 "engine.busy" => self.busy_over(),
                 "performance.loading" => self.loading(&params),
                 "record" => {

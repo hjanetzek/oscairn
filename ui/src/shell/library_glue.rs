@@ -129,6 +129,7 @@ impl App {
         if let Some(ui) = self.ui() {
             self.closing = None;
             self.question = Some((screen, notice::Notice::open(&ui, title, message, choices)));
+            self.app_offer_asking = false; // ask_app_offer says its own
         }
     }
 
@@ -143,6 +144,7 @@ impl App {
         if let Some((_, mut n)) = self.question.take() {
             n.close();
         }
+        self.app_offer_asking = false;
     }
 
     pub(super) fn notice_act(&mut self, action: Action) {
@@ -177,6 +179,9 @@ impl App {
             _ => return,
         };
         if let Some((screen, _)) = self.question.take() {
+            if self.app_offer_asking {
+                return self.app_offer_answered(choice);
+            }
             if std::mem::take(&mut self.reload_asking) {
                 if choice == Some(0) {
                     self.send(super::Request::Reload, "performance.reload", serde_json::json!({}));
