@@ -10,6 +10,7 @@
 use super::assets::{library_name, register_library, remove_library};
 use super::export::{assets_of, content_ref, resolve_asset, with_build_names};
 use super::packages_fetch::{fetch_all, reuse, Download, CANCELED};
+use super::packages_choose;
 use super::packages_read::{
     app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
     read_bounded, read_recorded, recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded,
@@ -1934,7 +1935,8 @@ impl Session {
         Ok(out)
     }
 
-    /// `Session::recordParts` (`performance.cpp:3916`).
+    /// `Session::recordParts` (`performance.cpp:3916`). `partial`: `p` holds only what was chosen, so what an earlier
+    /// import of the package recorded stays beside it.
     pub fn record_parts(
         &self,
         p: &Package4,
@@ -1942,6 +1944,7 @@ impl Session {
         repository: &str,
         other_build: bool,
         app_grants: &BTreeMap<String, Vec<String>>,
+        partial: bool,
     ) -> Result<(), String> {
         let existing = {
             let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2028,6 +2031,27 @@ impl Session {
         }
         if r.package.parts.is_empty() {
             return Ok(());
+        }
+        if let Some(old) = existing.iter().find(|x| partial && x.package.id == p.manifest.id) {
+            for (i, q) in old.package.parts.iter().enumerate() {
+                let listing = old.listings.get(i).cloned().unwrap_or_default();
+                let build = q.kind == "build";
+                let again = r.package.parts.iter().zip(&r.listings).any(|(n, l)| n.kind == q.kind && if build { *l == listing } else { n.id == q.id });
+                if again {
+                    continue;
+                }
+                let builds = old.part_builds.get(i).filter(|b| !b.is_empty() || !build).unwrap_or(&old.plugins).clone();
+                if q.role == "optional" && !r.optional.contains(&q.id) {
+                    r.optional.push(q.id.clone());
+                }
+                r.package.parts.push(q.clone());
+                r.listings.push(listing);
+                r.grants.push(old.grants.get(i).cloned().unwrap_or_default());
+                if build {
+                    r.plugins.extend(builds.iter().cloned());
+                }
+                r.part_builds.push(builds);
+            }
         }
         let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut all, _) = read_recorded()?;
@@ -2224,13 +2248,15 @@ impl Session {
         }
         let all_types = lib.types.clone();
         let mut items: Vec<&Item> = Vec::new();
+        let here: BTreeSet<&String> = part.items.iter().map(|i| &i.id).collect();
         for id in chosen {
-            if !part.items.iter().any(|i| &i.id == id) {
+            if !here.contains(id) {
                 return Err(bad(format!("no item {id} in that archive")));
             }
         }
+        let wanted: BTreeSet<&String> = chosen.iter().collect();
         for i in &part.items {
-            if chosen.is_empty() || chosen.iter().any(|c| c == &i.id) {
+            if chosen.is_empty() || wanted.contains(&i.id) {
                 items.push(i);
             }
         }
@@ -2503,7 +2529,7 @@ impl Session {
                 return Err(InstallError::Failed(e));
             }
         };
-        let result = self.install_staged_parts(p, &staged, as_library_own, chosen, optional, accept_unsigned, check_only, replace, record_as, consent);
+        let result = self.install_staged_parts(p, &staged, as_library_own, chosen, optional, accept_unsigned, check_only, replace, record_as, consent, false);
         let _ = fs::remove_dir_all(&into);
         result
     }
@@ -2521,6 +2547,7 @@ impl Session {
         replace: bool,
         record_as: Option<&str>,
         consent: &BTreeMap<String, AppConsent>,
+        partial: bool,
     ) -> Result<Installed, InstallError> {
         settle_apps()?;
         let mut out = Installed::default();
@@ -2571,6 +2598,7 @@ impl Session {
         }
 
         // Libraries: chosen optional ones, one listing per version, chosen items alone when named.
+        let wanted: BTreeSet<&String> = chosen.iter().collect();
         let mut libraries_to_install: Vec<(&StagedLibrary, Vec<String>)> = Vec::new();
         for u in &staged.libraries {
             let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
@@ -2604,19 +2632,16 @@ impl Session {
                     continue;
                 }
             }
-            let items: Vec<String> = part.items.iter().filter(|i| chosen.iter().any(|c| c == &i.id)).map(|i| i.id.clone()).collect();
+            let items: Vec<String> = part.items.iter().filter(|i| wanted.contains(&i.id)).map(|i| i.id.clone()).collect();
             if !chosen.is_empty() && items.is_empty() {
                 continue;
             }
             libraries_to_install.push((u, items));
         }
+        let here: BTreeSet<&String> =
+            staged.libraries.iter().filter_map(|u| p.manifest.parts.get(u.part_idx)).flat_map(|part| part.items.iter().map(|x| &x.id)).collect();
         for id in chosen {
-            let found = staged
-                .libraries
-                .iter()
-                .filter_map(|u| p.manifest.parts.get(u.part_idx))
-                .any(|part| part.items.iter().any(|x| &x.id == id));
-            if !found {
+            if !here.contains(id) {
                 return Err(InstallError::Failed(refuse(format!("no item {id} in that package"))));
             }
         }
@@ -2961,7 +2986,7 @@ impl Session {
             inject_fault("apps")?;
 
             if let Some(repo) = record_as {
-                self.record_parts(p, optional, repo, out.other_build, &app_grants)?;
+                self.record_parts(p, optional, repo, out.other_build, &app_grants, partial)?;
             }
             inject_fault("record")?;
             Ok(())
@@ -3059,14 +3084,33 @@ impl Session {
         accept_unsigned: bool,
         optional: Option<&[String]>,
     ) -> Result<Installed, InstallError> {
+        self.install_archive_choice(file, as_library, chosen, None, accept_unsigned, optional)
+    }
+
+    /// RFC 0006, "Choosing what to import": `chosen` items with what they need, and the plugins and apps in `programs` by
+    /// ID. No items and no `programs`: everything. `programs` given: `chosen` as it is, none meaning no items.
+    pub fn install_archive_choice(
+        &mut self,
+        file: &str,
+        as_library: bool,
+        chosen: &[String],
+        programs: Option<&[String]>,
+        accept_unsigned: bool,
+        optional: Option<&[String]>,
+    ) -> Result<Installed, InstallError> {
+        let partial = !chosen.is_empty() || programs.is_some();
+        if chosen.is_empty() && programs.is_some_and(<[String]>::is_empty) {
+            return Err(InstallError::Invalid("nothing was chosen to install".to_owned()));
+        }
         let home = data_home()?;
         fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
         remove_stale_staging(&home);
         let path = Path::new(file);
         if let Some(OpenedPackage4 { manifest, here, .. }) = open_package4(path)? {
+            // A choice unpacks every optional part the file holds: what is chosen may need one.
             let picked: Vec<String> = match optional {
-                Some(list) => list.to_vec(),
-                None => manifest
+                Some(list) if !partial => list.to_vec(),
+                _ => manifest
                     .parts
                     .iter()
                     .enumerate()
@@ -3082,7 +3126,7 @@ impl Session {
                 skip: Vec::new(),
                 room: None,
             };
-            let pkg = pkg_read::read(&container, &into, &selection).map_err(format_package4_error)?;
+            let mut pkg = pkg_read::read(&container, &into, &selection).map_err(format_package4_error)?;
             let keep = home.join("Parts");
             let consent = self.packages_install.app_consent.clone();
             let result = (|| -> Result<Installed, InstallError> {
@@ -3097,8 +3141,18 @@ impl Session {
                 if !why.is_empty() {
                     return Err(InstallError::Failed(why));
                 }
+                if !partial {
+                    let staged = stage_parts(&pkg, &into, false)?;
+                    return self.install_staged_parts(&pkg, &staged, as_library, &[], &picked, accept_unsigned, false, false, Some(""), &consent, false);
+                }
+                let choice = packages_choose::choose(&mut pkg, chosen, programs.unwrap_or_default(), optional.unwrap_or_default())?;
                 let staged = stage_parts(&pkg, &into, false)?;
-                self.install_staged_parts(&pkg, &staged, as_library, chosen, &picked, accept_unsigned, false, false, Some(""), &consent)
+                let mut out =
+                    self.install_staged_parts(&pkg, &staged, as_library, &choice.items, &choice.optional, accept_unsigned, false, false, Some(""), &consent, true)?;
+                if !choice.note.is_empty() {
+                    out.notes.insert(0, choice.note);
+                }
+                Ok(out)
             })();
             let _ = fs::remove_dir_all(&into);
             let mut out = result?;
@@ -3680,6 +3734,7 @@ impl Session {
                     replace,
                     None,
                     &consent,
+                    false,
                 ) {
                     record_err(&mut done, err);
                 }
@@ -3698,6 +3753,7 @@ impl Session {
                             replace && !dependency,
                             Some(&source),
                             &consent,
+                            false,
                         ) {
                             Ok(installed) => {
                                 if dependency {

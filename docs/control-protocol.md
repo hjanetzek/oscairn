@@ -1657,6 +1657,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   is its SPDX expression (empty when it names none) and `source` `{url,revision}`, where its
   source is and the exact commit or tag, or `null`
   ([license and source](library-archive.md#license-and-source)).
+  The Rust control layer adds `programs`, each `{kind,id,version,name}` with `kind` `plugin` or
+  `app`: the plugins and apps the archive holds for this device, each ID once, that may be chosen
+  beside its items. It is there only when items and programs come to two or more, and its presence
+  says that `library.install` takes `programs`.
   A plugin's `id` or `version` that is empty or holds whitespace or a control character is refused
   ([the index builder's rule](rfcs/0031-package-repository-and-distribution.md), #505).
 - `library.install` takes `{file}` and optional `asLibrary`, `items` (IDs; absent or empty
@@ -1667,7 +1671,19 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   build the items use, not already in the store, is unsigned or by an unknown key, the install is
   refused, naming each, unless `acceptUnsignedCode` is true: the user saw `library.contents`'
   `code` and said yes. A refusal for its code carries `reason` `unknown-source` or `permissions` in
-  `data` beside `code`. A build signed by a revoked key is never installed (noted; what uses it
+  `data` beside `code`.
+  In the Rust control layer `items` brings what each item needs
+  ([RFC 0006](rfcs/0006-packages-and-portability.md#choosing-what-to-import)): a setlist its
+  Performances, a Performance its Sounds, both the model items, plugin builds, asset libraries and
+  samples they name, from an optional part too. Nothing only the other items need is judged or
+  installed, apps included, and the first note names what came along. Optional `programs` (at most
+  4096 plugin and app IDs) chooses those too, with the asset libraries they need; with it given,
+  `items` absent or empty means no items, so `items` `[]` and `programs` of one plugin installs that
+  plugin alone. Both empty is `-32602`; an ID the archive does not hold is refused before anything is
+  installed. A build part comes whole when one of its plugins is chosen. A later import of the same
+  package adds to its record, so one uninstall takes everything. The C++ control layer refuses
+  `programs`, and its format 4 install of `items` brings every plugin, app and asset library.
+  A build signed by a revoked key is never installed (noted; what uses it
   opens with a stand-in where it is not installed otherwise). Sounds, Performances and samples
   install whether signed or not. The archive is checked against the revocation list last kept
   from each repository that is on, with no network
