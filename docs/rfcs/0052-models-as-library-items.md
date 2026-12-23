@@ -109,7 +109,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
 - [x] 15. **Install-time warning and link** (bounded). The approval shows the not-installed warning
       with the link when a trusted repository has the plugin's package; the install is never refused or
       extended for it. Both layers, `packages.cpp` and the Rust package code.
-- [ ] 16. **Activation when the type arrives** (judgment: library index and read-only state). Dormant items
+- [x] 16. **Activation when the type arrives** (judgment: library index and read-only state). Dormant items
       are listed greyed and read-only, absent from pickers, and work with no reinstall once the
       declaring package is installed; removing that package makes them dormant again.
       Built but for the greyed rows in the Library.
