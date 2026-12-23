@@ -192,10 +192,10 @@ int main()
                   classes.memoryMargin() == 2048ull * 1024 * 1024 / 20, "osMemory and the floor read, the margin 5% of memory");
             check(refused(replaced(kickJson, compute, compute + ", \"osMemory\": 300")), "osMemory without performanceMemory");
             check(refused(replaced(kickJson, compute, compute + ", \"osMemory\": 0, \"performanceMemory\": 100")), "an osMemory of 0");
-            check(refused(replaced(kickJson, compute, compute + ", \"osMemory\": 600, \"performanceMemory\": 1200")),
-                  "the OS, the floor and the always-available apps (600 + 1200 + 150 + 120) past its 2048 MiB");
-            const auto fewer = replaced(replaced(kickJson, compute, compute + ", \"osMemory\": 600, \"performanceMemory\": 1200"), "\"apps\":", "\"alwaysAvailable\": [\"oscairn.performance\"], \"apps\":");
-            check(!refused(fewer) && Profile::parse(fewer).alwaysAvailable.size() == 1, "fitting with only the Performance app always available (600 + 1200 + 150)");
+            check(refused(replaced(kickJson, compute, compute + ", \"osMemory\": 849, \"performanceMemory\": 1200")), "the OS and the floor (849 + 1200) past its 2048 MiB");
+            check(!refused(replaced(kickJson, compute, compute + ", \"osMemory\": 848, \"performanceMemory\": 1200")), "all of it: the UI's own apps reserve nothing (#12)");
+            const auto fewer = replaced(kickJson, "\"apps\":", "\"alwaysAvailable\": [\"oscairn.performance\"], \"apps\":");
+            check(!refused(fewer) && Profile::parse(fewer).alwaysAvailable.size() == 1, "only the Performance app always available");
             check(refused(replaced(kickJson, "\"apps\":", "\"alwaysAvailable\": [\"oscairn.recorder\"], \"apps\":")), "an always-available app it does not have");
         }
         // Its accelerators (RFC 0004), read by the core's parser: what each offers, not a chip label.

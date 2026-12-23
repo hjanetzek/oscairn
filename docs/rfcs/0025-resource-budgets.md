@@ -419,8 +419,13 @@ of memory (the RFC's illustrative figure; the margins per level are open), the a
 apps at its own apps' figures (illustrative, not measured, until manifests, step 8). No built-in
 profile gives them yet, so nothing changes on the desktop or the built-in devices. **What is
 enforced:** opening, adding and preparing Performances against the committed share, and an app
-launch asked through `launchApp`. Oscairn's own apps' placeholder reservations
-(`Profile::appMemory`, until their manifests declare them):
+launch asked through `launchApp`.
+
+**Since 2026-12-22 (#12)** an app reserves memory only where it can run as a process of its own, at
+its manifest's figure. The UI's own apps (Performance, Library, Setlist, Recordings, Settings) run
+inside the UI, which says its memory itself (`memory.shell`), so they reserve nothing, always
+available or not; the Groovebox is gone (#358). Before, each held a placeholder
+(`Profile::appMemory`, removed):
 
 | App | ID | Reservation |
 | --- | --- | --- |
@@ -468,7 +473,7 @@ Setlist that had died still held 60 MiB); one its host starts again at once, whi
 new connection before the process starts, keeps it (`control-local-stream`). The shell's own asking (Home, the Apps menu) uses the same figure,
 and the always-available set takes a process app's manifest reservation at start (not its
 measurement: the supervisor is made later). Oscairn's apps that still run inside the desktop
-app keep `Profile::appMemory`'s placeholders. `desktop-apps` runs the Setlist as a process
+app kept `Profile::appMemory`'s placeholders until 2026-12-22 (above). `desktop-apps` runs the Setlist as a process
 against a session with memory classes: refused on a 1 GiB device with the reason and nothing
 reserved; admitted on 2 GiB holding exactly 60 MiB; leaking 100 MB, measured at 118 MiB and
 kept in the data folder; closed, nothing reserved; started again, reserving the 118 MiB.
