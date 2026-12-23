@@ -1346,7 +1346,9 @@ stepped, hidden and read-only flags. How the editors use them:
   out its held notes and tail and stops once it is idle: one that sleeps stops as soon as it
   is done; one that never does waits for three seconds of silence. Until then it runs beside
   the new Performance, so memory and CPU for both are needed for a moment; when both would not
-  fit the device's budget, the change is a cut instead. A setlist prepares its next
+  fit the device's budget, the change is a cut instead. The host does not read `clap.tail`: a
+  tail that is silent for three seconds in the middle (a very long delay) ends there. A setlist
+  prepares its next
   Performance while one plays: that one's plugins are created, activated and given their saved
   state, and get their main-thread callbacks, perhaps minutes before they first process.
 - **Asleep means not called:** after a block that returned `CLAP_PROCESS_SLEEP`, the host does
