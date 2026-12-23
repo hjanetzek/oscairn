@@ -234,7 +234,13 @@ void rescan(const std::string& worker, const std::string& fixture)
           "the rescan in the worker hides the Toggle on the engine's side, with a new revision");
     check(toggle().defaultValue == 1 && remote->parameterValue(8) == 0 && lastTab() == "12<1 Mode 3", "with the mode's default and tabs");
     // Its worker killed: the one started again describes the plugin as the first did, so it is the same plugin, declared tabs included.
-    check(std::system(("pkill -KILL -P " + std::to_string(getpid()) + " -f oscairn-plugin-worker").c_str()) == 0, "a worker to kill");
+    int killed = 0; // not by pkill, whose shell has the pattern in its own command line and is killed with it on Linux
+    if(FILE* list = popen(("pgrep -P " + std::to_string(getpid()) + " -f oscairn-plugin-worker").c_str(), "r"))
+    {
+        for(char line[32]; std::fgets(line, sizeof line, list);) if(kill(std::atoi(line), SIGKILL) == 0) ++killed;
+        pclose(list);
+    }
+    check(killed > 0, "a worker to kill");
     for(int i = 0; i < 1500 && remote->statistics().restarts == 0; ++i) usleep(2000);
     check(remote->statistics().restarts == 1 && remote->failure().empty(), "a plugin that declares tabs is restarted: " + remote->failure());
     unsetenv("KICK_FIXTURE_UI_TABS");
