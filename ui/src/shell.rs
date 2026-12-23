@@ -310,6 +310,8 @@ pub struct App {
     part_from: Screen,
     /// Where a plugin's page was opened from (the chain, or Part Edit), which Back returns to.
     params_from: Screen,
+    /// Where the Scene screen was opened from (Play, or the chain at a plugin's scene controls), which Back returns to.
+    scene_from: Screen,
     /// Asks for the meters while Play is shown, and only then.
     meters: slint::Timer,
     /// Runs while a range's end is learned (params.rs): which keys are held is asked.
@@ -773,6 +775,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             play_from: Screen::Home,
             part_from: Screen::Play,
             params_from: Screen::Chain,
+            scene_from: Screen::Play,
             edit: crate::edit::Column::default(),
             meters: slint::Timer::default(),
             learning: slint::Timer::default(),
@@ -2103,13 +2106,7 @@ impl App {
                     }
                 }
             }
-            Screen::Scene => {
-                if let Some(ui) = &ui {
-                    let state = ui.global::<PartState>();
-                    parts.push(state.get_name().to_string());
-                    parts.push("Scene setup".into());
-                }
-            }
+            Screen::Scene => parts.extend(self.scene.path()),
             Screen::Params => {
                 parts.push(self.edit.title(&self.last_graph));
                 if !self.params.is_local() {
@@ -2299,6 +2296,7 @@ impl App {
             topbar::Do::Scene => {
                 if let Some(id) = self.last_graph["scene"].as_u64() {
                     self.scene.open(id);
+                    self.scene_from = Screen::Play;
                     self.go(Screen::Scene);
                 }
             }
@@ -2782,9 +2780,6 @@ impl App {
                 if screen == Some(Screen::Routing) {
                     self.on_routing(|r| r.chosen(id));
                 }
-                if screen == Some(Screen::Chain) {
-                    self.on_chain(|c| c.chosen(id));
-                }
                 if screen == Some(Screen::Library) {
                     self.library_act(|l| l.chosen(id));
                 }
@@ -2897,9 +2892,6 @@ impl App {
         for (request, method, params) in std::mem::take(&mut self.chain.out) {
             self.send(Request::Chain(request), method, params);
         }
-        if let Some((title, items)) = self.chain.take_menu() {
-            self.open_menu(Screen::Chain, &title, items);
-        }
         if self.screen == Screen::Chain {
             self.show_bar();
         }
@@ -2994,6 +2986,11 @@ impl App {
                 self.start_scan();
                 self.go(Screen::Routing);
             }
+            chain::Outcome::SceneControls(node) => {
+                self.scene.open_plugin(node, &self.last_graph);
+                self.scene_from = Screen::Chain;
+                self.go(Screen::Scene);
+            }
             chain::Outcome::Stay => {}
         }
     }
@@ -3019,7 +3016,7 @@ impl App {
 
     fn scene_act(&mut self, f: impl FnOnce(&mut scene::Screen) -> scene::Outcome) {
         match self.on_scene(f) {
-            scene::Outcome::Back => self.go(Screen::Play),
+            scene::Outcome::Back => self.go(self.scene_from),
             scene::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Scene, &title, &text),
             scene::Outcome::Stay => {}
         }
@@ -3092,7 +3089,7 @@ impl App {
             Screen::Mixer | Screen::Controls | Screen::Routing | Screen::Panel => self.go(Screen::Parts),
             Screen::Chain => self.chain_act(|c| c.back()),
             Screen::Sounds => self.sounds_act(|c| c.back()),
-            Screen::Scene => self.go(Screen::Play),
+            Screen::Scene => self.scene_act(|c| c.back()),
             Screen::Library => self.library_act(|l| l.back()),
             Screen::Settings => self.settings_act(|s| s.back()),
             Screen::Recorder => self.recorder_act(|s| s.back()),

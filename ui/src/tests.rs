@@ -1839,6 +1839,7 @@ mod bar;
 mod play;
 mod row;
 mod scene;
+mod scene_aside;
 mod part;
 mod part_edit;
 mod widget_runtime;
