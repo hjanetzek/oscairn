@@ -2,7 +2,8 @@
 
 Status: proposed, 2026-12-19, from the owner's decisions of that day on #775 ([below](#decided-by-the-owner-2026-12-19));
 amended the same day for [the host's model picker](#the-hosts-model-picker), and again so the picker opens to
-any item type the plugin's package depends on ([decision 6](#decided-by-the-owner-2026-12-19)); not built. Tracker: #775.
+any item type the plugin's package depends on ([decision 6](#decided-by-the-owner-2026-12-19)); built but for
+slices 12 and 16. Tracker: #775.
 Builds on item types ([RFC 0023](0023-item-types.md)), sound assets and the `oscairn.assets` extension
 ([RFC 0009](0009-sound-assets-and-dependencies.md)), the library and its files
 ([RFC 0021](0021-sounds-performances-and-library.md)), moving sounds to newer plugin versions
@@ -43,7 +44,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       ([below](#dependenciesitems-in-performance-and-sound-files)): written at every save from the
       nodes' item references, refused when it differs from them on read, in both layers' readers and
       writers, `docs/performance.schema.json`, `docs/performance-format.md`, recorded vectors made again.
-- [ ] 4. **The load rule and its report** (bounded). The four steps of
+- [x] 4. **The load rule and its report** (bounded). The four steps of
       [hash mismatch](#which-item-a-state-gets) run at a Performance load, a Sound load and an import, in
       both layers, each `changed` or `missing` result a `session.status` notice in the words given.
       Extends `items.txt` or a transcript of its own: same id and hash, same hash and another id, same
@@ -58,7 +59,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       library parts gain `typed` ([below](#the-catalog-lookup-by-hash)), written and checked by
       the template's `build-index.py` (`tools/package-repository/test_build_index_v4.py`); `packages.findItem` in both
       layers, in a transcript against a folder repository.
-- [ ] 7. **Version moves report model changes** (bounded). `versions.job`'s items gain `models`, and an
+- [x] 7. **Version moves report model changes** (bounded). `versions.job`'s items gain `models`, and an
       item whose models differ is `changed` ([below](#version-moves)). Tests: `control-version-moves` and the
       Rust move tests, with a fixture plugin whose state names a model.
 - [x] 8. **Removal warnings** (bounded). `packages.removal`, `packages.removePart` and `library.delete`
@@ -83,7 +84,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       (the built-in), a change back (the mode's model restored), a mode change from a scene, and a save,
       export and reload that keeps the map. `versions.move` of a fixture version that drops a picker. Docs:
       `docs/control-protocol.md`. Needs slices 1 and 9.
-- [ ] 11. **The `item-picker` element and its check** (bounded). `docs/layout-file.schema.json`,
+- [x] 11. **The `item-picker` element and its check** (bounded). `docs/layout-file.schema.json`,
       `layout.cpp`, `oscairn_layout`, `docs/layout-file.md`, the shared cases in `files.txt` and
       `layout_docs.py`; `oscairn-plugin-check`'s package type rule, its extension check and its `set_item`
       call ([below](#what-the-layout-check-refuses)), with a refused-package case for each.
@@ -92,23 +93,27 @@ a local model can take with this text as its brief; **judgment** marks one that 
       tags and search, dial, knobs, Enter and Back, a loading row, the changed and missing marks; a UI test
       that walks it by buttons alone, and the frame time on the FANTOM at Part Edit's pane with 1000 items,
       measured under 33 ms. Needs slices 10 and 11.
+      Built. Measured on the FANTOM-07 on 2026-12-22 with 1000 items, not under 33 ms: 33-37 ms median
+      and 45-48 ms at the 90th percentile per walked step, more while chords play. Part Edit also refuses a
+      640 by 340 layout on that screen, so the effects' pickers are not reached there yet.
 
-- [ ] 13. **Model-package importer and index** (judgment: the release schema and the import's rules; in
+- [x] 13. **Model-package importer and index** (judgment: the release schema and the import's rules; in
       `oscairn/packages`). A manifest and schema for a package whose library part holds items; item
       validation by type rules; no builds and no plugin-check; one release per package by tag prefix
       and one manifest per release; the index accepting several packages of one source repository.
       Tests: an import of a model package beside a plugin package of the same repository.
-- [ ] 14. **The readers accept dormant items** (judgment: hostile input, both layers). `Package4.cpp` and
+- [x] 14. **The readers accept dormant items** (judgment: hostile input, both layers). `Package4.cpp` and
       the Rust reader accept a library part file of a type not installed, under the size, count and
       path limits ([above](#model-packages)); `modelsFor` read and checked as a well formed ID. Corpus
       cases: an unknown type within limits, and each limit exceeded.
-- [ ] 15. **Install-time warning and link** (bounded). The approval shows the not-installed warning
+- [x] 15. **Install-time warning and link** (bounded). The approval shows the not-installed warning
       with the link when a trusted repository has the plugin's package; the install is never refused or
       extended for it. Both layers, `packages.cpp` and the Rust package code.
 - [ ] 16. **Activation when the type arrives** (judgment: library index and read-only state). Dormant items
       are listed greyed and read-only, absent from pickers, and work with no reinstall once the
       declaring package is installed; removing that package makes them dormant again.
-- [ ] 17. **Install order tests** (bounded). In `control-package` and the Rust package tests: model
+      Built but for the greyed rows in the Library.
+- [x] 17. **Install order tests** (bounded). In `control-package` and the Rust package tests: model
       package first then the plugin's, the plugin's first, the model package alone, and the plugin's
       removed after both.
 
