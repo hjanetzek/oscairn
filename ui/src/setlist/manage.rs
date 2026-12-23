@@ -55,6 +55,7 @@ mod entry {
     pub const DESCRIPTION: usize = 6;
     pub const DUPLICATE: usize = 4;
     pub const EXPORT: usize = 7;
+    pub const IMPORT: usize = 8;
     pub const DELETE: usize = 5;
     pub const BANK_NEW: usize = 10;
     pub const BANK_RENAME: usize = 11;
@@ -101,6 +102,7 @@ impl Screen {
             on(Item::choice("Description...", entry::DESCRIPTION), open),
             on(Item::sub("Color", colors), open),
             on(Item::choice("Duplicate", entry::DUPLICATE), open),
+            Item::choice("Import...", entry::IMPORT),
             on(Item::choice("Export...", entry::EXPORT), open),
             on(Item::choice("Delete...", entry::DELETE), open),
         ];
@@ -181,6 +183,10 @@ impl Screen {
 
     /// A choice in the management menu.
     pub(super) fn manage(&mut self, choice: usize) {
+        if choice == entry::IMPORT {
+            self.import = true;
+            return;
+        }
         let Some(s) = self.setlist.clone() else {
             if choice == entry::NEW {
                 self.ask(Ask::NewSetlist, "New setlist", "");

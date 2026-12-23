@@ -43,7 +43,10 @@ pub(super) fn library_contents(session: &Session, p: &Value) -> Result<String> {
     let items: Vec<String> = a
         .items
         .iter()
-        .map(|i| format!(r#"{{"kind":{},"id":{},"name":{}}}"#, quote(&i.kind), quote(&i.id), quote(&i.name)))
+        .map(|i| {
+            let part = if i.part.is_empty() { String::new() } else { format!(r#","part":{}"#, quote(&i.part)) };
+            format!(r#"{{"kind":{},"id":{},"name":{}{part}}}"#, quote(&i.kind), quote(&i.id), quote(&i.name))
+        })
         .collect();
     let code: Vec<String> = a.code.iter().map(signer_json).collect();
     let source = if a.source_url.is_empty() {

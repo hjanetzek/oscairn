@@ -236,6 +236,8 @@ pub struct Screen {
     pub out: Vec<Out>,
     /// What it has to say (why a slot did not open, a refusal), for the shell to show.
     pub said: Option<String>,
+    /// The Library's import flow is asked for (the shell opens it).
+    pub import: bool,
 }
 
 /// The state the Setlist app keeps (AppData/oscairn.setlist/state.json):
@@ -354,6 +356,7 @@ impl Screen {
             restore,
             out: vec![],
             said: None,
+            import: false,
         }
     }
 

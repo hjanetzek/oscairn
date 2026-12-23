@@ -1643,6 +1643,10 @@ fn chosen_items_bring_what_they_need_and_nothing_else() -> Result<(), String> {
         .collect::<Result<_, String>>()?;
     assert_eq!(programs, [("plugin", "Demo Synth"), ("plugin", "Other Synth"), ("app", "Demo App")].map(|(k, n)| (k.to_owned(), n.to_owned())));
 
+    let optional: Vec<&Value> = as_array(contents.member("result").and_then(|r| r.member("items")))?.iter().filter(|i| i.member("part").is_some()).collect();
+    let [bonus] = optional.as_slice() else { return Err(format!("one item is in an optional part: {optional:?}")) };
+    assert_eq!((as_str(bonus.member("id"))?, as_str(bonus.member("part"))?), ("s3", "org.example.extra"));
+
     // The setlist alone: its Performance, that one's Sound, their plugin, sample and asset library. No app, so no grant.
     let r = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{file},"asLibrary":true,"items":["l1"]}}"#))?;
     let ok = r.member("result").ok_or_else(|| format!("{r:?}"))?;

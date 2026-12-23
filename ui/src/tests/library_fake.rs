@@ -518,7 +518,8 @@ impl Library {
                 self.archives.iter().find(|a| a.0 == file).map(|a| a.1.clone()).ok_or_else(|| refused(-32005, &format!("Cannot read {file}: no such archive")))
             }
             "library.install" => {
-                self.fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "grant"], &["file"])?;
+                self.fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "grant", "optional", "programs"], &["file"])?;
+                let literal = p.get("programs").is_some(); // items as they are, none meaning none
                 let file = p["file"].as_str().unwrap_or_default();
                 let contents = self.archives.iter().find(|a| a.0 == file).map(|a| a.1.clone()).ok_or_else(|| refused(-32005, "no such archive"))?;
                 let accept = p["acceptUnsignedCode"] == true;
@@ -542,7 +543,7 @@ impl Library {
                 let (mut added, mut skipped) = (0, 0);
                 for i in contents["items"].as_array().into_iter().flatten() {
                     let id = i["id"].as_str().unwrap_or_default().to_string();
-                    if !wanted.is_empty() && !wanted.contains(&id) {
+                    if (literal || !wanted.is_empty()) && !wanted.contains(&id) {
                         continue;
                     }
                     if self.items.iter().any(|x| x.id == id) {

@@ -268,6 +268,8 @@ pub struct App {
     question: Option<(Screen, notice::Notice)>,
     /// The question up is "Reload fresh?".
     reload_asking: bool,
+    /// The screen that opened the Library for one thing, which its Back goes to.
+    library_from: Option<Screen>,
     /// Tests: the memory memory.shell says instead of this process's (a test binary holds every test's windows: far more than a shell).
     memory_override: Option<u64>,
     /// Whether the plugin scanner has been started (the first time the chain is opened).
@@ -731,6 +733,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             recorder: recorder::Screen::new(ui),
             question: None,
             reload_asking: false,
+            library_from: None,
             memory_override: None,
             scan_started: false,
             keyboard: None,
@@ -2425,6 +2428,9 @@ impl App {
         if self.screen == Screen::Setlist {
             self.show_bar();
         }
+        if std::mem::take(&mut self.setlist.import) {
+            self.import_from(Screen::Setlist);
+        }
         // DEC and INC step the banks: lit where a bank lies that way (the engine does nothing for a map with no lamp for them).
         let (p, n) = self.setlist.banks_around();
         self.light(Screen::Setlist, &[("dec", p), ("inc", n)]);
@@ -3224,6 +3230,7 @@ impl App {
                 if !picker_return {
                     self.on_params(params::Screen::cancel_pick_return);
                 }
+                self.library_from = None;
                 self.on_library(library::Screen::hidden);
             }
             // A cursor drops when its screen goes, as on focus loss in the JUCE lists.

@@ -248,7 +248,7 @@ fn a_setlist_is_duplicated_and_deleted() {
     assert_eq!((stops(&f)[0].text.as_str(), slots(&f).len()), ("No setlist", 0));
     bar_press(&mut f, "Manage");
     choose(&mut f, "Setlist");
-    assert_eq!(offered(&f).iter().filter(|r| r.1).map(|r| r.0.as_str()).collect::<Vec<_>>(), ["New setlist..."], "only a new one can be made");
+    assert_eq!(offered(&f).iter().filter(|r| r.1).map(|r| r.0.as_str()).collect::<Vec<_>>(), ["New setlist...", "Import..."], "only one made or brought in");
 }
 
 // Banks: new, renamed, moved earlier and later, deleted (asked first when it holds slots).
