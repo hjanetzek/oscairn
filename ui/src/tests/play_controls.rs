@@ -527,6 +527,7 @@ fn the_panel_follows_the_real_engine() {
     more("Play view");
     more("Controls");
     until("a view chosen", (1, vec!["Keys level".into()]));
+    engine.call("edit.history", json!({})); // makes it a step now: on a busy machine the engine's next tick may come after the label
     ui.global::<PlayState>().invoke_cell_tapped(0);
     assert!(shell::key("q") || { shell::act(Action::Arrow { dx: 0, dy: 1 }); shell::act(Action::Confirm(None)); true });
     shell::act(Action::End(1));
