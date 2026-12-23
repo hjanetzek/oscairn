@@ -455,6 +455,16 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   "No MIDI device" line with its two links (the keyboard, Dismiss, kept in the JUCE app's
   `keyboard.txt`), shown where the profile offers the on-screen keyboard; a take recording, in the
   top bar only (the JUCE Launcher draws it once over every app).
+- **Parameters left alone** (`aside.rs`, a row of the Scene screen under "Parameters and controls"): what no scene
+  recalls, one list for the whole Performance (`sceneUntouched`). It lists every plugin by part with "Recalled", "Left
+  alone" or "3 of 12 left alone"; a press opens a plugin's groups (the pages its parameters have, and "Not on its pages" for
+  the ones it hides), then a group's parameters, a switch each. "All parameters" and "All of <group>" switch everything under
+  them in one press, and "Every plugin's output level" every parameter whose role is `level`; a switch over a mixed group
+  leaves the rest alone too, and a second press recalls all of it again. The panel names what is left alone, by part
+  and plugin. A parameter taken back gets its value of now in every scene (the engine's rule), which the message line says.
+  Without touch: the dial or left knob moves, a press opens or switches, Cancel goes up a level with the cursor where it was.
+  Requests: `params.list` for each plugin, one at a time and again only when its `parameterRevision` moves, and
+  `scenes.untouched` with the whole list. A control (macro) a scene recalls still moves its target, left alone or not.
 - **Layout** (`slint/play.slint`, reflowing for any window and theme): as PlayView.cpp divides a dense
   screen. The scenes take a touch target's height (more where the theme's type is large) and eight tiles across,
   each name across the tile under its number, shrunk to 70% before it is cut (`FitText`); the knob row takes a
@@ -744,6 +754,7 @@ panel; `Nav` turns an action into a press, a dial step, the right knob or back).
   moved and removed with `split` and `lane` in the request) and its settings (lowest and highest key, level, pan,
   mute, solo: `parts.lane` with the whole lane, as `editLane`) and Remove lane (`parts.removeLane`, then
   `graph.remove` of its nodes). Like the reference, none of the removals asks first; Undo (`edit.undo`) takes them back.
+  "Scene controls..." opens the Scene screen's "Parameters left alone" at the plugin (above); Back returns to its actions.
   A plugin's actions also have Presets...: `presets.list` for the node, and a press on one is `graph.replace`
   with the plugin's own `path`, `pluginId` and the preset's `uri` (no commit follows: the request commits).
   Their tests are `src/tests/chain.rs`, `chain_splits.rs` and `chain_presets.rs`.

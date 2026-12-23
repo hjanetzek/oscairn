@@ -18,6 +18,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod apps;
+mod aside;
 mod browser;
 mod chain;
 mod client;
