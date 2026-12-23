@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Inspecting and importing parts and scenes from another Performance
 //! (`performanceContents` and `importPerformance` in `core/control/src/performance.cpp`).
-//!
-//! shortcut: non-null shared sounds, sound assets and audio inputs are
-//! refused; port them from `importPerformance` when the corresponding host support lands.
 
 use super::load::{
     array, boolean, check_host_ports, check_note_ports, field, fields, has_param, in_room, input_from, integer, key_from, master_from, memory_refusal, midi_out_from, number,
-    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, text, unheld, wire_ref, zones_from,
-    Loaded, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
+    apart_sibling_host, off_main, parameter_refs, part_source_from, read_document, read_lock, saved_sound, scene_moves, scene_scope, scene_tempo, sibling_stand_in, sound_of,
+    stand_in, text, wire_ref, zones_from, Fault, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
 use super::super::controls::control_paths;
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
@@ -20,7 +17,8 @@ use super::{bad, check_item_dependencies, item_dependency, item_load_notices, lv
 use crate::json::Value;
 use crate::rpc;
 use oscairn_clap_host::state;
-use oscairn_engine_core::graph::Mapping;
+use oscairn_engine_core::context::SoundContext;
+use oscairn_engine_core::graph::{Host, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -362,6 +360,15 @@ impl Session {
         Ok(Imported { parts: result_parts, notes, missing_items })
     }
 
+    /// Session::adopt: a host made here as a node.
+    fn adopt(&mut self, name: &str, host: Arc<Host>) -> Result<u32, String> {
+        let n = self.graph.add_host(host)?;
+        self.nodes.insert(n, name.to_owned());
+        self.observe(n);
+        self.staged = true;
+        Ok(n)
+    }
+
     fn add_imported_nodes(
         &mut self,
         d: &Value,
@@ -371,7 +378,6 @@ impl Session {
     ) -> Result<BTreeMap<String, u32>, String> {
         let refs = parameter_refs(d)?;
         let no_refs = BTreeSet::new();
-        let stamped = format!("@{}", super::load::stamp(root).unwrap_or(0));
         let mut ids = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let nodes = array(field(d, "nodes")?, 256)?;
@@ -395,6 +401,29 @@ impl Session {
             };
             self.performance.notices.extend(notices);
         }
+        // Every required sound asset must resolve before any plugin loads.
+        for node in nodes {
+            if only.is_some() && !keep.contains(text(Some(field(node, "key")?))?) {
+                continue;
+            }
+            let Some(assets) = node.member("assets") else { continue };
+            for asset in array(assets, 65536)? {
+                fields(asset, &["library", "path", "sha256", "optional"])?;
+                let of = |k: &str| text(Some(field(asset, k)?));
+                let (library, path, sha256) = (of("library")?, of("path")?, of("sha256")?);
+                let optional = asset.member("optional").is_some() && boolean(field(asset, "optional")?)?;
+                if item_dependency(library, path, sha256, optional)?.is_some() {
+                    continue; // the load rule reports model items
+                }
+                if let Err(e) = self.resolve_asset(library, path, sha256) {
+                    if !optional {
+                        return Err(bad(format!("missing sound asset: {e}")));
+                    }
+                    let name = text(Some(field(node, "name")?))?;
+                    self.performance.notices.push(format!("{name}: optional {path} unavailable, so it plays without it: {e}"));
+                }
+            }
+        }
         let result = (|| -> Result<(), String> {
             for siblings in [false, true] {
                 for node in nodes {
@@ -415,25 +444,6 @@ impl Session {
                     if key.len() < 6 || key.len() > 12 || !key.starts_with("node-") || !digits || !seen.insert(key.to_owned()) {
                         return Err(bad("invalid or duplicate node key"));
                     }
-                    if !matches!(field(node, "sound")?, Value::Null) {
-                        return Err(unheld("a shared engine"));
-                    }
-                    if let Some(assets) = node.member("assets") {
-                        for asset in array(assets, 65536)? {
-                            fields(asset, &["library", "path", "sha256", "optional"])?;
-                            let optional = asset.member("optional").is_some() && boolean(field(asset, "optional")?)?;
-                            if item_dependency(
-                                text(Some(field(asset, "library")?))?,
-                                text(Some(field(asset, "path")?))?,
-                                text(Some(field(asset, "sha256")?))?,
-                                optional,
-                            )?
-                            .is_none()
-                            {
-                                return Err(unheld("sound assets"));
-                            }
-                        }
-                    }
                     let plugin = field(node, "plugin")?;
                     fields(plugin, &["format", "id", "version", "pathHint"])?;
                     let (format, id, version, path) = (
@@ -453,88 +463,89 @@ impl Session {
                     };
                     let snapshot = root.join("nodes").join(key);
                     let node_refs = refs.get(key).unwrap_or(&no_refs);
-                    let saved_candidate = self.saved_build(path);
-                    let mut reason = self.not_installed(path, saved_candidate.as_deref());
-                    let stored_candidate = Session::stored_plugin(format, id, version);
-                    let room = self.open_memory_room(); // RFC 0025: what it declares may be what the budget leaves
-                    let mut runtime: Option<u32> = None;
-                    let mut loaded_origin: Option<Loaded> = None;
-                    if engine != key {
-                        let Some(&engine_root) = ids.get(engine) else { return Err(bad("missing shared engine root")) };
-                        let first = self.graph.node(engine_root).map(|n| n.host.clone()).ok_or("no such node")?;
-                        match in_room(&first, room, || self.graph.add_effect_context(engine_root)) {
-                            Ok(n) => runtime = Some(n),
-                            Err(e) if memory_refusal(&e) => return Err(e),
-                            Err(e) => {
-                                let shared_reason = format!("its shared engine is not here: {e}");
-                                let host = Arc::new(stand_in(node, &snapshot, node_refs, &shared_reason, false, &self.hosts.bundled_plugins)?);
-                                runtime = Some(self.graph.add_host(host)?);
+                    let shared = sound_of(node)?.is_some(); // RFC 0021 slice 3
+                    let named = |n: &Value, k: &str| text(n.member(k)).map(str::to_owned);
+                    let mut alone = !siblings && !shared && Self::shares_parts() && !off_main(d, node, key)?;
+                    for other in nodes {
+                        alone = alone && (named(other, "key")? == key || named(other, "engine")? != key);
+                    }
+                    let joined = if alone { self.join_playing(node, &snapshot)? } else { None };
+                    // A sound of an instance that plays here has its saved state already.
+                    let alone_joined = joined.is_some();
+                    let mut restored = alone_joined;
+                    let n = if let Some(context) = joined {
+                        self.adopt(&name, Arc::new(Host::Context(context)))?
+                    } else if siblings {
+                        let Some(&first) = ids.get(engine) else { return Err(bad("missing shared engine root")) };
+                        if shared {
+                            let host = self.graph.node(first).map(|n| n.host.clone()).ok_or("no such node")?;
+                            let room = self.open_memory_room();
+                            let (host, done) = apart_sibling_host(node, &snapshot, &host, node_refs, room, &self.hosts.bundled_plugins)?;
+                            restored = done;
+                            self.adopt(&name, host)?
+                        } else {
+                            match self.add_effect_context(&name, first) {
+                                Ok(n) => n,
+                                Err(e) => self.adopt(&name, sibling_stand_in(node, &snapshot, node_refs, &e, &self.hosts.bundled_plugins)?)?,
                             }
                         }
                     } else {
-                        for candidate in [saved_candidate, stored_candidate].into_iter().flatten() {
+                        let saved = self.saved_build(path);
+                        let mut reason = self.not_installed(path, saved.as_deref());
+                        let mut found = None;
+                        for i in 0..3 {
+                            let candidate = match i {
+                                0 => saved.clone(),
+                                1 => Session::stored_plugin(format, id, version),
+                                _ => self.bundled_plugin(format, id), // the folder read only when needed
+                            };
+                            let Some(candidate) = candidate.filter(|c| c.exists()) else { continue };
                             let at = candidate.to_string_lossy().into_owned();
-                            match self.graph.add_with_memory(&at, id, room) {
+                            match self.load_instance(&name, &at, id) {
                                 Ok(n) => {
-                                    let have = self
-                                        .graph
-                                        .node(n)
-                                        .map(|x| x.host.descriptor(|desc| desc.version.to_string_lossy().into_owned()))
-                                        .unwrap_or_default();
+                                    self.within_budget(n, &name)?; // a refusal, not a plugin that is not here
+                                    let have = self.graph.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                     if have == version {
-                                        let build = self.build_digest(&at, false);
-                                        let restored = (|| -> Result<(), String> {
-                                            let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
-                                            let snapshot_name = snapshot.to_string_lossy().into_owned();
-                                            crate::local_socket::load_window(self, || in_room(&h, room, || super::pool::load(&h, &snapshot_name))).map_err(|f| f.message)?;
-                                            check_host_ports(node, &h)?;
-                                            if !check_note_ports(node, &h)? {
-                                                return Err(bad("note port layout changed"));
-                                            }
-                                            Ok(())
-                                        })();
-                                        match restored {
-                                            Ok(()) => {
-                                                loaded_origin = Some(Loaded { build, source: format!("{}{stamped}", snapshot.display()) });
-                                                runtime = Some(n);
-                                            }
-                                            Err(e) => {
-                                                self.graph.remove(n);
-                                                return Err(e); // a state refused too: the import is refused
-                                            }
-                                        }
+                                        found = Some(n);
                                         break;
                                     }
-                                    self.graph.remove(n);
+                                    self.drop_node(n);
                                     reason = format!("version {have} installed");
                                 }
                                 Err(e) if memory_refusal(&e) => return Err(e),
                                 Err(e) => reason = e,
                             }
                         }
-                    }
-                    let n = match runtime {
-                        Some(n) => n,
-                        None => {
-                            let host = Arc::new(stand_in(node, &snapshot, node_refs, &reason, false, &self.hosts.bundled_plugins)?);
-                            self.graph.add_host(host)?
+                        match found {
+                            Some(n) => n,
+                            None => self.adopt(&name, Arc::new(stand_in(node, &snapshot, node_refs, &reason, false, &self.hosts.bundled_plugins)?))?,
                         }
                     };
-                    if engine != key {
-                        let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
-                        in_room(&h, room, || super::pool::load(&h, &snapshot.to_string_lossy())).map_err(|f| f.message)?;
-                        check_host_ports(node, &h)?;
-                        if !check_note_ports(node, &h)? {
-                            return Err(bad("note port layout changed"));
+                    added.push(n);
+                    let host = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
+                    if host.descriptor(|d| d.id.to_string_lossy() != id) {
+                        return Err(bad(format!("saved plugin does not match the loaded plugin: {name}")));
+                    }
+                    let others: Vec<u32> = self.nodes.keys().copied().filter(|&x| x != n).collect();
+                    let room = self.memory_room(&self.graph, &others); // RFC 0025: its saved state may declare what the budget leaves
+                    if !restored {
+                        if shared && SoundContext::bus_parameter(&host).is_some() {
+                            let context = in_room(&host, room, || saved_sound(node, &snapshot, Some(&host), None).map_err(Fault::text))?;
+                            self.graph.share(n, Arc::new(Host::Context(context)))?;
+                        } else {
+                            let from = snapshot.to_string_lossy().into_owned();
+                            crate::local_socket::load_window(self, || in_room(&host, room, || super::pool::load(&host, &from))).map_err(|f| f.message)?;
                         }
                     }
-                    added.push(n);
-                    self.nodes.insert(n, name);
-                    if let Some(origin) = loaded_origin {
-                        self.performance.loaded.insert(n, origin);
+                    let ported = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
+                    let ported = ported.context().filter(|_| alone_joined).map_or(ported.clone(), |c| c.engine.host.clone()); // saved alone: its plugin's ports
+                    check_host_ports(node, &ported)?;
+                    if !check_note_ports(node, &ported)? {
+                        return Err(bad("note port layout changed"));
                     }
                     if !boolean(field(node, "enabled")?)? {
                         self.disabled.insert(n);
+                        self.rung_out.insert(n); // off, and never sounded here
                     }
                     if let Some(m) = node.member("offMode") {
                         self.off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
@@ -550,10 +561,7 @@ impl Session {
                     if !choices.is_empty() {
                         self.item_choices.insert(n, choices);
                     }
-                    if let Some(hosted) = self.graph.node(n) {
-                        let values: Vec<_> = hosted.host.parameters(|ps| ps.iter().map(|p| ((n, p.id), hosted.host.parameter_value(p.id))).collect());
-                        self.observed.extend(values);
-                    }
+                    self.observe(n);
                     ids.insert(key.to_owned(), n);
                 }
             }

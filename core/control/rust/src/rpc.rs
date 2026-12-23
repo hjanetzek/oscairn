@@ -2817,7 +2817,7 @@ fn session_status_json(session: &Session) -> String {
         .map(|(source, keys)| format!(r#"{{"source":{source},"keys":[{}]}}"#, keys.iter().map(u8::to_string).collect::<Vec<_>>().join(",")))
         .collect();
     format!(
-        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
+        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
         s.audio_ready,
         channels(&s.audio_inputs),
         channels(&s.audio_outputs),
@@ -2836,6 +2836,16 @@ fn session_status_json(session: &Session) -> String {
         s.midi_port_list,
         s.refused_loads,
         json::quote(&s.refusal),
+        s.ring_out.cut,
+        s.ring_out.faded,
+        s.ring_out.choked_older,
+        s.ring_out.partial,
+        s.ring_out.panic_ended,
+        s.ring_out.limit_ended,
+        s.ring_out.fade_ended,
+        s.ring_out.kept,
+        s.ring_out.released_silent,
+        s.ring_out.released_faded,
         s.graph_event_drops,
         s.midi_event_drops,
         failures.join(","),

@@ -29,18 +29,47 @@ pub(super) fn same_path(a: &str, b: &str) -> bool {
 impl Session {
     /// Session::addInstance, without the automatic sharing in Session::add.
     pub(super) fn add_instance(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
+        let id = self.load_instance(name, path, plugin_id)?;
+        self.within_budget(id, name)?;
+        Ok(id)
+    }
+
+    /// add_instance's plugin loaded as a node, not yet held to the budget.
+    pub(super) fn load_instance(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
+        let resident = || crate::sys::resident_bytes(std::process::id());
+        let before = if self.budget().cpu > 0.0 { resident() } else { u64::MAX };
         // One declaring more than is left is refused before it activates (RFC 0025).
         let id = self.graph.add_with_memory(path, plugin_id, self.open_memory_room())?;
         self.nodes.insert(id, name.to_owned());
+        if before != u64::MAX {
+            // What this process grew by while an in-process plugin loaded is its memory.
+            self.budget.loaded_bytes.insert(id, resident().saturating_sub(before));
+        }
         self.observe(id);
         self.staged = true;
         Ok(id)
     }
 
-    fn observe(&mut self, id: u32) {
+    /// With a budget (RFC 0025), a node just added that takes the Performance past it is dropped again: uncertain figures
+    /// open a Performance, never add past the budget.
+    pub(super) fn within_budget(&mut self, id: u32, name: &str) -> Result<(), String> {
+        if self.budget().cpu <= 0.0 {
+            return Ok(());
+        }
+        let e = self.estimate("")?;
+        if e.fits && !e.uncertain {
+            self.evict_opportunistic(); // committed memory grew
+            return Ok(());
+        }
+        let plugin = self.graph.node(id).map(|n| descriptor(&n.host).2).unwrap_or_default();
+        self.drop_node(id);
+        Err(format!("adding {}: the Performance {}", if name.is_empty() { &plugin } else { name }, self.too_much(&e)))
+    }
+
+    pub(super) fn observe(&mut self, id: u32) {
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node
                 .host
@@ -84,7 +113,7 @@ impl Session {
     }
 
     /// Session::lead: make a plain node the first context of its engine, preserving its main output and wires.
-    fn lead(&mut self, node: u32) -> Result<Option<Arc<SharedSoundContext>>, String> {
+    pub(super) fn lead(&mut self, node: u32) -> Result<Option<Arc<SharedSoundContext>>, String> {
         let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { return Ok(None) };
         if let Some(context) = host.context() {
             return Ok(Some(context.clone()));
