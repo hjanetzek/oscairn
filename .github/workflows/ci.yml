@@ -69,7 +69,7 @@ jobs:
           fi
 
   choose-macos-runner:
-    # Where this run's macOS jobs go: the self-hosted Mac mini when one of its runners is idle, else GitHub's macos-15
+    # Where this run's macOS jobs go: the self-hosted Mac mini when one of its runners is online, else GitHub's macos-15
     # (also when the API does not answer). Never the mini for a pull request from another repository: its code is
     # untrusted. The matrices keep saying macos-15, which names the jobs and the artifacts.
     runs-on: ubuntu-latest
@@ -87,8 +87,8 @@ jobs:
         run: |
           runner='["macos-15"]'
           if [ "$UNTRUSTED" = false ] && [ -n "$GH_TOKEN" ] &&
-            idle=$(timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '[.runners[] | select(.status == "online" and .busy == false and any(.labels[]; .name == "oscairn-mini"))] | length') &&
-            [ "$idle" -gt 0 ]; then
+            online=$(timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '[.runners[] | select(.status == "online" and any(.labels[]; .name == "oscairn-mini"))] | length') &&
+            [ "$online" -gt 0 ]; then
             runner='["self-hosted","macOS","ARM64","oscairn-mini"]'
           fi
           echo "runner=$runner" | tee -a "$GITHUB_OUTPUT"
