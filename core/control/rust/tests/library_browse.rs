@@ -429,6 +429,14 @@ fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
     let filtered_items = array_field(filtered.member("result").unwrap(), "items");
     assert_eq!(filtered_items.len(), 1);
     assert_eq!(filtered_items[0].member("version"), Some(&Value::Number("1".into())));
+    // An indented document, as packages publish them, is listed too; its hash is its own text's without the info object.
+    let dir = home.path.join("Items/org.example.model/Indented.omodel");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.json"), "{\n  \"format\": \"org.example.model\",\n  \"version\": 1,\n  \"info\": {\n    \"id\": \"indented\",\n    \"name\": \"Indented\",\n    \"description\": \"\",\n    \"tags\": [],\n    \"color\": \"\",\n    \"revision\": \"\",\n    \"parent\": \"\",\n    \"hash\": \"\",\n    \"origin\": null\n  },\n  \"payload\": \"x\"\n}\n").unwrap();
+    call(&mut rpc, &mut session, "library.rescan", "{}");
+    let indented = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
+    let hashes: Vec<_> = array_field(indented.member("result").unwrap(), "items").iter().filter(|i| str_field(i, "id") == "indented").map(|i| str_field(i, "sha256")).collect();
+    assert_eq!(hashes, ["aedda5f084f5de0b9a8e5c969e4e3fd6c436125088806349504e53040c9c2370"]);
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"no.such.type"}"#)).0, -32602);
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":-1}"#)).0, -32602);
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":1.5}"#)).0, -32602);

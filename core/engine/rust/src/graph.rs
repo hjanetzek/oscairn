@@ -599,12 +599,35 @@ impl Graph {
         self.hosts.iter().map(|(id, h)| (*id, h))
     }
 
+    /// `Graph::effectSource`: the first node in the same effect group, excluding `except`: nodes sharing an engine, or a
+    /// native effect's contexts.
+    pub fn effect_source(&self, id: u32, except: &[u32]) -> u32 {
+        // A shared sound's group is its engine's, however its node was added.
+        let group = |n: &Hosted| n.host.context().map_or(Arc::as_ptr(&n.group).cast(), |c| Arc::as_ptr(&c.engine.group));
+        let Some(source) = self.hosts.get(&id).map(group) else { return id };
+        self.hosts
+            .iter()
+            .find(|(node, hosted)| !except.contains(node) && group(hosted) == source)
+            .map(|(node, _)| *node)
+            .unwrap_or(id)
+    }
+
+
     /// Graph::add: a CLAP plugin loaded in this process, a node of its own; plain instruments are wrapped in a pool.
     pub fn add(&mut self, path: &str, plugin_id: &str) -> Result<u32, String> {
+        self.add_inner(path, plugin_id, 0)
+    }
+
+    /// Graph::add with the memory room available to the state being activated (RFC 0025).
+    pub fn add_with_memory(&mut self, path: &str, plugin_id: &str, memory_room: u64) -> Result<u32, String> {
+        self.add_inner(path, plugin_id, memory_room)
+    }
+
+    fn add_inner(&mut self, path: &str, plugin_id: &str, memory_room: u64) -> Result<u32, String> {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, memory_room, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets); // a pool passes it on to the instances it loads later
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
@@ -634,10 +657,22 @@ impl Graph {
         self.add_hosted(Arc::new(Host::direct(instance)), group)
     }
 
+    /// Graph::addEffectContext from another graph, for a playing effect source (performance.cpp:2153).
+    pub fn add_effect_context_from(&mut self, current: &Graph, source: u32) -> Result<u32, String> {
+        if self.next_id >= GRAPH_INPUT {
+            return Err("Graph node IDs exhausted".into());
+        }
+        let parent = current.hosts.get(&source).ok_or_else(|| "no such graph node".to_string())?;
+        let group = parent.group.clone();
+        let instance = parent.host.effect_context().map_err(|f| f.message)?;
+        self.add_hosted(Arc::new(Host::direct(instance)), group)
+    }
+
     /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
     /// counted afresh.
     pub fn add_host(&mut self, host: Arc<Host>) -> Result<u32, String> {
-        self.add_hosted(host, Arc::default())
+        let group = host.context().map_or_else(Arc::default, |c| c.engine.group.clone()); // graph.cpp:282
+        self.add_hosted(host, group)
     }
     fn add_hosted(&mut self, host: Arc<Host>, group: Arc<u8>) -> Result<u32, String> {
         if self.next_id >= GRAPH_INPUT {
@@ -653,10 +688,19 @@ impl Graph {
 
     /// Graph::reload: node `id`'s plugin loaded afresh in its place, the node's counters kept.
     pub fn reload(&mut self, id: u32, path: &str, plugin_id: &str) -> Result<(), String> {
+        self.reload_inner(id, path, plugin_id, 0)
+    }
+
+    /// Graph::reload with the memory room available to the restored state.
+    pub fn reload_with_memory(&mut self, id: u32, path: &str, plugin_id: &str, memory_room: u64) -> Result<(), String> {
+        self.reload_inner(id, path, plugin_id, memory_room)
+    }
+
+    fn reload_inner(&mut self, id: u32, path: &str, plugin_id: &str, memory_room: u64) -> Result<(), String> {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, 0, self.assets).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, self.offline, memory_room, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets);
         self.set_host(id, Arc::new(host))
@@ -682,6 +726,7 @@ impl Graph {
         }
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         let mut node = node;
+        node.group = context.engine.group.clone(); // graph.cpp:291
         node.host = host;
         node.audio_inputs = audio_inputs;
         node.audio_outputs = audio_outputs;
@@ -1375,7 +1420,7 @@ impl Graph {
             let context = node.host.context();
             let engine = context.as_ref().map(|c| number(&mut host_ids, Arc::as_ptr(&c.engine.host))).unwrap_or(0);
             let group = if let Some(c) = context.as_ref() {
-                number_group(&mut group_ids, Arc::as_ptr(&c.engine.group))
+                number_group(&mut group_ids, Arc::as_ptr(&c.engine.group) as *const ())
             } else {
                 number_group(&mut group_ids, Arc::as_ptr(&node.group) as *const ())
             };
@@ -2082,6 +2127,14 @@ impl GraphAudio {
     pub fn panic_notes(&mut self) {
         self.panic_notes = true;
     }
+    /// Every plugin of the plan playing is reset at its next block, those that take no notes too: an effect's tail
+    /// (audio thread).
+    pub fn reset_plugins(&self) {
+        // SAFETY: null, or the plan playing, this thread's until the next `begin_block`.
+        if let Some(plan) = unsafe { self.current.as_ref() } {
+            plan.steps.iter().for_each(|s| s.host.panic());
+        }
+    }
 
     /// Graph::audioOutput: the last block's output channel `channel` (in port order) for `node`, or `None`.
     /// Audio thread only; allocates nothing and takes no locks.
@@ -2364,6 +2417,52 @@ mod tests {
         assert_eq!(graph.connect_nodes(unclear, GRAPH_OUTPUT), Err(Refused("No unambiguous main audio bus; specify port/channel routes")));
         graph.disconnect_nodes(main, GRAPH_OUTPUT);
         assert!(graph.audio_routes().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn effect_source_excludes_the_requested_nodes() -> Result<(), String> {
+        let (mut graph, _audio) = Graph::new(48000.0, 256).map_err(|e| e.0)?;
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 0,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let a = graph.add_host(host.clone())?;
+        let b = graph.add_host(host)?;
+        let group = Arc::new(1u8);
+        graph.hosts.get_mut(&a).unwrap().group = group.clone();
+        graph.hosts.get_mut(&b).unwrap().group = group;
+        assert_eq!(graph.effect_source(a, &[]), a);
+        assert_eq!(graph.effect_source(a, &[a]), b);
+        assert_eq!(graph.effect_source(b, &[b]), a);
+        Ok(())
+    }
+
+    #[test]
+    fn contexts_of_one_engine_are_one_effect_group() -> Result<(), String> {
+        use crate::context::{Engine, SoundContext};
+        let (mut graph, _audio) = Graph::new(48000.0, 256).map_err(|e| e.0)?;
+        let port = |id, flags| oscairn_clap_host::Port { id, name: Default::default(), channels: 2, flags };
+        let host = Arc::new(Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![port(1, 1), port(2, 0)],
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        })));
+        let engine = Engine::new(host.clone(), 99);
+        let a = graph.add_host(host)?;
+        graph.share(a, Arc::new(Host::Context(SoundContext::new(engine.clone(), 0, 0, Some(1), true)?)))?;
+        let b = graph.add_host(Arc::new(Host::Context(SoundContext::new(engine, 1, 1, Some(2), true)?)))?;
+        assert_eq!(graph.effect_source(b, &[]), a, "a context added is in its engine's group");
+        assert_eq!(graph.effect_source(a, &[a]), b, "so is a node shared in place");
         Ok(())
     }
 }

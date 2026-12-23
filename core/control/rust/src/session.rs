@@ -58,6 +58,21 @@ pub(crate) use assets::store as asset_store;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use item_choice::{ChoiceError, ItemChoice};
 
+/// `fs::equivalent`: exact path or the same file identity (performance.cpp:1907-1908).
+pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(windows)]
+    crate::sys::same_file(a, b)
+}
+
 /// Native effect-context resource counters (oscairn_effect_resources_t).
 pub struct EffectResources {
     pub shared_bytes: u64,
@@ -1090,7 +1105,7 @@ impl Session {
 
     /// Session::add: share an eligible instance when OSCAIRN_SHARING requests it, else add a new one.
     pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
-        self.added_build(path);
+        Self::added_build(path);
         if let Some(source) = self.sharing_source(path, plugin_id) {
             return self.share_instrument(name, source);
         }
@@ -1102,7 +1117,12 @@ impl Session {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
-        let id = self.graph.add_effect_context(source)?;
+        // A context declaring more than the budget leaves is refused before it activates (RFC 0025).
+        let room = self.open_memory_room();
+        let id = match self.graph.node(source).map(|n| n.host.clone()) {
+            Some(host) => performance::in_room(&host, room, || self.graph.add_effect_context(source))?,
+            None => self.graph.add_effect_context(source)?, // its refusal names the node
+        };
         self.nodes.insert(id, name.to_owned());
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
@@ -1156,9 +1176,9 @@ impl Session {
     }
 
     /// Session::presets: a node's presets as `(uri, name)` pairs.
-    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
-        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
-        Ok(n.host.presets())
+    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, oscairn_clap_host::Failure> {
+        let n = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?;
+        n.host.presets()
     }
 
     /// The node's LV2 host, for the properties only LV2 plugins have; none for any other plugin.
@@ -1652,6 +1672,7 @@ impl Session {
         if self.shared.stopped.swap(false, Acquire) {
             self.stop_note_effects();
         }
+        self.service_record_button();
         self.graph.service();
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
@@ -2277,7 +2298,7 @@ impl Session {
         if self.graph.mappings().iter().any(|m| m.source == node || m.target == node) {
             return Err(ReplaceError::Invalid("Remove parameter mappings on this node before replacing its plugin".into()));
         }
-        self.added_build(path);
+        Self::added_build(path);
         let Some(old_hosted) = self.graph.node(node) else {
             return Err(ReplaceError::Invalid("Unknown node".into()));
         };
@@ -2680,6 +2701,13 @@ impl SessionAudio {
         ok
     }
 
+    /// A DAW's reset (audio thread): as `Session::all_notes_off`, and the effects' tails cut too. The next block does it,
+    /// and the notes that come in that block are dropped with the rest.
+    pub fn reset(&mut self) {
+        all_notes_off(&self.shared);
+        self.graph.reset_plugins();
+    }
+
     /// Session::panicInput (audio thread): the next block releases every note the graph input holds.
     pub fn panic_input(&mut self) {
         self.graph.panic_input();
@@ -2790,6 +2818,23 @@ mod tests {
         }
         assert_eq!(queued, NOTE_QUEUE);
         assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
+        Ok(())
+    }
+
+    // The voices and tails it cuts are heard in hosts/plugin-core/rust/tests; this is what is held and waiting beside them.
+    #[test]
+    fn a_reset_lets_go_of_held_and_queued_notes() -> Result<(), String> {
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        session.note(true, 60, 0.8, 0)?;
+        block(&mut audio);
+        assert_eq!(session.held_notes(), [(BUILT_IN_SOURCE, vec![60])]);
+        session.note(true, 62, 0.8, 0)?;
+        audio.reset();
+        block(&mut audio);
+        block(&mut audio);
+        assert!(session.held_notes().is_empty(), "{:?}", session.held_notes());
+        assert!(session.shared.end_ringing.load(SeqCst), "the last Performance's sound ends at the next tick");
         Ok(())
     }
 
@@ -2920,6 +2965,27 @@ mod tests {
         let report = session.engine_timing(false);
         let instance = report.instances.iter().find(|instance| instance.in_use).ok_or("no ringing-out instance")?;
         assert!(instance.nodes.is_empty());
+        Ok(())
+    }
+
+    // App eviction notices stay pending until openPerformance publishes them (performance.cpp:1448);
+    // sessionStatus reads only the published notices (session.cpp:593), and a failed load discards them.
+    #[test]
+    fn app_notices_stay_pending_until_the_open_publishes_them() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 64)?;
+        session.performance.notices.push("opened".into());
+        session.performance.app_notices.push("pending".into());
+        assert_eq!(session.session_status().notices, vec!["opened".to_owned()]);
+        let root = std::env::temp_dir().join(format!("oscairn-app-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        session.save_performance(&root.to_string_lossy())?;
+        session.performance.app_notices.push("pending".into());
+        session.load_performance(&root.to_string_lossy(), false)?;
+        assert!(session.session_status().notices.contains(&"pending".to_owned()));
+        session.performance.app_notices.push("stale".into());
+        assert!(session.load_performance(&root.join("missing").to_string_lossy(), false).is_err());
+        assert!(session.performance.app_notices.is_empty(), "a failed load published a stale app notice");
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 

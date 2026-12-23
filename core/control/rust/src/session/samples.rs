@@ -1,95 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Read-only sample-pack and waveform resolution for `assets::Store::resolve`.
-//! The container rules are those of core/plugin-host/src/samples.cpp and the
-//! samplepack format it links (CMakeLists.txt's OSCAIRN_SAMPLEPACK_COMMIT).
+//! The data folder's sample packs and waveforms, as core/plugin-host/src/samples.cpp keeps them: found, added from an
+//! archive and exported. The formats are the samplepack library's (../../vendor/README.md).
 
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use crate::files::write_atomically_bytes;
+use crate::sys::Mapping;
+use samplepack::id::SampleId;
+use samplepack::pack::{self, IndexEntry, Pack, VerifyScratch, MAX_PACK, PAGE};
+use samplepack::waveform::{self, Waveform};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
-// samplepack.h: SP_PACK_PAGE, SP_PACK_MAX_BYTES, SP_PACK_MAX_RECORDS, SP_SAMPLE_ID_BYTES.
-const PAGE: usize = 4096;
-const MAX_PACK: usize = 1 << 30;
-const MAX_RECORDS: usize = 1 << 20;
-const ID_BYTES: usize = 32;
-const PREFIX: usize = 24;
-const TRAILER_FIXED: usize = 32;
-const TRAILER_ENTRY: usize = 56;
-const FOOTER: usize = 32;
-
-// samples.h/docs/waveform.md: the waveform limits and field sizes.
-const WF_HEADER: usize = 20;
-const WF_BODY: usize = 16;
-const WF_BANK: usize = 40;
-const WF_MAX_SAMPLES: usize = 1024;
-const WF_MAX_BANKS: usize = 1024;
-const WF_MAX_BYTES: usize = WF_HEADER + WF_MAX_SAMPLES * ID_BYTES + WF_MAX_BANKS * WF_BANK;
-const WF_DOMAIN: &[u8; 19] = b"oscairn-waveform-1\0";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
-    id: [u8; ID_BYTES],
-    offset: u64,
-    length: u64,
-    preload: u64,
-}
-
-fn u16_at(d: &[u8], at: usize) -> u16 {
-    d.get(at..).and_then(|s| s.first_chunk::<2>()).map_or(0, |c| u16::from_le_bytes(*c))
-}
-fn u32_at(d: &[u8], at: usize) -> u32 {
-    d.get(at..).and_then(|s| s.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c))
-}
-fn u64_at(d: &[u8], at: usize) -> u64 {
-    d.get(at..).and_then(|s| s.first_chunk::<8>()).map_or(0, |c| u64::from_le_bytes(*c))
-}
-fn u8_at(d: &[u8], at: usize) -> u8 {
-    d.get(at).copied().unwrap_or(0)
-}
-fn magic_of(d: &[u8]) -> [u8; 4] {
-    d.first_chunk::<4>().copied().unwrap_or([0; 4])
-}
-fn id_at(d: &[u8], at: usize) -> [u8; ID_BYTES] {
-    let mut id = [0; ID_BYTES];
-    if let Some(source) = d.get(at..at + ID_BYTES) {
-        id.copy_from_slice(source);
-    }
-    id
-}
-
-// samples.cpp:160-164, with the final XOR applied as its callers do.
-fn crc32c(d: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in d {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82F6_3B78u32 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
-}
-
-// samples.cpp:167-172: bytes 20..24 are zero while checking an entry prefix.
-fn entry_crc(d: &[u8], checked: usize) -> Option<u32> {
-    if checked > d.len() {
-        return None;
-    }
-    let mut crc = 0xFFFF_FFFFu32;
-    for (i, &b) in d.iter().enumerate().take(checked) {
-        let b = if (20..24).contains(&i) { 0 } else { b };
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82F6_3B78u32 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    Some(!crc)
-}
-
-// samplepack.h status names, as samples.cpp:41-50 renders them.
+/// The library's status codes by name (samplepack.h), for messages people read.
 fn status(code: i32) -> String {
+    const DECODER: [&str; 13] = [
+        "OK", "INVALID_ARGUMENT", "BUFFER_TOO_SMALL", "TRUNCATED", "BAD_SYNC", "RESERVED_VALUE", "UNSUPPORTED", "HEADER_CRC",
+        "BAD_SUBFRAME", "BAD_RESIDUAL", "OVERRUN", "FRAME_CRC", "BAD_STREAM",
+    ];
     const PACK: [&str; 27] = [
         "NOT_PACK", "UNSUPPORTED_VERSION", "NO_FOOTER", "TOO_LARGE", "BAD_CHECKSUM", "BAD_ENTRY",
         "BAD_FOOTER", "BAD_TRAILER", "BAD_OFFSET", "OVERLAP", "RESERVED_NONZERO", "BAD_FORMAT",
@@ -103,13 +32,8 @@ fn status(code: i32) -> String {
         "WF_SAMPLE_INDEX", "WF_LOOP", "WF_NOT_SORTED", "WF_DUPLICATE_BANK", "WF_SAMPLE_ORDER",
         "WF_UNUSED_SAMPLE", "WF_DUPLICATE_SAMPLE", "WF_END",
     ];
-    let name = if (32..=58).contains(&code) {
-        PACK.get((code - 32) as usize).copied().unwrap_or("unknown")
-    } else if (64..=82).contains(&code) {
-        WAVEFORM.get((code - 64) as usize).copied().unwrap_or("unknown")
-    } else {
-        "unknown"
-    };
+    let named = |names: &[&'static str], first: i32| usize::try_from(code - first).ok().and_then(|i| names.get(i).copied());
+    let name = named(&WAVEFORM, 64).or_else(|| named(&PACK, 32)).or_else(|| named(&DECODER, 0)).unwrap_or("unknown");
     format!("SP_ERR_{name} ({code})")
 }
 
@@ -117,11 +41,11 @@ fn hex_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn decode_id(id: &str) -> Option<[u8; ID_BYTES]> {
+fn decode_id(id: &str) -> Option<SampleId> {
     if !hex_id(id) {
         return None;
     }
-    let mut out = [0; ID_BYTES];
+    let mut out = [0; 32];
     for (slot, pair) in out.iter_mut().zip(id.as_bytes().chunks_exact(2)) {
         let pair = std::str::from_utf8(pair).ok()?;
         *slot = u8::from_str_radix(pair, 16).ok()?;
@@ -129,327 +53,8 @@ fn decode_id(id: &str) -> Option<[u8; ID_BYTES]> {
     Some(out)
 }
 
-fn hex_id_bytes(id: &[u8; ID_BYTES]) -> String {
+fn hex(id: &SampleId) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn prefix(d: &[u8]) -> Result<(u16, usize, usize), i32> {
-    if d.len() < PREFIX {
-        return Err(37); // SP_ERR_BAD_ENTRY
-    }
-    let length = usize::try_from(u64_at(d, 8)).map_err(|_| 37)?;
-    let checked = u32_at(d, 16) as usize;
-    if length < PAGE || length % PAGE != 0 || length > d.len() || checked < PREFIX || checked > length {
-        return Err(37);
-    }
-    if entry_crc(d, checked) != Some(u32_at(d, 20)) {
-        return Err(36); // SP_ERR_BAD_CHECKSUM
-    }
-    Ok((u16_at(d, 6), length, checked))
-}
-
-fn check_header(data: &[u8]) -> Result<(), i32> {
-    if data.len() < PAGE || magic_of(data) != *b"OSPH" {
-        return Err(32); // SP_ERR_NOT_PACK
-    }
-    if u16_at(data, 4) != 1 {
-        return Err(33); // SP_ERR_UNSUPPORTED_VERSION
-    }
-    let (minor, length, checked) = prefix(data)?;
-    if length != PAGE || (minor == 0 && checked != PREFIX) {
-        return Err(37);
-    }
-    Ok(())
-}
-
-fn check_entry(e: &Entry, previous_end: u64, limit: u64) -> Result<u64, i32> {
-    let page = PAGE as u64;
-    if !e.offset.is_multiple_of(page)
-        || !e.length.is_multiple_of(page)
-        || e.length < page
-        || !e.preload.is_multiple_of(page)
-        || e.preload < page
-        || e.preload > e.length
-        || e.offset < page
-    {
-        return Err(40); // SP_ERR_BAD_OFFSET
-    }
-    if e.offset < previous_end {
-        return Err(41); // SP_ERR_OVERLAP
-    }
-    let end = e.offset.checked_add(e.length).ok_or(40)?;
-    if end > limit {
-        return Err(40);
-    }
-    Ok(end)
-}
-
-fn trailer_entry(t: &[u8], i: usize) -> Entry {
-    let at = TRAILER_FIXED + TRAILER_ENTRY * i;
-    Entry {
-        id: id_at(t, at),
-        offset: u64_at(t, at + 32),
-        length: u64_at(t, at + 40),
-        preload: u64_at(t, at + 48),
-    }
-}
-
-fn page_up(value: usize) -> Option<usize> {
-    value.checked_add(PAGE - 1).map(|v| v / PAGE * PAGE)
-}
-
-/// What a pack's index is read from: its first page, its footer and its trailer (empty where the footer names none), never
-/// the audio between them.
-struct PackEnds {
-    len: usize,
-    head: Vec<u8>,
-    foot: Vec<u8>,
-    trailer: Vec<u8>,
-}
-fn pack_ends(file: &Path, len: usize) -> std::io::Result<PackEnds> {
-    let mut from = std::fs::File::open(file)?;
-    let mut read = |at: usize, n: usize| {
-        let mut out = vec![0; n];
-        from.seek(SeekFrom::Start(at as u64)).and_then(|_| from.read_exact(&mut out)).map(|()| out)
-    };
-    let head = read(0, len.min(PAGE))?;
-    let foot = read(len.saturating_sub(FOOTER), len.min(FOOTER))?;
-    let at = usize::try_from(u64_at(&foot, 8)).unwrap_or(len);
-    let trailer = if magic_of(&foot) == *b"OSPF" && (PAGE..len).contains(&at) { read(at, len - at)? } else { Vec::new() };
-    Ok(PackEnds { len, head, foot, trailer })
-}
-
-// samplepack Pack::open + Pack::index (read.rs:115-214): the committed trailer's live records.
-fn pack_index(PackEnds { len, head, foot, trailer }: &PackEnds) -> Result<Vec<Entry>, i32> {
-    check_header(head)?;
-    let len = *len;
-    if len > MAX_PACK {
-        return Err(35);
-    }
-    if len == PAGE {
-        return Ok(Vec::new());
-    }
-    if !len.is_multiple_of(PAGE) {
-        return Err(34); // SP_ERR_NO_FOOTER
-    }
-    if magic_of(foot) != *b"OSPF" || crc32c(foot.get(..28).unwrap_or(&[])) != u32_at(foot, 28) {
-        return Err(34);
-    }
-    let trailer_offset = u64_at(foot, 8);
-    let trailer_length = u64_at(foot, 16);
-    if !trailer_offset.is_multiple_of(PAGE as u64)
-        || trailer_offset < PAGE as u64
-        || trailer_offset.checked_add(trailer_length) != Some(len as u64)
-    {
-        return Err(38); // SP_ERR_BAD_FOOTER
-    }
-    let trailer_offset = usize::try_from(trailer_offset).map_err(|_| 38)?;
-    if magic_of(trailer) != *b"OSPI" || u64_at(trailer, 8) != trailer_length {
-        return Err(38);
-    }
-    if u16_at(trailer, 4) != 1 {
-        return Err(33);
-    }
-    let (minor, length, checked) = prefix(trailer)?;
-    let count = u32_at(trailer, 24) as usize;
-    let need = count.checked_mul(TRAILER_ENTRY).and_then(|v| v.checked_add(TRAILER_FIXED)).ok_or(39)?;
-    let fits = need.checked_add(FOOTER).is_some_and(|v| v <= length);
-    if count > MAX_RECORDS || !fits || checked < need {
-        return Err(39); // SP_ERR_BAD_TRAILER
-    }
-    if minor == 0
-        && (checked != need || page_up(need + FOOTER) != Some(length) || u32_at(trailer, 28) != 0 || u32_at(foot, 4) != 0 || u32_at(foot, 24) != 0)
-    {
-        return Err(if u32_at(trailer, 28) != 0 || u32_at(foot, 4) != 0 || u32_at(foot, 24) != 0 { 42 } else { 39 });
-    }
-    let mut previous_end = PAGE as u64;
-    let mut entries = Vec::new();
-    let mut ids = HashSet::new();
-    for i in 0..count {
-        let entry = trailer_entry(trailer, i);
-        previous_end = check_entry(&entry, previous_end, trailer_offset as u64)?;
-        if !ids.insert(entry.id) {
-            return Err(47); // SP_ERR_DUPLICATE_ID
-        }
-        entries.push(entry);
-    }
-    Ok(entries)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct KeyBank {
-    key_lo: u8,
-    key_hi: u8,
-    vel_lo: u8,
-    vel_hi: u8,
-    root: u8,
-    transpose: i8,
-    loop_mode: u8,
-    sample: u16,
-    tune: i32,
-    level: i32,
-    pan: i16,
-    start: u32,
-    end: u32,
-    loop_start: u32,
-    loop_end: u32,
-}
-
-impl KeyBank {
-    // samplepack waveform.rs:121-153: decode the 40 file bytes.
-    fn from_bytes(b: &[u8]) -> Self {
-        Self {
-            key_lo: u8_at(b, 0),
-            key_hi: u8_at(b, 1),
-            vel_lo: u8_at(b, 2),
-            vel_hi: u8_at(b, 3),
-            root: u8_at(b, 4),
-            transpose: u8_at(b, 5) as i8,
-            loop_mode: u8_at(b, 6),
-            sample: u16_at(b, 8),
-            tune: u32_at(b, 12) as i32,
-            level: u32_at(b, 16) as i32,
-            pan: u16_at(b, 20) as i16,
-            start: u32_at(b, 24),
-            end: u32_at(b, 28),
-            loop_start: u32_at(b, 32),
-            loop_end: u32_at(b, 36),
-        }
-    }
-
-    // samplepack waveform.rs:186-221: every field rule.
-    fn check(&self, samples: usize) -> Result<(), i32> {
-        let in_range = self.key_hi <= 127
-            && (1..=127).contains(&self.vel_lo)
-            && self.vel_hi <= 127
-            && self.root <= 127
-            && self.transpose != i8::MIN
-            && self.loop_mode <= 1
-            && (-1_200_000..=1_200_000).contains(&self.tune)
-            && (-14_400..=4_800).contains(&self.level)
-            && (-10_000..=10_000).contains(&self.pan);
-        if !in_range {
-            return Err(73); // SP_ERR_WF_RANGE
-        }
-        if self.key_lo > self.key_hi || self.vel_lo > self.vel_hi {
-            return Err(74);
-        }
-        if self.sample as usize >= samples {
-            return Err(75);
-        }
-        if self.end != 0 && self.end <= self.start {
-            return Err(82);
-        }
-        let loop_ok = if self.loop_mode == 0 {
-            self.loop_start == 0 && self.loop_end == 0
-        } else {
-            self.start <= self.loop_start
-                && self.loop_start < self.loop_end
-                && (self.end == 0 || self.loop_end <= self.end)
-        };
-        if loop_ok {
-            Ok(())
-        } else {
-            Err(76)
-        }
-    }
-}
-
-type OrderKey<'a> = (Option<&'a [u8]>, Option<&'a [u8; ID_BYTES]>, Option<&'a [u8]>);
-
-// samplepack waveform.rs:224-231: compare with the sample index replaced by its id.
-fn order_key<'a>(bank: &'a [u8], ids: &'a [[u8; ID_BYTES]]) -> OrderKey<'a> {
-    (bank.get(..8), ids.get(u16_at(bank, 8) as usize), bank.get(10..))
-}
-
-type WaveformParts<'a> = (Vec<[u8; ID_BYTES]>, Vec<&'a [u8]>);
-
-// samplepack waveform.rs:284-321: header, counts and exact file length.
-fn waveform_parts(data: &[u8]) -> Result<WaveformParts<'_>, i32> {
-    if magic_of(data) != *b"OPWF" {
-        return Err(64); // SP_ERR_NOT_WAVEFORM
-    }
-    if data.len() < WF_HEADER || data.len() > WF_MAX_BYTES {
-        return Err(67); // SP_ERR_WF_LENGTH
-    }
-    if u16_at(data, 4) != 1 {
-        return Err(65);
-    }
-    if u16_at(data, 6) != 0 {
-        return Err(66);
-    }
-    if u32_at(data, 8) as usize != data.len() {
-        return Err(68); // SP_ERR_WF_SIZE
-    }
-    let samples = u16_at(data, 16) as usize;
-    let banks = u16_at(data, 18) as usize;
-    if !(1..=WF_MAX_SAMPLES).contains(&samples) {
-        return Err(70);
-    }
-    if !(1..=WF_MAX_BANKS).contains(&banks) {
-        return Err(71);
-    }
-    let banks_at = WF_HEADER + samples * ID_BYTES;
-    if data.len() != banks_at + banks * WF_BANK {
-        return Err(67);
-    }
-    let ids = data
-        .get(WF_HEADER..banks_at)
-        .unwrap_or(&[])
-        .chunks_exact(ID_BYTES)
-        .map(|chunk| id_at(chunk, 0))
-        .collect();
-    let bank_bytes = data.get(banks_at..).unwrap_or(&[]).chunks_exact(WF_BANK).collect();
-    Ok((ids, bank_bytes))
-}
-
-// samplepack waveform.rs:243-281: full canonical validation; return the sample ids in file order.
-fn waveform_samples(data: &[u8]) -> Result<Vec<String>, i32> {
-    let (ids, banks) = waveform_parts(data)?;
-    if u32_at(data, 12) != crc32c(data.get(WF_BODY..).unwrap_or(&[])) {
-        return Err(69); // SP_ERR_WF_CHECKSUM
-    }
-    for bank in &banks {
-        let key = KeyBank::from_bytes(bank);
-        if [7, 10, 11, 22, 23].iter().any(|&at| u8_at(bank, at) != 0) {
-            return Err(72); // SP_ERR_WF_RESERVED
-        }
-        key.check(ids.len())?;
-    }
-    for (i, id) in ids.iter().enumerate() {
-        if ids.get(..i).is_some_and(|previous| previous.contains(id)) {
-            return Err(81); // SP_ERR_WF_DUPLICATE_SAMPLE
-        }
-    }
-    for pair in banks.windows(2) {
-        if let [a, b] = pair {
-            match order_key(a, &ids).cmp(&order_key(b, &ids)) {
-                std::cmp::Ordering::Less => {}
-                std::cmp::Ordering::Equal => return Err(78), // SP_ERR_WF_DUPLICATE_BANK
-                std::cmp::Ordering::Greater => return Err(77), // SP_ERR_WF_NOT_SORTED
-            }
-        }
-    }
-    let mut used = 0usize;
-    for bank in &banks {
-        let sample = u16_at(bank, 8) as usize;
-        if sample == used {
-            used += 1;
-        } else if sample > used {
-            return Err(79); // SP_ERR_WF_SAMPLE_ORDER
-        }
-    }
-    if used != ids.len() {
-        return Err(80); // SP_ERR_WF_UNUSED_SAMPLE
-    }
-    Ok(ids.iter().map(hex_id_bytes).collect())
-}
-
-fn waveform_id(data: &[u8]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(WF_DOMAIN);
-    hash.update(data.get(WF_BODY..).unwrap_or(&[]));
-    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `SamplePacks::Location`: a sample's record in the pack that holds it.
@@ -461,68 +66,303 @@ pub struct Location {
     pub preload: u64,
 }
 
-// The packs' indexes, each read again when its pack's size or time changed (an append).
-type Index = Arc<HashMap<[u8; ID_BYTES], Entry>>;
-type Packs = HashMap<PathBuf, (u64, Option<SystemTime>, Index)>;
-static PACKS: Mutex<Option<Packs>> = Mutex::new(None);
-
-/// `SamplePacks::find`. A pack torn by a stopped append is refused, not cut back to its last commit as the C++ does.
-pub fn locate(root: &Path, id: &str) -> Result<Option<Location>, String> {
-    let Some(key) = decode_id(id) else { return Ok(None) };
-    let samples = root.join("samples");
-    let Ok(folder) = std::fs::read_dir(&samples) else { return Ok(None) };
-    let mut files = Vec::new();
-    for entry in folder.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("pack-") && name.ends_with(".osp") {
-            files.push(entry.path());
-        }
-    }
-    files.sort();
-    let mut packs = PACKS.lock().unwrap_or_else(PoisonError::into_inner);
-    let packs = packs.get_or_insert_default();
-    packs.retain(|file, _| file.parent() != Some(&samples) || files.contains(file));
-    for file in files {
-        let Ok(metadata) = std::fs::metadata(&file) else { continue };
-        let refused = |why: String| format!("the sample pack {} does not open: {why}", file.display());
-        let (len, modified) = (metadata.len(), metadata.modified().ok());
-        if len > MAX_PACK as u64 {
-            return Err(refused(status(35)));
-        }
-        let index = match packs.get(&file) {
-            Some((l, m, index)) if *l == len && *m == modified => index.clone(),
-            _ => {
-                let ends = pack_ends(&file, len as usize).map_err(|e| refused(e.to_string()))?;
-                let entries = pack_index(&ends).map_err(|code| refused(status(code)))?;
-                let index = Arc::new(entries.into_iter().map(|e| (e.id, e)).collect::<HashMap<_, _>>());
-                packs.insert(file.clone(), (len, modified, index.clone()));
-                index
-            }
-        };
-        if let Some(e) = index.get(&key) {
-            return Ok(Some(Location { pack: file, offset: e.offset, length: e.length, preload: e.preload }));
-        }
-    }
-    Ok(None)
+fn map(file: &Path) -> Result<Mapping, String> {
+    Mapping::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))
 }
 
-// samples.cpp:476-498: the installed waveform, checked and its id recomputed on every resolve.
-fn installed_waveform(root: &Path, id: &str) -> Result<(PathBuf, Vec<String>), String> {
+/// A pack's live records, sorted by id, as its trailer lists them.
+fn index_of(pack: &Pack) -> Result<Vec<IndexEntry>, pack::Error> {
+    let mut out = vec![IndexEntry::default(); pack.records()];
+    pack.index(&mut out)?;
+    Ok(out)
+}
+
+/// A pack of the folder at its last commit.
+#[derive(Clone)]
+struct Held {
+    path: PathBuf,
+    length: u64,
+    index: Arc<Vec<IndexEntry>>,
+}
+impl Held {
+    fn read(path: &Path) -> Result<Result<Self, pack::Error>, String> {
+        let bytes = map(path)?;
+        let index = Pack::open(&bytes).and_then(|p| index_of(&p));
+        Ok(index.map(|index| Held { path: path.to_owned(), length: bytes.len() as u64, index: Arc::new(index) }))
+    }
+}
+
+/// A folder's packs as last read, in the order of their names: the last is the one samples are added to.
+struct Packs {
+    folder: PathBuf,
+    held: Vec<Held>,
+}
+static PACKS: Mutex<Packs> = Mutex::new(Packs { folder: PathBuf::new(), held: Vec::new() });
+
+/// The turn of a writer: writers in every process, the C++ ones too, take turns on the folder's lock file.
+fn take_turn(folder: &Path) -> Result<File, String> {
+    let cannot = |e: io::Error| format!("cannot lock {}: {e}", folder.display());
+    fs::create_dir_all(folder).map_err(cannot)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(folder.join(".lock")).map_err(cannot)?;
+    loop {
+        match file.lock() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            done => return done.map(|()| file).map_err(cannot),
+        }
+    }
+}
+
+impl Packs {
+    fn find(&self, id: &SampleId) -> Option<Location> {
+        self.held.iter().find_map(|p| {
+            let e = pack::find(&p.index, id)?;
+            Some(Location { pack: p.path.clone(), offset: e.offset, length: e.length, preload: e.preload })
+        })
+    }
+
+    /// `SamplePacks::refresh`, in this process's turn: the folder's packs, those that changed read again.
+    fn refresh(&mut self, folder: &Path) -> Result<(), String> {
+        if self.folder != folder {
+            *self = Packs { folder: folder.to_owned(), held: Vec::new() };
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(folder).map_err(|e| format!("cannot read {}: {e}", folder.display()))?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".pack-") {
+                let _ = fs::remove_file(entry.path()); // a pack being made when a process stopped
+            } else if name.starts_with("pack-") && name.ends_with(".osp") {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        let mut fresh = Vec::new();
+        for file in files {
+            let size = fs::metadata(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?.len();
+            if let Some(known) = self.held.iter().find(|p| p.path == file && p.length == size) {
+                fresh.push(known.clone());
+                continue;
+            }
+            let read = match Held::read(&file)? {
+                Err(pack::Error::NoFooter) => {
+                    recover(&file)?;
+                    Held::read(&file)?
+                }
+                read => read,
+            };
+            fresh.push(read.map_err(|e| format!("the sample pack {} does not open: {}", file.display(), status(e.code())))?);
+        }
+        self.held = fresh;
+        Ok(())
+    }
+
+    /// `SamplePacks::create`: a new empty pack, its header alone, made whole under another name and renamed into place.
+    fn create(&mut self) -> Result<(), String> {
+        let number = |p: &Held| p.path.file_name()?.to_str()?.get(5..11)?.parse::<u32>().ok();
+        let name = format!("pack-{:06}.osp", self.held.iter().filter_map(number).max().unwrap_or(0).saturating_add(1));
+        let (path, mut header) = (self.folder.join(&name), [0; PAGE]);
+        pack::write_pack_header(&mut header).map_err(|e| status(e.code()))?;
+        write_atomically_bytes(&path, &header)?; // beside it as .pack-000001.osp.tmp, which refresh clears
+        self.held.push(Held { path, length: PAGE as u64, index: Arc::default() });
+        Ok(())
+    }
+
+    /// `SamplePacks::commit` (docs/format.md 10.2) on the last pack: the records at the committed length, synced, then a
+    /// trailer listing every live record, synced. Only then is the index changed, from what the library reads back.
+    fn append(&mut self, records: &[(&Path, IndexEntry)]) -> Result<usize, String> {
+        let Some(pack) = self.held.last_mut().filter(|_| !records.is_empty()) else { return Ok(0) };
+        let cannot = |e: io::Error| format!("cannot write {}: {e}", pack.path.display());
+        let mut out = OpenOptions::new().write(true).open(&pack.path).map_err(cannot)?;
+        match write_records(&mut out, pack, records) {
+            Ok(held) => *pack = held,
+            Err(e) => {
+                // Back to the last commit, as recovery would.
+                if out.set_len(pack.length).is_ok() {
+                    let _ = out.sync_all();
+                }
+                return Err(e);
+            }
+        }
+        Ok(records.len())
+    }
+}
+
+/// An append this device was making when it stopped: cut back to its last commit.
+fn recover(file: &Path) -> Result<(), String> {
+    // The mapping goes before the cut: Windows cuts no mapped file.
+    let committed = pack::recover(&map(file)?).map_err(|e| format!("the sample pack {} is damaged, not torn: {}", file.display(), status(e.code())))?;
+    let cut = OpenOptions::new().write(true).open(file).and_then(|f| f.set_len(committed as u64).and_then(|()| f.sync_all()));
+    cut.map_err(|e| format!("cannot recover {}: {e}", file.display()))
+}
+
+fn trailer(entries: &[IndexEntry], at: u64) -> Result<Vec<u8>, pack::Error> {
+    let mut out = vec![0; pack::trailer_len(entries.len())?];
+    pack::write_trailer(entries, at, &mut out)?;
+    Ok(out)
+}
+
+fn write_records(out: &mut File, pack: &Held, records: &[(&Path, IndexEntry)]) -> Result<Held, String> {
+    let cannot = |e: io::Error| format!("cannot write {}: {e}", pack.path.display());
+    let mut at = pack.length;
+    out.seek(SeekFrom::Start(at)).map_err(cannot)?;
+    let mut live = pack.index.to_vec();
+    for (file, e) in records {
+        let mut from = File::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        from.seek(SeekFrom::Start(e.offset)).map_err(cannot)?;
+        if io::copy(&mut from.take(e.length), out).map_err(cannot)? != e.length {
+            return Err(format!("cannot read {}: it is shorter than when it was verified", file.display()));
+        }
+        live.push(IndexEntry { offset: at, ..*e });
+        at += e.length;
+    }
+    out.sync_all().map_err(cannot)?;
+    live.sort_by_key(|e| e.offset);
+    let refused = |e: pack::Error| format!("the sample pack {} does not open after an append: {}", pack.path.display(), status(e.code()));
+    out.write_all(&trailer(&live, at).map_err(refused)?).and_then(|()| out.sync_all()).map_err(cannot)?;
+    Held::read(&pack.path)?.map_err(refused)
+}
+
+/// `SamplePacks::find`. A sample not seen yet may have been added by another process since, so the folder is read again.
+pub fn locate(root: &Path, id: &str) -> Result<Option<Location>, String> {
+    let Some(key) = decode_id(id) else { return Ok(None) };
+    let folder = root.join("samples");
+    if !folder.is_dir() {
+        return Ok(None);
+    }
+    let mut packs = PACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if packs.folder == folder {
+        // A committed record never moves; a pack taken away by hand is seen by its size.
+        let there = |at: &Location| fs::metadata(&at.pack).is_ok_and(|m| m.len() >= at.offset + at.length);
+        if let Some(at) = packs.find(&key).filter(there) {
+            return Ok(Some(at));
+        }
+    }
+    let _turn = take_turn(&folder)?;
+    packs.refresh(&folder)?;
+    Ok(packs.find(&key))
+}
+
+/// The one record of an archive's sample, verified: `file` opens as it is (never recovered), holds one live record, which
+/// passes full verification, and is named by its id.
+fn verified(file: &Path, scratch: &mut VerifyScratch) -> Result<IndexEntry, String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let refused = |why: String| format!("the sample {name} is refused: {why}");
+    let id = name.strip_suffix(".osp").and_then(decode_id).ok_or_else(|| refused("its name is not its id and .osp".into()))?;
+    let bytes = map(file)?;
+    let pack = Pack::open(&bytes).map_err(|e| refused(format!("it is not a whole sample pack: {}", status(e.code()))))?;
+    if pack.records() != 1 {
+        return Err(refused(format!("it holds {} samples, not one", pack.records())));
+    }
+    // Its records and tombstones, for the table full verification needs; at most one a page.
+    let entries = pack.rebuild_index(&mut []).unwrap_or_else(|(_, n)| n);
+    let failed = |e: pack::Error| refused(format!("it does not pass verification: {}", status(e.code())));
+    pack::verify_pack(&pack, scratch, &mut vec![IndexEntry::default(); entries.max(1)]).map_err(failed)?;
+    index_of(&pack).map_err(failed)?.first().copied().filter(|e| e.id == id).ok_or_else(|| refused("its record's id is not its name".into()))
+}
+
+/// `SamplePacks::install`: an archive's samples added to the device's packs in the order given, one already here skipped;
+/// every file is verified first, or none is kept. How many were added.
+pub fn install_samples(root: &Path, files: &[PathBuf]) -> Result<usize, String> {
+    let mut scratch = Box::new(VerifyScratch::new());
+    let records = files.iter().map(|f| Ok((f.as_path(), verified(f, &mut scratch)?))).collect::<Result<Vec<_>, String>>()?;
+    let folder = root.join("samples");
+    let mut packs = PACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = take_turn(&folder)?;
+    packs.refresh(&folder)?;
+    let (mut added, mut seen) = (0, HashSet::new());
+    let mut pending: Vec<(&Path, IndexEntry)> = Vec::new();
+    let mut end = packs.held.last().map_or(0, |p| p.length);
+    for (file, e) in records {
+        if packs.find(&e.id).is_some() || !seen.insert(e.id) {
+            continue;
+        }
+        let fits = packs.held.last().is_some_and(|p| {
+            pack::trailer_len(p.index.len() + pending.len() + 1).is_ok_and(|trailer| end + e.length + trailer as u64 <= MAX_PACK as u64)
+        });
+        if !fits {
+            added += packs.append(&pending)?;
+            pending.clear();
+            packs.create()?;
+            end = PAGE as u64;
+        }
+        pending.push((file, e));
+        end += e.length;
+    }
+    Ok(added + packs.append(&pending)?)
+}
+
+/// `SamplePacks::exportSample`: a pack of one record, byte for byte the device's, as the new file `to`.
+pub fn export_sample(root: &Path, id: &str, to: &Path) -> Result<(), String> {
+    let key = decode_id(id);
+    let (Some(key), Some(at)) = (key, locate(root, id)?) else { return Err(format!("sample {id} is not installed")) };
+    let bytes = map(&at.pack)?;
+    let entry = IndexEntry { id: key, offset: at.offset, length: at.length, preload: at.preload };
+    let unread = |e: pack::Error| format!("sample {id} does not read in {}: {}", at.pack.display(), status(e.code()));
+    let record = Pack::open(&bytes).and_then(|p| p.record(&entry)).map_err(unread)?;
+    let mut header = [0; PAGE];
+    pack::write_pack_header(&mut header).map_err(unread)?;
+    let end = trailer(&[IndexEntry { offset: PAGE as u64, ..entry }], PAGE as u64 + at.length).map_err(unread)?;
+    let written = File::create_new(to).and_then(|mut f| [&header[..], record.bytes(), &end].iter().try_for_each(|b| f.write_all(b)));
+    written.map_err(|e| format!("cannot write {}: {e}", to.display()))?;
+    match Held::read(to)? {
+        Ok(p) if p.index.len() == 1 => Ok(()),
+        Ok(_) => Err(format!("the exported sample {} does not open", to.display())),
+        Err(e) => Err(format!("the exported sample {} does not open: {}", to.display(), status(e.code()))),
+    }
+}
+
+/// A waveform file's bytes, checked and its id recomputed by the library, and the ids of its samples; or what is wrong.
+fn read_waveform(file: &Path, id: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+    let unread = |_| "it cannot be read".to_owned();
+    if fs::metadata(file).map_err(unread)?.len() > waveform::MAX_BYTES as u64 {
+        return Err("it is larger than a waveform can be".into());
+    }
+    let bytes = fs::read(file).map_err(unread)?;
+    let wave = Waveform::parse(&bytes).map_err(|e| format!("it is not a valid waveform: {}", status(e.code())))?;
+    if hex(&wave.id()) != id {
+        return Err("its id is not its name".into());
+    }
+    let samples = wave.samples().iter().map(hex).collect();
+    Ok((bytes, samples))
+}
+
+/// An archive's waveform, named by its id: its name and bytes.
+fn checked_waveform(file: &Path) -> Result<(String, Vec<u8>), String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let id = name.strip_suffix(".owf").filter(|id| hex_id(id)).ok_or_else(|| "its name is not its id and .owf".to_owned());
+    match id.and_then(|id| read_waveform(file, id)) {
+        Ok((bytes, _)) => Ok((name, bytes)),
+        Err(why) => Err(format!("the waveform {name} is refused: {why}")),
+    }
+}
+
+/// `Waveforms::check`: every one, before any is kept.
+pub fn check_waveforms(files: &[PathBuf]) -> Result<(), String> {
+    files.iter().try_for_each(|f| checked_waveform(f).map(|_| ()))
+}
+
+/// `Waveforms::install`, one already here kept. Read again one at a time, so an archive of thousands is never in memory whole.
+pub fn install_waveforms(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    for file in files {
+        let (name, bytes) = checked_waveform(file)?;
+        let to = root.join("waveforms").join(name);
+        if !to.exists() {
+            write_atomically_bytes(&to, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Waveforms::path` and `samples`: the installed waveform, checked and its id recomputed, and the ids of its samples.
+pub fn installed_waveform(root: &Path, id: &str) -> Result<(PathBuf, Vec<String>), String> {
     let file = root.join("waveforms").join(format!("{id}.owf"));
     if !file.is_file() {
         return Err(format!("waveform {id} is not installed"));
     }
-    let refused = |why: String| format!("the installed waveform {id} is refused: {why}");
-    let metadata = std::fs::metadata(&file).map_err(|_| refused("it cannot be read".into()))?;
-    if metadata.len() > WF_MAX_BYTES as u64 {
-        return Err(refused("it is larger than a waveform can be".into()));
-    }
-    let data = std::fs::read(&file).map_err(|_| refused("it cannot be read".into()))?;
-    let samples = waveform_samples(&data)
-        .map_err(|code| refused(format!("it is not a valid waveform: {}", status(code))))?;
-    if waveform_id(&data) != id {
-        return Err(refused("its id is not its name".into()));
-    }
+    let (_, samples) = read_waveform(&file, id).map_err(|why| format!("the installed waveform {id} is refused: {why}"))?;
     Ok((file, samples))
 }
 
@@ -553,89 +393,120 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    const A: &str = "1e272d15841dbddadd5503dec6a3ac43020b40c9c0a730cc5cd2f66101301338";
-    const WAVE: &str = "9b91a40df0b7933e4ee2240501d9c9bcc1a8711e7cf21759ab303ecb470bffbe";
-    // samplepack 0.1.0 at the pinned commit: `pack --window 0` on the four-frame WAV in
-    // docs/waveform.md's worked example. Only nonzero runs are listed; the rest is zero padding.
-    const PACK_PARTS: &[(usize, &str)] = &[
-        (0, "4f53504801"), (9, "10"), (16, "18"), (20, "c280f69d"),
-        (4096, "4f53505201"), (4105, "20"), (4112, "88"), (4116, "7b5061ba"),
-        (4121, "10"), (4128, "1e272d15841dbddadd5503dec6a3ac43020b40c9c0a730cc5cd2f66101301338b906be95a03c278cbacc60aa0349db9744ac"),
-        (4180, "0110"), (4184, "04"), (4193, "04"), (4196, "01"), (4200, "10"),
-        (4204, "10"), (4208, "10"), (4228, "10"), (8192, "fff86908"),
-        (8197, "031410082041e1fff8dfd6"), (12288, "4f53504901"), (12297, "10"),
-        (12304, "58"), (12308, "281ca3b001"),
-        (12320, "1e272d15841dbddadd5503dec6a3ac43020b40c9c0a730cc5cd2f66101301338"),
-        (12353, "10"), (12361, "20"), (12369, "10"), (16352, "4f535046"),
-        (16361, "30"), (16369, "10"), (16380, "a016bb05"),
-    ];
-    // samplepack `waveform from-wav` on that WAV and pack, independently of this reader.
-    const WAVE_BYTES: &str = "4f505746010000005c000000cda76485010001001e272d15841dbddadd5503dec6a3ac43020b40c9c0a730cc5cd2f66101301338007f017f3c0000000000000000000000000000000000000000000000000000000000000000000000";
+    include!("../../tests/common/sample_files.rs");
 
     struct TestDir(PathBuf);
     impl TestDir {
         fn new() -> Result<Self, String> {
             let path = std::env::temp_dir().join(format!("oscairn-samples-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
             Ok(TestDir(path))
         }
     }
     impl Drop for TestDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
-    fn real_pack_fixture() -> Result<Vec<u8>, String> {
-        let mut out = vec![0; 16384];
-        for &(at, hex) in PACK_PARTS {
-            let bytes = from_hex(hex)?;
-            let Some(dst) = out.get_mut(at..at + bytes.len()) else { return Err("bad pack fixture range".into()) };
-            dst.copy_from_slice(&bytes);
-        }
-        Ok(out)
-    }
-    fn from_hex(text: &str) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        for pair in text.as_bytes().chunks_exact(2) {
-            let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-            out.push(u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?);
-        }
-        Ok(out)
-    }
     fn write(root: &Path, relative: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let file = root.join(relative);
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+        fs::write(&file, bytes).map_err(|e| e.to_string())?;
         Ok(file)
+    }
+    /// The packs in a data folder, by name.
+    fn packs(root: &Path) -> Vec<String> {
+        let names = fs::read_dir(root.join("samples")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        let mut out: Vec<_> = names.filter(|n| n != ".lock").collect();
+        out.sort();
+        out
     }
 
     #[test]
     fn rust_only_store_resolves_installed_content() -> Result<(), String> {
         let root = TestDir::new()?;
-        let pack_a = write(&root.0, "samples/pack-000001.osp", &real_pack_fixture()?)?;
-        let waveform = write(&root.0, &format!("waveforms/{WAVE}.owf"), &from_hex(WAVE_BYTES)?)?;
+        let pack_a = write(&root.0, "samples/pack-000001.osp", &pack_file(PACK_PARTS))?;
+        let waveform = write(&root.0, &format!("waveforms/{WAVE}.owf"), &from_hex(WAVE_BYTES))?;
 
         let got = assets::resolve_here_at(&root.0, "", &format!("sample:{A}"), "")?;
         assert_eq!(Path::new(&got), pack_a);
         let got = assets::resolve_here_at(&root.0, "", &format!("waveform:{WAVE}"), "")?;
         assert_eq!(Path::new(&got), waveform);
-
-        // Its record's place, and a pack that changed is read again, one damaged refused.
         assert_eq!(locate(&root.0, A)?, Some(Location { pack: pack_a.clone(), offset: 4096, length: 8192, preload: 4096 }));
-        let mut damaged = real_pack_fixture()?;
-        damaged.push(0);
-        write(&root.0, "samples/pack-000001.osp", &damaged)?;
-        assert!(locate(&root.0, A).is_err_and(|e| e.contains("SP_ERR_NO_FOOTER")));
-        write(&root.0, "samples/pack-000001.osp", &real_pack_fixture()?)?;
 
         let wrong = assets::resolve_here_at(&root.0, "", &format!("sample:{A}"), &"0".repeat(64));
         assert!(wrong.is_err_and(|e| e.contains("its digest is not its id")));
-        std::fs::remove_file(pack_a).map_err(|e| e.to_string())?;
+        fs::remove_file(pack_a).map_err(|e| e.to_string())?;
         let missing = assets::resolve_here_at(&root.0, "", &format!("waveform:{WAVE}"), "");
         assert!(missing.is_err_and(|e| e.contains(&format!("names sample {A}, which is not installed"))));
+        Ok(())
+    }
+
+    // An append a stopped process left: cut back to the last commit; what is not a pack is refused and left alone.
+    #[test]
+    fn a_torn_pack_is_recovered_a_damaged_one_refused() -> Result<(), String> {
+        let root = TestDir::new()?;
+        let whole = pack_file(PACK_PARTS);
+        let torn = [&whole[..], whole.get(4096..11000).unwrap_or_default()].concat();
+        let file = write(&root.0, "samples/pack-000001.osp", &torn)?;
+        write(&root.0, "samples/.pack-000002.osp", b"half")?;
+        assert_eq!(locate(&root.0, A)?.map(|l| l.offset), Some(4096));
+        assert!(fs::read(&file).is_ok_and(|b| b == whole), "the pack as last committed");
+        assert_eq!(packs(&root.0), ["pack-000001.osp"], "a pack being made is cleared");
+
+        let other = TestDir::new()?;
+        let file = write(&other.0, "samples/pack-000001.osp", &[b"X", whole.get(1..).unwrap_or_default()].concat())?;
+        assert!(locate(&other.0, A).is_err_and(|e| e.contains("does not open: SP_ERR_NOT_PACK (32)")));
+        assert!(fs::metadata(file).is_ok_and(|m| m.len() == whole.len() as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn samples_are_added_once_and_exported_as_they_came() -> Result<(), String> {
+        let root = TestDir::new()?;
+        let from = |id: &str, bytes: &[u8]| write(&root.0, &format!("in/{id}.osp"), bytes);
+        let (a, b) = (from(A, &pack_file(PACK_PARTS))?, from(B, &pack_file(B_PARTS))?);
+        assert_eq!(install_samples(&root.0, std::slice::from_ref(&a))?, 1);
+        assert_eq!(install_samples(&root.0, &[a, b.clone()])?, 1, "the one here is skipped");
+        assert_eq!(packs(&root.0), ["pack-000001.osp"], "both in one pack");
+        // Read by the library in full, and by a process that has not seen the folder.
+        let pack = root.0.join("samples/pack-000001.osp");
+        let bytes = map(&pack)?;
+        let count = Pack::open(&bytes).and_then(|p| pack::verify_pack(&p, &mut VerifyScratch::new(), &mut [IndexEntry::default(); 4]));
+        assert_eq!(count, Ok(2));
+        for (id, parts) in [(A, PACK_PARTS), (B, B_PARTS)] {
+            let to = root.0.join(format!("{id}.osp"));
+            export_sample(&root.0, id, &to)?;
+            assert!(fs::read(&to).is_ok_and(|b| b == pack_file(parts)), "the file it came as");
+            assert!(export_sample(&root.0, id, &to).is_err(), "never over a file");
+        }
+
+        // One bad file and none is kept: damaged audio, another's name.
+        let empty = TestDir::new()?;
+        let mut damaged = pack_file(PACK_PARTS);
+        damaged.iter_mut().skip(8197).take(1).for_each(|b| *b ^= 1);
+        for (id, bytes, why) in [(A, damaged, "it does not pass verification: SP_ERR_"), ("0".repeat(64).as_str(), pack_file(PACK_PARTS), "its record's id is not its name")] {
+            let bad = from(id, &bytes)?;
+            let refused = install_samples(&empty.0, &[b.clone(), bad]);
+            assert!(refused.as_ref().is_err_and(|e| e.contains(&format!("the sample {id}.osp is refused: {why}"))), "{refused:?}");
+        }
+        assert_eq!(packs(&empty.0), [""; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_waveform_is_checked_before_it_is_kept() -> Result<(), String> {
+        let root = TestDir::new()?;
+        let good = write(&root.0, &format!("in/{WAVE}.owf"), &from_hex(WAVE_BYTES))?;
+        install_waveforms(&root.0, std::slice::from_ref(&good))?;
+        assert_eq!(installed_waveform(&root.0, WAVE)?.1, [A]);
+        let renamed = write(&root.0, &format!("in/{A}.owf"), &from_hex(WAVE_BYTES))?;
+        assert!(check_waveforms(&[good, renamed]).is_err_and(|e| e == format!("the waveform {A}.owf is refused: its id is not its name")));
+        let cut = write(&root.0, &format!("in/{B}.owf"), b"OPWF")?;
+        assert!(check_waveforms(&[cut]).is_err_and(|e| e.contains("it is not a valid waveform: SP_ERR_WF_LENGTH (67)")));
         Ok(())
     }
 }

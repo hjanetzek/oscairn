@@ -104,7 +104,6 @@ fn eight_parts_share_one_worker() -> Res {
 
 /// With an 80 MiB budget, parts share the instance until the next sound's 16 MiB do not fit.
 #[test]
-#[ignore = "the Rust Session gives a sound beside another no memory room (#810)"]
 fn parts_share_an_instance_up_to_the_budget() -> Res {
     let Some([synth, worker]) = fixtures(["OSCAIRN_TEST_GROWING", "OSCAIRN_VERSIONS_WORKER"]) else { return Ok(()) };
     let _home = Home::new("sound-memory-budget")?;
@@ -125,5 +124,26 @@ fn parts_share_an_instance_up_to_the_budget() -> Res {
     s.commit()?;
     assert!((1..7).contains(&shared) && why.contains("Plugin needs 16 MiB of memory where"), "a part past the memory budget does not share the instance, after {shared}: {why}");
     assert_eq!(play(&mut s)?, "", "and the instance plays on");
+    Ok(())
+}
+
+/// A plugin or an effect context declaring more than the budget leaves is refused before it activates.
+#[test]
+fn what_is_added_is_held_to_the_budget() -> Res {
+    let Some([synth, effect]) = fixtures(["OSCAIRN_TEST_GROWING", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let _home = Home::new("sound-memory-added")?;
+    fixture_env("KICK_FIXTURE_MEMORY_CONTEXTS", Some("1"));
+    place("", 0);
+    let (mut s, _) = growing(&synth)?;
+    let source = s.add("effect", &effect, "org.kick.test.memory")?;
+    s.commit()?;
+    s.set_budget(Budget { cpu: 0.9, memory: MIB, ..Budget::default() })?;
+    let plugin = s.add("second", &synth, "").err().unwrap_or_default();
+    assert!(plugin.contains("of memory where 0 MiB is left"), "a plugin: {plugin}");
+    let context = s.add_effect_context("context", source).err().unwrap_or_default();
+    assert!(context.contains("of memory where 0 MiB is left"), "an effect context: {context}");
+    s.set_budget(Budget::default())?;
+    s.add("second", &synth, "")?;
+    s.add_effect_context("context", source)?;
     Ok(())
 }

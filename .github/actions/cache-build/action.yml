@@ -59,7 +59,7 @@ runs:
           rustc=$(rustup run "$version" rustc -vV | sed -n -e 's/^commit-hash: \(.\{12\}\).*/\1/p' -e 's/^host: //p' | tr '\n' - )
           # The target folders also depend on the crates the lock files name; any change is a new key, so
           # a changed lock starts from nothing instead of from an older folder that keeps growing.
-          locks="${{ hashFiles('ui/Cargo.lock', 'ui/Cargo.toml', 'ui/vendor/**', 'core/Cargo.lock', 'core/**/Cargo.toml', 'core/clap-host/rust/vendor/**') }}"
+          locks="${{ hashFiles('ui/Cargo.lock', 'ui/Cargo.toml', 'ui/vendor/**', 'core/Cargo.lock', 'core/**/Cargo.toml', 'core/clap-host/rust/vendor/**', 'core/control/rust/vendor/**') }}"
           echo "OSCAIRN_CARGO_PREFIX=cargo-${{ inputs.name }}-$os-" >> "$GITHUB_ENV"
           echo "OSCAIRN_CARGO_KEY=cargo-${{ inputs.name }}-$os-${version}-${rustc}${{ inputs.variant }}${CARGO_PROFILE_RELEASE_LTO:+-lto-$CARGO_PROFILE_RELEASE_LTO}-$locks" >> "$GITHUB_ENV"
         fi

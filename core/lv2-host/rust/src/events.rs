@@ -3,7 +3,7 @@
 //! sequences, transport to `time:Position`, and the plugin's output sequences back to CLAP events.
 
 use crate::clap::*;
-use crate::host::Host;
+use crate::host::{Block, Host};
 use crate::lilv::*;
 use crate::patch::Forge;
 use crate::ports::{Kind, Port};
@@ -62,7 +62,7 @@ pub(crate) fn append(port: &mut Port, midi_urid: u32, time: u32, type_: u32, dat
 }
 
 impl Host {
-    pub(crate) fn note_append(&mut self, outcome: Append) {
+    pub(crate) fn note_append(&self, block: &mut Block, outcome: Append) {
         match outcome {
             Append::Ok => {}
             Append::Drop => {
@@ -70,31 +70,27 @@ impl Host {
             }
             Append::Panic => {
                 self.drops.fetch_add(1, Ordering::Relaxed);
-                self.input_panic = true;
+                block.input_panic = true;
             }
         }
     }
 
     /// `Lv2Host::sendMidi` (`Host.cpp:237-242`).
-    pub(crate) fn send_midi(&mut self, port_index: i32, time: u32, status: u8, a: u8, b: u8) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_midi(&self, ports: &mut [Port], block: &mut Block, port_index: i32, time: u32, status: u8, a: u8, b: u8) {
         let bytes = [status, a, b];
         let size = midi_size(status);
         let midi = self.midi;
-        let count = self.ports.len();
-        for i in 0..count {
-            let matches = {
-                let p = &self.ports[i];
-                p.kind == Kind::Atom && p.input && p.midi && (port_index == -1 || port_index as u32 == p.midi_index)
-            };
-            if matches {
-                let outcome = append(&mut self.ports[i], midi, time, midi, &bytes, size);
-                self.note_append(outcome);
+        for p in ports {
+            if p.kind == Kind::Atom && p.input && p.midi && (port_index == -1 || port_index as u32 == p.midi_index) {
+                let outcome = append(p, midi, time, midi, &bytes, size);
+                self.note_append(block, outcome);
             }
         }
     }
 
     /// `Lv2Host::musical` (`Host.cpp:243-279`).
-    pub(crate) fn musical(&mut self, event: &Event, start: u32) {
+    pub(crate) fn musical(&self, ports: &mut [Port], block: &mut Block, event: &Event, start: u32) {
         let header = *event.header();
         let time = header.time.wrapping_sub(start);
         if header.type_ == CLAP_EVENT_MIDI {
@@ -108,7 +104,7 @@ impl Host {
                 self.drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.send_midi(e.port_index as i32, time, e.data[0], e.data[1], e.data[2]);
+            self.send_midi(ports, block, e.port_index as i32, time, e.data[0], e.data[1], e.data[2]);
             return;
         }
         let (port, channel, key, value, pressure, on): (i32, i32, i32, f64, bool, bool);
@@ -154,6 +150,8 @@ impl Host {
         for c in first..=last {
             if pressure {
                 self.send_midi(
+                    ports,
+                    block,
                     port,
                     time,
                     ((if key < 0 { 0xd0 } else { 0xa0 }) | c) as u8,
@@ -161,9 +159,9 @@ impl Host {
                     if key < 0 { 0 } else { v },
                 );
             } else if key < 0 {
-                self.send_midi(port, time, (0xb0 | c) as u8, 123, 0);
+                self.send_midi(ports, block, port, time, (0xb0 | c) as u8, 123, 0);
             } else {
-                self.send_midi(port, time, ((if on { 0x90 } else { 0x80 }) | c) as u8, key as u8, v);
+                self.send_midi(ports, block, port, time, ((if on { 0x90 } else { 0x80 }) | c) as u8, key as u8, v);
             }
         }
     }
@@ -186,7 +184,7 @@ impl Host {
     }
 
     /// `Lv2Host::transport` (`Host.cpp:294-336`).
-    pub(crate) fn transport(&mut self, index: usize, t: *const clap_event_transport_t, start: u32) {
+    pub(crate) fn transport(&self, port: &mut Port, block: &mut Block, t: *const clap_event_transport_t, start: u32) {
         if t.is_null() {
             return;
         }
@@ -239,16 +237,14 @@ impl Host {
         let type_ = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
         let size = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
         let midi = self.midi;
-        let outcome = append(&mut self.ports[index], midi, 0, type_, &bytes[8..8 + size as usize], size);
-        self.note_append(outcome);
+        let outcome = append(port, midi, 0, type_, &bytes[8..8 + size as usize], size);
+        self.note_append(block, outcome);
     }
 
     /// `Lv2Host::collect` (`Host.cpp:337-388`).
-    pub(crate) fn collect(&mut self, index: usize, start: u32, frames: u32) {
-        let (seq, atom_bytes, midi, patch, midi_index) = {
-            let p = &self.ports[index];
-            (p.sequence_const() as *const u8, p.atom_bytes() as usize, p.midi, p.patch, p.midi_index)
-        };
+    pub(crate) fn collect(&self, port: &Port, block: &mut Block, start: u32, frames: u32) {
+        let (seq, atom_bytes, midi, patch, midi_index) =
+            (port.sequence_const() as *const u8, port.atom_bytes() as usize, port.midi, port.patch, port.midi_index);
         let (atom_size, atom_type, unit) = unsafe {
             let a = &*(seq as *const LV2_Atom);
             let body = &*(seq.add(8) as *const LV2_Atom_Sequence_Body);
@@ -259,7 +255,7 @@ impl Host {
         }
         if atom_type != self.sequence || atom_size < 8 || atom_size as usize > atom_bytes - 8 || (unit != 0 && unit != self.frame_time) {
             self.errors.fetch_add(1, Ordering::Relaxed);
-            self.output_panic |= midi;
+            block.output_panic |= midi;
             return;
         }
         let mut offset = 16usize;
@@ -267,7 +263,7 @@ impl Host {
         while offset < end {
             if end - offset < 16 {
                 self.errors.fetch_add(1, Ordering::Relaxed);
-                self.output_panic |= midi;
+                block.output_panic |= midi;
                 break;
             }
             let (time_frames, body_size, body_type) = unsafe {
@@ -277,7 +273,7 @@ impl Host {
             let size = (16u64 + body_size as u64 + 7) & !7u64;
             if size > (end - offset) as u64 {
                 self.errors.fetch_add(1, Ordering::Relaxed);
-                self.output_panic |= midi;
+                block.output_panic |= midi;
                 break;
             }
             if patch && (body_type == self.atom_object || body_type == self.atom_blank) {
@@ -295,16 +291,16 @@ impl Host {
                     || midi_size(bytes[0]) != body_size
                     || (body_size > 1 && bytes[1] > 127)
                     || (body_size > 2 && bytes[2] > 127)
-                    || self.emitted_count as usize == self.emitted.len()
+                    || block.emitted_count as usize == block.emitted.len()
                 {
                     self.drops.fetch_add(1, Ordering::Relaxed);
-                    self.output_panic = true;
+                    block.output_panic = true;
                 } else {
                     let time = start + time_frames as u32;
                     let kind = bytes[0] & 0xf0;
-                    let at = self.emitted_count as usize;
+                    let at = block.emitted_count as usize;
                     if kind == 0x80 || kind == 0x90 {
-                        self.emitted[at] = Event::note(
+                        block.emitted[at] = Event::note(
                             kind == 0x90 && bytes[2] != 0,
                             bytes[1] as i32,
                             bytes[2] as f64 / 127.0,
@@ -330,9 +326,9 @@ impl Host {
                             _pad: 0,
                             value: (if kind == 0xa0 { bytes[2] } else { bytes[1] }) as f64 / 127.0,
                         };
-                        self.emitted[at] = Event::from(&pressure);
+                        block.emitted[at] = Event::from(&pressure);
                     } else {
-                        self.emitted[at] = Event::midi(
+                        block.emitted[at] = Event::midi(
                             bytes[0],
                             if body_size > 1 { bytes[1] } else { 0 },
                             if body_size > 2 { bytes[2] } else { 0 },
@@ -340,7 +336,7 @@ impl Host {
                             midi_index as u16,
                         );
                     }
-                    self.emitted_count += 1;
+                    block.emitted_count += 1;
                 }
             }
             offset += size as usize;

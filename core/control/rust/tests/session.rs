@@ -468,7 +468,6 @@ fn the_last_performance_comes_back() -> Res {
 /// Where a saved path points tells nothing of what is there: one outside the installed builds reads the same whether or not
 /// anything is, and so does the store's own folder, which holds builds but is none.
 #[test]
-#[ignore = "the Rust load tells a path that exists from one that does not, and a stand-in keeps the document's (#810)"]
 fn a_saved_path_tells_nothing_of_what_is_there() -> Res {
     let Some([synth]) = fixtures(["OSCAIRN_TEST_PLUGIN"]) else { return Ok(()) };
     let home = Home::new("session-paths")?;
@@ -479,13 +478,14 @@ fn a_saved_path_tells_nothing_of_what_is_there() -> Res {
     instrument(&mut s, &synth)?;
     s.save_performance(&folder.to_string_lossy())?;
     let saved = text(&folder.join("performance.json"))?;
+    drop(s); // Windows deletes no DLL that is loaded
     std::fs::remove_dir_all(home.0.join("plugins")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(home.0.join("home/Plugins")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(home.0.join("home/library")).map_err(|e| e.to_string())?;
-    std::fs::write(home.0.join("home/library/last.json"), format!("{{\"performance\":\"{}\"}}\n", folder.display())).map_err(|e| e.to_string())?;
+    std::fs::write(home.0.join("home/library/last.json"), format!("{{\"performance\":\"{}\"}}\n", in_json(&folder.to_string_lossy()))).map_err(|e| e.to_string())?;
     let mut said = Vec::new();
     for at in [home.path("home/Plugins"), home.path("home"), home.path("plugins/none.clap")] {
-        std::fs::write(folder.join("performance.json"), saved.replace(&synth, &at)).map_err(|e| e.to_string())?;
+        std::fs::write(folder.join("performance.json"), saved.replace(&in_json(&synth), &in_json(&at))).map_err(|e| e.to_string())?;
         let mut s = session(BLOCK)?;
         s.set_bundled_plugins(Vec::new()); // no build here
         said.push(s.reopen_performance()?);
@@ -497,7 +497,7 @@ fn a_saved_path_tells_nothing_of_what_is_there() -> Res {
     s.load_performance(&folder.to_string_lossy(), false)?;
     s.save_performance(&home.path("Resaved"))?;
     let resaved = text(Path::new(&home.path("Resaved/performance.json")))?;
-    assert!(resaved.contains(r#""pathHint":"none.clap""#) && !resaved.contains(&*home.0.to_string_lossy()), "{resaved}");
+    assert!(resaved.contains(r#""pathHint":"none.clap""#) && !resaved.contains(&in_json(&home.0.to_string_lossy())), "{resaved}");
     assert!(said.iter().all(|s| s.contains("not an installed plugin build")), "{said:#?}");
     Ok(())
 }

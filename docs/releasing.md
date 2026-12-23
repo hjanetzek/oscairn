@@ -90,8 +90,8 @@ two things in the Actions cache between runs, through one composite action, `.gi
 - **cargo**, for the jobs that build `oscairn-ui` (the desktop releases; no CI job builds it): the registry and
   download folders (`~/.cargo/registry/{index,cache}`, `~/.cargo/git/db`) and the build folder's target folders
   (`ui-cargo`, `engine-core-cargo`, `samplepack-cargo`). Only `ui/` has crates from crates.io (531 in
-  `ui/Cargo.lock`); `core/` has none, and what is vendored (`ui/vendor`, `core/clap-host/rust/vendor`) is a patched
-  Slint backend and a few crates, a few hundred KB inside the repository, so only the target folders matter.
+  `ui/Cargo.lock`); `core/` has none, and what is vendored (`ui/vendor`, `core/clap-host/rust/vendor`,
+  `core/control/rust/vendor`) is a patched Slint backend and a few crates, a few hundred KB inside the repository, so only the target folders matter.
   The key names the job, the OS and CPU, the Rust release with its compiler's commit, and a hash of the lock files,
   `Cargo.toml` files and vendored folders: any change is a new entry, not an old one that keeps growing. Cargo's own
   fingerprints decide what is stale inside it; the project's own crates always rebuild, since a fresh checkout's

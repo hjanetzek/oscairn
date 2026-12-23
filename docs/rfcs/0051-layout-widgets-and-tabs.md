@@ -458,8 +458,8 @@ Two kinds of numbers, two paths, neither new in kind:
 - **Live positions** (where each voice is on its envelope, a playhead in a sample, an LFO's phase): these come
   from `process()`, so they are RFC 0048's UI channel's `latest-value` channels
   ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)), not a second mechanism. A widget names them in
-  `data` as it names feeds. The FM view's dots (`Along` in `ui/src/fm.rs`) are the first user, and the same
-  channel serves the host's own `envelope` view.
+  `data` as it names feeds. The first user planned was the host's FM view (dots along each operator's envelope), which is gone
+  (#431, #733: FM draws its operators with widgets of its own); the same channel serves the host's own `envelope` view.
 
 A widget gets each feed as one `[float]` in `data`, in its `data` order. How it reads them (pairs, frames) is
 the plugin's and the widget's agreement; the host does not interpret them.

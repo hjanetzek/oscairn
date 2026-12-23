@@ -87,8 +87,9 @@ authoritative.
 - **samplepack:** the Oscairn contributors ([oscairn/samplepack](https://github.com/oscairn/samplepack),
   MIT). The reader of Oscairn Sample Packs (`.osp`) and waveforms (`.owf`), with its FLAC subset
   decoder, in Rust behind a C interface; built from its source at the commit the top-level
-  `CMakeLists.txt` pins (`OSCAIRN_SAMPLEPACK_COMMIT`) and linked into the host. Not vendored:
+  `CMakeLists.txt` pins (`OSCAIRN_SAMPLEPACK_COMMIT`) and linked into the host:
   fetched when Oscairn is configured, and from the `oscairn-samplepack` package in the OS image.
+  The Rust control layer builds the same source from a copy in `core/control/rust/vendor`.
 
 ## Archives
 

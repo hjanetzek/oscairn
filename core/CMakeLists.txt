@@ -231,6 +231,10 @@ endfunction()
 function(oscairn_rust_worker name entry)
     add_executable(${name} plugin-host/src/rust_worker_main.c)
     target_compile_definitions(${name} PRIVATE OSCAIRN_WORKER_ENTRY=${entry})
+    # A sanitizer build passes its flag to the C++ compiler alone, and links its runtime here all the same (#816).
+    if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+        target_compile_definitions(${name} PRIVATE OSCAIRN_SANITIZED=1)
+    endif()
     target_link_libraries(${name} PRIVATE oscairn_engine_core Threads::Threads ${CMAKE_DL_LIBS})
     # Linked as every other program with the Rust static library is: libm and the unwinder come with the C++ runtime.
     set_target_properties(${name} PROPERTIES LINKER_LANGUAGE CXX)
@@ -1042,19 +1046,19 @@ add_test(NAME worker-miss COMMAND oscairn-worker-miss-test $<TARGET_FILE:oscairn
 set_tests_properties(worker-miss PROPERTIES TIMEOUT 60)
 add_executable(oscairn-worker-sleep-test engine/tests/worker_sleep.cpp)
 target_link_libraries(oscairn-worker-sleep-test PRIVATE oscairn_engine)
-add_dependencies(oscairn-worker-sleep-test oscairn-follower-fixture)
+add_dependencies(oscairn-worker-sleep-test oscairn-follower-fixture oscairn-recording-fixture)
 # oscairn-clap's sound-snapshots example, copied: sound contexts, ring-out, and SLEEP when idle.
 add_library(oscairn-sound-snapshots-fixture MODULE engine/tests/sound_snapshots_fixture.cpp)
 target_link_libraries(oscairn-sound-snapshots-fixture PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-sound-snapshots-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 add_test(NAME worker-sleep COMMAND oscairn-worker-sleep-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>
-    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture>)
+    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture> $<TARGET_FILE:oscairn-recording-fixture>)
 set_tests_properties(worker-sleep PROPERTIES TIMEOUT 60) # unset: the default, all
 add_test(NAME worker-sleep-disabled COMMAND oscairn-worker-sleep-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>
-    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture>)
+    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture> $<TARGET_FILE:oscairn-recording-fixture>)
 set_tests_properties(worker-sleep-disabled PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_REST=disabled")
 add_test(NAME worker-sleep-off COMMAND oscairn-worker-sleep-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>
-    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture>)
+    $<TARGET_FILE:oscairn-sound-snapshots-fixture> $<TARGET_FILE:oscairn-follower-fixture> $<TARGET_FILE:oscairn-recording-fixture>)
 set_tests_properties(worker-sleep-off PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_REST=0")
 # Resting changes no sample: one session run with every worker called, with all resting and with the default, compared.
 add_executable(oscairn-worker-rest-diff-test engine/tests/worker_rest_diff.cpp)

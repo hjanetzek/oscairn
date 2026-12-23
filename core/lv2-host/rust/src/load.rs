@@ -4,7 +4,7 @@
 //! host's `makePath`/`freePath`/`getPort`/`setPort` callbacks.
 
 use crate::clap::*;
-use crate::host::Host;
+use crate::host::{Block, Host, Timed};
 use crate::lilv::uri::*;
 use crate::lilv::*;
 use crate::patch::{ForgeUris, Patch, PropertyInfo, PropertyType};
@@ -13,6 +13,7 @@ use crate::state_bridge::LV2_Feature;
 use crate::state_files::TemporaryDirectory;
 use crate::worker::{LV2_Worker_Interface, Worker};
 use crate::Urids;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsStr};
 use std::os::raw::{c_char, c_void};
@@ -40,15 +41,16 @@ fn empty_host(world: *mut LilvWorld, urids: Box<Urids>, worker: Box<Worker>, map
     Host {
         world,
         instance: std::ptr::null_mut(),
-        active: false,
+        active: Cell::new(false),
         plugin: std::ptr::null(),
         state: std::ptr::null(),
-        state_port_error: false,
+        state_port_error: Cell::new(false),
         scratch,
-        assets: None,
-        state_assets: BTreeMap::new(),
+        assets: Cell::new(None),
+        state_assets: RefCell::new(BTreeMap::new()),
         patch: None,
         patch_input: u32::MAX,
+        patch_bytes: 0,
         atom_object: 0,
         atom_blank: 0,
         gate: AtomicBool::new(false),
@@ -60,7 +62,8 @@ fn empty_host(world: *mut LilvWorld, urids: Box<Urids>, worker: Box<Worker>, map
         parameters: Vec::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
-        ports: Vec::new(),
+        ports: UnsafeCell::new(Vec::new()),
+        toggles: Vec::new(),
         values: Vec::new(),
         note_inputs: 0,
         note_outputs: 0,
@@ -94,14 +97,16 @@ fn empty_host(world: *mut LilvWorld, urids: Box<Urids>, worker: Box<Worker>, map
         free_path: LV2_State_Free_Path { handle: std::ptr::null_mut(), free_path: None },
         features: [LV2_Feature { URI: std::ptr::null(), data: std::ptr::null_mut() }; 9],
         feature_pointers: [std::ptr::null(); 10],
-        commands: [Event::default(); MAX_EVENTS],
+        commands: [const { UnsafeCell::new(Event { bytes: [0; 64] }) }; MAX_EVENTS],
         head: AtomicUsize::new(0),
         tail: AtomicUsize::new(0),
-        ordered: vec![crate::host::Timed::default(); MAX_BLOCK_EVENTS + MAX_PROCESS_EVENTS],
-        emitted: [Event::default(); MAX_BLOCK_EVENTS],
-        emitted_count: 0,
-        input_panic: false,
-        output_panic: false,
+        block: UnsafeCell::new(Block {
+            ordered: vec![Timed::default(); MAX_BLOCK_EVENTS + MAX_PROCESS_EVENTS],
+            emitted: [Event::default(); MAX_BLOCK_EVENTS],
+            emitted_count: 0,
+            input_panic: false,
+            output_panic: false,
+        }),
         blocks: AtomicU64::new(0),
         drops: AtomicU64::new(0),
         errors: AtomicU64::new(0),
@@ -225,7 +230,8 @@ pub(crate) unsafe extern "C" fn get_port(symbol: *const c_char, data: *mut c_voi
         }
         let host = &*(data as *const Host);
         let symbol = CStr::from_ptr(symbol).to_bytes();
-        for port in host.ports.iter() {
+        // save_state's, which holds the gate.
+        for port in (*host.ports.get()).iter() {
             if port.symbol.as_bytes() == symbol && port.kind == crate::ports::Kind::Control && port.input {
                 *size = std::mem::size_of::<f32>() as u32;
                 *type_ = host.urids.urid(ATOM__FLOAT);
@@ -245,7 +251,7 @@ pub(crate) unsafe extern "C" fn set_port(symbol: *const c_char, data: *mut c_voi
         if symbol.is_null() || data.is_null() || value.is_null() {
             return;
         }
-        let host = &mut *(data as *mut Host);
+        let host = &*(data as *const Host);
         let mut number = 0.0f64;
         let mut valid = true;
         let float_uri = host.urids.urid(ATOM__FLOAT);
@@ -269,11 +275,11 @@ pub(crate) unsafe extern "C" fn set_port(symbol: *const c_char, data: *mut c_voi
             }
         }
         let symbol = CStr::from_ptr(symbol).to_bytes();
-        let count = host.ports.len();
-        for i in 0..count {
-            if host.ports[i].symbol.as_bytes() == symbol && host.writable(i as u32) {
+        let ports = &mut *host.ports.get(); // restore's, which holds the gate
+        for i in 0..ports.len() {
+            if ports[i].symbol.as_bytes() == symbol && host.writable(i as u32) {
                 if !valid || !number.is_finite() {
-                    host.state_port_error = true;
+                    host.state_port_error.set(true);
                     return;
                 }
                 let e = clap_event_param_value_t {
@@ -289,7 +295,7 @@ pub(crate) unsafe extern "C" fn set_port(symbol: *const c_char, data: *mut c_voi
                     value: number,
                 };
                 let event = Event::from(&e);
-                host.apply(&event);
+                host.apply(ports, &event);
                 return;
             }
         }
@@ -407,7 +413,9 @@ impl Host {
             }
         }
         let setup = ports::setup(self.world, plugin, self.rate, self.max_frames, limits, self.sequence_size)?;
-        self.ports = setup.ports;
+        self.toggles = setup.ports.iter().map(|p| p.toggle).collect();
+        self.patch_bytes = setup.ports.get(setup.patch_input as usize).map_or(0, |p| p.atom_bytes());
+        self.ports = UnsafeCell::new(setup.ports);
         self.parameters = setup.parameters;
         self.inputs = setup.inputs;
         self.outputs = setup.outputs;
@@ -416,14 +424,7 @@ impl Host {
         self.patch_input = setup.patch_input;
         self.sequence_size = setup.sequence_size;
         self.values = setup.values.into_iter().map(|v| AtomicU64::new(v.to_bits())).collect();
-        let mut patch_needed = false;
-        for i in 0..self.ports.len() {
-            if self.ports[i].kind == crate::ports::Kind::Atom && self.ports[i].patch && self.patch.is_none() {
-                patch_needed = true;
-                break;
-            }
-        }
-        if patch_needed {
+        if self.ports.get_mut().iter().any(|p| p.kind == crate::ports::Kind::Atom && p.patch) {
             let properties = read_patch_properties(self.world, plugin)?;
             let patch = Box::new(Patch::new(properties, &self.urids));
             self.atom_object = self.urids.urid(ATOM__OBJECT);
@@ -447,8 +448,7 @@ impl Host {
         } else if lilv_nodes_contains(required.0, worker_feature_node.as_ptr()) {
             return Err("Required LV2 Worker interface is missing".to_string());
         }
-        for i in 0..self.ports.len() {
-            let p = &mut self.ports[i];
+        for (i, p) in self.ports.get_mut().iter_mut().enumerate() {
             let data: *mut c_void = match p.kind {
                 crate::ports::Kind::Audio => p.audio.as_mut_ptr().cast(),
                 crate::ports::Kind::Control => (&mut p.control as *mut f32).cast(),
@@ -471,7 +471,7 @@ impl Host {
                 return Err("Required LV2 default state is missing".to_string());
             }
             unsafe { instance_activate(instance) };
-            self.active = true;
+            self.active.set(true);
         }
         Ok(())
     }

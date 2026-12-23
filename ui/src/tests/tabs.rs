@@ -593,7 +593,7 @@ fn a_rail_that_overflows_scrolls_and_the_dial_walks_pages_then_tabs_then_tiles()
 }
 
 // The tile area on the keyboard's screen (826 x 465 logical at 1.55) in the two placements, for a 5-page plugin whose first
-// page has 8 tabs, a 2-page plugin with no tabs and the FM fixture: two strips (`top`) take the height of the rows, the two
+// page has 8 tabs, a 2-page plugin with no tabs and a 1-page one: two strips (`top`) take the height of the rows, the two
 // rails (`side`) take width and leave the tiles the whole height. Printed (ui/TABS.md has them). With both rails present the
 // tiles keep three columns.
 #[test]

@@ -19,7 +19,7 @@ namespace
     std::map<const clap_plugin_t*, const clap_host_t*> hosts; // main thread
     std::atomic<bool> resolved{false};                         // any instance in this process; read by the audio thread
     std::atomic<bool> asked{false};                            // the callback asked for, by the audio thread
-    std::atomic<const clap_host_t*> first{nullptr};            // the host of the process's first instance, the one that plays
+    std::atomic<const clap_host_t*> first{nullptr};            // the host of the first instance still here, the one that plays
 
     void resolve(const clap_plugin_t* p)
     {
@@ -46,7 +46,13 @@ namespace
         static void (*destroy)(const clap_plugin_t*) = plugin->destroy;
         static clap_process_status (*process)(const clap_plugin_t*, const clap_process_t*) = plugin->process;
         static void (*onMainThread)(const clap_plugin_t*) = plugin->on_main_thread;
-        plugin->destroy = [](const clap_plugin_t* p) { hosts.erase(p); destroy(p); };
+        plugin->destroy = [](const clap_plugin_t* p) {
+            const clap_host_t* gone = hosts[p];
+            hosts.erase(p);
+            // The module may stay loaded past its host (on Linux it does), for another Session's instance.
+            first.compare_exchange_strong(gone, hosts.empty() ? nullptr : hosts.begin()->second);
+            destroy(p);
+        };
         plugin->on_main_thread = [](const clap_plugin_t* p) { onMainThread(p); if(!resolved) resolve(p); };
         plugin->process = [](const clap_plugin_t* p, const clap_process_t* block) -> clap_process_status {
             process(p, block);

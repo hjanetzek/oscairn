@@ -3,7 +3,8 @@
 //! library, picks a Performance and plays it at the block sizes DAWs use, switches while playing, saves the state, destroys
 //! the instance and restores it in a new one, and restores states naming a plugin that is not installed, a Performance that
 //! does not open and bytes made to do harm, and follows a DAW's transport through a tempo change, a loop jump, a stop and
-//! values no transport has. Every block is played under the allocation guard.
+//! values no transport has. A reset cuts voices and tails, picks one on another are told once, and a scratch folder that is
+//! another user's is no hindrance. Every block and reset is played under the allocation guard.
 //!
 //!   plugin_core basic-synth.clap delay.clap asset-synth.clap step-sequencer.clap transpose.clap [oscairn-plugin-worker]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)] // a test: a panic is its failure
@@ -14,6 +15,7 @@ use oscairn_control::Session;
 use oscairn_plugin_core::{Config, HostTransport, Instance, Load, MidiEvent};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -56,6 +58,13 @@ fn block(i: &Instance, frames: usize, events: &[MidiEvent]) -> f32 {
     FORBIDDEN.set(false);
     let written = left[..frames].iter().chain(&right[..frames]);
     if ok { written.fold(0.0, |peak, x| peak.max(x.abs())) } else { -1.0 }
+}
+/// A reset under the guard.
+fn reset(i: &Instance) {
+    FORBIDDEN.set(true);
+    // SAFETY: this thread alone plays.
+    unsafe { i.reset() };
+    FORBIDDEN.set(false);
 }
 fn note(on: bool, key: u8, frame: usize) -> MidiEvent {
     MidiEvent { frame: frame as u32, size: 3, bytes: if on { [0x90, key, 100] } else { [0x80, key, 0] } }
@@ -164,13 +173,15 @@ fn main() {
     std::fs::create_dir_all(home.join("assets")).unwrap();
     std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
     std::env::set_var("TMPDIR", &home); // and its instances' work folders, no other test's
-    // The plugins bundled, copied: a Performance's plugin loads from there or the store alone (#646), and the Asset Synth
-    // calls the first host its module had, which must be the instance's, not the library's below.
+    // The plugins bundled, copied: a Performance's plugin loads from there, the store or a build this process added (#646).
     let bundle = home.join("bundled");
     std::fs::create_dir_all(&bundle).unwrap();
     for plugin in [synth, delay, asset_synth, sequencer, transpose] {
         std::fs::copy(plugin, bundle.join(Path::new(plugin).file_name().unwrap())).unwrap();
     }
+    // What the instances shared a folder under once, here someone else's: a file, which even root makes no folder in.
+    std::fs::write(home.join("oscairn-plugin"), "").unwrap();
+    let scratch = || std::fs::read_dir(&home).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name().to_string_lossy().starts_with("oscairn-plugin-")).collect::<Vec<_>>();
     let lib = library(&home, [synth, delay, asset_synth, sequencer, transpose]);
     let new = || {
         let bundled_plugins = bundle.clone();
@@ -183,8 +194,12 @@ fn main() {
     states(&new(), &lib, &saved);
     hostile(&new(), &lib, &saved);
     transport(&new(), &lib);
+    resets(&new(), &lib);
+    queued(&new(), &lib);
 
     let i = new();
+    let mine = scratch();
+    assert!(mine.len() == 1 && mine[0].metadata().unwrap().permissions().mode() & 0o077 == 0, "one folder, this user's alone: {mine:?}");
     i.pick(&lib.missing);
     ready(&i, "a Performance naming a plugin that is not here opens");
     assert!(says_missing(&i), "and says the plugin is missing");
@@ -220,7 +235,7 @@ fn main() {
     i.pick(&lib.delay);
     drop(i);
     drop(Instance::new(Config::default()).unwrap());
-    assert_eq!(std::fs::read_dir(home.join("oscairn-plugin")).unwrap().count(), 0, "no work folder is left");
+    assert!(scratch().is_empty(), "no work folder is left: {:?}", scratch());
     std::fs::remove_dir_all(&home).unwrap();
     println!("plugin core (Rust): all checks passed");
 }
@@ -417,6 +432,52 @@ fn transport(i: &Instance, lib: &Library) {
     ticks(i);
     daw.run(4.0);
     assert!(daw.heard[daw.heard.len() - 4800..].iter().all(|x| x.abs() < 1e-4), "and is let go when it stops");
+}
+
+/// Voices and tails end at a reset, and what comes right after it plays, a note and the DAW's start alike.
+fn resets(i: &Instance, lib: &Library) {
+    i.pick(&lib.delay);
+    ready(i, "the synth and the Delay load");
+    let loudest = |blocks| (0..blocks).fold(0f32, |peak, _| peak.max(block(i, 480, &[])));
+    block(i, 480, &[note(true, 60, 0)]);
+    assert!(loudest(100) > 0.01, "a held note sounds, and fills the Delay");
+    reset(i);
+    assert!(loudest(200) < 1e-4, "a reset ends it, and its echoes");
+    block(i, 480, &[note(false, 60, 0)]);
+    reset(i);
+    assert!(block(i, 480, &[note(true, 60, 0)]).max(loudest(10)) > 0.01, "a note at the first frame after a reset sounds");
+    reset(i);
+
+    i.pick(&lib.sequencer);
+    ready(i, "the sequencer's Performance loads");
+    let at = |beat, playing| HostTransport { playing, tempo: Some(120.0), beats: Some(beat), ..HostTransport::default() };
+    let mut daw = Daw { i, now: at(0.0, false), heard: vec![0.0; 480] };
+    daw.run(1.0);
+    daw.now = at(1.0, true);
+    daw.run(3.5); // past beat 4, whose note sounds
+    reset(i);
+    daw.now = at(8.0, true);
+    daw.heard = vec![0.0; 480];
+    one(&daw.run(2.0), 0.0, "a jump to a beat with a reset before it plays the beat");
+    // SAFETY: this thread alone plays.
+    unsafe { i.set_transport(None) };
+}
+
+/// Picks one on another: loading until the last is there, which is the one told of.
+fn queued(i: &Instance, lib: &Library) {
+    let end = |picks: [&str; 2]| {
+        picks.iter().for_each(|id| i.pick(id));
+        let until = Instant::now() + Duration::from_secs(60);
+        while i.status().load == Load::Loading && Instant::now() < until {
+            block(i, 128, &[]);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let s = i.status();
+        (s.load, s.performance.id, s.error.is_empty())
+    };
+    assert_eq!(end([&lib.synth, &lib.delay]), (Load::Ready, lib.delay.clone(), true), "ready once the last pick is");
+    assert_eq!(end(["no-such-performance", &lib.synth]), (Load::Ready, lib.synth.clone(), true), "a pick that failed before it is not told");
+    assert_eq!(end([&lib.delay, "no-such-performance"]), (Load::Failed, lib.delay.clone(), false), "the last one failed, and the one before it plays");
 }
 
 /// A project file can hold anything: every state cut short, and lengths, counts and paths made to do harm.

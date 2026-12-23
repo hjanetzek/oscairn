@@ -428,6 +428,7 @@ std::shared_ptr<PluginHost> standIn(V node,const fs::path& bundled,const fs::pat
 std::optional<std::pair<uint16_t,uint32_t>> soundOf(V node){
     const V s=field(node,"sound");if(s->type==json_type_null)return std::nullopt;
     fields(s,{"channel","bus"});return std::pair{uint16_t(integer(field(s,"channel"),15)),integer(field(s,"bus"),31)};}
+void loadSaved(PluginHost& h,const fs::path& snapshot); // below: a state that does not load is a StateFault
 // The sound a node sharing an engine plays, as saved: the engine's first node, on the instance
 // loaded for it, given the engine's state (the folder's `engine`); or another, on `first`'s engine.
 // The sound is the one its channel selects; its own snapshot is the values it shows.
@@ -438,13 +439,13 @@ std::shared_ptr<SoundContext> savedSound(V node,const fs::path& folder,const std
     else{
         const auto parameter=SoundContext::busParameter(*instance);
         if(parameter==CLAP_INVALID_ID)bad("the plugin cannot share its instance");
-        instance->loadSnapshot((folder/"engine").string());
+        loadSaved(*instance,folder/"engine");
         engine=std::make_shared<SoundContext::Engine>();engine->host=instance;engine->busParameter=parameter;}
     std::optional<uint32_t> sound;
     for(const auto& c:engine->host->soundContexts())if(c.selected_channels>>channel&1)sound=c.id;
     if(!sound)bad("no sound is selected on a shared engine's channel");
     auto context=std::make_shared<SoundContext>(engine,channel,bus,*sound);
-    context->loadSnapshot(folder.string());
+    loadSaved(*context,folder);
     return context;}
 // RFC 0021: the first free channel and bus of a shared engine.
 std::pair<uint16_t,uint32_t> freePlace(const SoundContext::Engine& e){
@@ -474,7 +475,7 @@ std::shared_ptr<SoundContext> joinEngine(const std::shared_ptr<SoundContext::Eng
 // (kick::clap::Host's reason, which reaches here as text, also from a worker): not a stand-in.
 bool memoryRefusal(const std::exception& e){return std::string(e.what()).find(" MiB of memory where ")!=std::string::npos;}
 // A plugin that was given its saved state and refused it (both hosts, in process or in a worker, say so this way); a state
-// file that is missing or damaged never reached the plugin, and is not this.
+// file that is missing or damaged never reached the plugin: a notice says which.
 bool stateRefusal(const std::exception& e){return std::string(e.what()).find("CLAP state restore failed")!=std::string::npos;}
 // A saved state FILE the plugin never saw: a state file (or the node's state folder) is gone, so it could not even be read
 // (the hosts' canonical and state_files::read throw a filesystem error for it). Same stand-in as a refusal (oscairn#331).
@@ -483,6 +484,10 @@ bool stateRefusal(const std::exception& e){return std::string(e.what()).find("CL
 bool stateFileMissing(const std::exception& e){
     if(const auto* f=dynamic_cast<const fs::filesystem_error*>(&e))return f->code()==std::errc::no_such_file_or_directory;
     const std::string what=e.what();return what.find("No such file")!=std::string::npos && what.find("filesystem error")!=std::string::npos;}
+// A node's saved state that did not load, whatever is wrong with it (oscairn#331): told apart from a damaged document by where
+// it was thrown, not by its words.
+struct StateFault:std::runtime_error{bool missing;explicit StateFault(const std::exception& e):std::runtime_error(e.what()),missing(stateFileMissing(e)){}};
+void loadSaved(PluginHost& h,const fs::path& snapshot){try{h.loadSnapshot(snapshot.string());}catch(const std::exception& e){throw StateFault(e);}}
 // Two saved snapshots alike, file for file and byte for byte.
 bool sameTree(const fs::path& a,const fs::path& b){
     std::error_code e;std::map<fs::path,uintmax_t> files;size_t count=0;
@@ -1009,7 +1014,8 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                 for(const auto& [forPlatform,from]:here){
                     const auto digest=bundleDigest(from);
                     // Two parts never share a listing (RFC 0050): a build the same, file for file, as another platform's goes once.
-                    if(const auto same=std::find_if(builds.begin(),builds.end(),[&](const auto& b){return b.first.second==digest && b.first.first!=forPlatform;});same!=builds.end()){
+                    // The binding by an init-capture: Xcode 15.2's clang refuses one captured by a generic lambda's [&].
+                    if(const auto same=std::find_if(builds.begin(),builds.end(),[&,&target=forPlatform](const auto& b){return b.first.second==digest && b.first.first!=target;});same!=builds.end()){
                         notes.push_back(pluginName+" "+version+" ("+forPlatform+") was left out: it is the same as its "+same->first.first+" build, and a package holds one copy");continue;}
                     auto& b=builds[{forPlatform,digest}];
                     if(b.dir.empty()){
@@ -1096,12 +1102,15 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                             const auto out=to/path;
                             fs::create_directories(out.parent_path());
                             std::error_code e;
-                            for(const auto& from:{library().libraries()/q.id/path,dataHome()/path})
+                            std::vector<fs::path> here{library().libraries()/q.id/path,dataHome()/path};
+                            // An installed item type's file is named by its type's ID, whatever name the package gave it (RFC 0023).
+                            if(path.starts_with("Types/"))for(const auto& type:fs::directory_iterator((dataHome()/path).parent_path(),e))here.push_back(type.path());
+                            for(const auto& from:here)
                                 if(!fs::exists(out,e) && fs::is_regular_file(from,e) && assets::sha256File(from)==sha)fs::copy_file(from,out);
-                            const auto top=path.substr(0,path.find('/')),file=path.substr(path.find('/')+1);
                             for(const char* handler:{"sample","waveform"})
-                                if(const auto t=handlerType(handler);!fs::exists(out,e) && t && t->folder==top && file.ends_with(t->extensions.at(0))){
-                                    const auto content=file.substr(0,file.size()-t->extensions.at(0).size());
+                                if(const auto t=handlerType(handler);!fs::exists(out,e) && t && path.starts_with(t->folder+"/") && path.ends_with(t->extensions.at(0))){
+                                    const auto at=t->folder.size()+1;
+                                    const auto content=path.substr(at,path.size()-at-t->extensions.at(0).size());
                                     try{if(std::string(handler)=="sample")assets_.samples().exportSample(content,out);else fs::copy_file(assets_.waveforms().path(content),out);}catch(const std::exception&){}
                                     if(fs::exists(out,e) && assets::sha256File(out)!=sha)fs::remove(out,e);
                                 }
@@ -2017,27 +2026,37 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     auto restore=[&](NodeId runtime,V node,uint64_t room){
         auto& h=next->host(runtime);const auto key=text(field(node,"key"));
         if(room)h.setMemoryRoom(room);
-        {Clock c{stats.restore};h.loadSnapshot((root/"nodes"/key).string());}
+        {Clock c{stats.restore};loadSaved(h,root/"nodes"/key);}
         if(room)h.setMemoryRoom(0);
         checkPorts(field(node,"inputs"),h.inputPorts());checkPorts(field(node,"outputs"),h.outputPorts());
         if(integer(field(node,"noteInputs"),16)!=h.noteInputPorts() || integer(field(node,"noteOutputs"),16)!=h.noteOutputPorts())bad("note port layout changed");};
-    // A plugin that refuses its saved state does not refuse the Performance: it stands in its place silent, as one that is not
-    // here does, the state kept as saved and written back by a save; a notice names it (#331). Not for a damaged document
-    // (a state file missing, ports that differ), nor when a worker died meanwhile (readTaking reads again for that).
-    auto restoreOrStandIn=[&](NodeId& runtime,V node,uint64_t room,const std::function<void()>& restoring,bool inplace=false){
+    // A plugin that refuses its saved state, or whose saved state is missing or damaged, does not refuse the Performance: it
+    // stands in its place silent, as one that is not here does, the state kept as saved and written back by a save; a notice
+    // names it (#331). Not for a damaged document (ports that differ), nor when a worker died meanwhile (readTaking reads
+    // again for that) - but one loaded for this node alone (fresh) that dies or hangs on its state, twice, does so for the
+    // state, and would at every read.
+    enum class Instance{Taken,TakenInPlace,Fresh};
+    auto restoreOrStandIn=[&](NodeId& runtime,V node,uint64_t room,const std::function<void()>& restoring,Instance instance){
         const auto failed=workerFailures();
-        try{restoring();}
-        catch(const std::exception& e){
-            if(memoryRefusal(e) || (!stateRefusal(e) && !stateFileMissing(e)) || workerFailures()!=failed)throw;
-            const auto key=text(field(node,"key"));
+        const auto key=text(field(node,"key"));
+        std::optional<StateFault> fault;
+        try{restoring();return;}
+        catch(const StateFault& e){if(memoryRefusal(e) || (workerFailures()!=failed && instance!=Instance::Fresh))throw;fault=e;}
+        if(workerFailures()!=failed){
+            const auto path=next->host(runtime).descriptor().path;
+            {Clock c{stats.load};next->reload(runtime,path,text(field(field(node,"plugin"),"id")),room);}
+            try{restoring();return;}catch(const StateFault& e){if(memoryRefusal(e))throw;fault=e;}}
+        {
+            const StateFault& e=*fault;
             const auto host=standIn(node,bundledPlugins_,root/"nodes"/key,refs[key],e.what(),true);
             // A node already in the plan (a playing instance taken over at the cue) keeps its ID, which its wires,
             // parts and name hold; one just added is replaced by a new node, as before.
-            if(inplace)next->setHost(runtime,host);else{next->remove(runtime);runtime=next->add(host);}
+            if(instance==Instance::TakenInPlace)next->setHost(runtime,host);else{next->remove(runtime);runtime=next->add(host);}
             origins.erase(runtime);
             const auto name=text(field(node,"name")),id=text(field(field(node,"plugin"),"id"));
-            if(stateFileMissing(e)) notices.push_back(name+" ("+id+") is silent as a stand-in: its saved state is missing (a state file is gone), the rest plays as saved: "+e.what());
-            else notices.push_back(name+" ("+id+") refused its saved state, so it is silent and its state is kept as saved: "+e.what());
+            if(e.missing) notices.push_back(name+" ("+id+") is silent as a stand-in: its saved state is missing (a state file is gone), the rest plays as saved: "+e.what());
+            else if(stateRefusal(e)) notices.push_back(name+" ("+id+") refused its saved state, so it is silent and its state is kept as saved: "+e.what());
+            else notices.push_back(name+" ("+id+") is silent: its saved state is damaged or could not be read, and is left as saved; the rest plays: "+e.what());
             restore(runtime,node,room);}};
     // A playing instance's own state, saved before it is given another: put back if the load fails,
     // or if it is let go for a fresh one, so it plays on as before (RFC 0021).
@@ -2124,16 +2143,21 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                                       [&](NodeId n){return next->host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return next->add(std::move(h));});
                 const auto host=next->node(runtime).host;
                 if(!sharing.share && SoundContext::busParameter(*host)!=CLAP_INVALID_ID){ // split: the engine's state here until its other nodes have theirs
-                    if(room)host->setMemoryRoom(room);
-                    try{Clock c{stats.restore};host->loadSnapshot((root/"nodes"/key/"engine").string());}catch(...){if(room)host->setMemoryRoom(0);throw;}
-                    if(room)host->setMemoryRoom(0);
-                    splitting[key]=host;restored=true;apart=true;}
+                    restoreOrStandIn(runtime,node,room,[&]{
+                        const auto host=next->node(runtime).host;
+                        if(room)host->setMemoryRoom(room);
+                        try{Clock c{stats.restore};loadSaved(*host,root/"nodes"/key/"engine");}catch(...){if(room)host->setMemoryRoom(0);throw;}
+                        if(room)host->setMemoryRoom(0);
+                        splitting[key]=host;},Instance::Fresh); // stood in: its other nodes find no engine, and stand in too
+                    restored=true;apart=true;}
                 else if(SoundContext::busParameter(*host)!=CLAP_INVALID_ID){ // else a stand-in, restored as saved
-                    if(room)host->setMemoryRoom(room);
-                    std::shared_ptr<SoundContext> context;
-                    try{context=savedSound(node,root/"nodes"/key,host,nullptr);next->share(runtime,context);}catch(...){if(room)host->setMemoryRoom(0);throw;}
-                    if(room)host->setMemoryRoom(0);
-                    context->engine()->build=buildDigest(host->descriptor().path);engines.push_back(context->engine());
+                    restoreOrStandIn(runtime,node,room,[&]{
+                        const auto host=next->node(runtime).host;
+                        if(room)host->setMemoryRoom(room);
+                        std::shared_ptr<SoundContext> context;
+                        try{context=savedSound(node,root/"nodes"/key,host,nullptr);next->share(runtime,context);}catch(...){if(room)host->setMemoryRoom(0);throw;}
+                        if(room)host->setMemoryRoom(0);
+                        context->engine()->build=buildDigest(host->descriptor().path);engines.push_back(context->engine());},Instance::Fresh);
                     restored=true;}}
             else if(joined){runtime=next->add(joined);restored=true;}
             else if(const auto k=keep(node,plugin,key)){runtime=*k;++reused;++kept;restored=true;}
@@ -2142,14 +2166,14 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             else if(const auto engine=playing(id,path,text(field(plugin,"version")),group[key])){runtime=context(graph_.host(*engine),[&]{return next->addEffectContext(graph_,*engine);});++reused;}
             else if(const auto f=group[key]==1?take(plugin,key,first):std::nullopt){
                 runtime=next->add(free[*f].host);origins[runtime]={free[*f].loaded.build,source(key)};++reused;restored=true;
-                if(free[*f].node){taken.push_back(free[*f].node);later.push_back({runtime,key,*f});first=false;}else{warm.push_back(free[*f].host.get());restoreOrStandIn(runtime,node,room,[&]{restoreTaken(runtime,node,room,*f);});}
+                if(free[*f].node){taken.push_back(free[*f].node);later.push_back({runtime,key,*f});first=false;}else{warm.push_back(free[*f].host.get());restoreOrStandIn(runtime,node,room,[&]{restoreTaken(runtime,node,room,*f);},Instance::Taken);}
                 free[*f].host.reset();}
             else{runtime=resolvePlugin(node,savedBuild(path),root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
                                        [&](NodeId n){return next->host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return next->add(std::move(h));});fresh=true;
                 // What another Performance may take over later: a plugin of its own, loaded (not a stand-in).
                 if(group[key]==1 && next->host(runtime).failure().empty())origins[runtime]={buildDigest(next->host(runtime).descriptor().path),source(key)};}
-            if(!restored && fresh){LoadWindow window;restoreOrStandIn(runtime,node,room,[&]{restore(runtime,node,room);});}
-            else if(!restored)restoreOrStandIn(runtime,node,room,[&]{restore(runtime,node,room);});
+            if(!restored && fresh){LoadWindow window;restoreOrStandIn(runtime,node,room,[&]{restore(runtime,node,room);},Instance::Fresh);}
+            else if(!restored)restoreOrStandIn(runtime,node,room,[&]{restore(runtime,node,room);},Instance::Taken);
             else if((shared && !apart) || joined){auto& h=joined?*joined->engine()->host:next->host(runtime); // a node saved alone, as its plugin's ports
                 checkPorts(field(node,"inputs"),h.inputPorts());checkPorts(field(node,"outputs"),h.outputPorts());
                 if(integer(field(node,"noteInputs"),16)!=h.noteInputPorts() || integer(field(node,"noteOutputs"),16)!=h.noteOutputPorts())bad("note port layout changed");}
@@ -2423,7 +2447,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             std::vector<NodeId> loaded;for(const auto& [id,x]:names)if(id!=l.runtime)loaded.push_back(id);
             const auto room=memoryRoom(*next,loaded);
             NodeId runtime=l.runtime;
-            try{restoreOrStandIn(runtime,n,room,[&]{restoreTaken(runtime,n,room,l.free);},true);}
+            try{restoreOrStandIn(runtime,n,room,[&]{restoreTaken(runtime,n,room,l.free);},Instance::TakenInPlace);}
             catch(const std::exception& e){bad("cannot restore "+text(field(n,"name"))+" ("+text(field(field(n,"plugin"),"id"))+"): "+e.what());}
         }
     }catch(...){for(const auto& s:saved)putBack(s);throw;}

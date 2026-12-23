@@ -148,7 +148,9 @@ namespace oscairn::local
         Socket newSocket()
         {
             startup();
-            const Socket s=WSASocketW(AF_UNIX,SOCK_STREAM,0,nullptr,0,WSA_FLAG_NO_HANDLE_INHERIT);
+            // Overlapped, as socket() makes them: Windows runs one operation at a time on a handle that is not, so the watcher's
+            // endless WSAPoll held up the control thread's accept, recv and send (nonblocking or not). Accepted sockets inherit it.
+            const Socket s=WSASocketW(AF_UNIX,SOCK_STREAM,0,nullptr,0,WSA_FLAG_OVERLAPPED|WSA_FLAG_NO_HANDLE_INHERIT);
             if(s==none)systemError("socket");
             return s;
         }

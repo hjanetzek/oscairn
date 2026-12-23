@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // RFC 0045, sleeping plugins: a plugin in a worker that says it is asleep (CLAP_PROCESS_SLEEP) is not
 // called while nothing comes for it, and is called on the very block something does: a note, a host
-// command, a panic; with native sound contexts (oscairn-clap's sound-snapshots example), a select and a
-// choke_retiring. engine.timing's counts (calledBlocks, restedBlocks) say which blocks were which, and its
+// command, a panic, the plugin's own request_process or request_flush; with native sound contexts (oscairn-clap's
+// sound-snapshots example), a select and a choke_retiring. New voice limits (set_limits, the recording fixture) do not
+// wake it. engine.timing's counts (calledBlocks, restedBlocks) say which blocks were which, and its
 // steady time goes on through the blocks it slept. A plugin taking the beat and harmony (the follower fixture, asleep after
 // every block as an idle arpeggiator) rests too: the beat alone does not wake it, the transport starting does, and it gets
 // the free-running beat's position then. With OSCAIRN_WORKER_REST=0 every worker is called every block instead, and its
@@ -10,7 +11,7 @@
 // default); with "disabled" (the earlier default),
 // a worker any note can reach is called every block too, and one whose every note connection is off (draining) rests:
 // a note in the very block its connection comes back on is played, the worker called on that block.
-//   oscairn-worker-sleep-test WORKER FIXTURE SOUND-SNAPSHOTS-FIXTURE FOLLOWER-FIXTURE
+//   oscairn-worker-sleep-test WORKER FIXTURE SOUND-SNAPSHOTS-FIXTURE FOLLOWER-FIXTURE RECORDING-FIXTURE
 #include <oscairn/graph.h>
 #include <oscairn/plugin_host.h>
 #include <oscairn/transport.h>
@@ -33,7 +34,7 @@ void check(bool ok, const std::string& what)
 
 int main(int argc, char** argv)
 {
-    if(argc < 5) { std::fprintf(stderr, "usage: %s WORKER FIXTURE SOUND-SNAPSHOTS-FIXTURE FOLLOWER-FIXTURE\n", argv[0]); return 2; }
+    if(argc < 6) { std::fprintf(stderr, "usage: %s WORKER FIXTURE SOUND-SNAPSHOTS-FIXTURE FOLLOWER-FIXTURE RECORDING-FIXTURE\n", argv[0]); return 2; }
     const char* restVar = std::getenv("OSCAIRN_WORKER_REST");
     const std::string mode = restVar ? restVar : "";
     const bool resting = mode != "0" && mode != "disabled", disabled = mode == "disabled";
@@ -112,6 +113,47 @@ int main(int argc, char** argv)
         check(host->chokeRetiring(), "choke_retiring queued");
         check(block().first == 1, "a choke_retiring wakes it on the next block");
         check(slept(after(block)), "and it sleeps again");
+    }
+    catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
+    // A plugin asleep that asks for a block itself gets it, by request_process and by request_flush; one given new voice limits
+    // sleeps on, and is called again with the next thing that does wake it.
+    for(const std::string ask : {"request_process", "request_flush", "set_limits"})
+    try
+    {
+        const bool limits = ask == "set_limits";
+        setenv("KICK_FIXTURE_SELF_WAKE", ask == "request_flush" ? "flush" : "process", 1); // the worker inherits it
+        auto host = limits ? oscairn::loadPluginInWorker(argv[1], argv[5], "org.oscairn.test.recorder", rate, frames, oscairn::ProcessingMode::Offline)
+                           : oscairn::loadPluginInWorker(argv[1], argv[2], "org.kick.test.sleep", rate, frames, oscairn::ProcessingMode::Offline);
+        unsetenv("KICK_FIXTURE_SELF_WAKE");
+        oscairn::Graph g(rate, frames);
+        const auto n = g.add(host);
+        g.connectNotes(oscairn::graphInput, n); g.connectAudio(n, oscairn::graphOutput); g.commit();
+        std::vector<float> l(frames), r(frames); float* out[]{l.data(), r.data()};
+        uint64_t idle = 0; // whether its host left it uncalled in the last block; a rested worker's count follows at its next call
+        auto uncalled = [&](uint64_t n) { return resting || idle == n; };
+        auto block = [&] {
+            const auto before = host->statistics();
+            g.process(out, frames, nullptr, nullptr, 0);
+            const auto after = host->statistics();
+            idle = after.idleBlocks - before.idleBlocks;
+            return std::pair{after.calledBlocks - before.calledBlocks, after.restedBlocks - before.restedBlocks};
+        };
+        for(int i = 0; i < 3; ++i) block();
+        check(host->asleep() && slept(after(block)) && uncalled(1), "idle, it sleeps and is not called, before " + ask);
+        if(limits)
+        {
+            check(host->voiceBudget(), "the recorder takes voice limits");
+            host->setVoiceLimits(3, nullptr, 0);
+            check(slept(block()) && uncalled(1), "new voice limits do not wake it");
+            host->panic();
+            check(block().first == 1 && uncalled(0), "a panic after them does");
+        }
+        else
+        {
+            host->parameterText(7, .5);
+            check(block().first == 1 && uncalled(0) && l[0] == .25f, ask + " wakes it on the next block, and it sounds");
+            check(slept(after(block)) && uncalled(1), "then it sleeps again, after " + ask);
+        }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     // The beat and harmony wake no plugin asleep: the follower, asleep after every block, is not called for the beat alone
