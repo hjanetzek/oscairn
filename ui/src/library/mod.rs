@@ -461,6 +461,7 @@ impl Screen {
         self.hidden.clear();
         self.selected = None;
         self.pick = Some(pick);
+        self.b.turns = true;
     }
 
     /// Whether the screen is a plugin's item picker.
@@ -607,6 +608,7 @@ impl Screen {
         self.stack.clear();
         self.waiting_menu = None;
         if self.pick.take().is_some() {
+            self.b.turns = false;
             // A late query answer must not repopulate a later normal Library or show the picker's tags.
             self.generation = self.generation.wrapping_add(1);
             self.answered = 0;
@@ -930,6 +932,19 @@ impl Screen {
         lib.set_info_cursor(stop.is_some() && stop == self.info_stop());
     }
 
+    /// The line under the list counts the items (LibraryPane.cpp: "N Performances"): row k is item k.
+    fn view_line(&self) -> String {
+        let shown = self.b.cursor.whole();
+        let (from, to) = (shown.start + 1, shown.end);
+        let loading = self.pick.is_some() && self.answered != self.generation;
+        let (noun, count) = if self.pick.is_some() { ("Choices", if loading { 2 } else { self.items.len() + 1 }) } else { (self.kind.plural(), self.items.len()) };
+        let text = if to >= from { format!("{noun} {from}–{to} of {count}") } else { String::new() };
+        let text = if self.total > self.items.len() as u64 { format!("{text}, {} in all", self.total) } else { text };
+        // With the panel hidden, what it would say that nothing else does follows the line while the cursor is on the row.
+        let note = self.cursor_note();
+        if note.is_empty() || self.info_on { text } else { format!("{text}   ·   {note}") }
+    }
+
     /// The list, the tabs and the panel, each row set only when it changed.
     pub fn show(&mut self) {
         self.show_tabs();
@@ -958,7 +973,6 @@ impl Screen {
         };
         let info = self.info();
         let title = self.path().last().cloned().unwrap_or_default();
-        let items_view = self.mode == Mode::List;
         if self.mode == Mode::List {
             let count = self.row_count();
             if let Some(cursor) = self.b.cursor_for(count) {
@@ -971,26 +985,13 @@ impl Screen {
                     data.editing = editing && at == Some(i);
                     data
                 }).collect();
-                self.b.show_prepared("", &title, noun, count, cursor, rows, info);
+                self.b.cursor = cursor;
+                let view = self.view_line();
+                self.b.show_prepared("", &title, view, count, cursor, rows, info);
             }
         } else {
             let rows: Vec<SettingData> = self.rows().into_iter().map(|r| r.1).collect();
             self.b.show("", &title, noun, rows, info);
-        }
-        // The footer counts the items (LibraryPane.cpp: "N Performances"): row k is item k.
-        if items_view {
-            if let Some(ui) = self.ui.upgrade() {
-                let shown = self.b.cursor.whole();
-                let (from, to) = (shown.start + 1, shown.end);
-                let loading = self.pick.is_some() && self.answered != self.generation;
-                let (noun, count) = if self.pick.is_some() { ("Choices", if loading { 2 } else { self.items.len() + 1 }) } else { (self.kind.plural(), self.items.len()) };
-                let text = if to >= from { format!("{noun} {from}–{to} of {count}") } else { String::new() };
-                let text = if self.total > self.items.len() as u64 { format!("{text}, {} in all", self.total) } else { text };
-                // With the panel hidden, what it would say that nothing else does follows the line while the cursor is on the row.
-                let note = self.cursor_note();
-                let text = if note.is_empty() || self.info_on { text } else { format!("{text}   ·   {note}") };
-                ui.global::<crate::PartState>().set_view(text.into());
-            }
         }
         let message = self.message.clone();
         self.b.say(&message);
