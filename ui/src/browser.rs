@@ -41,6 +41,12 @@ pub struct Browser {
     active: bool,
 }
 
+/// The line under a list: which of its `count` rows are in view.
+pub fn view_line(noun: &str, count: usize, cursor: &Cursor) -> String {
+    let whole = cursor.whole();
+    if count == 0 { String::new() } else { format!("{noun} {}–{} of {count}", whole.start + 1, whole.end) }
+}
+
 impl Browser {
     pub fn new(ui: &Shell) -> Browser {
         Browser { ui: ui.as_weak(), rows: Rc::new(VecModel::default()), info: Rc::new(VecModel::default()), cursor: Cursor::new(0, 1), info_cursor: Cursor::new(0, 1), editing: false, turns: false, count: 0, active: false }
@@ -108,8 +114,7 @@ impl Browser {
         let at = cursor.at;
         let editing = self.editing;
         let shown: Vec<SettingData> = rows.into_iter().enumerate().skip(shown_rows.start).take(shown_rows.len()).map(|(i, r)| SettingData { cursor: at == Some(i), editing: editing && at == Some(i), ..r }).collect();
-        let whole = cursor.whole();
-        let view = if count == 0 { String::new() } else { format!("{noun} {}–{} of {count}", whole.start + 1, whole.end) };
+        let view = view_line(noun, count, &cursor);
         self.show_prepared(name, title, view, count, cursor, shown, info);
     }
 

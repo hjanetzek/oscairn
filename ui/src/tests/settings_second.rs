@@ -720,6 +720,9 @@ fn the_licenses_are_read_without_touch() {
     assert_eq!(r.c.path().len(), 4, "a line opens nothing");
     r.act(Action::End(1));
     assert_eq!(labels(r.ui()).last().unwrap(), "The bzip2 license", "the last line of the last text is reached");
+    let view = r.ui().global::<crate::PartState>().get_view().to_string();
+    let total = view.rsplit(' ').next().unwrap();
+    assert!(view.contains(&format!("–{total} of ")), "and the line under it counts them: {view:?}");
     r.act(Action::Cancel(None));
     r.act(Action::Cancel(None));
     assert_eq!(rows(r.ui()).iter().position(|x| x.cursor), Some(1), "back on busybox");
