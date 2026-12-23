@@ -9,8 +9,8 @@ use crate::json::{quote, Value};
 use crate::session::{AppConsent, FindItemError, InstallError, ItemDependency, ModelsFor, PackageJobError, Session, Signer};
 use std::collections::BTreeMap;
 
-fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
-    let Some(o) = v.member("optional") else { return Ok(None) };
+fn strings_of(v: &Value, name: &str) -> Result<Option<Vec<String>>> {
+    let Some(o) = v.member(name) else { return Ok(None) };
     let mut out = Vec::new();
     for t in array(Some(o), 4096, 0)? {
         out.push(string(Some(t))?.to_owned());
@@ -76,7 +76,7 @@ pub(super) fn item_refs_json(list: &[ItemDependency]) -> String {
 }
 
 pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String> {
-    fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant"])?;
+    fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant", "programs"])?;
     let file = string(p.member("file"))?;
     let mut chosen = Vec::new();
     if let Some(items) = p.member("items") {
@@ -87,9 +87,10 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
     let grant = grant_of(p)?;
     let as_library = p.member("asLibrary").is_some() && boolean(p.member("asLibrary"))?;
     let accept_unsigned = p.member("acceptUnsignedCode").is_some() && boolean(p.member("acceptUnsignedCode"))?;
-    let optional = optional_of(p)?;
+    let optional = strings_of(p, "optional")?;
+    let programs = strings_of(p, "programs")?;
     session.confirm_apps(grant);
-    let result = session.install_archive(file, as_library, &chosen, accept_unsigned, optional.as_deref());
+    let result = session.install_archive_choice(file, as_library, &chosen, programs.as_deref(), accept_unsigned, optional.as_deref());
     session.confirm_apps(BTreeMap::new());
     match result {
         Ok(r) => {
@@ -173,7 +174,7 @@ pub(super) fn packages_install(session: &mut Session, p: &Value) -> Result<Strin
     };
     let accept_unsigned = p.member("acceptUnsignedCode").is_some() && boolean(p.member("acceptUnsignedCode"))?;
     let replace = p.member("replace").is_some() && boolean(p.member("replace"))?;
-    let optional = optional_of(p)?;
+    let optional = strings_of(p, "optional")?;
     session.confirm_apps(grant);
     let result = session.install_from_repository(source, id, version, accept_unsigned, replace, optional.as_deref());
     session.confirm_apps(BTreeMap::new());

@@ -52,8 +52,19 @@ pub(super) fn library_contents(session: &Session, p: &Value) -> Result<String> {
         format!(r#"{{"url":{},"revision":{}}}"#, quote(&a.source_url), quote(&a.source_revision))
     };
     let mf = models_for_json(a.models_for.as_ref());
+    // Only where there is a choice; its presence says library.install takes programs.
+    let programs = if a.items.len() + a.programs.len() < 2 {
+        String::new()
+    } else {
+        let list: Vec<String> = a
+            .programs
+            .iter()
+            .map(|x| format!(r#"{{"kind":{},"id":{},"version":{},"name":{}}}"#, quote(x.kind), quote(&x.id), quote(&x.version), quote(&x.name)))
+            .collect();
+        format!(r#","programs":{}"#, join(&list))
+    };
     Ok(format!(
-        r#"{{"id":{},"name":{},"kind":{},"items":{},"code":{},"signer":{},"license":{},"source":{source},"format":{},"release":{},"parts":{}{mf}}}"#,
+        r#"{{"id":{},"name":{},"kind":{},"items":{},"code":{},"signer":{},"license":{},"source":{source},"format":{},"release":{},"parts":{}{mf}{programs}}}"#,
         quote(&a.id),
         quote(&a.name),
         quote(&a.kind),
