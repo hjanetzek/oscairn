@@ -404,6 +404,9 @@ namespace oscairn
         void setPolyAftertouch( bool poly ) override { polyAftertouch_.store( poly, std::memory_order_relaxed ); }
         bool controls() const override { return controls_.load( std::memory_order_relaxed ); }
         void setControls( bool on ) override { controls_.store( on, std::memory_order_relaxed ); }
+        PlayView playView() const override { return play_; }
+        void setPlayView( const std::string& view ) override;
+        void setPlayLabel( const std::string& control, const std::string& label ) override;
 
         struct MidiClockEvent
         {
@@ -666,6 +669,7 @@ namespace oscairn
             bool polyAftertouch = true;
             bool controls = true; // the Performance's `input.controls`: on lets assignable controls reach the parts
             std::map<NodeId, std::vector<StoredChoice>> itemChoices; // RFC 0052
+            PlayView play;
         };
         // An item picker's choice (RFC 0052): the picker's item before and after ({id, sha256}, empty for the built-in), and its node's itemChoices.
         struct ChoiceStep { NodeId node = 0; std::string picker, type; std::pair<std::string, std::string> before, after; std::vector<StoredChoice> mapBefore, mapAfter; };
@@ -895,6 +899,7 @@ namespace oscairn
         std::vector<std::string> momentary_;          // its switches set not to latch: on only while held, sorted (physical_controls.cpp)
         std::atomic<bool> polyAftertouch_{ true };    // its input.aftertouch: poly (the default) passes key pressure per note; channel (false) folds it (foldPressure)
         std::atomic<bool> controls_{ true }; // its input.controls: on (true, the default) lets assignable controls reach the parts; off, they play nothing
+        PlayView play_; // its `play`: what the Play screen shows (physical_controls.cpp)
         uint32_t nextMacro_ = 1;
         bool staged_ = false;
         bool rampGains_ = false; // the next commit is played (a control moved): its gains ramp
@@ -1020,6 +1025,7 @@ namespace oscairn
             std::vector<std::string> momentary;   // its switches on only while held (`physicalControls`)
             bool polyAftertouch = true;           // its `input.aftertouch` is poly (the default, so too when left out)
             bool controls = true;                 // its `input.controls` lets assignable controls reach the parts (on, the default, so too when left out)
+            PlayView play;                        // its `play`
             std::map<NodeId,std::string> states;  // each node's saved state (stateDigest), with a budget
             std::vector<std::pair<NodeId,NodeId>> held; // the playing graph's nodes whose instance its node keeps as it is (holding), and that node
             std::map<NodeId,std::vector<StoredChoice>> itemChoices; // RFC 0052

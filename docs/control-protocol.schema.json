@@ -7237,6 +7237,80 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
+              "const": "play.get"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "play.set"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "view": {
+                  "enum": [
+                    "mixer",
+                    "controls",
+                    "both",
+                    null
+                  ]
+                },
+                "control": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string",
+                  "maxLength": 64
+                }
+              },
+              "dependentRequired": {
+                "control": [
+                  "label"
+                ],
+                "label": [
+                  "control"
+                ]
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
               "const": "input.get"
             },
             "params": {

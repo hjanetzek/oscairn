@@ -208,6 +208,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_select.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/play.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/key.txt"

@@ -1213,6 +1213,18 @@ impl Session {
             input.push(r#""controls":false"#);
         }
         let input = if input.is_empty() { String::new() } else { format!(r#","input":{{{}}}"#, input.join(",")) };
+        let mut play = Vec::new();
+        if !self.play_view().view.is_empty() {
+            play.push(format!(r#""view":{}"#, quote(&self.play_view().view)?));
+        }
+        let mut labels = Vec::new();
+        for (control, label) in &self.play_view().labels {
+            labels.push(format!("{}:{}", quote(control)?, quote(label)?));
+        }
+        if !labels.is_empty() {
+            play.push(format!(r#""labels":{{{}}}"#, labels.join(",")));
+        }
+        let play = if play.is_empty() { String::new() } else { format!(r#","play":{{{}}}"#, play.join(",")) };
         let (master_level, master_pan) = self.master();
         let dependencies = item_dependencies_json(item_dependencies)?;
         let (head, tail) = if let Some(sound) = sound {
@@ -1236,7 +1248,7 @@ impl Session {
             let head = r#"{"format":"oscairn.performance","version":14,"info":"#;
             // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
             let tail = format!(
-                r#","libraries":{},"dependencies":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
+                r#","libraries":{},"dependencies":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input}{play},"lock":{{"plugins":{}}}}}"#,
                 join(&named),
                 dependencies,
                 numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
