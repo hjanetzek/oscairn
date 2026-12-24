@@ -538,6 +538,9 @@ set_tests_properties(worker-host PROPERTIES TIMEOUT 60)
 # RFC 0019: a plugin's window opens, edits and closes while audio plays, also over a restart of its worker (#126).
 add_test(NAME worker-window-editing COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal> editing)
 set_tests_properties(worker-window-editing PROPERTIES TIMEOUT 60)
+# #175: the pages, tabs and icons a plugin declares cross the worker, follow an info rescan and do not stop a restart.
+add_test(NAME worker-tabs COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal> tabs)
+set_tests_properties(worker-tabs PROPERTIES TIMEOUT 60)
 add_executable(oscairn-worker-reader-test engine/tests/worker_reader.cpp)
 target_include_directories(oscairn-worker-reader-test PRIVATE plugin-host/src)
 target_link_libraries(oscairn-worker-reader-test PRIVATE oscairn_plugin_host)
