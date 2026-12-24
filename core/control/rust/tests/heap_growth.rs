@@ -45,6 +45,13 @@ fn round(s: &mut Rig, performances: &[String]) -> Res<i64> {
         }
     }
     s.release_residents();
+    let begun = std::time::Instant::now();
+    while !s.releases_ended() {
+        if begun.elapsed().as_secs() > 30 {
+            return Err("the workers let go do not end".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     blocks(s, FRAMES, 4)?;
     oscairn_engine_core::drop_spare_workers();
     Ok(LIVE.load(Relaxed))

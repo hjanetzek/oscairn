@@ -1221,6 +1221,10 @@ impl Session {
         self.let_go(|_| true);
         Released { instances, bytes }
     }
+    /// Whether the workers let go have ended (they do so on a thread of their own, let_go).
+    pub fn releases_ended(&self) -> bool {
+        self.performance.releasing.iter().all(|t| t.is_finished())
+    }
 
     /// `Session::tendResidents`: once a second, the instances kept warm are serviced, one whose build was replaced on disk
     /// (no load can take it) let go, and as many as bring the system's memory back over the budget's `available` floor.
