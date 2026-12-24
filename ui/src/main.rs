@@ -138,6 +138,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // Before any setting is read.
     if let (Some(data), Some(config)) = (settings::data_dir(), settings::config_dir()) {
         settings::reset_if_asked(&data, &config);
+        settings::take_restored(&data, &config);
     }
     // The frame cap, which the KMS backend (vendor/README.md) reads as it makes the window; one in
     // the environment wins, for measuring. Set before any thread starts.
@@ -160,9 +161,6 @@ fn main() -> Result<(), slint::PlatformError> {
     if !profile.on_device {
         windows::dress(&ui, "Oscairn");
         windows::keep_places(&ui);
-    }
-    if let (Some(data), Some(config)) = (settings::data_dir(), settings::config_dir()) {
-        settings::take_restored(&data, &config);
     }
     let places = theme::Places::found();
     theme::attach(&ui);
