@@ -159,6 +159,22 @@ fn a_question_declined_or_an_install_refused_installs_nothing_after_it() {
     assert_eq!(value_of(r.ui(), "Felt Keys"), "Installed");
 }
 
+// Cancel in the top bar while one installs: nothing after it is installed, and Install works again.
+#[test]
+fn an_install_canceled_installs_nothing_after_it_and_can_be_tried_again() {
+    let mut r = rig(vec![found("org.example.a", "org.example.duo", "", "digest"), found("org.example.b", "org.example.old", "", "digest")]);
+    open(&mut r);
+    r.press_row("Install");
+    r.e.canceled.push(2); // the lookup is job 1
+    r.later_all();
+    assert_eq!((r.e.called("packages.install").len(), r.e.called("packages.lookup").len()), (1, 2));
+    assert_eq!(value_of(r.ui(), "Felt Keys"), "Available");
+    r.press_row("Install");
+    r.later_all();
+    assert_eq!(r.e.called("packages.install").len(), 3);
+    assert_eq!(value_of(r.ui(), "Felt Keys"), "Installed");
+}
+
 #[test]
 fn one_its_publisher_does_not_recommend_asks_first() {
     let mut r = rig(vec![found("org.example.old", "org.example.old", "loses its patch", "digest")]);

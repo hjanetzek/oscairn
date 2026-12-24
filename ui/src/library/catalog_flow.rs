@@ -563,7 +563,10 @@ impl Screen {
                 self.progress(&format!("{} {}", ctx.id, ctx.version), job, &state);
                 self.push_after(Duration::from_millis(100), Request::Pkg(Req::InstallPoll(ctx, job)), "packages.job", json!({"job": job}));
             }
-            Ended::Canceled => self.say(CANCELED),
+            Ended::Canceled => {
+                self.missing_next(false);
+                self.say(CANCELED);
+            }
             Ended::Code(q) => {
                 self.say("");
                 self.notice = Some((q.title.clone(), q.message.clone(), q.buttons.clone()));
