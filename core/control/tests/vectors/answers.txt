@@ -1531,7 +1531,7 @@ play.txt
   20 ["a label is up to 64 bytes with no control characters"]
   22 ["a label is up to 64 bytes with no control characters"]
   24 ["Unknown or duplicate parameter field"]
-  46 ["7d56055986ad4018baed2128f9c50041b15c160fed14ce7a12e6fdc702c23ab2", "72743fbb297c3391bc9ae5e666c66a1829fada3018e2277c03116c97decc66e0", "58ec8fc152ea679aa37a11f17e89c739166bed213f3561393d4805ca642c1fde", "b9199111a1a1572eba787b95be79f1cb26bea28955f0edb90ec0851d31477671", "8a4f8eae4c68c429c7899fc243d91f9d37bdfcf9ee121b5cdf287a240f8ee5e1", "macos-arm64", "ce9552b4d998c025e52243bff4f32a3f454d8bfa1c6e1de3e213e8e10865caa9"]
+  46 ["7d56055986ad4018baed2128f9c50041b15c160fed14ce7a12e6fdc702c23ab2", "72743fbb297c3391bc9ae5e666c66a1829fada3018e2277c03116c97decc66e0", "58ec8fc152ea679aa37a11f17e89c739166bed213f3561393d4805ca642c1fde", null, null, null, null]
   69 ["Performance: play.view is mixer, controls or both"]
   74 ["Performance: play.labels names up to 256 controls once each, in up to 64 bytes"]
   79 ["Performance: play.labels names up to 256 controls once each, in up to 64 bytes"]
