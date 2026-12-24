@@ -91,8 +91,8 @@ const MAX_FILES: usize = 500_000;
 const MAX_SETTING: u64 = 4 << 20;
 
 /// Settings in the data folder, and in the configuration folder (the same folder on macOS and Windows).
-const DATA_SETTINGS: [&str; 6] = ["audio.json", "capture-buffer", "controllers.json", "keep-tempo", "measurements.json", "take-number"];
-const CONFIG_SETTINGS: [&str; 12] = [
+const DATA_SETTINGS: [&str; 7] = ["audio.json", "capture-buffer", "controllers.json", "keep-tempo", "measurements.json", "scene-select", "take-number"];
+const CONFIG_SETTINGS: [&str; 13] = [
     "appearance.txt",
     "apps.json",
     "capture",
@@ -105,11 +105,12 @@ const CONFIG_SETTINGS: [&str; 12] = [
     "start.txt",
     "tab-placement.txt",
     "top-bar.json",
+    "windows.json",
 ];
 /// Files whose entries are added to the ones here (apply.rs), with where each is in the data folder.
 const MERGED_SETTINGS: [(&str, &str); 3] = [("user.json", "library/user.json"), ("trust.json", "trust.json"), ("repositories.json", "repositories.json")];
 /// Settings that fit only the model they were made on (RFC 0038, "Restoring").
-const MODEL_SETTINGS: [&str; 5] = ["audio.json", "controller-profiles.json", "controllers.json", "measurements.json", "top-bar.json"];
+const MODEL_SETTINGS: [&str; 6] = ["audio.json", "controller-profiles.json", "controllers.json", "measurements.json", "scene-select", "top-bar.json"];
 /// What the data folder holds that a backup leaves out, known to be caches, logs or what packages installed.
 const LEFT_OUT: [&str; 16] = [
     "AppOwners",
