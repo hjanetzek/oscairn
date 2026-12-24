@@ -168,9 +168,6 @@ namespace oscairn::standalone
         // level (the RFC's illustrative figure; the margins per level are open), in bytes.
         bool memoryClasses() const { return compute.osMemory > 0; }
         uint64_t memoryMargin() const { return uint64_t(compute.memory) * (1ull << 20) / 20; }
-        // The memory an app reserves, in MiB: Oscairn's own apps only, until apps declare it in
-        // their manifests (RFC 0025 step 8); 0 for any other.
-        static int appMemory(const std::string& app);
         // The screen the app draws on: the first; a headless profile has none and draws nothing.
         const Screen* screen() const { return screens.empty() ? nullptr : &screens.front(); }
 

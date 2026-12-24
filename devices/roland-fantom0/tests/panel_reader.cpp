@@ -229,6 +229,9 @@ namespace
             check(nav({0xA2, 58, 0, 0})->steps == 1 && nav({0xA2, 59, 0, 0})->steps == -1 && !nav({0x81, 58, 0, 0}) && !nav({0x81, 62, 0, 0}), "INC and DEC by one a press, a release does nothing");
             check(nav({0xA2, 58, 0, 0})->action == Navigation::Action::Step && nav({0xA2, 59, 0, 0})->action == Navigation::Action::Step && nav({0xA2, 46, 0, 0})->action == Navigation::Action::Move, "INC and DEC step, CURSOR UP moves");
             check(!nav({0xA2, 60, 0, 0}) && !nav({0xA2, 17, 0, 0}), "CURSOR LEFT and PLAY have none");
+            for(uint8_t n = 0; n < 16; ++n)
+                check(nav({0xA2, n, 0, 0}) && nav({0xA2, n, 0, 0})->action == Navigation::Action::Number && nav({0xA2, n, 0, 0})->pane == n + 1 && !nav({0x81, n, 0, 0}), "the numbered buttons are 1 to 16, a press each");
+            check(nav({0xA2, 20, 0, 0}) && nav({0xA2, 20, 0, 0})->action == Navigation::Action::Bank && !nav({0x81, 20, 0, 0}), "BANK is the bank button, a press");
             check(decode(fantom, {0xA2, 18, 0, 0}).control == "record", "the FANTOM's REC button is the record function");
         }
         // Another device: different names and counts, one jog dial and two buttons, four knobs for four panes, an OK and a BACK.
@@ -262,6 +265,8 @@ namespace
             check(refused(mapJson(R"({"kind": "encoder", "id": 1, "control": "jog", "navigate": {"action": "move", "steps": 2}})")), "steps are a switch's");
             check(refused(mapJson(R"({"kind": "switch", "id": 1, "control": "x", "navigate": {"action": "jump"}})")), "an unknown action");
             check(refused(mapJson(R"({"kind": "switch", "id": 1, "control": "x", "navigate": {"action": "move", "steps": 0}})")), "steps of 0");
+            for(const auto* n : {R"({"action": "number"})", R"({"action": "number", "number": 0})", R"({"action": "number", "number": 17})", R"({"action": "number", "number": 1, "pane": 0})", R"({"action": "bank", "number": 1})", R"({"action": "bank", "pane": 0})"})
+                check(refused(mapJson(std::string(R"({"kind": "switch", "id": 1, "control": "x", "navigate": )") + n + "}")), "a number is 1 to 16, only a number action's, and without a pane");
             check(refused(mapJson(R"({"kind": "switch", "id": 1, "control": "x", "navigate": {"action": "move", "pane": -1}})")), "a pane from 0");
         }
         const auto split = PanelMap::parse(R"({"format": "oscairn.panel-map", "version": 1, "protocol": "roland-i2c-slave",

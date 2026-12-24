@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "oscairn/json_rpc.h"
+#include "oscairn/backup.h"
 #include "oscairn/signing.h"
 #include <oscairn/hardware.h>
 #include "JsonInput.h"
@@ -29,6 +30,10 @@
 #include <sstream>
 #include <set>
 #include <stdexcept>
+
+// The engine's Rust library (core/engine/rust/src/reset.rs).
+extern "C" int32_t rust_reset_pending( const char* data );
+extern "C" bool rust_reset_request( const char* data, int32_t mode );
 
 namespace oscairn
 {
@@ -641,7 +646,7 @@ namespace oscairn
                 {"apps.connect",Any},{"apps.request",Any},{"apps.answer",Any},{"apps.pong",Any},{"memory.reserve",Any},{"memory.unreserve",Any},
                 {"notes.send",Play},{"notes.controller",Play},{"notes.panic",Play},{"transport.set",Play},{"scenes.select",Play},{"controls.set",Play},{"pads.play",Play},{"pads.pressure",Play},
                 {"transport.get",Play|Edit},{"graph.get",Play|Edit},{"params.list",Play|Edit},{"params.get",Play|Edit},{"params.text",Play|Edit},{"widgets.data",Play|Edit},{"pads.get",Play|Edit},
-                {"assignments.get",Play|Edit},{"assignments.link",Edit},{"assignments.latch",Edit},{"assignments.reset",Edit},{"assignments.takeUp",Edit},{"assignments.controls",Play|Edit},{"input.get",Play|Edit},{"input.set",Edit},{"harmony.get",Play|Edit},{"parts.meters",Play|Edit},{"wires.meters",Play|Edit},{"sounds.get",Play|Edit},{"effects.resources",Play|Edit},
+                {"assignments.get",Play|Edit},{"assignments.link",Edit},{"assignments.latch",Edit},{"assignments.reset",Edit},{"assignments.takeUp",Edit},{"assignments.controls",Play|Edit},{"input.get",Play|Edit},{"input.set",Edit},{"play.get",Play|Edit},{"play.set",Edit},{"harmony.get",Play|Edit},{"parts.meters",Play|Edit},{"wires.meters",Play|Edit},{"sounds.get",Play|Edit},{"effects.resources",Play|Edit},
                 {"state.info",Play|Edit},{"window.info",Play|Edit},{"presets.list",Play|Edit},{"properties.list",Play|Edit},{"properties.get",Play|Edit},
                 {"transport",Play|Edit},{"params.changed",Play|Edit},{"graph.changed",Play|Edit},{"controls.changed",Play|Edit},
                 {"graph.add",Edit},{"graph.remove",Edit},{"graph.replace",Edit},{"graph.connect",Edit},{"graph.disconnect",Edit},{"graph.map",Edit},{"graph.unmap",Edit},
@@ -665,7 +670,7 @@ namespace oscairn
                 {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},{"assets.items",Library},{"assets.chosen",Library},{"assets.choose",Edit},
                 {"record.start",Library},{"record.stop",Library},{"record.retro",Library},{"record.get",Library},{"record.takes",Library},{"record.delete",Library},
                 {"record.rename",Library},{"record.play",Library},{"record.storage",Library},{"record.export",Library},{"record.exportJob",Library},{"record.exportCancel",Library},{"record",Library},
-                {"packages.list",System},{"packages.findItem",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.cancel",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
+                {"packages.list",System},{"packages.findItem",System},{"packages.lookup",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.cancel",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
                 {"packages.removeRepository",System},{"packages.enableRepository",System},{"packages.setDeviceRepositories",System},
                 {"trust.list",System},{"trust.set",System},{"trust.remove",System},{"keys.list",System},{"keys.make",System},
                 {"plugins.list",System},{"plugins.remove",System},{"plugins.addBuild",System},{"plugins.keep",System},{"plugins.removeUnused",System},
@@ -782,7 +787,7 @@ namespace oscairn
             if( method == "session.hello" )
             {
                 fields(p, {});
-                return R"({"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}})";
+                return R"({"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}})";
             }
             if( method == "engine.attach" || method == "engine.release" )
             {
@@ -1886,6 +1891,40 @@ namespace oscairn
                 }
                 return std::string(R"({"supported":true,"set":)") + (std::filesystem::exists(path,e) ? "true" : "false") + '}';
             }
+            // Factory reset, done by the engine at its next start (core/factory-reset). Not in appGrants: only the person resets.
+            if( method == "system.reset" )
+            {
+                fields(p,{"set"});
+                static constexpr const char* modes[] = {"none","settings","everything"}; // as rust_reset_pending numbers them
+                std::u8string data;
+                try { data = dataHome().u8string(); } catch( const std::exception& e ) { throw Failure{-32005,e.what()}; }
+                const auto* folder = reinterpret_cast<const char*>(data.c_str());
+                if( member(p,"set") )
+                {
+                    const auto* mode = std::find(std::begin(modes),std::end(modes),string(member(p,"set")));
+                    if( mode == std::end(modes) ) invalid("set is none, settings or everything");
+                    if( !rust_reset_request(folder,int32_t(mode - modes)) ) throw Failure{-32005,"cannot write " + (dataHome() / "factory-reset").string()};
+                }
+                return std::string(R"({"pending":")") + modes[rust_reset_pending(folder)] + "\"}";
+            }
+            // Backup and restore (RFC 0038): the work is a job on a thread of its own (core/package/rust/src/backup/jobs.rs).
+            if( method == "system.backup" || method == "system.restoreRead" || method == "system.restore" || method == "system.backupJob" || method == "system.backupCancel" )
+            {
+                std::string params;
+                if( method == "system.backupJob" || method == "system.backupCancel" ) { fields(p,{"job"}); params = "\"job\":" + std::to_string(integer(member(p,"job"))); }
+                else
+                {
+                    if( method == "system.backup" ) fields(p,{"folder","profile","passphrase"});
+                    else if( method == "system.restore" ) fields(p,{"folder","profile","settings","passphrase"});
+                    else fields(p,{"folder","profile"});
+                    params = "\"folder\":" + quote(string(member(p,"folder"))) + ",\"profile\":" + quote(string(member(p,"profile")));
+                    if( method == "system.restore" ) params += std::string(",\"settings\":") + (boolean(member(p,"settings")) ? "true" : "false");
+                    if( member(p,"passphrase") ) params += ",\"passphrase\":" + quote(string(member(p,"passphrase")));
+                    if( method != "system.restoreRead" && c.transportState().playing ) throw Failure{-32005,"Stop the transport first",R"({"reason":"playing"})"};
+                }
+                try { return backup::call(std::string(method.substr(7)),'{' + params + '}'); }
+                catch( const backup::Refused& e ) { throw Failure{e.code,e.message,e.reason.empty() ? "null" : "{\"reason\":" + quote(e.reason) + '}'}; }
+            }
             // The device panel's button lamps: by control name (the panel map's `lamp`) or lamp number.
             if( method == "panel.lamps" )
             {
@@ -2147,6 +2186,30 @@ namespace oscairn
                 fields(p,{"aftertouch","controls"});
                 if( const auto a = member(p,"aftertouch") ) { const auto mode = string(a); if( mode != "channel" && mode != "poly" ) throw Failure{-32602,"aftertouch is channel or poly"}; c.setPolyAftertouch( mode == "poly" ); }
                 if( const auto ctl = member(p,"controls") ) c.setControls( boolean(ctl) );
+                return R"({"accepted":true})";
+            }
+            if( method == "play.get" )
+            {
+                fields(p,{});
+                const auto play = c.playView();
+                std::string labels;
+                for( const auto& [control, label] : play.labels ) labels += ( labels.empty() ? "" : "," ) + quote( control ) + ":" + quote( label );
+                return "{\"view\":" + ( play.view.empty() ? std::string( "null" ) : quote( play.view ) ) + ",\"labels\":{" + labels + "}}";
+            }
+            if( method == "play.set" )
+            {
+                fields(p,{"view","control","label"});
+                const auto control = member(p,"control"), label = member(p,"label"), view = member(p,"view");
+                if( !control != !label ) throw Failure{-32602,"control and label go together"};
+                try
+                {
+                    // The view is checked before the label is set: a refused request changes nothing.
+                    const std::string to = view && view->type != json_type_null ? std::string(string(view)) : std::string();
+                    if( view && view->type != json_type_null && to != "mixer" && to != "controls" && to != "both" ) throw std::invalid_argument("a Play view is mixer, controls or both");
+                    if( control ) c.setPlayLabel( std::string(string(control)), std::string(string(label)) );
+                    if( view ) c.setPlayView( to );
+                }
+                catch( const std::invalid_argument& e ) { throw Failure{-32602,e.what()}; }
                 return R"({"accepted":true})";
             }
             if( method == "assignments.reset" )
@@ -2507,6 +2570,19 @@ namespace oscairn
                 };
                 fields(p, {"node"});
                 const auto n = node(c, member(p,"node"));
+                // The pages, tabs and value icons the plugin declares, each only where it does.
+                const auto declared = c.pluginEditor(n);
+                std::map<uint32_t, std::string> placed;
+                for(const auto& q : declared.params)
+                {
+                    auto& text = placed[q.id];
+                    if(q.tab) text = ",\"uiTab\":" + std::to_string(q.tab);
+                    std::vector<std::string> icons;
+                    for(const auto i : q.icons) icons.push_back(std::to_string(i));
+                    if(!icons.empty()) text += ",\"valueIcons\":" + join(icons);
+                }
+                std::vector<std::string> tabs;
+                for(const auto& t : declared.tabs) tabs.push_back("{\"id\":" + std::to_string(t.id) + ",\"parent\":" + std::to_string(t.parent) + ",\"name\":" + quote(t.name) + '}');
                 std::vector<std::string> values;
                 for( const auto& v : c.parameters(n) )
                     values.push_back( "{\"id\":" + std::to_string(v.id) + ",\"name\":" + quote(v.name) +
@@ -2515,8 +2591,8 @@ namespace oscairn
                         ",\"flags\":" + std::to_string(v.flags) + ",\"module\":" + quote(v.module) +
                         ",\"widget\":" + quote(widgetName(v.widget)) + ",\"priority\":" + std::to_string(v.priority) + ",\"group\":" + std::to_string(v.group) +
                         (v.widget == OSCAIRN_WIDGET_RANGE ? ",\"rangeHigh\":" + std::to_string(v.rangeHigh) : std::string()) +
-                        (v.role ? ",\"role\":" + quote(roleName(v.role)) : std::string()) + view(v) + '}' );
-                return "{\"node\":" + std::to_string(n) + ",\"parameters\":" + join(values) + '}';
+                        (v.role ? ",\"role\":" + quote(roleName(v.role)) : std::string()) + view(v) + (placed.count(v.id) ? placed.at(v.id) : std::string()) + '}' );
+                return "{\"node\":" + std::to_string(n) + ",\"parameters\":" + join(values) + (tabs.empty() ? std::string() : ",\"uiTabs\":" + join(tabs)) + '}';
             }
             if( method == "params.get" || method == "params.set" )
             {

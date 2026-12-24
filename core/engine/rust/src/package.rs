@@ -11,8 +11,12 @@
 //!   each listing read is kept in `keep` as `<sha256>.json` (RFC 0050, "Chunks").
 //!
 //! - `{"op":"write",...}`: writes a package (write_package below), for exports.
+//! - `{"op":"backup","home","method","params"}`: a `system.*` request of a backup or a restore (backup::jobs), its answer
+//!   as it is, or `{"refused":{code,message,reason}}`; `{"op":"restoreApply","home"}` and `{"op":"restoreFinish","home"}`:
+//!   the engine's start (core/control/src/backup.cpp), the first with `{staged,notes,packs,waveforms}`.
 //!
 //! Any refusal is `{"error":"<why>"}`. Packages are untrusted; the reader checks them.
+use oscairn_package::backup;
 use oscairn_package::container::Container;
 use oscairn_package::manifest::Kind;
 use oscairn_package::read::{missing, read, read_manifest, PartState, Selection, SkipPart};
@@ -98,6 +102,18 @@ fn write_package(r: &Value) -> Result<Value, String> {
 }
 
 fn answer(r: &Value) -> Result<Value, Value> {
+    let home = || r["home"].as_str().map(Path::new).ok_or_else(|| json!({"error": "no data folder"}));
+    match r["op"].as_str() {
+        Some("backup") => return backup::jobs::call(home()?, r["method"].as_str().unwrap_or_default(), &r["params"]).map_err(|e| json!({"refused": e})),
+        Some("restoreApply") => {
+            let applied = backup::apply::apply(home()?, backup::config_home().as_deref());
+            let staged = applied.is_some();
+            let backup::apply::Applied { notes, packs, waveforms } = applied.unwrap_or_default();
+            return Ok(json!({"staged": staged, "notes": notes, "packs": packs, "waveforms": waveforms}));
+        }
+        Some("restoreFinish") => return backup::apply::finish(home()?).map(|()| json!({})).map_err(|e| json!({"error": e.to_string()})),
+        _ => {}
+    }
     if r["op"] == "write" {
         return write_package(r).map_err(|e| json!({"error": e}));
     }

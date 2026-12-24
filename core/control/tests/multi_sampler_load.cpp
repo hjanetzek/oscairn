@@ -164,6 +164,12 @@ int main(int argc, char** argv)
         check(samplersApart >= 5 * decoded, "five private copies count five: " + megabytes(samplersApart) + " against " + megabytes(5 * decoded));
         check(f.memory >= heldApart, "the estimate is not below what the workers hold: " + megabytes(f.memory) + " against " + megabytes(heldApart));
         check(f.memory > e.memory, "private copies cost more than a shared instance");
+        // Saved sharing and opened apart, it is split: the first instance holds all five sounds until the others have theirs.
+        uint64_t samplersSplit = 0;
+        const auto split = estimate(shared, samplersSplit);
+        std::printf("split: estimate %s, its five samplers %s\n", megabytes(split.memory).c_str(), megabytes(samplersSplit).c_str());
+        check(samplersSplit >= samplersApart + 4 * decoded, "a split engine's sounds count twice while it opens: " + megabytes(samplersSplit) + " against " + megabytes(samplersApart));
+        check(open(shared, split.memory + 128 * mib).empty(), "and it opens within its estimate");
         check(open(apart, f.memory + 128 * mib).empty(), "and opens within its estimate");
         // An allowance between the two: apart it would not fit the memory, sharing it does, so it opens with its sampler parts on
         // one instance, said (a Performance must load), and its estimate is the shared one's.

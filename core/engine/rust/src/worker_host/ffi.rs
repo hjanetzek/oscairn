@@ -126,7 +126,7 @@ pub unsafe extern "C" fn oscairn_worker_host_load(
         }
     }
 }
-/// The node's WorkerTiming, for the calls' record, starts, warm_up and count.
+/// The node's WorkerTiming, for the calls' record, warm_up and count.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_bind(n: *const Node, timing: *mut c_void) {
     // SAFETY: the face's node.
@@ -716,6 +716,15 @@ pub unsafe extern "C" fn oscairn_worker_host_set_plugin_cost(id: *const c_char, 
 #[no_mangle]
 pub extern "C" fn oscairn_worker_host_check_workers() -> usize {
     super::check_workers()
+}
+#[no_mangle]
+pub extern "C" fn oscairn_worker_host_join_engine_cgroup() {
+    super::join_engine_cgroup();
+}
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_order_memory(opportunistic: *const *const c_void, count: usize) {
+    // SAFETY: the caller's array of `count` lanes, compared only; null when there are none.
+    super::order_memory(if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(opportunistic, count) } });
 }
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_prestart(

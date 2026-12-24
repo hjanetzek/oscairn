@@ -325,7 +325,9 @@ namespace
                 for(const uint32_t u : {p->flags, p->widget, p->priority, p->range_high, p->group, p->role, p->view, p->field, p->index}) x.t->put(q + " hint", u);
                 x.t->item(q + " algorithms", p->algorithms, p->algorithm_count * 11); x.t->item(q + " seconds", p->seconds, p->second_count * sizeof(double));
                 k.ids->push_back(p->id); k.lo->push_back(p->minimum); k.hi->push_back(p->maximum); k.def->push_back(p->default_value); k.flags->push_back(p->flags);
-            }};
+            },
+            [](void* c, uint32_t id, uint32_t parent, const char* name) { auto& x = *static_cast<Ctx*>(c)->v; x.t->put(x.prefix + "tab", id); x.t->put(x.prefix + "tab parent", parent); x.t->text(x.prefix + "tab name", name); },
+            [](void* c, uint32_t id, uint32_t tab, const uint8_t* icons, uint32_t count) { auto& x = *static_cast<Ctx*>(c)->v; const auto q = x.prefix + "parameter " + std::to_string(id); x.t->put(q + " tab", tab); x.t->item(q + " icons", icons, count); }};
         a.describe(h, &to);
         t.put(n + "revision", a.revision(h));
         t.put(n + "note inputs", a.noteInputs(h)); t.put(n + "note outputs", a.noteOutputs(h));

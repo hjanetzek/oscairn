@@ -5,9 +5,9 @@
 // the engine and the other host playing without a missed block, and brings the dead host's instances
 // back; a plugin that crashes a shared host gets a worker of its own and the others come back in the
 // host; loading and unloading instances in a running host leaves the instance playing there alone; a
-// plugin too slow for its host is put down to and gets a worker of its own; a host failing again and
+// plugin too slow for its host is silenced, and the host, making progress, never restarted; a host failing again and
 // again for no plugin known (memory) splits into workers of their own rather than silencing them all.
-//   oscairn-plugin-hosts-test WORKER NORMAL.clap NOTE_CRASH.clap SLOW.clap LEAK.clap [--no-timing]
+//   oscairn-plugin-hosts-test WORKER NORMAL.clap NOTE_CRASH.clap SLOW.clap LEAK.clap VOICES.clap [--no-timing]
 // --no-timing reports the missed blocks and callbacks past the period instead of failing on them.
 #include <oscairn/graph.h>
 #include <oscairn/realtime.h>
@@ -32,7 +32,7 @@ namespace
 
     constexpr double rate = 48000; constexpr uint32_t frames = 128;
     const auto period = std::chrono::nanoseconds(int64_t(1e9 * frames / rate));
-    const char* worker = nullptr; const char* normal = nullptr; const char* noteCrash = nullptr; const char* slow = nullptr; const char* leak = nullptr;
+    const char* worker = nullptr; const char* normal = nullptr; const char* noteCrash = nullptr; const char* slow = nullptr; const char* leak = nullptr; const char* voices = nullptr;
     bool timing = true;
 
     // memory: each host's limit; one not yet used also gives hosts of its own, apart from the earlier cases'.
@@ -247,9 +247,8 @@ namespace
         oscairn::setPluginCost("org.kick.test.effect", 0);
     }
 
-    // A plugin too slow in a shared host (the slow fixture, 2 ms a block) is put down to: the host's blocks are all
-    // late behind it, but it alone goes to a worker of its own (and gives up there), and the other comes back in
-    // the host once and plays on. Its ID gets a worker of its own from then on: last of the cases using it.
+    // A plugin too slow in a shared host (the slow fixture, 2 ms a block) is silenced, never restarted while it finishes its
+    // blocks (RFC 0045 step 5): the instrument beside it keeps its host and its voices.
     void tooSlow()
     {
         placeIn(1, uint64_t(3) << 30); // a host apart from the earlier cases'
@@ -257,20 +256,64 @@ namespace
         const auto a = p.add(normal, "org.kick.test.midi", 0), s = p.add(slow, "org.kick.test.effect", 1);
         p.graph.commit();
         auto next = std::chrono::steady_clock::now();
-        // The load's and the first restart's first 2 s of late blocks are their start's, not too slow: given up in about 5 s.
-        for(uint32_t block = 0; block < 4500; ++block)
+        for(uint32_t block = 0; block < 1500; ++block) // 4 s
         {
             std::this_thread::sleep_until(next); next += period;
             p.playUnbounded(notes(block));
-            if(p.graph.host(s).failure().find("not restarted") != std::string::npos && p.graph.host(a).failure().empty() && block % 40 == 39) break;
         }
-        const auto failure = p.graph.host(a).failure();
-        { const auto st = p.graph.host(s).statistics(); std::printf("too slow: slow plugin %llu blocks, last %.0f us, late %llu, silent %llu, misses %llu, restarts %llu\n", (unsigned long long)st.blocks, st.lastMicroseconds, (unsigned long long)st.lateBlocks, (unsigned long long)st.silentBlocks, (unsigned long long)st.deadlineMisses, (unsigned long long)st.restarts); }
-        check(failure.empty() && p.graph.host(a).statistics().restarts == 1, "the instrument beside a plugin too slow comes back once and plays on: " + std::to_string(p.graph.host(a).statistics().restarts) + " restarts, \"" + failure + "\"");
-        check(p.graph.host(s).failure().find("too slow") != std::string::npos, "the slow plugin is the one stopped: \"" + p.graph.host(s).failure() + "\"");
-        bool own = false;
-        for(const auto& h : oscairn::pluginHosts()) if(!h.pooled && h.plugins == std::vector<std::string>{"org.kick.test.effect"}) own = true;
-        check(own, "the slow plugin is in a worker of its own");
+        const auto st = p.graph.host(s).statistics(), beside = p.graph.host(a).statistics();
+        std::printf("too slow: slow plugin %llu blocks, last %.0f us, late %llu, silent %llu, restarts %llu\n", (unsigned long long)st.blocks, st.lastMicroseconds, (unsigned long long)st.lateBlocks, (unsigned long long)st.silentBlocks, (unsigned long long)st.restarts);
+        check(st.silentBlocks > 94, "a plugin too slow for its host is silenced, more than a quarter second of blocks: " + std::to_string(st.silentBlocks));
+        check(st.restarts == 0 && beside.restarts == 0 && p.graph.host(s).failure().empty() && p.graph.host(a).failure().empty(),
+              "and its host, which finishes its blocks, is never restarted: " + std::to_string(st.restarts) + " restarts, \"" + p.graph.host(s).failure() + "\"");
+    }
+
+    // Three plugins of 110 ms a block in one host: each waits longer than the 250 ms hang limit for the others' blocks, but the host
+    // finishes one after another, so it is not hung (RFC 0045 step 5).
+    void crawling()
+    {
+        setenv("OSCAIRN_FIXTURE_BLOCK_US", "110000", 1); // read in the host's process, started here
+        placeIn(1, uint64_t(6) << 30); // a host apart from the other cases'
+        Player p;
+        std::vector<oscairn::NodeId> nodes;
+        for(int i = 0; i < 3; ++i) nodes.push_back(p.add(voices, "org.oscairn.test.voices", 0));
+        p.graph.commit();
+        auto next = std::chrono::steady_clock::now();
+        for(uint32_t block = 0; block < 1125; ++block) // 3 s
+        {
+            std::this_thread::sleep_until(next); next += period;
+            p.playUnbounded({});
+        }
+        unsetenv("OSCAIRN_FIXTURE_BLOCK_US");
+        for(const auto n : nodes)
+        {
+            const auto st = p.graph.host(n).statistics();
+            std::printf("crawling: %llu blocks, last %.0f us, restarts %llu, \"%s\"\n", (unsigned long long)st.blocks, st.lastMicroseconds, (unsigned long long)st.restarts, p.graph.host(n).failure().c_str());
+            check(st.restarts == 0 && p.graph.host(n).failure().empty(), "a host finishing blocks, each late past the hang limit, is not restarted: \"" + p.graph.host(n).failure() + "\"");
+            check(st.blocks >= 3, "its plugins go on: " + std::to_string(st.blocks) + " blocks");
+        }
+    }
+
+    // One that stops (2 s in a block) is still a hang, whatever plays beside it: restarted, the plugin that hung in a worker of its
+    // own, and the instrument beside it plays on.
+    void stopped()
+    {
+        setenv("OSCAIRN_FIXTURE_BLOCK_US", "2000000", 1);
+        placeIn(1, uint64_t(7) << 30); // a host apart from the other cases'
+        Player p;
+        const auto a = p.add(normal, "org.kick.test.midi", 0), h = p.add(voices, "org.oscairn.test.voices", 1);
+        p.graph.commit();
+        auto next = std::chrono::steady_clock::now();
+        std::string why;
+        for(uint32_t block = 0; block < 750; ++block) // 2 s
+        {
+            std::this_thread::sleep_until(next); next += period;
+            p.playUnbounded(notes(block));
+            if(why.empty()) why = p.graph.host(h).failure();
+        }
+        unsetenv("OSCAIRN_FIXTURE_BLOCK_US");
+        check(why.find("hung") != std::string::npos && p.graph.host(h).statistics().restarts > 0, "a plugin that stopped is a hang, restarted: \"" + why + "\"");
+        check(p.graph.host(a).statistics().restarts == 1 && p.graph.host(a).failure().empty(), "the instrument beside it comes back once: " + std::to_string(p.graph.host(a).statistics().restarts) + " restarts, \"" + p.graph.host(a).failure() + "\"");
     }
 
     // A host stopped again and again for memory, which no plugin is put down to (the leak fixture, 1 MiB a block
@@ -336,9 +379,9 @@ namespace
 
 int main(int argc, char** argv)
 {
-    if(argc < 6) { std::fprintf(stderr, "usage: %s WORKER NORMAL.clap NOTE_CRASH.clap SLOW.clap LEAK.clap [--no-timing]\n", argv[0]); return 2; }
-    worker = argv[1]; normal = argv[2]; noteCrash = argv[3]; slow = argv[4]; leak = argv[5];
-    timing = !(argc > 6 && std::strcmp(argv[6], "--no-timing") == 0) && !oscairn::test::relaxed();
+    if(argc < 7) { std::fprintf(stderr, "usage: %s WORKER NORMAL.clap NOTE_CRASH.clap SLOW.clap LEAK.clap VOICES.clap [--no-timing]\n", argv[0]); return 2; }
+    worker = argv[1]; normal = argv[2]; noteCrash = argv[3]; slow = argv[4]; leak = argv[5]; voices = argv[6];
+    timing = !(argc > 7 && std::strcmp(argv[7], "--no-timing") == 0) && !oscairn::test::relaxed();
     try
     {
         placement();
@@ -347,6 +390,8 @@ int main(int argc, char** argv)
         separated();
         residency();
         tooSlow();
+        crawling();
+        stopped();
         leaking();
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// RFC 0010 steps 3-4 and 6: a plugin in a worker that crashes, hangs, is too slow or exceeds its
+// RFC 0010 steps 3-4 and 6: a plugin in a worker that crashes, hangs or exceeds its
 // memory limit (128 MB here) stops only its own node, is restarted, and is given up after repeated
 // failures. A normal instrument plays next to
 // it in the same graph, paced in real time; its sound must be identical to the same instrument
 // playing alone, every block must finish within the block's time, and the failure must be
-// detected and named. The healthy instrument's worker reports the CPU time it used.
+// detected and named. One whose every block is late but finished is no failure (RFC 0045 step 5):
+// silenced, never restarted. The healthy instrument's worker reports the CPU time it used.
 //   oscairn-worker-failures-test WORKER NORMAL.clap CRASH.clap HANG.clap SLOW.clap LEAK.clap [--no-timing]
 // --no-timing skips the overrun check, and the identity check when the normal instrument missed blocks.
 #include <oscairn/graph.h>
@@ -57,7 +58,8 @@ namespace
 #endif
     }
 
-    void run(const char* normal, const char* failing, const char* expected, bool timing)
+    // slow: `failing` finishes every block late, so it never fails: played for 4 s.
+    void run(const char* normal, const char* failing, const char* expected, bool timing, bool slow = false)
     {
         constexpr double rate = 48000; constexpr uint32_t frames = 128;
         const double period = frames / rate;
@@ -77,9 +79,8 @@ namespace
         const auto start = std::chrono::steady_clock::now();
         auto next = start;
         // Real time until the failing plugin has failed through its restarts (each failure takes up
-        // to the 250 ms hang and slowness limits), at most 3 s; too slow, the load's and the first restart's
-        // first 2 s of late blocks are their start's, later restarts have no such grace: about 5 s, at most 8 s; the baseline plays for a second.
-        const auto length = std::chrono::seconds(!expected ? 1 : std::string(expected) == "too slow" ? 8 : 3);
+        // to the 250 ms hang limit), at most 3 s; the baseline plays for a second.
+        const auto length = std::chrono::seconds(slow ? 4 : expected ? 3 : 1);
         bool givenUp = false;
         for(; !givenUp && std::chrono::steady_clock::now() - start < length; ++block)
         {
@@ -112,7 +113,13 @@ namespace
         const auto healthy = graph.host(a).statistics(), failed = graph.host(b).statistics();
         check(std::abs(healthy.allowanceMicroseconds - 1e6 * period / 2) < 1, name + ": a worker reports its allowance, half the block's period: " + std::to_string(healthy.allowanceMicroseconds));
         check(healthy.lateBlocks + healthy.silentBlocks <= healthy.deadlineMisses && failed.lateBlocks + failed.silentBlocks <= failed.deadlineMisses, name + ": late and silent blocks are deadline misses");
-        if(expected && std::string(expected) == "too slow") check(failed.silentBlocks > 0, name + ": a plugin taking 2 ms of a 2.67 ms block with a 1.33 ms allowance is silenced: " + std::to_string(failed.silentBlocks));
+        if(slow)
+        {
+            // Past the quarter second of late blocks, and past any grace at its start, that once ended a worker.
+            check(failed.silentBlocks > 94, name + ": a plugin taking 2 ms of a 2.67 ms block with a 1.33 ms allowance is silenced: " + std::to_string(failed.silentBlocks));
+            check(failed.restarts == 0 && graph.host(b).failure().empty(), name + ": a worker making progress is never restarted for being slow: " + std::to_string(failed.restarts) + " restarts, \"" + graph.host(b).failure() + "\"");
+            check(failed.blocks > block / 4, name + ": and goes on finishing blocks: " + std::to_string(failed.blocks) + " of " + std::to_string(block));
+        }
         check(energy > 0, name + ": the other instrument made sound");
         if(expected) check(reason.find(expected) != std::string::npos && reason.find("not restarted") != std::string::npos,
                            name + ": failure reported as \"" + expected + "\" and given up, got \"" + reason + "\"");
@@ -137,7 +144,7 @@ int main(int argc, char** argv)
         run(argv[2], argv[2], nullptr, timing); // baseline: two healthy instruments
         run(argv[2], argv[3], "crashed", timing);
         run(argv[2], argv[4], "hung", timing);
-        run(argv[2], argv[5], "too slow", timing);
+        run(argv[2], argv[5], nullptr, timing, true);
         run(argv[2], argv[6], "too much memory", timing);
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

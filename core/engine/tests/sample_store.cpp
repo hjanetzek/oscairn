@@ -109,6 +109,24 @@ int main(int argc, char** argv)
             packs.exportSample(first[3].id, out);
             check(elsewhere.install({out}) == 1 && decodes(elsewhere, first[3]), "an exported sample installs and decodes elsewhere");
         }
+        // A whole pack from another store (a backup's) is moved in as the next pack; one with nothing new stays where it is,
+        // one that does not verify is refused, and neither stops the others being found.
+        {
+            const auto other = temp.path / "other";
+            const auto mine = ss::pack(argv[1], temp.path / "adopt", 40), theirs = ss::pack(argv[1], temp.path / "adopt", 41), alsoTheirs = ss::pack(argv[1], temp.path / "adopt", 42);
+            { assets::SamplePacks from(temp.path / "from"); from.install({theirs.pack, alsoTheirs.pack}); }
+            const auto pack = temp.path / "from" / "pack-000001.osp", again = temp.path / "from" / "again.osp", bad = temp.path / "from" / "bad.osp";
+            fs::copy_file(pack, again);
+            fs::copy_file(pack, bad);
+            { std::fstream f(bad, std::ios::in | std::ios::out | std::ios::binary); f.seekp(2 * 4096 + 300); f.put('\x5a'); f.put('\xa5'); }
+            assets::SamplePacks packs(other);
+            packs.install({mine.pack});
+            check(refusal([&] { packs.adopt(bad); }).find("bad.osp is refused") != std::string::npos && fs::exists(bad), "a damaged pack is refused, naming it");
+            check(packs.adopt(pack) && !fs::exists(pack) && fs::exists(other / "pack-000002.osp"), "a pack is moved in as the next one");
+            check(!packs.adopt(again) && fs::exists(again), "one whose samples are all here is not");
+            assets::SamplePacks reopened(other);
+            check(held(packs) == 3 && held(reopened) == 3 && decodes(reopened, mine) && decodes(reopened, theirs) && decodes(packs, alsoTheirs), "every sample is found and decodes");
+        }
         // Waveforms: checked, named by their id, their samples listed.
         {
             assets::Waveforms waves(temp.path / "waveforms");

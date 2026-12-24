@@ -2,11 +2,13 @@
 #include "../audio/AudioEngine.h"
 #include "../common/Executable.h"
 #include "../common/SessionSetup.h"
+#include "oscairn/backup.h"
 #include "oscairn/local_socket.h"
 #include "Pump.h"
 #ifdef OSCAIRN_CONTROL_RUST
 #include "RustEngine.h"
 #endif
+#include "oscairn/library.h"
 #include "oscairn/plugin_host.h"
 #include <csignal>
 #include <cstdlib>
@@ -20,6 +22,8 @@
 #include "EngineProcess.h"
 #include <sys/socket.h>
 #endif
+
+extern "C" void rust_reset_apply(const char* data,const char* config); // core/engine/rust/src/reset.rs
 
 namespace
 {
@@ -98,6 +102,7 @@ int main(int argc,char** argv)
     oscairn::disableTransparentHugePages("oscairn-engine"); // the workers it starts inherit it
     // RFC 0035: on the audio cores before any thread or worker starts, so all of them are there.
     if(const auto missed=oscairn::applyCpuPolicy();!missed.empty())std::cerr<<"oscairn-engine: "<<missed<<'\n';
+    oscairn::joinEngineCgroup();
     // RFC 0025: at instrument and above, locked and last in the out-of-memory order (not -1000: it may be the leak).
     if(const auto missed=oscairn::applyMemoryPolicy(-999);!missed.empty() && std::getenv("OSCAIRN_RELIABILITY"))std::cerr<<"oscairn-engine: "<<missed<<'\n';
     // RFC 0010: every plugin in a worker process, the worker found beside this program (in the app)
@@ -127,6 +132,11 @@ int main(int argc,char** argv)
         std::unique_ptr<oscairn::host::EngineLease> lease;
         if(managed)lease=std::make_unique<oscairn::host::EngineLease>(socket);
 #endif
+        // The factory reset asked for (system.reset, RFC 0038), before anything reads or opens what it removes.
+        const auto data=oscairn::dataHome().u8string(),config=oscairn::standalone::configurationFolder().u8string();
+        rust_reset_apply(reinterpret_cast<const char*>(data.c_str()),reinterpret_cast<const char*>(config.c_str()));
+        // RFC 0038: a restore staged before this start is moved into place before anything reads the data folder.
+        for(const auto& missed : oscairn::backup::applyRestore())std::cerr<<"oscairn-engine: restore: "<<missed<<'\n';
 #ifdef OSCAIRN_CONTROL_RUST
         // RFC 0049 step 4: AudioEngine on the Rust Session, the Rust LocalServer on its socket (RustSession.h says what they do not do yet).
         oscairn::host::AudioEngine audio(plugins,std::move(audioConfig));

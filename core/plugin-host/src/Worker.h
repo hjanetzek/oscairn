@@ -78,4 +78,19 @@ namespace oscairn::worker
         }
         return parameters;
     }
+    // The editor a plugin declares, a message's last part (worker/mod.rs's put_editor); one that declares none has none.
+    inline kick::clap::Editor readEditor(Reader& r)
+    {
+        kick::clap::Editor editor;
+        if(r.at == r.data.size()) return editor;
+        editor.tabs.resize(r.count(12));
+        for(auto& t : editor.tabs) { t.id = r.u32(); t.parent = r.u32(); t.name = r.str(); }
+        editor.params.resize(r.count(12));
+        for(auto& p : editor.params)
+        {
+            p.id = r.u32(); p.tab = r.u32(); p.icons.resize(r.count(1));
+            for(auto& i : p.icons) i = r.u8();
+        }
+        return editor;
+    }
 }

@@ -299,6 +299,7 @@ namespace oscairn
         bool hasParameter( NodeId node, uint32_t param ) const override;
         std::vector<ParamInfo> parameters( NodeId node ) const override;
         ParamInfo parameterInfo( NodeId node, uint32_t param ) const override;
+        kick::clap::Editor pluginEditor( NodeId node ) const override { return graph_.host( node ).descriptor().editor; }
         double parameter( NodeId node, uint32_t param ) const override;
         std::string parameterText( NodeId node, uint32_t param, double value ) const override;
         std::optional<WidgetFeed> widgetFeed( NodeId node, const std::string& name, std::optional<uint32_t> known ) const override { return graph_.host( node ).widgetFeed( name, known ); }
@@ -404,6 +405,9 @@ namespace oscairn
         void setPolyAftertouch( bool poly ) override { polyAftertouch_.store( poly, std::memory_order_relaxed ); }
         bool controls() const override { return controls_.load( std::memory_order_relaxed ); }
         void setControls( bool on ) override { controls_.store( on, std::memory_order_relaxed ); }
+        PlayView playView() const override { return play_; }
+        void setPlayView( const std::string& view ) override;
+        void setPlayLabel( const std::string& control, const std::string& label ) override;
 
         struct MidiClockEvent
         {
@@ -472,6 +476,7 @@ namespace oscairn
             const std::map<std::pair<uint32_t, uint32_t>, uint8_t>* sends = nullptr;
             std::set<uint32_t> staticFaders, staticPans, passed;
             std::set<std::pair<uint32_t, uint32_t>> staticSends;
+            std::set<std::pair<uint32_t, uint32_t>> lanes; // laneFaders: their routes stay at level 0
             bool staticMaster = false;
         };
         static void compileWires(Graph& graph, std::vector<Wire>& wires, const std::set<NodeId>& off, const std::set<NodeId>& rungOut, const std::set<NodeId>& leaving, double masterLevel, double masterPan, const std::map<NodeId, OffMode>& offModes, Live* live = nullptr);
@@ -488,6 +493,7 @@ namespace oscairn
         std::map<std::pair<uint32_t, uint32_t>, uint8_t> sendSlots_;
         std::set<uint32_t> staticPans_;
         std::set<std::pair<uint32_t, uint32_t>> staticSends_;
+        std::set<std::pair<uint32_t, uint32_t>> laneFaders_; // laneFaders as the wires were last compiled
         bool staticMaster_ = true, liveEdit_ = false, liveMute_ = false; // liveMute_: a live edit changed a mute (the views' wires show it)
         void assignSlots();
         void assignTo( const std::string& control, const Assignment& target, uint32_t part, bool passes, bool stack ); // assign(); stack: keep the control's other Performance targets
@@ -602,6 +608,8 @@ namespace oscairn
         void* pressureSource_ = nullptr;                                    // macOS: a dispatch source on the system's memory pressure, counting its firings
         void armPressure(bool on);
         void pollPressure();
+        void orderMemory(); // the kernel's out-of-memory order and the engine's memory.min (plugin_host.h's orderMemory)
+        std::chrono::steady_clock::time_point memoryOrdered_{}; // {}: at the next service tick
         uint32_t noteLimit(NodeId node) const; // its part's, or 0
         using Feeds = std::map<std::string, std::vector<std::string>>; // each part's buses (estimateOf)
         std::optional<Measurement> measurementFor(const std::string& key) const; // by plugin key, as costOf finds it: the build's, or the most of its builds'
@@ -664,6 +672,7 @@ namespace oscairn
             bool polyAftertouch = true;
             bool controls = true; // the Performance's `input.controls`: on lets assignable controls reach the parts
             std::map<NodeId, std::vector<StoredChoice>> itemChoices; // RFC 0052
+            PlayView play;
         };
         // An item picker's choice (RFC 0052): the picker's item before and after ({id, sha256}, empty for the built-in), and its node's itemChoices.
         struct ChoiceStep { NodeId node = 0; std::string picker, type; std::pair<std::string, std::string> before, after; std::vector<StoredChoice> mapBefore, mapAfter; };
@@ -761,12 +770,18 @@ namespace oscairn
         void driveMacro(uint32_t id, double value, bool& faders); // sets it and its targets
         // The controls driven by plugin lanes, flattened for the graph: each lane's final parameters,
         // the curves on the way and the summing rule's rest there (Graph::ControlTarget).
-        static Graph::ControlTargets flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene);
+        // Each part level, mute and send a lane can move in the audio thread, by destination: its live
+        // gain (Graph::ControlTarget's param) and its base, what it is now less the controls' offsets.
+        using LaneGains = std::map<Destination, std::pair<uint32_t, double>>;
+        LaneGains laneGains() const;
+        static std::set<std::pair<uint32_t, uint32_t>> laneFaders(const std::vector<Macro>& macros); // the part levels (their bus 0) and sends under the controls lanes drive
+        void compileLaneFaders(); // the wires again when those changed: one at 0 has a route only while a lane may raise it
+        static Graph::ControlTargets flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains);
         bool stageControls(); // into the graph when they changed (at the next commit); true then
         // Marks each target's delivery (MacroTarget::delivery) from the graph and returns the
         // controls flattened for it: a relative parameter target is modulation where the parameter
         // takes it, carried by a lane where one reaches that parameter as modulation.
-        static Graph::ControlTargets deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene);
+        static Graph::ControlTargets deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains);
         // The sum of the relative targets' offsets modulating t's parameter, each at its control's value.
         static double modulation(const std::vector<Macro>& macros, uint32_t mappingScene, const MacroTarget& t);
         // Sends each parameter's modulation from the controls (Delivery::Modulation) where it changed,
@@ -893,6 +908,7 @@ namespace oscairn
         std::vector<std::string> momentary_;          // its switches set not to latch: on only while held, sorted (physical_controls.cpp)
         std::atomic<bool> polyAftertouch_{ true };    // its input.aftertouch: poly (the default) passes key pressure per note; channel (false) folds it (foldPressure)
         std::atomic<bool> controls_{ true }; // its input.controls: on (true, the default) lets assignable controls reach the parts; off, they play nothing
+        PlayView play_; // its `play`: what the Play screen shows (physical_controls.cpp)
         uint32_t nextMacro_ = 1;
         bool staged_ = false;
         bool rampGains_ = false; // the next commit is played (a control moved): its gains ramp
@@ -1018,6 +1034,7 @@ namespace oscairn
             std::vector<std::string> momentary;   // its switches on only while held (`physicalControls`)
             bool polyAftertouch = true;           // its `input.aftertouch` is poly (the default, so too when left out)
             bool controls = true;                 // its `input.controls` lets assignable controls reach the parts (on, the default, so too when left out)
+            PlayView play;                        // its `play`
             std::map<NodeId,std::string> states;  // each node's saved state (stateDigest), with a budget
             std::vector<std::pair<NodeId,NodeId>> held; // the playing graph's nodes whose instance its node keeps as it is (holding), and that node
             std::map<NodeId,std::vector<StoredChoice>> itemChoices; // RFC 0052

@@ -18,7 +18,6 @@ typedef void (*oscairn_worker_keep)(void* to, const char* bytes, size_t size);
 typedef struct oscairn_worker_host_calls
 {
     void (*record)(void* timing, uint32_t which, int64_t ns, int64_t at, int64_t cpu);
-    uint32_t (*starts)(void* timing);
     void (*warm_up)(void* timing);
     void (*count)(void* timing, uint32_t which, uint64_t n);
     void (*answer)(void* assets, uint32_t user, const char* request, size_t size, oscairn_worker_keep keep, void* to);
@@ -124,6 +123,8 @@ void oscairn_worker_host_set_service_interval(int64_t ms);
 int64_t oscairn_worker_host_service_interval(void);
 void oscairn_worker_host_set_plugin_cost(const char* id, size_t size, double share);
 size_t oscairn_worker_host_check_workers(void);
+void oscairn_worker_host_join_engine_cgroup(void);
+void oscairn_worker_host_order_memory(const void* const* opportunistic, size_t count);
 void oscairn_worker_host_prestart(const char* program, size_t size, double rate, uint32_t frames, uint64_t memory_limit, bool chain, size_t count);
 #ifdef _WIN32
 void oscairn_worker_host_apply_memory_policy(int32_t oom_score_adj, oscairn_worker_keep keep, void* to); /* applyMemoryPolicy: what it could not do */
