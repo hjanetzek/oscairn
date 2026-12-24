@@ -41,8 +41,7 @@ int main(int argc,char** argv) {
 #endif
 #ifdef _WIN32
         // The same cap, on committed memory, in a Job Object that also ends what a plugin started.
-        if(!kick::clap::confineHelper(1ull<<30)){std::cerr<<"cannot limit scanner memory
-";return 3;}
+        if(!kick::clap::confineHelper(1ull<<30)){std::cerr<<"cannot limit scanner memory\n";return 3;}
         _setmode(_fileno(stdout),_O_BINARY); // the answer's bytes as they are, no CR added
 #endif
         if(extract)return rust_extract(argv[2],file.c_str());
