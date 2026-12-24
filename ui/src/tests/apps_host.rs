@@ -840,8 +840,9 @@ fn an_app_reserves_the_most_it_was_measured_to_use() {
     assert_eq!(reserved(&engine), 20 * MIB, "its manifest's, before it is measured");
     let measured = || std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["com.example.gig"].as_u64());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while measured().is_none() {
-        assert!(std::time::Instant::now() < until, "its use is kept");
+    // On a busy machine the program is still filling its memory when the first figure is kept; it grows from there.
+    while measured().is_none_or(|m| m < 120 * MIB) {
+        assert!(std::time::Instant::now() < until, "its use is kept: {:?}", measured());
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let used = measured().unwrap();
