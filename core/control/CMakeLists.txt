@@ -247,17 +247,17 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/version_move_choices.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/widget-data.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/ui_tabs.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_parts.txt")
-    # POSIX only: on Windows the fixture's slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) does not take hold in this replay,
-    # so the load ends before the requests it should refuse (#23); nor does ui_tabs' KICK_FIXTURE_UI_TABS (#175).
+    # POSIX only: on Windows the fixture did not see the slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) the Rust driver sets, so the
+    # load ended before the requests it should refuse. It reads it now (Fixture.cpp's variable); not tried there since (#23).
     if(NOT WIN32)
         list(APPEND control_rust_transcripts
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked.txt"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_taken.txt"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_failing.txt"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/ui_tabs.txt")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt")
     endif()
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
@@ -342,9 +342,9 @@ if(OSCAIRN_POSIX_HOST)
 else()
     list(REMOVE_ITEM control_replay_transcripts ${control_slice9_transcripts})
 endif()
-list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt" "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/ui_tabs.txt")
+list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt")
 if(NOT WIN32)
-    list(APPEND control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt" "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/ui_tabs.txt")
+    list(APPEND control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked_app.txt")
 endif()
 # oscairn-sign (core/package/rust), which makes and checks packages (RFC 0050), built by cargo as the package tests are
 # (core/CMakeLists.txt); the tests that make packages use it.
