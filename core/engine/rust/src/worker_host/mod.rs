@@ -212,6 +212,14 @@ impl<T> Drop for Held<'_, T> {
         }
     }
 }
+/// A worker's name in the logs, shared with the thread that reads its output; the last of them frees it, which is told to
+/// ThreadSanitizer too (an Arc's count is not instrumented either).
+struct LogName(Mutex<String>);
+impl Drop for LogName {
+    fn drop(&mut self) {
+        tsan::acquire(&self.0);
+    }
+}
 fn f64_of(a: &AtomicU64) -> f64 {
     f64::from_bits(a.load(Relaxed))
 }
@@ -387,7 +395,7 @@ pub(crate) struct Process {
     pub restarted: AtomicU64,
     pub gave_up: AtomicBool,
     pub restart_grace: AtomicBool, // the restart under way is the first within a minute: its start has the grace
-    log_name: oscairn_log::Name,   // its ring's: its first plugin's, once it loads one
+    log_name: Arc<LogName>,        // its ring's: its first plugin's, once it loads one
     records: PathBuf,              // recovery records of this worker's nodes; an unprivileged worker's home
     pub user: u32,                 // the user the worker runs as; 0: the engine's (os::worker_user)
     supervision: Mutex<Supervision>,
@@ -484,7 +492,7 @@ impl Process {
             restarted: AtomicU64::new(0),
             gave_up: AtomicBool::new(false),
             restart_grace: AtomicBool::new(true),
-            log_name: Arc::new(Mutex::new("worker".into())),
+            log_name: Arc::new(LogName(Mutex::new("worker".into()))),
             records,
             user,
             supervision: Mutex::new(Supervision::default()),
@@ -567,7 +575,8 @@ impl Process {
     pub fn spawn(&self) -> R<()> {
         let (socket, pid, output) = os::spawn(&self.program, &self.policy_limit.to_string(), &self.slot.load(Relaxed).to_string(), self.user, &self.records, LOG.is_some())?;
         if let (Some(folder), Some(output)) = (&*LOG, output) {
-            oscairn_log::capture_worker(folder, self.log_name.clone(), pid as u32, output);
+            let name = self.log_name.clone();
+            oscairn_log::capture_worker(folder, Box::new(move || lock(&name.0).clone()), pid as u32, output);
         }
         self.ctl().socket = socket;
         self.ctl().owed = 0; // the worker before's
@@ -613,7 +622,7 @@ impl Process {
     }
     /// Its ring named by its first plugin, before the load where the ID is known (an empty one asks for the file's first).
     fn name_log(&self, id: &[u8]) {
-        let mut name = lock(&self.log_name);
+        let mut name = lock(&self.log_name.0);
         if *name == "worker" && !id.is_empty() {
             *name = oscairn_log::worker_name(&String::from_utf8_lossy(id));
         }
