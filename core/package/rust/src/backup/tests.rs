@@ -160,7 +160,7 @@ fn a_fresh_device_gets_the_library_settings_and_app_data_byte_for_byte() {
     assert_eq!(made["keys"], 1);
     let left_out: Vec<&str> = made["leftOut"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(left_out, ["AppData/com.example.gig/.cache", "new-file.json", "the sample folder /elsewhere/My samples", "the folder /nowhere/at/all"]);
-    let folder = w.at("drive/Oscairn Backup");
+    let folder = w.at("drive").join("Oscairn Backup");
     assert_eq!(made["folder"], folder.to_string_lossy().as_ref());
 
     let applied = w.restore(&folder, true, Some(PASS));
@@ -412,7 +412,8 @@ fn hostile_paths_are_refused_and_nothing_is_written() {
         (format!("{zero} 0 recordings/a/b\n{zero} 0 recordings/a/b"), "damaged at"),
         ("XY 0 recordings/a/b".to_owned(), "damaged at"),
         ("one two".to_owned(), "damaged"),
-        (format!("{zero} 18446744073709551615 recordings/a/b"), "not enough room"),
+        // Windows' free space is not read yet (space.rs): refused there by its hash.
+        (format!("{zero} 18446744073709551615 recordings/a/b"), if cfg!(unix) { "not enough room" } else { "not what its listing says" }),
         // A file where another has a folder.
         (format!("{zero} 0 recordings/a/b\n{zero} 0 recordings/a/b/c"), "recordings"),
     ] {
