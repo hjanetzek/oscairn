@@ -398,6 +398,7 @@ pub struct Host {
     dirty: AtomicBool,
     pub parameter_reports: AtomicU64,
     pub value_rescans: AtomicU64, // Host::valueRescans: values read again with no output events
+    pub text_rescans: AtomicU64,  // the plugin's CLAP_PARAM_RESCAN_TEXT requests (its values' text changed)
     restart: AtomicBool,
     callback: AtomicBool,
     pub wake: AtomicBool,
@@ -2670,6 +2671,9 @@ fn service_inner(s: H) -> R<()> {
     service_events(s);
     let flags = s.rescan.swap(0, SeqCst);
     let restart = s.restart.swap(false, SeqCst);
+    if flags & CLAP_PARAM_RESCAN_TEXT != 0 {
+        s.text_rescans.fetch_add(1, Release);
+    }
     if restart || flags & CLAP_PARAM_RESCAN_ALL != 0 || (flags & CLAP_PARAM_RESCAN_INFO != 0 && !read_parameter_info(s)) {
         let _gate = Gate::new(&s.gate);
         deactivate(s);
