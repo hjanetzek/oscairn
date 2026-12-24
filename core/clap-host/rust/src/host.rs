@@ -404,7 +404,7 @@ pub struct Host {
     pub flush: AtomicBool,
     pub panic: AtomicBool,
     rescan: AtomicU32,
-    latency_frames: AtomicU32,
+    pub(crate) latency_frames: AtomicU32,
     pub blocks: AtomicU64,
     pub dropped: AtomicU64,
     pub errors: AtomicU64,
