@@ -1337,6 +1337,18 @@ fn publish_samples(home: &Path, repo: &Path, id: &str, version: &str, files: &[(
     publish_olib_to_repo(repo, &olib, key)
 }
 
+/// A folder opened to set its time.
+#[cfg(not(windows))]
+fn open_folder(folder: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(folder)
+}
+#[cfg(windows)]
+fn open_folder(folder: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // without it Windows opens no folder
+    fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder)
+}
+
 fn start_install(rpc: &mut JsonRpc, session: &mut Session, id: &str) -> Result<u64, String> {
     let reply = call(rpc, session, "packages.install", &format!(r#"{{"source":"https://repo.test/","id":"{id}"}}"#))?;
     as_u64(reply.member("result").and_then(|r| r.member("job"))).map_err(|e| format!("{e}: {reply:?}"))
@@ -1471,7 +1483,7 @@ fn downloads_run_at_once_are_counted_reused_canceled_and_resumed() -> Result<(),
     for (days, stays) in [(1u64, true), (8, false)] {
         write_file(&downloads.join("kept"), b"x")?;
         let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-        fs::File::open(&downloads).and_then(|f| f.set_modified(then)).map_err(|e| e.to_string())?;
+        open_folder(&downloads).and_then(|f| f.set_modified(then)).map_err(|e| e.to_string())?;
         oscairn_control::files::library::remove_stale_staging(&home.path);
         assert_eq!(downloads.exists(), stays, "{days} days");
     }
