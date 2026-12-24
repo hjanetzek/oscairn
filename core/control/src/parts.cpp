@@ -290,7 +290,9 @@ namespace oscairn
             }
             const bool structural = (soloed.count({w.to, w.toPort}) && !w.solo) || !w.enabled || off.count(w.to) || cut(w.from);
             // A part's send at level 0 carries nothing: it is left out, and raising it compiles it back (a static send).
-            const bool unsentSend = own && w.send && w.level == 0;
+            // One a lane may raise stays.
+            const bool lane = liveWire && (liveGains->lanes.count({w.part, w.send}) || std::any_of(w.faders.begin(), w.faders.end(), [&](uint32_t f) { return liveGains->lanes.count({f, 0}) > 0; }));
+            const bool unsentSend = own && w.send && w.level == 0 && !lane;
             if(unsentSend && liveGains) liveGains->staticSends.insert({w.part, w.send});
             const bool silent = structural || unsentSend || (liveWire ? w.fixedMute : w.mute);
             const auto compiled = pairs(g, layout, w, 1);
@@ -342,9 +344,11 @@ namespace oscairn
     {
         assignSlots();
         Live live{&faderSlots_, &panSlots_, &sendSlots_};
+        live.lanes = laneFaders(macros_);
         compileWires(graph_, wires_, disabled_, rungOut_, leaving_, masterLevel_, masterPan_, offModes_, &live);
         staticFaders_ = std::move(live.staticFaders); staticMaster_ = live.staticMaster;
         staticPans_ = std::move(live.staticPans); staticSends_ = std::move(live.staticSends);
+        laneFaders_ = std::move(live.lanes);
         staticPans_.insert(live.passed.begin(), live.passed.end());
         for(const auto bus : live.passed) for(const auto& [send, slot] : sendSlots_) if(send.first == bus) staticSends_.insert(send);
         writeLiveGains(); // the plan playing names the same slots, so they apply at once
@@ -428,7 +432,7 @@ namespace oscairn
         graph_.setLiveGain(masterSlots[1], float(masterLevel_ * std::min(1.0, 1 + masterPan_)), !freshSlots_.count(masterSlots[1]));
         for(const auto& p : parts_)
         {
-            if(const auto s = faderSlots_.find(p.id); s != faderSlots_.end()) graph_.setLiveGain(s->second, p.mute ? 0.f : float(p.level), !freshSlots_.count(s->second));
+            if(const auto s = faderSlots_.find(p.id); s != faderSlots_.end()) graph_.setLiveGain(s->second, p.mute ? -float(p.level) : float(p.level), !freshSlots_.count(s->second));
             if(const auto s = panSlots_.find(p.id); s != panSlots_.end())
             {
                 graph_.setLiveGain(s->second[0], float(std::min(1.0, 1 - p.pan)), !freshSlots_.count(s->second[0]));
@@ -1266,8 +1270,17 @@ namespace oscairn
             bars.assign(std::min(*channels, Graph::meterChannels), 0.0);
             uint32_t offset = 0; // the port's first channel among the node's outputs
             if(const auto* list = portsOf(graph_, layout, w.from, false)) for(const auto& p : *list) { if(p.id == w.fromPort) break; offset += p.channels; }
-            if(!w.mute)
-                if(const auto compiled = pairs(graph_, layout, w, w.level))
+            // A fader a lane moves counts as it plays, not as the part has it.
+            // shortcut: the meters of the empty buses on a wire's way (via) still read the parts' own levels; carry each one's faders when that shows.
+            double level = w.level; bool mute = w.mute;
+            if((w.live && std::any_of(w.faders.begin(), w.faders.end(), [&](uint32_t f) { return laneFaders_.count({f, 0}) && liveFader(f); })) || (w.live && w.send && laneFaders_.count({w.part, w.send}) && liveSend(w.part, w.send)))
+            {
+                const bool send = w.send && liveSend(w.part, w.send);
+                level = send ? w.unsent * graph_.liveGainPlaying(sendSlots_.at({w.part, w.send})) : w.fixed; mute = w.fixedMute;
+                for(const auto f : w.faders) if(const auto s = faderSlots_.find(f); s != faderSlots_.end()) level *= graph_.liveGainPlaying(s->second);
+            }
+            if(!mute)
+                if(const auto compiled = pairs(graph_, layout, w, level))
                     for(const auto& p : *compiled)
                         if(p.from < bars.size() && offset + p.from < Graph::meterChannels) bars[p.from] = std::max(bars[p.from], double(peaks[w.from][offset + p.from]) * p.gain);
             if(w.fader && w.owner == WireOwner::Part && w.via.empty())
@@ -1657,7 +1670,7 @@ namespace oscairn
         }
         findMacro(id).targets = std::move(targets);
         for(const auto& t : findMacro(id).targets) if(t.sums()) setBase(t, t.base);
-        deliver(graph_, macros_, mappingScene_);
+        deliver(graph_, macros_, mappingScene_, {});
         syncModulation();
     }
 
@@ -1675,7 +1688,7 @@ namespace oscairn
         const bool was = findMacro(id).sourceNode != 0;
         macros_ = std::move(next);
         if(was) settle(id); // the lane no longer drives them
-        deliver(graph_, macros_, mappingScene_);
+        deliver(graph_, macros_, mappingScene_, {});
         syncModulation();
         staged_ = true;
     }
@@ -1687,11 +1700,65 @@ namespace oscairn
         if(faders) buildParts();
     }
 
-    // RFC 0011's flattening: a lane's control reaches each parameter under it through a path of
-    // curves, the parameter's own last. A control target on the way maps as drive() moves it
-    // (MacroTarget::map); at the parameter, the summing rule with every other control where it is
-    // is folded into the last curve's shift, so the path gives the parameter's value.
-    Graph::ControlTargets Session::flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene)
+    std::set<std::pair<uint32_t, uint32_t>> Session::laneFaders(const std::vector<Macro>& macros)
+    {
+        std::vector<uint32_t> pending;
+        for(const auto& m : macros) if(m.sourceNode) pending.push_back(m.id);
+        std::set<uint32_t> seen;
+        std::set<std::pair<uint32_t, uint32_t>> out;
+        while(!pending.empty())
+        {
+            const auto id = pending.back(); pending.pop_back();
+            if(!seen.insert(id).second) continue;
+            for(const auto& m : macros) if(m.id == id) for(const auto& t : m.targets)
+                switch(t.kind)
+                {
+                case MacroTarget::Kind::Macro: pending.push_back(t.macro); break;
+                case MacroTarget::Kind::PartLevel: case MacroTarget::Kind::PartMute: out.insert({t.part, 0}); break;
+                case MacroTarget::Kind::SendLevel: out.insert({t.part, t.bus}); break;
+                case MacroTarget::Kind::Parameter: case MacroTarget::Kind::Morph: break;
+                }
+        }
+        return out;
+    }
+
+    // What of the faders under the lanes' controls plays through a live gain. One that does not (a
+    // fader past the table's end or baked into another's gain) follows only the controls' knobs.
+    Session::LaneGains Session::laneGains() const
+    {
+        LaneGains out;
+        auto add = [&](MacroTarget::Kind kind, uint32_t part, uint32_t bus, uint32_t gain) {
+            MacroTarget t; t.kind = kind; t.part = part; t.bus = bus;
+            double now;
+            try { now = currentFraction(t); } catch(const std::exception&) { return; }
+            const MacroTarget* shared = nullptr;
+            for(const auto& m : macros_) for(const auto& o : m.targets) if(!shared && o.sameDestination(t)) shared = &o;
+            double base = shared ? shared->base : now;
+            if(const auto w = written_.find(destination(t)); w != written_.end() && std::abs(w->second - now) > 1e-6) base = contributions(t, 0, 0).baseFor(now, base);
+            out[destination(t)] = {gain, base};
+        };
+        for(const auto& [part, bus] : laneFaders(macros_))
+            if(bus) { if(liveSend(part, bus)) add(MacroTarget::Kind::SendLevel, part, bus, sendSlots_.at({part, bus})); }
+            else if(liveFader(part))
+            {
+                const uint32_t slot = faderSlots_.at(part);
+                add(MacroTarget::Kind::PartLevel, part, 0, slot); add(MacroTarget::Kind::PartMute, part, 0, slot | Graph::gainMute);
+            }
+        return out;
+    }
+
+    void Session::compileLaneFaders()
+    {
+        if(laneFaders(macros_) == laneFaders_) return;
+        compileWires();
+        staged_ = true;
+    }
+
+    // RFC 0011's flattening: a lane's control reaches each parameter, and each part level, mute and
+    // send of `gains`, under it through a path of curves, the destination's own last. A control target
+    // on the way maps as drive() moves it (MacroTarget::map); at the destination, the summing rule with
+    // every other control where it is is folded into the last curve's shift, so the path gives its value.
+    Graph::ControlTargets Session::flattenControls(const Graph& graph, const std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains)
     {
         Graph::ControlTargets out;
         auto find = [&](uint32_t id) { return std::find_if(macros.begin(), macros.end(), [&](const Macro& m) { return m.id == id; }); };
@@ -1732,7 +1799,14 @@ namespace oscairn
                         }
                         targets.push_back({t.node, t.param, std::move(full), source.value, modulates});
                     }
-                    // shortcut: part levels, mutes and morphs under a lane's control follow only its knob; reach them once part faders take sample-timed events.
+                    else if(const auto g = gains.find(destination(t)); g != gains.end())
+                    {
+                        const double own = t.relative ? t.offset(m.value) : t.point(m.value);
+                        auto full = path;
+                        full.push_back(curveOf(t, contributions(macros, mappingScene, t, 0, 0).at(g->second.second) - own - (t.relative ? .5 : 0)));
+                        targets.push_back({graphOutput, g->second.first, std::move(full), source.value, false});
+                    }
+                    // shortcut: morphs under a lane's control follow only its knob; reach them once a scene's values can move by sample-timed events.
                 }
             };
             std::vector<Graph::ControlCurve> path;
@@ -1744,13 +1818,13 @@ namespace oscairn
 
     bool Session::stageControls()
     {
-        auto next = deliver(graph_, macros_, mappingScene_);
+        auto next = deliver(graph_, macros_, mappingScene_, laneGains());
         if(next == graph_.controlTargets()) return false;
         graph_.setControlTargets(std::move(next));
         return true;
     }
 
-    Graph::ControlTargets Session::deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene)
+    Graph::ControlTargets Session::deliver(const Graph& graph, std::vector<Macro>& macros, uint32_t mappingScene, const LaneGains& gains)
     {
         auto modulatable = [&](const MacroTarget& t) {
             if(!t.relative || t.kind != MacroTarget::Kind::Parameter || !graph.contains(t.node)) return false;
@@ -1759,7 +1833,7 @@ namespace oscairn
             return p != params.end() && (p->flags & CLAP_PARAM_IS_MODULATABLE);
         };
         for(auto& m : macros) for(auto& t : m.targets) t.delivery = modulatable(t) ? MacroTarget::Delivery::Modulation : MacroTarget::Delivery::Value;
-        auto flat = flattenControls(graph, macros, mappingScene);
+        auto flat = flattenControls(graph, macros, mappingScene, gains);
         for(const auto& [lane, targets] : flat)
             for(const auto& c : targets)
                 if(c.modulate)
@@ -1841,7 +1915,7 @@ namespace oscairn
         for(const auto& r : d.audioRoutes) edges[r.from.node].insert(r.to.node);
         for(const auto& [from, to] : d.notes) edges[from].insert(to);
         for(const auto& m : d.mappings) edges[m.source].insert(m.target);
-        const auto flat = flattenControls(graph_, macros, mappingScene_);
+        const auto flat = flattenControls(graph_, macros, mappingScene_, {}); // a gain's loop: the planner leaves it out
         for(const auto& [lane, targets] : flat) for(const auto& t : targets) edges[lane.first].insert(t.target);
         for(const auto& [lane, targets] : flat)
         {

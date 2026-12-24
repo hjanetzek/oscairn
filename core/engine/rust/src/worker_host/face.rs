@@ -12,7 +12,7 @@ use oscairn_clap_sys::{oscairn_voice_budget_context_t, oscairn_voice_budget_impo
 use crate::timing::WorkerTiming;
 use crate::worker::wire::Reader;
 use oscairn_clap_host::event::Event;
-use oscairn_clap_host::{oscairn_clap_statistics, Descriptor, Failure, Parameter, Port, Statistics};
+use oscairn_clap_host::{oscairn_clap_statistics, Descriptor, Editor, Failure, Parameter, Port, Statistics};
 use oscairn_clap_sys::{oscairn_effect_resources_t, oscairn_memory_t, oscairn_sound_context_info_t, oscairn_sound_parameter_t, oscairn_voice_budget_note_t};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,10 +35,6 @@ unsafe extern "C" fn record(t: *mut c_void, which: u32, ns: i64, at: i64, cpu: i
     if let Some(t) = unsafe { t.cast::<WorkerTiming>().as_ref() } {
         t.measurement(which).record(ns, at, cpu);
     }
-}
-unsafe extern "C" fn starts(t: *mut c_void) -> u32 {
-    // SAFETY: as record.
-    unsafe { t.cast::<WorkerTiming>().as_ref() }.map_or(0, |t| t.starts.load(Relaxed))
 }
 unsafe extern "C" fn warm_up(t: *mut c_void) {
     // SAFETY: as record.
@@ -83,7 +79,7 @@ unsafe extern "C" fn answer(
 // One process has one face: the C++ one (rust_worker_host.cpp) or this one, whichever loads first; the Rust Session's
 // engine loads only through this one.
 fn init() {
-    super::set_calls(Calls { record: Some(record), starts: Some(starts), warm_up: Some(warm_up), count: None, answer: Some(answer) });
+    super::set_calls(Calls { record: Some(record), warm_up: Some(warm_up), count: None, answer: Some(answer) });
 }
 
 // ---- The placement policy (plugin_host.cpp's placementPolicy) and this thread's group (PlacementScope) ----
@@ -190,6 +186,10 @@ pub fn worker_failures() -> u64 {
 /// checkWorkers: every worker that has exited, failed now as its supervisor would at its next check. How many.
 pub fn check_workers() -> usize {
     super::check_workers()
+}
+/// orderMemory: the kernel told which workers (Host::lane) hold only opportunistic plugins, and what the engine holds.
+pub fn order_memory(opportunistic: &[*const c_void]) {
+    super::order_memory(opportunistic);
 }
 /// prestartWorkers: up to `count` worker processes for an open's loads, started at once; none with no workers or with the
 /// pool's resident hosts.
@@ -299,11 +299,26 @@ fn read_parameters(r: &mut Reader) -> R<Vec<Parameter>> {
     Ok(parameters)
 }
 
+/// The editor a plugin declares, a message's last part (worker/mod.rs's put_editor); one that declares none has none.
+fn read_editor(r: &mut Reader) -> R<Editor> {
+    let mut editor = Editor::default();
+    if r.at == r.data.len() {
+        return Ok(editor);
+    }
+    for _ in 0..r.count(12)? {
+        editor.tabs.push((r.u32()?, r.u32()?, text(r.str()?)));
+    }
+    for _ in 0..r.count(12)? {
+        editor.params.push((r.u32()?, r.u32()?, r.raw()?.to_vec()));
+    }
+    Ok(editor)
+}
+
 /// A plugin in a worker process (RustWorkerHost): the node, its WorkerTiming, and the description the worker gave.
 pub struct WorkerPlugin {
     node: Box<Node>, // first: dropped before the timing it records into
     timing: Box<WorkerTiming>,
-    descriptor: Descriptor,
+    descriptor: Mutex<Descriptor>, // its editor read again with the parameters; control threads
     parameters: Mutex<(u64, Vec<Parameter>)>, // the revision they are of, and them; control threads
     inputs: Vec<Port>,
     outputs: Vec<Port>,
@@ -379,11 +394,12 @@ impl WorkerPlugin {
         let (voice_budget, honors_volume) = (r.u8()? != 0, r.u8()? != 0);
         let (sysex_in, sysex_out) = (r.u8()? != 0, r.u8()? != 0);
         let wants = r.u8()?;
+        descriptor.editor = read_editor(&mut r)?;
         let revision = node.parameter_revision();
         Ok(WorkerPlugin {
             node,
             timing,
-            descriptor,
+            descriptor: Mutex::new(descriptor),
             parameters: Mutex::new((revision, parameters)),
             inputs,
             outputs,
@@ -416,7 +432,7 @@ impl WorkerPlugin {
         self.node.set_assets(assets);
     }
     pub fn descriptor<T>(&self, f: impl FnOnce(&Descriptor) -> T) -> T {
-        f(&self.descriptor)
+        f(&self.descriptor.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
     pub fn parameters<T>(&self, f: impl FnOnce(&[Parameter]) -> T) -> T {
         f(&self.params().1)
@@ -484,7 +500,9 @@ impl WorkerPlugin {
             return;
         }
         let Ok(blob) = self.node.parameters_blob() else { return };
-        if let Ok(parameters) = read_parameters(&mut Reader::new(blob)) {
+        let mut r = Reader::new(blob);
+        if let (Ok(parameters), Ok(editor)) = (read_parameters(&mut r), read_editor(&mut r)) {
+            self.descriptor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).editor = editor;
             *self.params() = (revision, parameters);
         }
     }
@@ -516,7 +534,8 @@ impl WorkerPlugin {
     }
     /// The scan helper's listing (RFC 0005): the plugin's provider never runs in the worker, nor in this process.
     pub fn presets(&self) -> Result<Vec<(String, String)>, Failure> {
-        crate::plugin::scan_presets(&self.descriptor.path.to_string_lossy(), &self.descriptor.id.to_string_lossy())
+        let (path, id) = self.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
+        crate::plugin::scan_presets(&path, &id)
     }
     pub fn parameter_value(&self, id: u32) -> f64 {
         self.node.parameter_value(id)

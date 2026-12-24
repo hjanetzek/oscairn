@@ -391,6 +391,21 @@ namespace oscairn
         controllers_->invalidate();
     }
 
+    void Session::setPlayView(const std::string& view)
+    {
+        if(!view.empty() && view != "mixer" && view != "controls" && view != "both") throw std::invalid_argument("a Play view is mixer, controls or both");
+        play_.view = view;
+    }
+
+    void Session::setPlayLabel(const std::string& control, const std::string& label)
+    {
+        if(!validPhysicalControl(control)) throw std::invalid_argument("a label names a physical control (fader:1)");
+        if(label.size() > MaxPlayLabel || std::any_of(label.begin(), label.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; })) throw std::invalid_argument("a label is up to 64 bytes with no control characters");
+        if(label.empty()) { play_.labels.erase(control); return; }
+        if(play_.labels.size() >= MaxPlayLabels && !play_.labels.count(control)) throw std::invalid_argument("a Performance labels at most 256 controls");
+        play_.labels[control] = label;
+    }
+
     PartInput Session::inputFor(const Part& part, const std::vector<AssignmentOverride>& assignments) const
     {
         auto in = part.input;

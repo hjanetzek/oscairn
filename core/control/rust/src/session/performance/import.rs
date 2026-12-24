@@ -156,6 +156,7 @@ impl Session {
                 "unlinked",
                 "physicalControls",
                 "input",
+                "play",
                 "lock",
             ],
         )?;

@@ -2,8 +2,8 @@
 // RFC 0045's load guard: with no budget set the graph still gives notes up before a worker's block
 // is missed. Two parts, each a voice fixture in a worker of its own (each a lane), on a real-time
 // thread paced at the period: part A holds more notes than its worker's allowance has time for,
-// part B a few. Without the guard A's worker misses blocks or is restarted as too slow (its notes
-// lost); with it A's notes give way (by the budget's order), A's worker is not restarted, misses
+// part B a few. Without the guard A's worker misses blocks;
+// with it A's notes give way (by the budget's order), A's worker is not restarted, misses
 // (almost) none once the first are given up and its blocks fit the allowance, and B, on its own
 // lane, loses nothing. The same with a CPU budget set as the standalone app's profiles set it (75% of a
 // block, more than the allowance): the allowance still bounds the lane. Usage: voice-fixture
@@ -152,7 +152,7 @@ int main(int argc,char** argv){try{
     for(const auto* r:{&open,&guarded,&budgeted})
         std::printf("%s: A missed %llu blocks after block %u, restarted %llu times, last block %.0f us; A gave up %llu notes (%llu choked), B %llu\n",r==&open?"no guard":r==&guarded?"guard":"guard, 75% budget",(unsigned long long)r->misses,settle,(unsigned long long)r->restarts,r->last,
             (unsigned long long)r->stolen,(unsigned long long)r->chokes,(unsigned long long)r->bStolen);
-    if(timing)check(open.misses>50 || open.restarts>0,"without the guard A's worker misses blocks, or is restarted as too slow and its notes are lost");
+    if(timing)check(open.misses>50,"without the guard A's worker misses blocks: "+std::to_string(open.misses));
     auto spiked=[&](const char* spike,uint64_t injected){
         Seen r;std::exception_ptr error;
         std::thread([&]{worker::makeRealtime(frames/48000.0*1e6);try{r=firstGiveUp(argv[1],spike,injected);}catch(...){error=std::current_exception();}}).join();

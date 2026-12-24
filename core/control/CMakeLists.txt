@@ -1,7 +1,7 @@
 # RFC 0041 step 4: the control library, its JSON layer and the control socket build with MSVC too, with the tests below
 # that need no plugin worker and nothing else still POSIX's; those that do stay behind OSCAIRN_POSIX_HOST.
 set(oscairn_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/item_choice.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
+add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/item_choice.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/backup.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
@@ -173,6 +173,7 @@ endif()
 set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_envelope.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/hardware_audio.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/capture_recording.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/factory_reset.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/trust_keys_setlists.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/items.txt"
@@ -188,6 +189,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
     list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/pads.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/backup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sharing.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/wires_edit.txt"
@@ -206,6 +208,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_select.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/play.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/key.txt"
@@ -244,10 +247,11 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/version_move_choices.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/widget-data.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/ui_tabs.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_kept.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_parts.txt")
-    # POSIX only: on Windows the fixture's slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) does not take hold in this replay,
-    # so the load ends before the requests it should refuse (#23).
+    # POSIX only: on Windows the fixture did not see the slow load (KICK_FIXTURE_SLOW_LOAD_ONCE) the Rust driver sets, so the
+    # load ended before the requests it should refuse. It reads it now (Fixture.cpp's variable); not tried there since (#23).
     if(NOT WIN32)
         list(APPEND control_rust_transcripts
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_not_blocked.txt"

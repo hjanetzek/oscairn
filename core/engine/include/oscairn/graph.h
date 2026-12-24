@@ -313,7 +313,12 @@ namespace oscairn
         /// parameter's value as a fraction of its range; a relative one gets a CLAP_EVENT_PARAM_MOD
         /// of it, the last curve unclamped, its shift -0.5 plus the other relative targets' offsets
         /// on that parameter (the modulation's sum, around the parameter's own value, which stays
-        /// where it is).
+        /// where it is). With graphOutput as its target it reaches a live gain (setLiveGain): `param` is
+        /// the slot, with gainMute its mute (from .5 up), and the gain moves there over 3 ms from the
+        /// event's sample, in every route that names the slot; whichever set the level or the mute last,
+        /// a lane or setLiveGain, holds it. One whose lane's plugin hears what the gain scales would be a
+        /// cycle: it is left out of the plan.
+        static constexpr uint32_t gainMute = 0x100;
         struct ControlTarget
         {
             NodeId target = 0; clap_id param = 0;
@@ -431,7 +436,8 @@ namespace oscairn
         static constexpr uint32_t liveGains = 256;
         static constexpr uint32_t liveRampUnchanged = UINT32_MAX; // a request's code: none pending
         static constexpr uint32_t liveRampJump = UINT32_MAX - 1;   // the next block starts at the target
-        /// ramp false: the next block starts at the new gain (a slot just given to a part).
+        /// ramp false: the next block starts at the new gain (a slot just given to a part). A muted fader's
+        /// gain is its level negative (silent), so a lane that lifts the mute knows the level.
         void setLiveGain( uint32_t slot, float gain, bool ramp = true ) noexcept
         {
             if( !slot || slot >= liveGains ) return;
@@ -450,11 +456,15 @@ namespace oscairn
             liveRampFrom_[slot].store( from, std::memory_order_relaxed ); // published by the word's release
             publishLive( slot, to, std::min( frames, liveRampJump - 1 ), false );
         }
-        float liveGain( uint32_t slot ) const noexcept { return slot < liveGains ? liveTargetOf( live_[slot].load( std::memory_order_relaxed ) ) : 1.f; }
+        float liveGain( uint32_t slot ) const noexcept { return slot < liveGains ? std::max( 0.f, liveTargetOf( live_[slot].load( std::memory_order_relaxed ) ) ) : 1.f; }
+        /// As liveGain, one a lane moves where the lane has it (any thread but the audio thread's own use: control thread).
+        float liveGainPlaying( uint32_t slot ) const noexcept { return slot < liveGains && laneSlots_.count( uint8_t( slot ) ) ? livePlaying_[slot].load( std::memory_order_relaxed ) : liveGain( slot ); }
         /// Audio thread, during or after process(): a slot's gain at this block's start and end, as
         /// routes ramp it (a recording's post-fader tap follows the same ramp).
         float liveGainFrom( uint32_t slot ) const noexcept { return slot < liveGains ? liveFrom_[slot] : 1.f; }
         float liveGainTo( uint32_t slot ) const noexcept { return slot < liveGains ? liveTo_[slot] : 1.f; }
+        /// A slot a lane moves, at each sample of that block; null: linear from liveGainFrom to liveGainTo.
+        const float* liveGainCurve( uint32_t slot ) const noexcept;
 
         /// A parameter's new value, plain and within its range, for the node's plugin at sample 0
         /// of the next block, among the events the graph hands it (as parameter-target lanes'
@@ -647,6 +657,7 @@ namespace oscairn
         uint32_t nextNoteId_=0; // audio thread; IDs are never reused within this graph
         std::map<std::pair<NodeId, uint32_t>, std::pair<NodeId, clap_id>> paramTargets_; // (source, lane) -> (target, param)
         ControlTargets controlTargets_; // see setControlTargets
+        std::set<uint8_t> laneSlots_; // control thread: the live gains they move
 
         std::array<MidiMessage, maxMidiOut> midiOut_{}; // audio thread
         uint32_t midiOutCount_ = 0;
@@ -688,6 +699,8 @@ namespace oscairn
                     return;
         }
         std::array<float, liveGains> liveFrom_{}, liveTo_{};    // audio thread: each slot at the last block's start and this one's
+        std::array<float, liveGains> liveSet_{};                // audio thread: each slot as setLiveGain gave it, a muted one negative
+        std::array<std::atomic<float>, liveGains> livePlaying_{}; // see liveGainPlaying: written by the audio thread
         std::array<uint32_t, liveGains> liveRemaining_{};            // audio thread: frames left in an active multi-block ramp
         struct QueuedParameter { NodeId node = 0; uint32_t param = 0; double value = 0; bool modulation = false; }; // see queueParameter, queueModulation
         bool queue( const QueuedParameter& q ) noexcept;

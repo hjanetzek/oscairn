@@ -127,7 +127,8 @@ typedef struct
     bool preset_discovery;
 } oscairn_clap_descriptor;
 /* What oscairn_clap_describe tells: the descriptor first, then its features, presets and param-target lanes,
- * the audio ports (inputs, then outputs) and the parameters, each list in order. */
+ * the audio ports (inputs, then outputs), the parameters, and the pages, tabs and value icons it declares
+ * (kick::clap::Editor), each list in order. */
 typedef struct
 {
     void* context;
@@ -137,6 +138,8 @@ typedef struct
     void (*lane)(void* context, uint32_t number, const char* name);
     void (*port)(void* context, bool input, const oscairn_clap_port* port);
     void (*parameter)(void* context, const oscairn_clap_parameter* parameter);
+    void (*tab)(void* context, uint32_t id, uint32_t parent, const char* name);
+    void (*editor)(void* context, uint32_t parameter, uint32_t tab, const uint8_t* icons, uint32_t icon_count);
 } oscairn_clap_description;
 typedef void (*oscairn_clap_text)(void* context, const char* text, size_t size);
 /* Failures */

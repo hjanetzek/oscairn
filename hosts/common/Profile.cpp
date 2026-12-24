@@ -105,14 +105,6 @@ namespace oscairn::standalone
         if(d.rate) config.setOption("--sample-rate", std::to_string(d.rate));
     }
 
-    // shortcut: RFC 0025's illustrative figures, not measured; measure each app on each profile and read them from manifests (step 8).
-    int Profile::appMemory(const std::string& app)
-    {
-        static const std::map<std::string, int> own{{"oscairn.performance", 150}, {"oscairn.library", 120}, {"oscairn.setlist", 60}, {"oscairn.recordings", 100}};
-        const auto it = own.find(app);
-        return it == own.end() ? 0 : it->second;
-    }
-
     Profile Profile::parse(const std::string& json)
     {
         require(json.size() <= maxProfileBytes, "larger than 64 KiB");
@@ -435,13 +427,11 @@ namespace oscairn::standalone
             for(const auto& a : p.alwaysAvailable) require(p.offers(a), "alwaysAvailable names an app in apps: " + a);
         }
         else for(const auto* a : {"oscairn.performance", "oscairn.library"}) if(p.offers(a)) p.alwaysAvailable.push_back(a);
-        // RFC 0024: the OS, the floor and the always-available apps' reservations must fit its memory.
+        // RFC 0024: the OS and the floor must fit its memory (setUpSession adds what the apps' manifests reserve).
         if(p.memoryClasses())
         {
-            int64_t need = int64_t(p.compute.osMemory) + p.compute.performanceMemory;
-            for(const auto& a : p.alwaysAvailable) need += appMemory(a);
-            require(need <= p.compute.memory, "osMemory, performanceMemory and the always-available apps' reservations (" + std::to_string(need) +
-                                              " MiB) exceed memory (" + std::to_string(p.compute.memory) + " MiB)");
+            const int64_t need = int64_t(p.compute.osMemory) + p.compute.performanceMemory;
+            require(need <= p.compute.memory, "osMemory and performanceMemory (" + std::to_string(need) + " MiB) exceed memory (" + std::to_string(p.compute.memory) + " MiB)");
         }
         if(const auto& v = root["repositories"]; !v.isVoid())
         {

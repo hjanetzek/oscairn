@@ -810,8 +810,19 @@ namespace oscairn
                     {
                         // As Graph::process ramps a route's live gains, so the tap matches what plays.
                         float start = 1, end = 1;
-                        for(const auto slot : s.live) if(slot) { start *= graph.liveGainFrom(slot); end *= graph.liveGainTo(slot); }
+                        std::array<const float*, 4> curves{};
+                        size_t lanes = 0;
+                        for(const auto slot : s.live) if(slot)
+                        {
+                            if(const auto* curve = graph.liveGainCurve(slot)) curves[lanes++] = curve;
+                            else { start *= graph.liveGainFrom(slot); end *= graph.liveGainTo(slot); }
+                        }
                         const float step = (end - start) / float(frames);
+                        if(lanes)
+                        {
+                            for(uint32_t k = 0; k < frames; ++k) { float g = s.gain * (start + step * float(k + 1)); for(size_t c = 0; c < lanes; ++c) g *= curves[c][k]; to[k] += from[k] * g; }
+                            continue;
+                        }
                         if(start != end) for(uint32_t k = 0; k < frames; ++k) { const float g = s.gain * (start + step * float(k + 1)); to[k] += from[k] * g; }
                         else { const float g = s.gain * end; for(uint32_t k = 0; k < frames; ++k) to[k] += from[k] * g; }
                         continue;

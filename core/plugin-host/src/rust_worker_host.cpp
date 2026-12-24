@@ -153,7 +153,6 @@ namespace oscairn
         }
         const oscairn_worker_host_calls calls{
             [](void* t, uint32_t which, int64_t ns, int64_t at, int64_t cpu) { measurement(t, which).record(ns, at, cpu); },
-            [](void* t) { return static_cast<WorkerTiming*>(t)->starts.load(std::memory_order_relaxed); },
             [](void* t) { static_cast<WorkerTiming*>(t)->warmUp(); },
 #ifdef OSCAIRN_COST_COUNTERS
             [](void* t, uint32_t which, uint64_t n) {
@@ -189,6 +188,7 @@ namespace oscairn
                 voiceBudget_ = r.u8(); honorsVolume_ = r.u8();
                 sysexIn_ = r.u8(); sysexOut_ = r.u8();
                 wants_ = r.u8();
+                descriptor_.editor = readEditor(r);
                 revision_ = oscairn_worker_host_parameter_revision(node_);
             }
             ~RustWorkerHost() override { oscairn_worker_host_free(node_); }
@@ -208,7 +208,7 @@ namespace oscairn
                     std::string blob;
                     if(!oscairn_worker_host_parameters(node_, keep, &blob)) return;
                     Reader r; r.data = std::move(blob);
-                    try { parameters_ = readParameters(r); revision_ = revision; } catch(const std::exception&) {}
+                    try { auto parameters = readParameters(r); descriptor_.editor = readEditor(r); parameters_ = std::move(parameters); revision_ = revision; } catch(const std::exception&) {}
                 }
             }
             uint64_t parameterRevision() const noexcept override { return revision_; } // moves once parameters_ holds the rescan
@@ -432,6 +432,8 @@ namespace oscairn
 
     void setPluginCost(const std::string& pluginId, double share) { oscairn_worker_host_set_plugin_cost(pluginId.data(), pluginId.size(), share); }
     size_t checkWorkers() { return oscairn_worker_host_check_workers(); }
+    void joinEngineCgroup() { oscairn_worker_host_join_engine_cgroup(); }
+    void orderMemory(const std::vector<const void*>& opportunistic) { oscairn_worker_host_order_memory(opportunistic.data(), opportunistic.size()); }
     void prestartWorkers(double sampleRate, uint32_t maxFrames, size_t count)
     {
         const auto& policy = placementPolicy();

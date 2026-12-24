@@ -133,19 +133,21 @@ namespace oscairn
     // `steps` (an encoder's turn, or a pair of buttons' press of 1 and -1), confirm the item under it,
     // or cancel; or step by `steps` (a pair of buttons for a screen's own previous and next, the FANTOM's DEC and INC: a
     // screen without its own takes it as a move); or open the app switcher (Apps). `pane` counts the list panes on screen from the left (0); -1: the pane last touched.
+    // Number and Bank call up a Performance of the setlist open (#21): a numbered button, its number from 1 in `pane`, and
+    // the button that makes the next number a bank's.
     // Which control produces which is the device's panel map (`navigate`); the app knows only these.
     struct Navigation
     {
-        enum class Action { Move, Confirm, Cancel, Step, Apps } action = Action::Move;
+        enum class Action { Move, Confirm, Cancel, Step, Apps, Number, Bank } action = Action::Move;
         int pane = -1;
         int steps = 1;
         bool operator==( const Navigation& ) const = default;
     };
     // A navigation's key in ControllerState::navigation: "move", "confirm", "cancel", "step", "apps", and with a pane
-    // "move:0", "confirm:1".
+    // "move:0", "confirm:1"; "number:5" and "bank".
     inline std::string navigationKey( Navigation::Action a, int pane )
     {
-        const char* name = a == Navigation::Action::Move ? "move" : a == Navigation::Action::Confirm ? "confirm" : a == Navigation::Action::Step ? "step" : a == Navigation::Action::Apps ? "apps" : "cancel";
+        const char* name = a == Navigation::Action::Move ? "move" : a == Navigation::Action::Confirm ? "confirm" : a == Navigation::Action::Step ? "step" : a == Navigation::Action::Apps ? "apps" : a == Navigation::Action::Number ? "number" : a == Navigation::Action::Bank ? "bank" : "cancel";
         return pane < 0 ? std::string( name ) : std::string( name ) + ':' + std::to_string( pane );
     }
     inline std::optional<std::pair<Navigation::Action, int>> parseNavigationKey( const std::string& key )
@@ -164,6 +166,8 @@ namespace oscairn
         if( name == "cancel" ) return std::pair{ Navigation::Action::Cancel, pane };
         if( name == "step" ) return std::pair{ Navigation::Action::Step, pane };
         if( name == "apps" ) return std::pair{ Navigation::Action::Apps, pane };
+        if( name == "number" ) return std::pair{ Navigation::Action::Number, pane };
+        if( name == "bank" ) return std::pair{ Navigation::Action::Bank, pane };
         return std::nullopt;
     }
     class ControllerMapping

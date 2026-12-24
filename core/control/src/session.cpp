@@ -759,6 +759,7 @@ namespace oscairn
     {
         // Only levels and mutes changed since the last commit: their live gains have them already.
         // A control driven by a lane follows the tree as it is now (RFC 0011's flattening).
+        compileLaneFaders();
         const bool controls = stageControls();
         const bool live = std::exchange( liveEdit_, false ) && !staged_ && !controls, mute = std::exchange( liveMute_, false );
         if( !live ) graph_.commit(std::exchange(rampGains_, false));
@@ -906,6 +907,7 @@ namespace oscairn
         }
         measure();
         pollPressure();
+        orderMemory();
         if( !staged_ ) record(); // changes that need no commit (scenes, controls, pads) are steps too
         advanceScenes();
         for( const auto& [node,name] : nodes_ )

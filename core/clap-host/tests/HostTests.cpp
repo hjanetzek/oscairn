@@ -282,7 +282,29 @@ int main(int argc, char** argv) {
         auto in5 = in(five);
         check(in5(8).field == OSCAIRN_FIELD_TIME_1 && in5(9).algorithms.size() == 5 && in5(8).seconds == std::vector<double>{.25, 2},
               "draft 5 is still read: its views and its times from seconds()");
+        // The pages, tabs and icons it declares are draft 6's: a draft 5 plugin's members past seconds() are not read.
+        setenv("KICK_FIXTURE_UI_TABS", "1", 1);
+        const auto prefix = load(catalog.plugins[8]);
+        check(prefix && prefix->descriptor().editor.tabs.empty() && prefix->descriptor().editor.params.empty(), "draft 5 has no tabs or icons to read");
         unsetenv("KICK_FIXTURE_UI_DRAFT_5");
+        const auto six = load(catalog.plugins[8]);
+        check(six != nullptr, "load the stepped fixture declaring tabs and icons");
+        using Icons = std::vector<uint8_t>;
+        auto tabs = [&] { std::string s; for (const auto& t : six->descriptor().editor.tabs) s += std::to_string(t.id) + "<" + std::to_string(t.parent) + " " + t.name + ";"; return s; };
+        check(tabs() == "1<0 Tone;11<1 Switch;2<0 Drive;12<1 Modes;", "the pages and tabs in the plugin's order, without the entry it has none for");
+        const auto placed = six->descriptor().editor.params;
+        check(placed.size() == 3 && placed[0].id == 7 && placed[0].tab == 1 && placed[0].icons.empty() && placed[1].id == 8 && placed[1].tab == 11 && placed[1].icons.empty(),
+              "a parameter on a page and one on a tab, no icons asked for a continuous one; one placed nowhere is left out");
+        check(placed[2].id == 9 && placed[2].tab == 12 && placed[2].icons == Icons{OSCAIRN_ICON_SINE, OSCAIRN_ICON_SAW, 0, OSCAIRN_ICON_NOISE, 0}, "an icon per value; none for one the host does not know and one not given");
+        // An info rescan, as a model load makes: the new default and tab name are taken in place, the value kept.
+        auto in6 = in(six);
+        check(in6(8).defaultValue == 0, "the Toggle's default at first");
+        const auto was = six->parameterRevision();
+        check(six->setParameter(9, 3) && render(*six, out, 64, nullptr, 0), "choose mode 3");
+        for (int i = 0; i < 4; ++i) { six->service(); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+        check(six->parameterRevision() > was && in6(8).defaultValue == 1 && six->parameterValue(8) == 0, "an info rescan brings the mode's default and keeps the value");
+        check(tabs() == "1<0 Tone;11<1 Switch;2<0 Drive;12<1 Mode 3;", "and the tabs are read again");
+        unsetenv("KICK_FIXTURE_UI_TABS");
     }
     {
         setenv("KICK_FIXTURE_LATE_FUNCTIONS", "1", 1);
