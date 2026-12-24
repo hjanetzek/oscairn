@@ -580,7 +580,7 @@ for how in reads fails; do
 	OSCAIRN_PROC=$live OSCAIRN_SYS=$bundle/nosys "$bundle/oscairn-fantom-stop" > /dev/null 2>&1
 	sleep 1
 done
-rm -rf "$bundle/usr/bin" "$bundle/reader-fails"
+rm -f "$bundle/usr/bin/oscairn-log" "$bundle/usr/bin/oscairn-ui" "$bundle/reader-fails"
 check "start, a UI crash loop, a stop and a start again left the bundle's data folder untouched" "[ \"\$(snap '$data')\" = \"\$before\" ]"
 cp "$bundle/usr/bin/oscairn-panel-holder" "$live/77/exe"
 out=$(OSCAIRN_PROC=$live "$bundle/oscairn-fantom-start" --dry-run 2>&1)

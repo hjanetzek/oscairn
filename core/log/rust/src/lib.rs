@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A ring's size: the engine's and the shell's, and each worker's.
@@ -344,8 +343,8 @@ pub fn set_debug(folder: &Path, on: bool) -> std::io::Result<()> {
     }
 }
 
-/// How a source is called: changed once a worker is given its plugin.
-pub type Name = Arc<Mutex<String>>;
+/// How a source is called, asked for each time: it changes once a worker is given its plugin.
+pub type Name = Box<dyn Fn() -> String + Send>;
 /// A worker's, by the plugin it runs. An ID is a plugin's own text: what is no file name's is "_".
 pub fn worker_name(plugin: &str) -> String {
     let id: String = plugin.chars().take(100).map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect();
@@ -373,7 +372,7 @@ impl Capture {
         Capture { folder: folder.into(), name, pid, line: Vec::new(), cut: false, second: now, lines: 0, dropped: 0, minute: now, problems: 0 }
     }
     fn name(&self) -> String {
-        self.name.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        (self.name)()
     }
     /// What the process wrote next, in whatever pieces it came.
     pub fn take(&mut self, bytes: &[u8]) {
@@ -609,7 +608,8 @@ fn urgent(pending: &Path) -> bool {
 /// The log reader's whole work (`oscairn-ui --log SOURCE`): `from` into the ring of `source` until it ends, and the disk kept.
 pub fn run(from: impl Read + Send + 'static, folder: &Path, logs: &Path, source: &str, pid: u32, version: &str, echo: bool) {
     let mut keeper = Keeper::new(folder, logs, version);
-    let capture = Capture::new(folder, Arc::new(Mutex::new(source.into())), pid);
+    let name = source.to_string();
+    let capture = Capture::new(folder, Box::new(move || name.clone()), pid);
     let reader = std::thread::spawn(move || capture.run(from, echo));
     while !reader.is_finished() {
         keeper.tick(Instant::now());

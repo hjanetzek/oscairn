@@ -16,7 +16,8 @@ impl Dir {
         self.0.join("Logs")
     }
     fn capture(&self, name: &str) -> Capture {
-        Capture::new(&self.ram(), Arc::new(Mutex::new(name.into())), 7)
+        let name = name.to_string();
+        Capture::new(&self.ram(), Box::new(move || name.clone()), 7)
     }
     fn keeper(&self) -> Keeper {
         Keeper::new(&self.ram(), &self.logs(), "0.0.1")
