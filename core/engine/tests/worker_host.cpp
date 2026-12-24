@@ -5,6 +5,7 @@
 // in the worker reaches the engine.
 //   oscairn-worker-host-test WORKER PLUGIN.clap [PLUGIN.clap...]
 //   oscairn-worker-host-test WORKER PLUGIN.clap editing
+//   oscairn-worker-host-test WORKER PLUGIN.clap tabs
 #include <oscairn/plugin_host.h>
 #include <oscairn/assets.h>
 #include <oscairn-clap/ui.h>
@@ -14,7 +15,6 @@
 #include <csignal>
 #include <cstring>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -212,14 +212,15 @@ void allowance(const std::string& worker, const std::string& fixture)
 
 // The stepped fixture's mode 3 hides its Toggle with an info rescan, which the plugin's host takes
 // in place; through the worker the engine's side sees the new info and a new revision.
-void rescan(const std::string& worker, const std::string& fixture)
+// With `tabs` the fixture declares pages, tabs and icons, and its mode 3 has a default of its own (#175); its worker is killed at the end.
+void rescan(const std::string& worker, const std::string& fixture, bool tabs = false)
 {
     constexpr uint32_t frames = 64;
-    setenv("KICK_FIXTURE_UI_TABS", "1", 1); // the worker's too: it declares pages, tabs and icons, and mode 3 its own default
+    if(tabs) setenv("KICK_FIXTURE_UI_TABS", "1", 1); // the worker's too
     auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", 48000, frames, oscairn::ProcessingMode::Offline);
     auto lastTab = [&] { const auto& t = remote->descriptor().editor.tabs; return t.size() == 4 ? std::to_string(t[3].id) + "<" + std::to_string(t[3].parent) + " " + t[3].name : std::string(); };
     const auto placed = remote->descriptor().editor.params;
-    check(lastTab() == "12<1 Modes" && placed.size() == 3 && placed[0].tab == 1 && placed[2].id == 9 && placed[2].tab == 12 &&
+    if(tabs) check(lastTab() == "12<1 Modes" && placed.size() == 3 && placed[0].tab == 1 && placed[2].id == 9 && placed[2].tab == 12 &&
           placed[2].icons == std::vector<uint8_t>{OSCAIRN_ICON_SINE, OSCAIRN_ICON_SAW, 0, OSCAIRN_ICON_NOISE, 0}, "the declared pages, tabs and icons cross the worker");
     auto toggle = [&] { for(const auto& p : remote->parameters()) if(p.id == 8) return p; return kick::clap::Parameter{}; };
     const auto revision = remote->parameterRevision();
@@ -232,15 +233,10 @@ void rescan(const std::string& worker, const std::string& fixture)
     for(int i = 0; i < 50 && remote->parameterRevision() == revision; ++i) { remote->service(); usleep(2000); }
     check(remote->parameterRevision() != revision && (toggle().flags & CLAP_PARAM_IS_HIDDEN) && toggle().group == 5 && remote->parameterValue(9) == 3,
           "the rescan in the worker hides the Toggle on the engine's side, with a new revision");
+    if(!tabs) return;
     check(toggle().defaultValue == 1 && remote->parameterValue(8) == 0 && lastTab() == "12<1 Mode 3", "with the mode's default and tabs");
     // Its worker killed: the one started again describes the plugin as the first did, so it is the same plugin, declared tabs included.
-    int killed = 0; // not by pkill, whose shell has the pattern in its own command line and is killed with it on Linux
-    if(FILE* list = popen(("pgrep -P " + std::to_string(getpid()) + " -f oscairn-plugin-worker").c_str(), "r"))
-    {
-        for(char line[32]; std::fgets(line, sizeof line, list);) if(kill(std::atoi(line), SIGKILL) == 0) ++killed;
-        pclose(list);
-    }
-    check(killed > 0, "a worker to kill");
+    check(::kill(pid_t(remote->workerPid()), SIGKILL) == 0, "its worker killed");
     for(int i = 0; i < 1500 && remote->statistics().restarts == 0; ++i) usleep(2000);
     check(remote->statistics().restarts == 1 && remote->failure().empty(), "a plugin that declares tabs is restarted: " + remote->failure());
     unsetenv("KICK_FIXTURE_UI_TABS");
@@ -397,6 +393,7 @@ int main(int argc, char** argv)
     if(argc < 4) { std::fprintf(stderr, "usage: %s WORKER PLUGIN... SIZE-HOSTILE-WORKER\n", argv[0]); return 2; }
     try
     {
+        if(std::string(argv[3]) == "tabs") { rescan(argv[1], argv[2], true); return failures ? 1 : 0; } // apart, as editing is
         if(std::string(argv[3]) == "editing") { editing(argv[1], argv[2]); return failures ? 1 : 0; } // apart: worker-host's transcripts are held to recorded ones
         libraryRoot(argv[1], argv[2]); renderMode(argv[1], argv[2]); sleeping(argv[1], argv[2]); roundTrips(argv[1], argv[2]); allowance(argv[1], argv[2]); rescan(argv[1], argv[2]); window(argv[1], argv[2]); for(int i = 2; i < argc - 1; ++i) compare(argv[1], argv[i]); hostileSizes(argv[argc - 1], argv[2]);
     }
