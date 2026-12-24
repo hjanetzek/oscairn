@@ -26,6 +26,7 @@ pub use instance::{general, note_plugin_load, plugin_instances_loaded, precise, 
 pub use bindings::{oscairn_clap_assets, oscairn_clap_statistics, OSCAIRN_CLAP_INVALID_ARGUMENT as INVALID_ARGUMENT};
 /// The window events of a process with no event loop of its own, on its main thread (kick::clap::runWindowEvents).
 pub use window::run_events as run_window_events;
+pub use window::{set_provider as set_window_provider, Provider as WindowProvider};
 use host::*;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
