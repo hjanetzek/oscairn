@@ -48,7 +48,7 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
             "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
             "params.text" => json!({"text": "t"}),
             "controllers.view" => json!({"accepted": true}),
-            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" => json!({}),
+            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" | "controllers.sceneSelect" => json!({}),
             "edit.history" => json!({"undo": "", "redo": ""}),
             _ => return r,
         };
@@ -353,7 +353,7 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
             "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
             "params.text" => json!({"text": "t"}),
             "controllers.view" => json!({"accepted": true}),
-            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" => json!({}),
+            "unsubscribe" | "subscribe" | "assignments.get" | "play.get" | "controllers.sceneSelect" => json!({}),
             "edit.history" => json!({"undo": "", "redo": ""}),
             _ => return r,
         };

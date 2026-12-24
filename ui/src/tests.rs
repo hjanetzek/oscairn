@@ -1619,7 +1619,7 @@ fn next_edit(f: &mut Fixture) -> serde_json::Value {
             Some("parts.meters") => f.reply(&r, json!({"result": {"meters": []}})),
             Some("edit.history") => f.reply(&r, json!({"result": {"undo": "", "redo": ""}})),
             Some("controllers.view") => f.reply(&r, json!({"result": {"accepted": true}})), // what the knob row tells the engine
-            Some("assignments.get" | "play.get") => f.reply(&r, json!({"result": {}})), // what the controls panel shows
+            Some("assignments.get" | "play.get" | "controllers.sceneSelect") => f.reply(&r, json!({"result": {}})), // what the controls panel and the scene row show
             // The JUCE strip commits after a level, solo or master edit; counted, answered.
             Some("graph.commit") => {
                 COMMITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
