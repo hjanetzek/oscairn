@@ -19,7 +19,7 @@ pub mod state;
 mod window;
 
 use bindings::*;
-pub use host::{resolve_store_asset, resolve_store_asset_hashed, Descriptor, Editor, Failure, Host, Parameter, Port, TransportWatch, MAX_AUDIO_CHANNELS};
+pub use host::{resolve_store_asset, resolve_store_asset_hashed, set_task_runner, Descriptor, Editor, Failure, TaskRunner, Host, Parameter, Port, TransportWatch, MAX_AUDIO_CHANNELS};
 pub use more::FeedValues;
 pub use instance::{general, note_plugin_load, plugin_instances_loaded, precise, preset_uri, Instance, StandInPlugin, Statistics};
 /// For Rust callers of Instance: the asset table a plugin resolves through, and the failure kind that is a bad argument.
