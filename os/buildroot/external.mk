@@ -30,6 +30,15 @@ UTIL_LINUX_LIBS_IGNORE_CVES += CVE-2026-13595
 
 # Fixed in GCC 14 and so in 15.3 (GCC's commit 3e4afea3b192); the NVD gives a date where a version belongs.
 GCC_FINAL_IGNORE_CVES += CVE-2023-4039
+# The same GCC built to build the images, under its own names.
+HOST_GCC_INITIAL_IGNORE_CVES += CVE-2023-4039
+HOST_GCC_FINAL_IGNORE_CVES += CVE-2023-4039
+
+# A build tool, never on a device. Each needs a crafted grammar: one names the program `bison --html` runs
+# (56389), one names where the output is written (56390). Bison reads only the grammars of the packages it
+# builds, from their source archives, which Buildroot checks by hash. Fixed by Bison's commits 3169c1e7a2 and
+# 8d101c19d4, which the NVD names without a release.
+HOST_BISON_IGNORE_CVES += CVE-2026-56389 CVE-2026-56390
 
 # Each needs its own program handed to the interpreter: a crafted awk program (38753) or shell script (38754, 38755).
 # Whoever can do that already runs commands. Nothing in an image passes text from outside to awk or sh as a
