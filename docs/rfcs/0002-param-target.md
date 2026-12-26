@@ -195,4 +195,4 @@ on the way and nothing allocated; then saved and loaded, the lane taken away, a 
 
 The two-track sequencer exposes global (default) and channel-scoped locks. The desktop
 Brightness locks action selects channel scope; generic LV2 control ports need global
-scope. The graph does not silently widen a channel address into a global change. See [the parameter contract](../../plugins/README.md#step-sequencer-020).
+scope. The graph does not silently widen a channel address into a global change. See [the parameter contract](../../plugins/README.md#step-sequencer-021).

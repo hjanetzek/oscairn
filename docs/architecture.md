@@ -515,7 +515,8 @@ Mappings select the intended behavior per assignment:
 - **Relative:** apply encoder movement to the destination's known value, maintaining
   independent values for each destination across banks. Convert to absolute MIDI
   CC only at an output that requires it. Relative MIDI encodings are decoded by
-  the controller adapter.
+  the controller adapter. A stepped destination (a switch, a choice) moves one
+  whole step per detent, at least one step a message, clamped to its ends (#929).
 
 **Plugins may request direct position input, accepted mapped input, or both.**
 Ordinary plugin parameters receive accepted changes and need no takeover awareness.
