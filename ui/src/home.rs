@@ -93,6 +93,11 @@ pub struct Home {
 }
 
 impl Home {
+    /// Whether the profile offers the shell's own app `id`.
+    pub fn offers(&self, id: &str) -> bool {
+        self.built_in.iter().any(|a| a.id == id)
+    }
+
     /// The apps `offered` names (the profile's; none: a computer's, every one), `columns` across.
     pub fn new(offered: &[String], columns: usize) -> Home {
         let built_in: Vec<App> = APPS

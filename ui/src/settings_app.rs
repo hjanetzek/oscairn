@@ -149,6 +149,8 @@ pub struct Ctx {
     pub theme: Option<crate::theme::Loaded>,
     /// The top bar's meters now, to show.
     pub meters: Option<MeterSettings>,
+    /// The top bar's shortcuts now (#942), to show.
+    pub shortcuts: Option<Vec<&'static str>>,
     /// The control popup turned on or off (the Start page's switch, issue #513), to show now.
     pub popup: Option<bool>,
     /// The person's Tab placement chosen (the Appearance page), to show now.
@@ -461,6 +463,11 @@ impl Screen {
     /// theme in the window runs the screens' handlers, which the shell cannot be inside of.
     pub fn take_look(&mut self) -> (Option<crate::theme::Loaded>, Option<MeterSettings>, Option<bool>, Option<crate::TabPlacement>) {
         (self.ctx.theme.take(), self.ctx.meters.take(), self.ctx.popup.take(), self.ctx.placement.take())
+    }
+
+    /// The top bar's shortcuts chosen, to show.
+    pub fn take_shortcuts(&mut self) -> Option<Vec<&'static str>> {
+        self.ctx.shortcuts.take()
     }
 
     /// The work the pages asked for, to run on a thread; `worked` takes what it brings.

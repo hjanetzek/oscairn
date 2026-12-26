@@ -359,13 +359,16 @@ pub struct TopBarPage {
     /// The choice of each meter, by `KEYS`.
     cpu: usize,
     ram: usize,
+    /// The shortcuts after the open apps (#942), app ids in order.
+    shortcuts: Vec<&'static str>,
     failure: String,
-    asking: Option<bool>,
+    /// The row whose choices are asked.
+    asking: Option<usize>,
 }
 
 impl TopBarPage {
     pub fn new(folder: Option<PathBuf>) -> TopBarPage {
-        TopBarPage { folder, cpu: 0, ram: 0, failure: String::new(), asking: None }
+        TopBarPage { folder, cpu: 0, ram: 0, shortcuts: crate::settings::SHORTCUTS.to_vec(), failure: String::new(), asking: None }
     }
 
     #[cfg(test)]
@@ -384,12 +387,44 @@ impl TopBarPage {
                 chosen.insert(key.into(), json!(KEYS[i]));
             }
         }
+        if self.shortcuts != crate::settings::SHORTCUTS {
+            chosen.insert("shortcuts".into(), json!(self.shortcuts));
+        }
         Value::Object(chosen)
     }
 
     /// The meters as they are shown with this choice: Bar and percent, the choice over it (`settings::over`).
     pub fn meters(&self) -> MeterSettings {
         crate::settings::over(MeterSettings::default(), &self.document())
+    }
+
+    /// The shortcut rows: one per shortcut, and one more, "None", to add one while an app is left.
+    fn slots(&self) -> usize {
+        (self.shortcuts.len() + 1).min(crate::home::APPS.len())
+    }
+
+    /// Slot `slot` set to `app` (none: emptied): an app already in another slot moves here.
+    fn set_shortcut(&mut self, slot: usize, app: Option<&'static str>) {
+        let list = &mut self.shortcuts;
+        match app {
+            None if slot < list.len() => {
+                list.remove(slot);
+            }
+            None => {}
+            Some(app) => {
+                let at = slot.min(list.len());
+                if at < list.len() {
+                    list[at] = app;
+                } else {
+                    list.push(app);
+                }
+                let mut i = 0;
+                list.retain(|a| {
+                    i += 1;
+                    i - 1 == at || *a != app
+                });
+            }
+        }
     }
 }
 
@@ -399,27 +434,38 @@ fn pick(saved: &Value, key: &str) -> usize {
     (1..KEYS.len()).find(|&i| saved[key].as_str() == Some(KEYS[i])).unwrap_or(0)
 }
 
+fn app_name(id: &str) -> &'static str {
+    crate::home::APPS.iter().find(|a| a.id == id).map_or("None", |a| a.name)
+}
+
 impl Page for TopBarPage {
     fn open(&mut self, _c: &mut Ctx) {
         self.failure.clear();
         let saved: Value = self.file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
         self.cpu = pick(&saved, "cpu");
         self.ram = pick(&saved, "ram");
+        self.shortcuts = crate::settings::shortcuts(&saved);
     }
 
     fn rows(&self) -> Vec<SettingData> {
-        vec![choice("CPU", NAMES[self.cpu]), choice("RAM", NAMES[self.ram])]
+        let mut rows = vec![choice("CPU", NAMES[self.cpu]), choice("RAM", NAMES[self.ram])];
+        rows.extend((0..self.slots()).map(|i| choice(format!("Shortcut {}", i + 1), self.shortcuts.get(i).map_or("None", |id| app_name(id)))));
+        rows
     }
 
     fn info(&self, at: Option<usize>) -> Vec<InfoLine> {
         let mut lines = vec![];
-        if at != Some(1) {
+        if at.is_none() || at == Some(0) {
             lines.push(head("CPU"));
             lines.extend(said("How full the CPU is: the share of each audio block's time the engine takes."));
         }
-        if at != Some(0) {
+        if at.is_none() || at == Some(1) {
             lines.push(head("RAM"));
             lines.extend(said("How much of the device's memory is in use."));
+        }
+        if at.is_none_or(|at| at >= 2) {
+            lines.push(head("Shortcuts"));
+            lines.extend(said("Icons on the top bar after the open apps, in this order: each opens its app where it was left. Choosing an app already in another place moves it here."));
         }
         if !self.failure.is_empty() {
             lines.push(head("Not saved"));
@@ -429,30 +475,36 @@ impl Page for TopBarPage {
     }
 
     fn press(&mut self, at: usize, c: &mut Ctx) {
-        let (which, current) = match at {
-            0 => (false, self.cpu),
-            1 => (true, self.ram),
+        let (title, items) = match at {
+            0 | 1 => {
+                let current = if at == 0 { self.cpu } else { self.ram };
+                (if at == 1 { "RAM".to_string() } else { "CPU".to_string() }, NAMES.iter().enumerate().map(|(i, n)| menu::Item::ticked(*n, i, i == current)).collect())
+            }
+            _ if at - 2 < self.slots() => {
+                let current = self.shortcuts.get(at - 2).copied();
+                let mut items = vec![menu::Item::ticked("None", 0, current.is_none())];
+                items.extend(crate::home::APPS.iter().enumerate().map(|(i, a)| menu::Item::ticked(a.name, i + 1, current == Some(a.id))));
+                (format!("Shortcut {}", at - 1), items)
+            }
             _ => return,
         };
-        self.asking = Some(which);
-        c.menu = Some((if which { "RAM" } else { "CPU" }.into(), NAMES.iter().enumerate().map(|(i, n)| menu::Item::ticked(*n, i, i == current)).collect()));
+        self.asking = Some(at);
+        c.menu = Some((title, items));
     }
 
     fn chosen(&mut self, id: usize, c: &mut Ctx) {
-        let Some(which) = self.asking.take() else { return };
-        if id >= KEYS.len() {
-            return;
-        }
-        if which {
-            self.ram = id;
-        } else {
-            self.cpu = id;
+        let Some(at) = self.asking.take() else { return };
+        match at {
+            0 | 1 if id < KEYS.len() => *(if at == 0 { &mut self.cpu } else { &mut self.ram }) = id,
+            _ if at >= 2 && id <= crate::home::APPS.len() => self.set_shortcut(at - 2, id.checked_sub(1).map(|i| crate::home::APPS[i].id)),
+            _ => return,
         }
         // Stored at once, the file replaced whole (TopBarPage.cpp `save`); shown at once.
         let text = format!("{}\n", self.document());
         let saved = self.file().is_some_and(|f| write_atomic(&f, &text).is_ok());
         self.failure = if saved { String::new() } else { format!("Not saved: {} cannot be written.", self.file().map(|f| f.display().to_string()).unwrap_or_else(|| "the configuration folder".into())) };
         c.meters = Some(self.meters());
+        c.shortcuts = Some(self.shortcuts.clone());
     }
 }
 

@@ -392,3 +392,71 @@ fn one_press_goes_between_the_library_and_the_performance() {
     keys.press("singleTone");
     assert!(ui.global::<NoticeState>().get_open() && screen() == S::Library as i32, "a question is answered first");
 }
+
+fn shortcut_cursor(f: &Fixture) -> Option<String> {
+    f.screen.ui.global::<Bar>().get_shortcuts().iter().find(|s| s.cursor).map(|s| s.label.to_string())
+}
+
+// #941: Back, Home and the open apps are on every screen's bar, each in its place: where one does nothing (Back on Home,
+// Home itself) it is dimmed, not left out, so the title starts at the same place on every screen.
+#[test]
+fn back_home_and_the_open_apps_keep_their_places_on_every_screen() {
+    let mut f = on("bar-icons-fixed", S::Home);
+    let mut places = vec![];
+    for screen in [S::Home, S::Setlist, S::Play, S::Library, S::Settings, S::Recorder] {
+        shell::goto(screen);
+        serve(&mut f, &full());
+        f.screen.frame();
+        places.push((screen, f.screen.ui.get_pill_x()));
+    }
+    assert!(places.iter().all(|p| p.1 == places[0].1), "the title starts at one place: {places:?}");
+    shell::goto(S::Home);
+    let bar = f.screen.ui.global::<Bar>();
+    assert!(!bar.get_back() && !bar.get_home_button(), "on Home, Back and Home are dimmed");
+}
+
+// #941, #942: without touch the dial walks Back, Home, the open apps and the shortcuts (Performance and Library unless the
+// person chose others), in the order drawn; a press on Home goes Home and on a shortcut opens its app. On Home the dimmed
+// Back and Home are no stops: the open apps come first.
+#[test]
+fn the_dial_walks_back_home_the_open_apps_and_the_shortcuts() {
+    let mut f = on("bar-icons-dial", S::Setlist);
+    serve(&mut f, &full());
+    let labels: Vec<String> = f.screen.ui.global::<Bar>().get_shortcuts().iter().map(|s| s.label.to_string()).collect();
+    assert_eq!(labels, ["Performance", "Library"], "the default shortcuts");
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    let bar = || f.screen.ui.global::<Bar>();
+    assert!(bar().get_back_cursor(), "Back first");
+    turn(1);
+    assert!(bar().get_home_cursor() && !bar().get_back_cursor(), "then Home");
+    turn(1);
+    assert!(bar().get_apps_cursor() && !bar().get_home_cursor(), "then the open apps");
+    turn(1);
+    assert_eq!(shortcut_cursor(&f).as_deref(), Some("Performance"));
+    turn(1);
+    assert_eq!(shortcut_cursor(&f).as_deref(), Some("Library"));
+    press();
+    serve(&mut f, &full());
+    assert_eq!(f.screen.ui.get_screen(), S::Library as i32, "a press on the shortcut opens its app");
+    assert!(f.screen.ui.global::<Bar>().get_shortcuts().iter().any(|s| s.label == "Library" && s.here), "the app shown is marked");
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    turn(1);
+    assert!(f.screen.ui.global::<Bar>().get_home_cursor());
+    press();
+    assert_eq!(f.screen.ui.get_screen(), S::Home as i32, "a press on Home goes Home");
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    assert!(f.screen.ui.global::<Bar>().get_apps_cursor(), "on Home the open apps are the first stop");
+}
+
+// #942: a tap on a shortcut opens its app, the Performance app where it was left.
+#[test]
+fn a_tapped_shortcut_opens_its_app_where_it_was_left() {
+    let mut f = on("bar-shortcut-tap", S::Mixer);
+    serve(&mut f, &full());
+    f.screen.ui.global::<Bar>().invoke_shortcut(1);
+    serve(&mut f, &full());
+    assert_eq!(f.screen.ui.get_screen(), S::Library as i32);
+    f.screen.ui.global::<Bar>().invoke_shortcut(0);
+    serve(&mut f, &full());
+    assert_eq!(f.screen.ui.get_screen(), S::Mixer as i32, "the Performance app where it was left");
+}

@@ -157,7 +157,8 @@ used, with the built-in Inter font.
 ## The top bar carries the chrome
 
 Every screen but Home has Back on the bar, and no screen draws a Back button or a title row of its own (a test reads
-the screens' .slint for one). The bar's left side is Home, Back, the open apps (below) and the title: the path of what is open (the
+the screens' .slint for one). The bar's left side is Back (an arrow), Home and the open apps (below), side by side in the
+places a phone has them, then the shortcuts and the title: the path of what is open (the
 Performance's name and scene in a field on Play, where a tap is Save As New; "Keys", "Keys › Insert effects › Chorus",
 "Parts › Mixer" below it), shortened from the left (`… › `), then its last part shrunk to 70% of the type, then cut. Then
 the screen's own actions (the parameter pages' Search, Routing's "+ Plugin", "Parts collapsed" and "Meters", the Mixer's
@@ -165,7 +166,7 @@ strip and send pagers), then Undo, Redo, Save and the rest, then the recording m
 folds all the actions to icons and then into one "More" before it cuts anything; Back and the recording mark stay. "More" is
 an icon button (the three dots, `ellipsis-vertical.svg`, labeled "More" for accessibility) at the right end of the action
 area, directly left of the meters, in the cursor's same order (after the title); the room it gives up goes to the title.
-Without touch: Back is the bar's first cursor stop and the open apps the second, and Cancel (Escape; a device's back button, `cancel` in its panel
+Without touch: Back is the bar's first cursor stop, Home the second, then the open apps and each shortcut (a dimmed icon is no stop), and Cancel (Escape; a device's back button, `cancel` in its panel
 map, which the engine counts in `controllers`' `navigation`) is Back in one step from anywhere on a screen, whatever the
 screen's cursor or a value being changed is doing; a menu, a keyboard or a dropdown over the screen takes the Cancel
 first. The bar is entered with the list's cursor left on its row, for the actions on that row, by the third pane's control
@@ -175,7 +176,12 @@ for its content.
 
 ## The top bar
 
-From the left: Home (not on Home itself), Back (the same), the open apps' icon, where the musician is, the open Performance and its
+From the left: Back, Home and the open apps' icon, on every screen and never moving (#941): Back where there is nowhere
+to go back to and Home on Home are dimmed, not left out. Then the shortcuts (#942): an icon for each app the person chose
+in Settings' Top bar page, Performance and Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of
+app ids in order; an empty list, none), each opening its app as the switcher does, the Performance app where it was
+left, and drawn in the accent color while its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and
+Redo when folded) is drawn bare, with no button around it. Then where the musician is, the open Performance and its
 scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), the tempo
 (`transport.get`; a tap on it, or a press where the bar's cursor has the stop before its last, opens [the tempo popup](#the-tempo-popup))
 and the resource section. Everything right of the Performance has a fixed
@@ -299,8 +305,8 @@ Performance was opened meanwhile). A question or the text keyboard is answered f
 
 - **The button is the device's**, chosen in its [panel map](panel-map.schema.json), so there is no setting for it: on the
   FANTOM it is SINGLE TONE, whose own job on that keyboard is choosing a sound and which did nothing here.
-- **By touch** the way is the app switcher's icon and the row of the other app, the one the cursor starts on. The bar has no icon
-  of its own for this: at the FANTOM's scale one more folds the Setlist's Play into More.
+- **By touch** the way is the bar's Performance and Library shortcuts (#942), which are there unless the person took them
+  out, or the app switcher's icon and the row of the other app, the one the cursor starts on.
 
 ## Waits
 

@@ -47,6 +47,17 @@ impl App {
             }
         }
         self.settings_work(unsent);
+        // The bar's shortcuts chosen: every window's bar follows, from the event loop, as this window's app is borrowed now.
+        if let Some(list) = self.settings.take_shortcuts() {
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                for w in 0..crate::windows::COUNT {
+                    with_app(w, |a| {
+                        a.shortcuts = list.clone();
+                        a.show_bar();
+                    });
+                }
+            });
+        }
         // A theme chosen, the bar's meters, the control popup's switch or the Tab placement changed are shown from the event loop: putting a
         // theme in the window runs the handlers of the screens, which this cannot be inside of.
         let (theme, meters, popup, placement) = self.settings.take_look();
