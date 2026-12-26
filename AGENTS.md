@@ -71,8 +71,15 @@ Code, tests and docs:
 - American spelling everywhere (JUCE's British API names excepted).
 - Every plugin documents each parameter, model field and hidden setting, with a test that fails
   when the docs drift from the code.
-- A plugin's version moves with every change to its binary. File formats may change freely
-  until the first public release.
+- Versioning (host, plugins, and sound/model/library packs): a plugin's version moves with every
+  change to its binary. Patch (`x.y.Z`) is for bug fixes, crash/safety fixes, CPU/RAM
+  optimizations, UI/layout tweaks, docs, and voicing/accuracy fixes with no new features,
+  parameters, or file/state/RPC schema fields (for packs: fixing broken tags/metadata/samples or
+  re-exporting for a patch plugin update). Minor (`x.Y.0`) is for any new user-facing feature,
+  new parameter/modulation target/widget/mode, new schema field, or new hardware support (for
+  packs: adding new sounds/models/performances or requiring a new minor plugin version). File
+  formats may change freely (on Minor) until the first public release (`1.0.0`); post-`1.0.0`,
+  breaking format or parameter-ID changes require Major (`X.0.0`).
 - Prove a new test can fail: break the code on purpose, watch the test fail, restore it. A test
   that replaces a deleted one runs where the old one ran (ctest, so CI).
 - A differential compares every output at full precision against the real reference, not
