@@ -54,6 +54,11 @@ impl Session {
         self.play_macro(id, value, true)
     }
 
+    /// How often the DrivenByMoss host looked for USB controllers (diagnostics: once a second at most).
+    pub fn drivenbymoss_usb_scans(&self) -> u64 {
+        self.drivenbymoss.usb_scans()
+    }
+
     /// The inputs a DrivenByMoss controller is bound to.
     pub fn drivenbymoss_inputs(&self) -> Vec<String> {
         self.drivenbymoss.inputs()
