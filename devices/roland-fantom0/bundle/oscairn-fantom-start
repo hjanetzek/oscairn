@@ -96,6 +96,26 @@ holding() {
 }
 holder_running() { grep -q '@oscairn-panel$' "$proc/net/unix" 2>/dev/null; }
 
+# 0. Out of the unit it was started from (#940). A start over SSH runs in oscairn-ssh@eth1.service,
+# which is bound to the USB network adapter: pulled, systemd stops the unit and kills its whole
+# control group, which setsid and nohup do not leave, so the engine, the UI and the panel holder
+# went with it. Such a start runs again in a scope of its own. The boot's units (weston-term, the
+# takeover) are kept: there what this starts is meant to end with the unit.
+unit=$(sed -n 's|^1:name=systemd:||p; s|^0::||p' "${OSCAIRN_CGROUP:-$proc/self/cgroup}" 2>/dev/null | head -n 1)
+unit=${unit##*/}
+case "$unit" in
+"" | weston-term.service | oscairn-takeover.service | oscairn-start-*.scope) ;;
+*)
+	systemd_run=${OSCAIRN_SYSTEMD_RUN:-systemd-run}
+	if [ -n "$dry" ]; then say "would run again in a scope of its own, out of $unit"
+	elif command -v "$systemd_run" > /dev/null 2>&1; then
+		say "started in $unit, which may stop on its own: running again in a scope of its own"
+		exec "$systemd_run" --scope --quiet --collect --unit="oscairn-start-$(date +%s)-$$" --description="Oscairn, started by hand" "$root/oscairn-fantom-start" "$@"
+	else say "no $systemd_run here: running in $unit, and ending with it"
+	fi
+	;;
+esac
+
 # 1. Once only.
 if [ -z "$dry" ]; then
 	mkdir "$state/run/start.lock" 2>/dev/null || fail "another oscairn-fantom-start is running (or left $state/run/start.lock behind)"
