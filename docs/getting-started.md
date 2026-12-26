@@ -75,6 +75,10 @@ MIDI on Windows are untested.
    repository](../README.md#the-package-repository), signed, and need the network.
 5. **Files.** **Install... › File** opens an `.olib` file: a library, an exported Performance or Sound, or
    a plugin package ([format 4](library-archive.md#version-4)). The Library exports your own the same way.
+6. **Your own.** **More › New Performance** on the top bar starts an empty Performance; a Sound's menu in the
+   Library starts one that plays it. **Learn** on Play's top bar ties a control of a connected MIDI controller to a
+   part's level, a scene or a knob. On a plugin's page, **+ Morph** makes a second version of the part's sound and a
+   control that moves between the two ([the Rust UI](rust-ui.md)).
 
 Useful options of `oscairn-ui` (inside the bundle on macOS, `Oscairn.app/Contents/MacOS/oscairn-ui`):
 
@@ -126,6 +130,9 @@ Oscairn runs on a Roland FANTOM-07, beside Roland's own system and without repla
 [USB installer](devices/roland-fantom-0/usb-install.md) is built but not yet run on a keyboard, and no release holds
 it yet; until then it takes root access and steps done by hand ([bringing up a fresh
 unit](fantom-0.md#bringing-up-a-fresh-unit)). Either way it is at your own risk.
+Once Oscairn runs, **Settings › Update** installs a signed update from the network or a USB drive while you play,
+and the next power-on tries it, going back by itself if it does not start; this has not yet run on a keyboard
+([installing and updating](fantom-0.md#installing-and-updating-oscairn)).
 
 To see Oscairn boot as a device does, without one, run the [Linux image](../os/README.md) in QEMU.
 
