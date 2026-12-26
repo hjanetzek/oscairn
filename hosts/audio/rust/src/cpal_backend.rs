@@ -73,7 +73,8 @@ impl CpalBackend {
             rate: request.rate as u32, // saturates; 0, a negative rate and NaN are the device's own
             frames: request.frames,
         };
-        let (stream, info) = device::open(&request, Box::new(move |inputs, outputs, frames| sink.process(inputs, outputs, frames)))?;
+        let input = sink.clone();
+        let (stream, info) = device::open(&request, Box::new(move |inputs, outputs, frames| sink.process(inputs, outputs, frames)), Arc::new(move || input.input_thread()))?;
         let info = StreamInfo {
             output: info.output,
             input: info.input,

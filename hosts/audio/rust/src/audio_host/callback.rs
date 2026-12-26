@@ -188,7 +188,6 @@ struct State {
     session: Option<SessionAudio>, // none until the first stream's rate is known
     map: ChannelMap,
     usb: Option<UsbAudio>,
-    thread: EngineAudio,
     notes: MidiBlock,
     events: [Event; 128],
     clocks: Box<[MidiClockEvent]>,
@@ -202,6 +201,7 @@ struct State {
 /// The sink every stream plays: one at a time, whichever device's thread calls.
 pub(super) struct Player {
     state: UnsafeCell<State>,
+    thread: EngineAudio,
     busy: AtomicBool,
     pub shared: Arc<Shared>,
     /// Where the computer's USB audio is to go; none: this device takes none.
@@ -231,7 +231,6 @@ impl Player {
             session: None,
             map,
             usb,
-            thread: EngineAudio::new(),
             notes: MidiBlock::new(),
             events: [Event::default(); 128],
             clocks: vec![MidiClockEvent::default(); MAX_CLOCK_EVENTS].into(),
@@ -241,7 +240,7 @@ impl Player {
             block_sample: 0,
             last_block_sample: 0,
         };
-        Player { state: UnsafeCell::new(state), busy: AtomicBool::new(false), shared: Arc::default(), usb: line }
+        Player { state: UnsafeCell::new(state), thread: EngineAudio::new(), busy: AtomicBool::new(false), shared: Arc::default(), usb: line }
     }
 
     fn enter(&self) -> Option<Entered<'_>> {
@@ -286,6 +285,13 @@ impl AudioSink for Player {
         }
         IN_CALLBACK.set(outside);
     }
+
+    /// The input's own thread at the engine's priority too: at a normal one it overran its two periods under load (#937).
+    fn input_thread(&self) {
+        if let Err(error) = self.thread.join() {
+            self.shared.not_realtime.store(error, Relaxed);
+        }
+    }
 }
 
 impl Player {
@@ -304,7 +310,7 @@ impl Player {
         if state.stream != stream {
             state.stream = stream;
             state.last = 0;
-            if let Err(error) = state.thread.join() {
+            if let Err(error) = self.thread.join() {
                 shared.not_realtime.store(error, Relaxed);
             }
         }

@@ -9,6 +9,7 @@ use super::MAX_FRAMES;
 use crate::channel_map::AudioConfiguration;
 use crate::null_backend::NullInput;
 use oscairn_audio_device::core::Ring;
+use oscairn_engine_core::device_thread::EngineAudio;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,14 @@ pub struct UsbAudio {
     last: [f32; 2],        // the main outputs' last samples
     step: [f32; 2],        // what they jumped by at the last change between the two
     ease: f32,             // how much of that is still taken back
+}
+
+/// The input thread at the engine's audio priority (#937); not being real-time leaves it playing, only overrunning sooner.
+fn realtime() -> oscairn_audio_device::Join {
+    let thread = EngineAudio::new();
+    Arc::new(move || {
+        let _ = thread.join();
+    })
 }
 
 /// A windowed sinc at each phase, each row's sum 1.
@@ -232,7 +241,7 @@ impl Source {
         }
         (self.tries, self.retry_at) = (self.tries - 1, Instant::now() + Duration::from_millis(1500));
         let opened = match backend {
-            Backend::System(_) => oscairn_audio_device::open_input(&self.name, rate as u32, frames, self.line.ring.clone())
+            Backend::System(_) => oscairn_audio_device::open_input(&self.name, rate as u32, frames, self.line.ring.clone(), realtime())
                 .map(|input| (f64::from(input.rate), input.frames, Input::System(input))),
             Backend::Null(backend) => {
                 let ring = self.line.ring.clone();
