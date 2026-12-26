@@ -6,7 +6,7 @@
 //! The parameter ids are the step sequencer's (plugins/step-sequencer/rust/src/params.rs, plugins/README.md "Step
 //! Sequencer"), which the plugin documents as never changing meaning.
 
-use drivenbymoss::protocol::{Cmd, SlotAction};
+use drivenbymoss::protocol::{Cmd, SlotAction, ValueOp};
 
 use super::report::{Clip, Slot};
 use crate::session::{Session, WireKind};
@@ -114,10 +114,11 @@ pub fn clip(session: &Session, t: Track, playing: bool, chosen: Option<u32>) -> 
     Clip { length, playing_step, steps }
 }
 
-/// A grid command on the shown pattern, carried out on the sequencer's parameters; None: not a grid command, or one
-/// the sequencer cannot take (muted, duration, velocity and the other step attributes; steps other than a quarter
-/// beat; scrolling past its 16 steps). A step holds one note: setting another note on it replaces the first.
-pub fn grid_command(session: &mut Session, t: Track, chosen: Option<u32>, cmd: &Cmd<'_>) -> Option<()> {
+/// A grid command on the shown pattern, carried out on the sequencer's parameters, its steps counted from the grid's
+/// `offset` (the page the controller shows); None: not a grid command, or one the sequencer cannot take (muted,
+/// duration, velocity and the other step attributes; steps other than a quarter beat; steps past its 16). A step
+/// holds one note: setting another note on it replaces the first. Paging and scrolling are the host's (the offset).
+pub fn grid_command(session: &mut Session, t: Track, chosen: Option<u32>, offset: u32, cmd: &Cmd<'_>) -> Option<()> {
     let pattern = shown(session, t, chosen);
     let set = |session: &mut Session, step: u32, to_on: bool, to_note: Option<u8>| {
         if let Some(n) = to_note {
@@ -131,13 +132,12 @@ pub fn grid_command(session: &mut Session, t: Track, chosen: Option<u32>, cmd: &
     };
     let here = |session: &Session, step: u32, row: u8| on(session, t, pattern, step) && note(session, t, pattern, step) == row;
     let cell = |step: i32, row: i32| -> Option<(u32, u8)> {
-        let step = u32::try_from(step).ok().filter(|s| *s < STEPS)?;
+        let step = u32::try_from(step).ok().map(|s| s + offset).filter(|s| *s < STEPS)?;
         let row = u8::try_from(row).ok().filter(|r| *r <= 127)?;
         Some((step, row))
     };
     match cmd {
         Cmd::GridStepSize { value, .. } => ((value - 0.25).abs() < 1e-9).then_some(()),
-        Cmd::GridScroll { step, .. } => (*step == 0).then_some(()),
         Cmd::GridClearAll { .. } => {
             for x in 0..STEPS {
                 set(session, x, false, None);
@@ -153,7 +153,7 @@ pub fn grid_command(session: &mut Session, t: Track, chosen: Option<u32>, cmd: &
             Some(())
         }
         Cmd::GridClearColumn { column, .. } => {
-            if let Some(x) = u32::try_from(*column).ok().filter(|x| *x < STEPS) {
+            if let Some(x) = u32::try_from(*column).ok().map(|x| x + offset).filter(|x| *x < STEPS) {
                 set(session, x, false, None);
             }
             Some(())
@@ -184,6 +184,35 @@ pub fn grid_command(session: &mut Session, t: Track, chosen: Option<u32>, cmd: &
             }
             Some(())
         }
+        _ => None,
+    }
+}
+
+/// The clip's length from the controller (its loop length or end, in beats) as the shown pattern's length, 1 to 16
+/// quarter-beat steps; its start and loop start only at 0, where the sequencer's patterns start. None: not one of these.
+pub fn length_command(session: &mut Session, t: Track, chosen: Option<u32>, cmd: &Cmd<'_>) -> Option<()> {
+    let pattern = shown(session, t, chosen);
+    let param = length(pattern, t.track);
+    let current = value(session, t.node, param);
+    match cmd {
+        Cmd::ClipLoopLength { op } | Cmd::ClipEnd { op } => {
+            let steps = match op {
+                ValueOp::Set(beats) | ValueOp::Immediately(beats) => beats * 4.0,
+                ValueOp::Inc(beats) => current + beats * 4.0,
+                ValueOp::Reset => f64::from(STEPS),
+                ValueOp::Touch(_) | ValueOp::Indicate(_) => return Some(()),
+            };
+            if !steps.is_finite() {
+                return None;
+            }
+            let _ = session.set_parameter(t.node, param, steps.round().clamp(1.0, f64::from(STEPS)));
+            Some(())
+        }
+        Cmd::ClipStart { op } | Cmd::ClipLoopStart { op } => match op {
+            ValueOp::Set(start) | ValueOp::Immediately(start) => (*start == 0.0).then_some(()),
+            ValueOp::Reset | ValueOp::Touch(_) | ValueOp::Indicate(_) => Some(()),
+            ValueOp::Inc(_) => None,
+        },
         _ => None,
     }
 }
@@ -263,15 +292,43 @@ mod tests {
         let Some((mut session, _, _)) = sequencer() else { return };
         let t = track_of(&session, 0).expect("track");
         let toggle = |step, note| Cmd::GridStepToggle { grid: GRID, channel: GridChannel(0), note: GridRow(note), step, velocity: 100 };
-        assert!(grid_command(&mut session, t, None, &toggle(0, 45)).is_some());
+        assert!(grid_command(&mut session, t, None, 0, &toggle(0, 45)).is_some());
         assert!(!clip(&session, t, false, None).steps.contains(&(0, 45)), "toggling step 1's own note turns it off");
-        assert!(grid_command(&mut session, t, None, &toggle(0, 60)).is_some());
+        assert!(grid_command(&mut session, t, None, 0, &toggle(0, 60)).is_some());
         assert!(clip(&session, t, false, None).steps.contains(&(0, 60)), "another note on the step: on, with that note");
-        assert!(grid_command(&mut session, t, None, &Cmd::GridClearAll { grid: GRID }).is_some());
+        assert!(grid_command(&mut session, t, None, 0, &Cmd::GridClearAll { grid: GRID }).is_some());
         assert!(clip(&session, t, false, None).steps.is_empty(), "clear all");
         assert!(session.undo().expect("undo"));
         assert!(!clip(&session, t, false, None).steps.is_empty(), "undone: the steps are back");
-        assert!(grid_command(&mut session, t, None, &Cmd::GridStepSize { grid: GRID, value: 0.125 }).is_none(), "the sequencer's steps are quarter beats only");
+        assert!(
+            grid_command(&mut session, t, None, 0, &Cmd::GridStepSize { grid: GRID, value: 0.125 }).is_none(),
+            "the sequencer's steps are quarter beats only"
+        );
+    }
+
+    #[test]
+    fn a_paged_grids_steps_are_counted_from_its_page() {
+        let Some((mut session, _, _)) = sequencer() else { return };
+        let t = track_of(&session, 0).expect("track");
+        let grid = GridId { steps: 8, rows: 128 };
+        let toggle = Cmd::GridStepToggle { grid, channel: GridChannel(0), note: GridRow(60), step: 1, velocity: 100 };
+        grid_command(&mut session, t, None, 8, &toggle).expect("toggled");
+        assert!(clip(&session, t, false, None).steps.contains(&(9, 60)), "column 2 of the second page of 8 is step 10");
+        let past = Cmd::GridStepToggle { grid, channel: GridChannel(0), note: GridRow(60), step: 1, velocity: 100 };
+        assert!(grid_command(&mut session, t, None, 16, &past).is_none(), "a step past the sequencer's 16 is refused");
+    }
+
+    #[test]
+    fn the_clips_loop_length_is_the_patterns_length() {
+        let Some((mut session, _, _)) = sequencer() else { return };
+        let t = track_of(&session, 0).expect("track");
+        length_command(&mut session, t, None, &Cmd::ClipLoopLength { op: ValueOp::Set(2.0) }).expect("taken");
+        assert_eq!(clip(&session, t, false, None).length, 8, "2 beats: 8 steps");
+        length_command(&mut session, t, None, &Cmd::ClipLoopLength { op: ValueOp::Inc(-1.75) }).expect("taken");
+        assert_eq!(clip(&session, t, false, None).length, 1, "down to one step");
+        length_command(&mut session, t, None, &Cmd::ClipEnd { op: ValueOp::Set(9.0) }).expect("taken");
+        assert_eq!(clip(&session, t, false, None).length, 16, "at most 16");
+        assert!(length_command(&mut session, t, None, &Cmd::ClipLoopStart { op: ValueOp::Set(1.0) }).is_none(), "the pattern starts at its first step");
     }
 
     #[test]
@@ -287,7 +344,7 @@ mod tests {
     #[test]
     fn the_reporter_reports_the_slots_and_the_clip_on_the_grids_asked_for() {
         let Some((mut session, part, _)) = sequencer() else { return };
-        let view = View { selected_part: part, grids: vec![(16, 128)], ..View::default() };
+        let view = View { selected_part: part, grids: vec![(16, 128, 0)], ..View::default() };
         let mut reporter = ModelReporter::default();
         let first = reporter.report(&report::model(&session, &view), Duration::ZERO);
         for line in ["/track/0/slot/count 2", "/track/0/slot/1/name B", "/clip/exists 1", "/clip/loopLength 4.000000", "/clip/grid/16x128/playingStep -1"] {
@@ -296,7 +353,7 @@ mod tests {
         assert!(first.lines().any(|l| l.starts_with("/clip/grid/16x128/step/0/0/45 1 0 0 0.125 1.0")), "step 1, a beat");
         let t = track_of(&session, 0).expect("track");
         let toggle = Cmd::GridStepToggle { grid: GRID, channel: GridChannel(0), note: GridRow(45), step: 0, velocity: 100 };
-        grid_command(&mut session, t, None, &toggle).expect("toggled");
+        grid_command(&mut session, t, None, 0, &toggle).expect("toggled");
         let next = reporter.report(&report::model(&session, &view), Duration::ZERO);
         assert!(next.lines().any(|l| l == "/clip/grid/16x128/step/0/0/45 0"), "a step gone is reported once as 0: {next}");
     }

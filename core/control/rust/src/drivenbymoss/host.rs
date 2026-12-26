@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use drivenbymoss::backend::BackendCall;
-use drivenbymoss::protocol::{Arg, Cmd};
+use drivenbymoss::protocol::{Arg, Cmd, Dir, GridId};
 
 use super::report::{self, View};
 use super::sequencer;
@@ -115,6 +115,8 @@ struct Bound {
     /// The step grids the controller's views asked for (its model setup's note clips), and no drum device wanted.
     grids: Vec<(u16, u16)>,
     no_drum: bool,
+    /// Each grid's first step shown (the page the controller scrolled to), by its steps and rows.
+    offsets: BTreeMap<(u16, u16), u32>,
 }
 
 /// What the control thread asks of the library's thread.
@@ -427,6 +429,7 @@ impl Host {
                 pattern: None,
                 grids: Vec::new(),
                 no_drum: false,
+                offsets: BTreeMap::new(),
             });
         }
         if self.controllers.is_empty() {
@@ -626,7 +629,7 @@ fn tick(c: &mut Bound, library: &Library, session: &Session, performances: u64, 
         no_drum: c.no_drum,
         performances,
         pattern: c.pattern,
-        grids: c.grids.clone(),
+        grids: c.grids.iter().map(|&(steps, rows)| (steps, rows, c.offsets.get(&(steps, rows)).copied().unwrap_or(0))).collect(),
     };
     library.send(ToLibrary::Tick { id: c.id, elapsed, model: Box::new(report::model(session, &view)) });
 }
@@ -810,8 +813,49 @@ fn sequencer_command(c: &mut Bound, session: &mut Session, cmd: &Cmd<'_>) -> boo
             None => false,
         };
     }
+    // Paging and scrolling the grid: the window it shows moves, as Bitwig's scrolls its note grid (the library keeps its
+    // page itself and can always go on; steps past the sequencer's are shown empty and refused).
+    match cmd {
+        Cmd::GridPage { grid, dir } => {
+            let offset = c.offsets.entry((grid.steps, grid.rows)).or_insert(0);
+            *offset = match dir {
+                Dir::Next => offset.saturating_add(u32::from(grid.steps)),
+                Dir::Prev => offset.saturating_sub(u32::from(grid.steps)),
+            };
+            return true;
+        }
+        Cmd::GridScroll { grid, step } => {
+            c.offsets.insert((grid.steps, grid.rows), u32::try_from(*step).unwrap_or(0));
+            return true;
+        }
+        _ => {}
+    }
     let Some(t) = selected.and_then(|i| sequencer::track_of(session, i)) else { return false };
-    sequencer::grid_command(session, t, c.pattern, cmd).is_some()
+    if sequencer::length_command(session, t, c.pattern, cmd).is_some() {
+        return true;
+    }
+    let offset = grid_of(cmd).map_or(0, |g| c.offsets.get(&(g.steps, g.rows)).copied().unwrap_or(0));
+    sequencer::grid_command(session, t, c.pattern, offset, cmd).is_some()
+}
+
+/// The grid a grid command is for.
+fn grid_of(cmd: &Cmd<'_>) -> Option<GridId> {
+    Some(match cmd {
+        Cmd::GridStepToggle { grid, .. }
+        | Cmd::GridStepSet { grid, .. }
+        | Cmd::GridStepSetFrom { grid, .. }
+        | Cmd::GridStepUpdate { grid, .. }
+        | Cmd::GridStepClear { grid, .. }
+        | Cmd::GridStepMoveY { grid, .. }
+        | Cmd::GridStepAttribute { grid, .. }
+        | Cmd::GridClearAll { grid }
+        | Cmd::GridClearRow { grid, .. }
+        | Cmd::GridClearColumn { grid, .. }
+        | Cmd::GridStepSize { grid, .. }
+        | Cmd::GridScroll { grid, .. }
+        | Cmd::GridPage { grid, .. } => *grid,
+        _ => return None,
+    })
 }
 
 /// Sends the queued sysex, at most [`SYSEX_BYTES_PER_SERVICE`] a service (always one message).
