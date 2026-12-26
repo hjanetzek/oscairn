@@ -49,8 +49,7 @@ impl App {
     /// and when a page asks for a widget with no verdict.
     #[cfg(feature = "widgets")]
     pub(super) fn check_widgets(&mut self) {
-        let program = std::env::var_os("OSCAIRN_WIDGET_CHECK").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
-        let (Some(data), Some(program)) = (crate::settings::data_dir(), program) else { return };
+        let (Some(data), Some(program)) = (crate::settings::data_dir(), crate::widgets::checker()) else { return };
         if crate::widgets::checking() {
             crate::widgets::installed(); // asked again once this one ends
             return;
