@@ -130,6 +130,37 @@ pub struct Track {
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    /// Its sequencer track's patterns as launcher slots; none without one (step 4).
+    pub slots: Vec<Slot>,
+}
+
+/// A clip launcher slot: a pattern of a part's sequencer track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    pub name: &'static str,
+    pub has_content: bool,
+    /// The selected part's shown pattern.
+    pub selected: bool,
+    pub playing: bool,
+    /// Requested, starting at the next bar.
+    pub queued: bool,
+}
+
+/// The cursor clip: the selected part's sequencer track's shown pattern, as a step grid of quarter-beat steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clip {
+    /// Its steps, 1 to 16.
+    pub length: u32,
+    /// The step playing now, -1 for none.
+    pub playing_step: i32,
+    /// Each step on, with its note.
+    pub steps: Vec<(u32, u8)>,
+}
+
+/// A step of the grid as its value (`StepInfo::to_wire`'s 24 values): a note start, half a step long (the sequencer's
+/// gate), at the velocity it plays (the beat louder), the library's defaults for the rest.
+fn step_wire(beat: bool) -> String {
+    format!("1 0 0 0.125 {} 0.0 1.0 0.0 0.0 0.0 0.0 0.0 1 1.0 1 0 1 1 1 1 0 0.0 0.0 0.0", if beat { "1.0" } else { "0.7" })
 }
 
 /// What the host reports: a snapshot of the Session.
@@ -155,6 +186,10 @@ pub struct Model {
     pub drum: bool,
     /// Counts the Performances loaded: another one reports everything again.
     pub performances: u64,
+    /// The cursor clip, when the selected part has a sequencer track.
+    pub clip: Option<Clip>,
+    /// The step grids the controller asked for (its model setup's note clips), steps by rows.
+    pub grids: Vec<(u16, u16)>,
 }
 
 impl Default for Model {
@@ -172,6 +207,8 @@ impl Default for Model {
             playing_notes: Vec::new(),
             drum: true,
             performances: 0,
+            clip: None,
+            grids: Vec::new(),
         }
     }
 }
@@ -225,6 +262,10 @@ pub struct View {
     pub no_drum: bool,
     /// The Performances the host saw load: another one reports everything again.
     pub performances: u64,
+    /// The pattern the controller chose to show (a launch or select), else the one playing.
+    pub pattern: Option<u32>,
+    /// The step grids the controller asked for.
+    pub grids: Vec<(u16, u16)>,
 }
 
 /// The model of the Session as the library is told it: its parts as tracks, the master, the
@@ -235,10 +276,13 @@ pub fn model(session: &crate::session::Session, view: &View) -> Model {
     let transport = session.transport_state();
     let (master_level, master_pan) = session.master();
     let (undo, redo) = session.history();
+    let selected = parts.iter().position(|p| view.selected_part != 0 && p.id == view.selected_part).or(if parts.is_empty() { None } else { Some(0) });
+    use super::sequencer;
     Model {
         tracks: parts
             .iter()
-            .map(|p| Track {
+            .enumerate()
+            .map(|(i, p)| Track {
                 name: p.name.clone(),
                 kind: match p.input.kind {
                     InputKind::Notes | InputKind::None => TrackKind::Instrument,
@@ -249,6 +293,8 @@ pub fn model(session: &crate::session::Session, view: &View) -> Model {
                 pan: p.pan,
                 mute: p.mute,
                 solo: p.solo,
+                slots: sequencer::track_of(session, i)
+                    .map_or_else(Vec::new, |t| sequencer::slots(session, t, transport.playing, selected == Some(i), view.pattern)),
             })
             .collect(),
         selected: parts.iter().position(|p| view.selected_part != 0 && p.id == view.selected_part),
@@ -262,6 +308,8 @@ pub fn model(session: &crate::session::Session, view: &View) -> Model {
         playing_notes: view.playing_notes.clone(),
         drum: !view.no_drum,
         performances: view.performances,
+        clip: selected.and_then(|i| sequencer::track_of(session, i)).map(|t| sequencer::clip(session, t, transport.playing, view.pattern)),
+        grids: view.grids.clone(),
     }
 }
 
@@ -273,6 +321,8 @@ pub struct ModelReporter {
     /// new selection's are reported again and the last one's cleared.
     cursor: Option<usize>,
     performances: u64,
+    /// The grid steps reported on, by address: one gone is reported once as 0.
+    grid: std::collections::BTreeSet<String>,
 }
 
 impl ModelReporter {
@@ -322,7 +372,20 @@ impl ModelReporter {
             r.put(&format!("{p}pan/str"), &pan_text(t.pan));
             r.int(&format!("{p}send/count"), 0);
             r.flag(&format!("{p}isStopped"), !model.playing);
-            r.int(&format!("{p}slot/count"), 0);
+            r.int(&format!("{p}slot/count"), t.slots.len() as i64);
+            for (n, slot) in t.slots.iter().enumerate() {
+                let sp = format!("{p}slot/{n}/");
+                r.flag(&format!("{sp}exists"), true);
+                r.flag(&format!("{sp}hasContent"), slot.has_content);
+                r.put(&format!("{sp}name"), slot.name);
+                r.put(&format!("{sp}color"), &color(i));
+                r.flag(&format!("{sp}selected"), slot.selected);
+                r.flag(&format!("{sp}playing"), slot.playing);
+                r.flag(&format!("{sp}recording"), false);
+                r.flag(&format!("{sp}playQueued"), slot.queued);
+                r.flag(&format!("{sp}recQueued"), false);
+                r.flag(&format!("{sp}stopQueued"), false);
+            }
         }
         // A position that went with its part is no longer selected.
         let gone: Vec<String> = r
@@ -378,6 +441,35 @@ impl ModelReporter {
         r.put("/master/pan/str", &pan_text(model.master_pan));
         r.flag("/project/canUndo", model.can_undo);
         r.flag("/project/canRedo", model.can_redo);
+        // The cursor clip (step 4): the sequencer track's shown pattern, on each grid the controller asked for.
+        let clip = model.clip.as_ref();
+        let length = clip.map_or(0, |c| c.length);
+        r.flag("/clip/exists", clip.is_some());
+        r.number("/clip/start", 0.0);
+        r.number("/clip/end", f64::from(length) * 0.25);
+        r.flag("/clip/loop", clip.is_some());
+        r.number("/clip/loopStart", 0.0);
+        r.number("/clip/loopLength", f64::from(length) * 0.25);
+        r.flag("/clip/shuffle", false);
+        r.number("/clip/accent", 0.0);
+        r.flag("/clip/pinned", false);
+        r.put("/clip/color", &if clip.is_some() { selected.map_or_else(|| "0 0 0".to_owned(), color) } else { "0 0 0".to_owned() });
+        let mut steps = std::collections::BTreeSet::new();
+        for &(cols, rows) in &model.grids {
+            let grid = format!("/clip/grid/{cols}x{rows}/");
+            r.int(&format!("{grid}playingStep"), clip.map_or(-1, |c| i64::from(c.playing_step)));
+            for &(x, note) in clip.map_or(&[][..], |c| c.steps.as_slice()) {
+                if x < u32::from(cols) && u16::from(note) < rows {
+                    let address = format!("{grid}step/0/{x}/{note}");
+                    r.put(&address, &step_wire(x % 4 == 0));
+                    steps.insert(address);
+                }
+            }
+        }
+        for gone in self.grid.iter().filter(|a| !steps.contains(*a)) {
+            r.put(gone, "0");
+        }
+        self.grid = steps;
         if model.drum {
             // The selected part's drum pads: every note, named, in its color. Which pad plays which
             // note is the library's key table.
@@ -413,8 +505,8 @@ mod tests {
     fn two_parts() -> Model {
         Model {
             tracks: vec![
-                Track { name: "Piano".into(), kind: TrackKind::Instrument, level: 1.0, pan: 0.0, mute: false, solo: false },
-                Track { name: "Drums".into(), kind: TrackKind::Instrument, level: 0.5, pan: -0.25, mute: true, solo: false },
+                Track { name: "Piano".into(), kind: TrackKind::Instrument, level: 1.0, pan: 0.0, mute: false, solo: false, slots: Vec::new() },
+                Track { name: "Drums".into(), kind: TrackKind::Instrument, level: 0.5, pan: -0.25, mute: true, solo: false, slots: Vec::new() },
             ],
             selected: Some(1),
             ..Model::default()
@@ -509,6 +601,29 @@ mod tests {
         model.playing_notes.clear();
         let report = m.report(&model, Duration::ZERO);
         assert!(report.contains("/track/1/playingnotes \n") && report.contains("/track/0/playingnotes \n"), "{report}");
+    }
+
+    #[test]
+    fn without_a_sequencer_there_are_no_slots_and_no_clip() {
+        let mut model = two_parts();
+        model.grids = vec![(16, 128)];
+        let report = ModelReporter::default().report(&model, Duration::ZERO);
+        assert!(
+            report.contains("/track/0/slot/count 0\n") && report.contains("/clip/exists 0\n") && report.contains("/clip/grid/16x128/playingStep -1\n"),
+            "{report}"
+        );
+        assert!(!report.contains("/clip/grid/16x128/step/"), "no steps");
+    }
+
+    #[test]
+    fn a_clip_is_reported_on_each_grid_asked_for_within_its_size() {
+        let mut model = two_parts();
+        model.grids = vec![(16, 128), (8, 128)];
+        model.clip = Some(Clip { length: 16, playing_step: 3, steps: vec![(0, 45), (12, 60)] });
+        let report = ModelReporter::default().report(&model, Duration::ZERO);
+        assert!(report.contains("/clip/grid/16x128/step/0/12/60 1 0 0 0.125 1.0 "), "step 13, a beat, on the 16-step grid");
+        assert!(report.contains("/clip/grid/8x128/step/0/0/45 ") && !report.contains("/clip/grid/8x128/step/0/12/"), "the 8-step grid takes its first 8 steps");
+        assert!(report.contains("/clip/grid/16x128/playingStep 3\n") && report.contains("/clip/loopLength 4.000000\n"));
     }
 
     #[test]

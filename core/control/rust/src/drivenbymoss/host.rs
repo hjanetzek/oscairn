@@ -33,6 +33,7 @@ use drivenbymoss::backend::BackendCall;
 use drivenbymoss::protocol::{Arg, Cmd};
 
 use super::report::{self, View};
+use super::sequencer;
 use super::{controller_for_input, usb_controllers, usb_devices, Instance, UsbController, TICK_MS};
 use crate::session::{MidiEndpoint, Session};
 
@@ -109,6 +110,11 @@ struct Bound {
     sysex: VecDeque<Vec<u8>>,
     track_offset: u32,
     unhandled: BTreeSet<String>,
+    /// Step 4: the pattern the cursor clip shows, as the controller chose it (a launch or select); None: the playing one.
+    pattern: Option<u32>,
+    /// The step grids the controller's views asked for (its model setup's note clips), and no drum device wanted.
+    grids: Vec<(u16, u16)>,
+    no_drum: bool,
 }
 
 /// What the control thread asks of the library's thread.
@@ -123,8 +129,19 @@ enum ToLibrary {
 
 /// What comes back: what a controller asked for, in order.
 enum FromLibrary {
-    Calls { id: u32, calls: Vec<BackendCall>, notices: Vec<String>, log: Vec<String>, failed: Option<String> },
+    Calls {
+        id: u32,
+        calls: Vec<BackendCall>,
+        notices: Vec<String>,
+        log: Vec<String>,
+        failed: Option<String>,
+    },
     Synced(u64),
+    /// The controller's model setup (its JSON), once it runs: the note clips its views asked for, the drum device.
+    Setup {
+        id: u32,
+        json: String,
+    },
 }
 
 /// The library's thread, ended and joined when dropped.
@@ -200,6 +217,7 @@ fn run_library(inbox: &Receiver<ToLibrary>, outbox: &Sender<FromLibrary>) {
                         }
                         instance.set_time(Duration::ZERO);
                         instance.start();
+                        let _ = outbox.send(FromLibrary::Setup { id, json: instance.model_setup() });
                         instances.insert(id, instance);
                     }
                     Err(e) => {
@@ -406,6 +424,9 @@ impl Host {
                 sysex: VecDeque::new(),
                 track_offset: 0,
                 unhandled: BTreeSet::new(),
+                pattern: None,
+                grids: Vec::new(),
+                no_drum: false,
             });
         }
         if self.controllers.is_empty() {
@@ -509,7 +530,16 @@ impl Host {
 
 /// What a controller asked for, carried out.
 fn answer(controllers: &mut [Bound], library: &Library, session: &mut Session, output: &mut Option<MidiOut>, reply: FromLibrary) {
-    let FromLibrary::Calls { id, calls, notices, log, failed } = reply else { return };
+    let (id, calls, notices, log, failed) = match reply {
+        FromLibrary::Calls { id, calls, notices, log, failed } => (id, calls, notices, log, failed),
+        FromLibrary::Setup { id, json } => {
+            if let Some(c) = controllers.iter_mut().find(|c| c.id == id) {
+                (c.grids, c.no_drum) = setup(&json);
+            }
+            return;
+        }
+        FromLibrary::Synced(_) => return,
+    };
     let Some(c) = controllers.iter_mut().find(|c| c.id == id) else { return };
     for call in calls {
         carry(c, library, session, output, call);
@@ -566,13 +596,37 @@ fn release(c: &mut Bound, session: &mut Session, key: u8, channel: u8) {
     }
 }
 
+/// The note clips (steps by rows) a model setup's JSON asks for, and whether it wants no drum device.
+fn setup(json: &str) -> (Vec<(u16, u16)>, bool) {
+    use crate::json::Value;
+    let Some(doc) = crate::json::parse(json.as_bytes()) else { return (Vec::new(), false) };
+    let number = |v: &Value| match v {
+        Value::Number(n) => n.parse::<u16>().ok(),
+        _ => None,
+    };
+    let grids = match doc.member("noteClips") {
+        Some(Value::Array(clips)) => clips
+            .iter()
+            .filter_map(|c| match c {
+                Value::Array(pair) => Some((number(pair.first()?)?, number(pair.get(1)?)?)),
+                _ => None,
+            })
+            .filter(|(steps, rows)| *steps > 0 && *rows > 0)
+            .collect(),
+        _ => Vec::new(),
+    };
+    (grids, matches!(doc.member("wantsDrumDevice"), Some(Value::Bool(false))))
+}
+
 fn tick(c: &mut Bound, library: &Library, session: &Session, performances: u64, elapsed: Duration) {
     let view = View {
         selected_part: session.control_part(),
         track_offset: c.track_offset,
         playing_notes: c.velocity.iter().enumerate().filter(|(_, v)| **v > 0).map(|(k, v)| (k as u8, *v)).collect(),
-        no_drum: false,
+        no_drum: c.no_drum,
         performances,
+        pattern: c.pattern,
+        grids: c.grids.clone(),
     };
     library.send(ToLibrary::Tick { id: c.id, elapsed, model: Box::new(report::model(session, &view)) });
 }
@@ -636,6 +690,9 @@ fn carry(c: &mut Bound, library: &Library, session: &mut Session, output: &mut O
 fn command(c: &mut Bound, library: &Library, session: &mut Session, cmd: &Cmd<'_>) {
     if matches!(cmd, Cmd::Refresh {}) {
         return; // the instance reports everything again
+    }
+    if sequencer_command(c, session, cmd) {
+        return;
     }
     let legacy = cmd.legacy();
     let (processor, what) = (legacy.processor.id(), legacy.command.as_str());
@@ -730,6 +787,31 @@ fn pan_from(value: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Step 4: a grid edit on the selected part's sequencer track's shown pattern, or a launcher slot's command; false:
+/// neither, or one the sequencer cannot take.
+fn sequencer_command(c: &mut Bound, session: &mut Session, cmd: &Cmd<'_>) -> bool {
+    let selected = {
+        let parts = session.parts();
+        let id = session.control_part();
+        parts.iter().position(|p| id != 0 && p.id == id).or(if parts.is_empty() { None } else { Some(0) })
+    };
+    if let Cmd::SlotAction { track, slot, action } = cmd {
+        let Some(position) = usize::try_from(*track).ok() else { return false };
+        let Some(t) = sequencer::track_of(session, position) else { return false };
+        return match sequencer::slot_command(session, t, *slot, *action) {
+            Some(shown) => {
+                if selected == Some(position) && shown.is_some() {
+                    c.pattern = shown;
+                }
+                true
+            }
+            None => false,
+        };
+    }
+    let Some(t) = selected.and_then(|i| sequencer::track_of(session, i)) else { return false };
+    sequencer::grid_command(session, t, c.pattern, cmd).is_some()
 }
 
 /// Sends the queued sysex, at most [`SYSEX_BYTES_PER_SERVICE`] a service (always one message).

@@ -44,6 +44,11 @@ impl Session {
         self.drivenbymoss.claimed_ports()
     }
 
+    /// A node's plugin id (its descriptor's), for finding the step sequencer behind a part.
+    pub fn node_plugin_id(&self, node: u32) -> Option<String> {
+        self.graph.node(node).map(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned()))
+    }
+
     /// The inputs a DrivenByMoss controller is bound to.
     pub fn drivenbymoss_inputs(&self) -> Vec<String> {
         self.drivenbymoss.inputs()
