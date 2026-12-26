@@ -263,6 +263,77 @@ that is to stop its modulation holds its Depth at 0.
 The versions did not change for this: a host from before 2026-12-25 reads such a file, but its part is silent (the LFO
 ended its chain).
 
+### Motion sequences
+
+A motion sequence set (a MODX's Part lanes, Common lanes, Super Knob sequence and their switches, #564) is built from
+nodes, controls and scenes the format already has, as the LFO above is. No field is its own:
+
+- **A lane** is a node, `org.oscairn.motion-sequencer` ([its parameters and state](../plugins/README.md#motion-sequencer)),
+  sending its steps on lane 0. Like the LFO it has no audio and no note output, so in a chain it lets the part's notes and
+  sound by. A Part's lane stands first in that part's `chain`, so it hears the part's notes (Key On Reset, Velocity
+  Low and High, and Sync's start from the note). A Common lane or the Super Knob's is a node in no part; to hear notes it has
+  a user note wire (`"owner": "user"`) from `"input"`.
+- **What a lane drives** is a control whose `source` is `{"node": <the lane's key>, "lane": 0}`. Its `targets` are the
+  lane's destinations, each a [controller box](#controller-boxes) with the lane as its source: the same curve, ratio and
+  polarity law, relative around the destination's `base`, one target per box, adding to the other boxes on that
+  destination. A Part's lane drives a control of that part (`"part": N`); a Common lane a control of the Performance
+  (`"part": 0`). The lane's value is added to the control's `value` and held to 0..1, as an LFO's: such a control keeps
+  `value` 0 (a bipolar lane rests at 0.5 by itself).
+- **The Super Knob sequence** is the `source` of the Performance's Super Knob control (its targets the Assign knobs'
+  controls and anything else the knob moves): the sequence is added to the knob's own `value`.
+- **The switches** are controls on the lanes' Switch (parameter 1): the Part's own, a control of the part with one
+  absolute target (`start` 0, `end` 1, `base` 1) on each of its lanes' Switch, and the one for all, a control of the
+  Performance with such a target on every lane's Switch. Both at `value` 1 play; either at 0 switches its lanes off, and
+  a lane switched off says 0 (the two offsets add on the one `base` and are clamped).
+- **The other sequences to choose from** are scenes with `parameters` in their `scope`: a scene's `values` hold every
+  lane's parameters, the steps and their curves included, as plain values (a list parameter by its index: Grid 2 is 1/16).
+  The Custom curves' points are in the node's state, which no scene holds.
+
+Part 1 with one lane on its synth's cutoff (parameter 12, stored at 0.4) through a unipolar box of ratio +32, a Super Knob
+sequence moving Part 1's Assign 1 (control 3), and the two switches; part 1's `chain` is
+`["node-1", "node-2"]` (the lane, then the synth), and `node-3` is the Super Knob's lane:
+
+```json
+{
+  "wires": [
+    {"kind": "notes", "owner": "user", "from": "input", "to": "node-3", "fromPort": 0, "toPort": 0,
+     "channels": [], "level": 1, "pan": 0, "mute": false, "solo": false, "zones": [], "send": 0, "split": 0, "lane": 0,
+     "fader": false, "enabled": true}
+  ],
+  "controls": [
+    {"id": 3, "part": 1, "name": "Assign 1", "value": 0, "targets": [
+      {"kind": "parameter", "node": "node-2", "param": 20,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 0.5, "offIn": []}
+    ]},
+    {"id": 10, "part": 1, "name": "Motion Lane 1", "value": 0, "source": {"node": "node-1", "lane": 0}, "targets": [
+      {"kind": "parameter", "node": "node-2", "param": 12,
+       "start": 0.5, "end": 0.75, "curve": "linear", "relative": true, "base": 0.4, "offIn": []}
+    ]},
+    {"id": 11, "part": 0, "name": "Super Knob", "value": 0, "source": {"node": "node-3", "lane": 0}, "targets": [
+      {"kind": "control", "control": 3, "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 0, "offIn": []}
+    ]},
+    {"id": 12, "part": 1, "name": "Part Motion", "value": 1, "targets": [
+      {"kind": "parameter", "node": "node-1", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []}
+    ]},
+    {"id": 13, "part": 0, "name": "Motion", "value": 1, "targets": [
+      {"kind": "parameter", "node": "node-1", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []},
+      {"kind": "parameter", "node": "node-3", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []}
+    ]}
+  ]
+}
+```
+
+The box law's linear curve is a table, as under [controller boxes](#controller-boxes); `linear` keeps the example short.
+`control-motion` (`core/control/rust/tests/motion.rs`) saves such a set with its lanes in no part, loads it and plays every
+step at its sample: at two tempos, free, with each switch off and in a second scene, in the engine, in workers and in
+plugin hosts.
+
+Not in the format, as not in the plugin: a MODX's Random, Swing, Sync to the arpeggio and the trigger button. The
+versions did not change for this.
+
 ### Where plugins are published
 
 Specified 2026-11-11 for Performance version 14 and Sound version 9
