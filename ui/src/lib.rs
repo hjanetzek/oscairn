@@ -96,6 +96,20 @@ use profile::Profile;
 
 slint::include_modules!();
 
+/// RFC 0051's widget check (#625) of one layout file, as `--check-widgets` runs it in a child process: one line a finding,
+/// and the exit status. The DAW plugin's checker (oscairn-widget-check) runs it too.
+#[cfg(feature = "widgets")]
+pub fn check_widgets(layout: &std::path::Path) -> i32 {
+    #[cfg(windows)]
+    if let Err(e) = widgets::limit_memory() {
+        eprintln!("no memory limit for the widget check: {e}");
+        return 2;
+    }
+    let (passed, lines) = widgets::check_layout(layout);
+    lines.iter().for_each(|l| println!("{l}"));
+    i32::from(!passed)
+}
+
 /// The program.
 pub fn run() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
@@ -117,16 +131,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     // RFC 0051's widget check (#625), which oscairn-plugin-check runs in a child process: one line a finding.
     if let Some(layout) = arg("--check-widgets") {
         #[cfg(feature = "widgets")]
-        {
-            #[cfg(windows)]
-            if let Err(e) = widgets::limit_memory() {
-                eprintln!("no memory limit for the widget check: {e}");
-                std::process::exit(2);
-            }
-            let (passed, lines) = widgets::check_layout(std::path::Path::new(&layout));
-            lines.iter().for_each(|l| println!("{l}"));
-            std::process::exit(if passed { 0 } else { 1 });
-        }
+        std::process::exit(check_widgets(std::path::Path::new(&layout)));
         #[cfg(not(feature = "widgets"))]
         {
             println!("FAIL: widgets of {layout}: this oscairn-ui is built without widgets, so it cannot check them");
