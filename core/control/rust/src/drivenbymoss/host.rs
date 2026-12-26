@@ -782,9 +782,10 @@ fn carried(c: &mut Bound, library: &Library, session: &mut Session, processor: &
         ("track", _) => {
             let Some((position, rest)) = what.split_once('/') else { return false };
             let Ok(position) = position.parse::<usize>() else { return false };
-            let Some(part) = session.parts().get(position).map(|p| (p.id, p.level, p.mute)) else { return false };
-            let (id, level, mute) = part;
+            let Some(part) = session.parts().get(position).map(|p| (p.id, p.level, p.mute, p.pan)) else { return false };
+            let (id, level, mute, pan) = part;
             let prefix = format!("/track/{position}/");
+            let Some((rest, number)) = absolute(rest, number, level, pan) else { return false };
             match (rest, number) {
                 ("select", _) => session.set_control_view(crate::session::ControlView { part: Some(id), ..Default::default() }).is_ok(),
                 ("volume", Some(v)) => {
@@ -798,7 +799,7 @@ fn carried(c: &mut Bound, library: &Library, session: &mut Session, processor: &
                     ok
                 }
                 ("pan", Some(v)) => {
-                    let ok = session.set_part_pan(id, pan_from(v)).is_ok();
+                    let ok = session.set_part_pan(id, pan_from(v.clamp(0.0, 1.0))).is_ok();
                     again(&prefix);
                     ok
                 }
@@ -806,6 +807,17 @@ fn carried(c: &mut Bound, library: &Library, session: &mut Session, processor: &
             }
         }
         _ => false,
+    }
+}
+
+/// A track's value command as an absolute value: valueInc (report.rs's features) sends an encoder's turn as
+/// `<value>/inc <change>`, taken from the value as reported (level 0 to 1, pan -1 to 1); None: a relative form not taken.
+fn absolute(rest: &str, number: Option<f64>, level: f64, pan: f64) -> Option<(&str, Option<f64>)> {
+    match rest.strip_suffix("/inc") {
+        Some("volume") => Some(("volume", number.map(|d| level + d))),
+        Some("pan") => Some(("pan", number.map(|d| (pan.clamp(-1.0, 1.0) + 1.0) / 2.0 + d))),
+        Some(_) => None,
+        None => Some((rest, number)),
     }
 }
 
@@ -950,6 +962,23 @@ mod tests {
         host.device_transport = false;
         host.usb = connected;
         host
+    }
+
+    #[test]
+    fn an_encoders_turn_on_a_tracks_volume_or_pan_is_taken_from_its_value() {
+        use drivenbymoss::protocol::{Chan, ValueOp};
+        let ch = Chan::Track { bank: Processor::Track, p: 0 };
+        let legacy = |cmd: Cmd<'_>| {
+            let l = cmd.legacy();
+            let number = if let Arg::Double(v) = l.arg { Some(v) } else { None };
+            (l.command.as_str().split_once('/').map(|(_, rest)| rest.to_owned()).unwrap_or_default(), number)
+        };
+        let (rest, d) = legacy(Cmd::ChannelVolume { ch, op: ValueOp::Inc(0.125) });
+        assert_eq!(absolute(&rest, d, 0.5, 0.0), Some(("volume", Some(0.625))), "{rest}");
+        let (rest, d) = legacy(Cmd::ChannelPan { ch, op: ValueOp::Inc(-0.25) });
+        assert_eq!(absolute(&rest, d, 1.0, 1.0), Some(("pan", Some(0.75))), "right, a quarter back: {rest}");
+        let (rest, v) = legacy(Cmd::ChannelVolume { ch, op: ValueOp::Set(0.3) });
+        assert_eq!(absolute(&rest, v, 0.5, 0.0), Some(("volume", Some(0.3))), "absolute as it was: {rest}");
     }
 
     #[test]

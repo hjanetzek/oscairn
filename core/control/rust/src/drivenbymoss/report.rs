@@ -367,10 +367,12 @@ impl ModelReporter {
         }
         let selected = model.selected.filter(|s| *s < model.tracks.len()).or(if model.tracks.is_empty() { None } else { Some(0) });
 
-        // BitwigModel.collect's order: the host's features first (none: the basic command forms,
-        // absolute values and no transport commands), the transport, the tracks (each track's
-        // values, then the count, then the selection), the master, the project, the drum machine.
-        r.put("/host/features", "");
+        // BitwigModel.collect's order: the host's features first, the transport, the tracks (each
+        // track's values, then the count, then the selection), the master, the project, the drum
+        // machine. The features: valueInc alone (an encoder's turn as itself, `…/inc`, so a stepped
+        // parameter moves whole steps: device::param_command); else the basic command forms and no
+        // transport commands.
+        r.put("/host/features", "valueInc");
         r.flag("/play", model.playing);
         r.flag("/record", false);
         r.flag("/repeat", false);
@@ -591,7 +593,7 @@ mod tests {
         let mut m = ModelReporter::default();
         let model = two_parts();
         let first = m.report(&model, Duration::ZERO);
-        assert!(first.starts_with("/host/features \n"), "the host's features first");
+        assert!(first.starts_with("/host/features valueInc\n"), "the host's features first");
         for line in [
             "/track/1/name Drums",
             "/track/1/mute 1",
