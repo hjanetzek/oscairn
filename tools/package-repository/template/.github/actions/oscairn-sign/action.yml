@@ -62,10 +62,15 @@ runs:
         tools/install-rust.sh
         export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
         cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-        cmake --build build --target $TARGETS
         mkdir -p "$RUNNER_TEMP/oscairn-tools"
         for target in $TARGETS; do
-          if [ "$target" = oscairn_package_sign ]; then built=build/package-cargo/release/oscairn-sign; else built="build/core/control/$target"; fi
+          if [ "$target" = oscairn-plugin-check ]; then
+            cargo build --manifest-path core/Cargo.toml --release --locked -p oscairn-control --bin oscairn-plugin-check
+            built=core/target/release/oscairn-plugin-check
+          else
+            cmake --build build --target "$target"
+            if [ "$target" = oscairn_package_sign ]; then built=build/package-cargo/release/oscairn-sign; else built="build/core/control/$target"; fi
+          fi
           cp "$built" "$RUNNER_TEMP/oscairn-tools/"
         done
 
