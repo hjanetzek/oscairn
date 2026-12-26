@@ -1,0 +1,28 @@
+--- a/partial_renderer.rs	2026-12-26 05:31:53
++++ b/partial_renderer.rs	2026-12-26 05:31:53
+@@ -307,12 +307,19 @@
+             self.rectangles[self.count] = b;
+             self.count += 1;
+         } else {
+-            let best_merge = (0..self.count)
+-                .map(|i| (i, self.rectangles[i].union(&b).area() - self.rectangles[i].area()))
+-                .min_by(|a, b| PartialOrd::partial_cmp(&a.1, &b.1).unwrap())
+-                .expect("There should always be rectangles")
+-                .0;
+-            self.rectangles[best_merge] = self.rectangles[best_merge].union(&b);
++            // Oscairn: the two of the four boxes (the three held and the new one) whose union grows least are merged.
++            // Upstream merged the new box into one held: when the first three came from one cluster (a column of level
++            // bars), a box far from it (the top bar's CPU figure) joined one of them, and the frame repainted the
++            // rectangle spanning both.
++            let mut all = [self.rectangles[0], self.rectangles[1], self.rectangles[2], b];
++            let growth = |i: usize, j: usize| all[i].union(&all[j]).area() - all[i].area() - all[j].area();
++            let (i, j) = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
++                .into_iter()
++                .min_by(|a, b| PartialOrd::partial_cmp(&growth(a.0, a.1), &growth(b.0, b.1)).unwrap())
++                .expect("six pairs");
++            all[i] = all[i].union(&all[j]);
++            all[j] = all[3];
++            self.rectangles = [all[0], all[1], all[2]];
+         }
+     }
+ 
