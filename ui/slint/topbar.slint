@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The top bar (RFC 0030): Home, where the musician is, the open Performance and its scene, the
-// tempo, and the resource section: CPU over RAM, each a bar, a percent, both or neither. Every
+// The top bar (RFC 0030): Back, Home, the open apps and the shortcuts (#941, #942), where the musician is, the open
+// Performance and its scene, the tempo, and the resource section: CPU over RAM, each a bar, a percent, both or neither. Every
 // part right of the Performance has a fixed width, so a changing figure never moves anything:
 // an update repaints its own digits and bar and nothing else (src/tests.rs proves it).
 
@@ -17,7 +17,7 @@ global Columns {
     out property <length> row: round(Theme.small * 1.25 / 1px) * 1px;
     out property <length> meter: 6px; // a meter bar's thickness
     out property <length> icon: Theme.icon; // the Home glyph
-    out property <length> apps: Theme.icon + 2 * Theme.pad-tight; // the open apps' icon, close to Back: more would fold the Setlist's Play into More on the FANTOM's screen
+    out property <length> apps: Theme.icon + 2 * Theme.pad-tight; // each icon at the bar's left (Back, Home, the open apps, a shortcut), side by side: more would fold the Setlist's Play into More on the FANTOM's screen
     out property <length> pill: 36px; // the Performance field's height
     out property <length> rec-text: round(Theme.small * 5.4 / 1px) * 1px; // "REC 99:59", fixed so the seconds never move it
     out property <length> action: 36px; // an action button's height
@@ -198,12 +198,17 @@ component ActionButton inherits Rectangle {
         font-weight: 700;
         text: root.data.label;
     }
-    Button {
+    if !root.icon-only: Button {
         y: (parent.height - self.height) / 2;
         height: Columns.action;
-        text: root.icon-only ? "" : root.data.label;
+        text: root.data.label;
         enabled: root.data.enabled;
         on: root.data.on;
+        clicked => { root.clicked(); }
+    }
+    // An icon is drawn bare, as every icon of the bar is (#941): no button around it.
+    if root.icon-only: TouchArea {
+        enabled: root.data.enabled;
         clicked => { root.clicked(); }
     }
     // Record: a ring in the danger color, filled while a take records.
@@ -236,6 +241,42 @@ component ActionButton inherits Rectangle {
     }
 }
 
+// An icon at the bar's left, bare (#941): Back, Home, the open apps and each shortcut. Dimmed and deaf where it does
+// nothing, never gone, so none of them moves; in the accent color when it is the app shown.
+component BarIcon inherits TouchArea {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active: true;
+    in property <bool> here;
+    in property <bool> cursor;
+    width: Columns.apps;
+    enabled: root.active;
+    accessible-role: button;
+    accessible-label: root.label;
+    Image {
+        width: Columns.icon;
+        height: Columns.icon;
+        source: root.icon;
+        colorize: root.here ? Theme.accent : Theme.text;
+        opacity: root.active ? 1 : Theme.disabled;
+    }
+    Cursor {
+        y: (parent.height - self.height) / 2;
+        height: Columns.action;
+        corner: Theme.button-radius(self.height);
+        shown: root.cursor;
+        always: true;
+    }
+}
+
+// A shortcut of the bar (#942): an app of the shell's own, its icon as Home draws it (home.rs's APPS).
+export struct BarShortcut {
+    icon: int,
+    label: string,
+    here: bool,
+    cursor: bool,
+}
+
 // What the top bar shows, set by shell.rs.
 export global Bar {
     in property <[BarAction]> actions; // what the screen shown offers
@@ -265,14 +306,19 @@ export global Bar {
     in property <bool> title-field;
     // The Performance has unsaved edits: the edited mark follows its name on Play (#531).
     in property <bool> edited;
+    // Home: not on Home itself (dimmed there); the cursor on it.
     in property <bool> home-button;
-    // Back: the screen has somewhere to go back to; the cursor on it.
+    in property <bool> home-cursor;
+    // Back: the screen has somewhere to go back to (else dimmed); the cursor on it.
     in property <bool> back;
     in property <bool> back-cursor;
     callback back-tapped();
     // The app switcher (switcher.slint): its icon, on every screen, and the cursor on it.
     in property <bool> apps-cursor;
     callback apps-tapped();
+    // The shortcuts the person chose (Settings, Top bar), after the open apps.
+    in property <[BarShortcut]> shortcuts;
+    callback shortcut(int);
     in property <string> performance;
     in property <string> scene;
     in property <string> tempo;
@@ -349,17 +395,16 @@ export component TopBar inherits Rectangle {
     property <length> w-full: n-actions > 0 ? full.preferred-width : 0px;
     property <length> w-icons: n-actions > 0 ? icons.preferred-width : 0px;
     property <length> w-more: n-actions > 0 ? Columns.action : 0px; // the icon button
-    property <length> back-w: Bar.back ? back-measure.preferred-width + 2 * Theme.pad-wide : 0px;
     // The time shows only where it costs the title and the actions nothing: it is the first thing a narrow bar leaves out.
     property <length> clock-w: round(Theme.small * 3.2 / 1px) * 1px;
     property <bool> quick-on-tempo: res-now <= 0px && !clock-shown;
     out property <bool> clock-shown: Bar.clock != "" && actions-mode == 0 && room-for(w-full, res-full, rec-full) - clock-w - gap >= title-comfort;
     property <length> tempo-width: round(Theme.small * 5.8 / 1px) * 1px;
-    // The items of the line: Home's button, Back with the open apps, the title (the rest), the actions, the recording mark, the tempo, the meters.
-    property <int> items: (Bar.home-button ? 1 : 0) + 2 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + (any ? 1 : 0);
+    // The items of the line: Back, Home and the open apps, the shortcuts, the title (the rest), the actions, the recording mark, the tempo, the meters.
+    property <int> items: 1 + (Bar.shortcuts.length > 0 ? 1 : 0) + 1 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + (any ? 1 : 0);
     // What the name has of the line when the actions take `actions` and the meters `meters`.
     pure function room-for(actions: length, meters: length, rec: length) -> length {
-        return root.width - Theme.margin - Theme.pad - (Bar.home-button ? Theme.touch : 0px) - back-w - Columns.apps - actions - rec - tempo-width - meters - (items - 1) * gap;
+        return root.width - Theme.margin - Theme.pad - (3 + Bar.shortcuts.length) * Columns.apps - actions - rec - tempo-width - meters - (items - 1) * gap;
     }
     // The wait's chip: as wide as its words, never more than half the title's room; the title gives it that room.
     property <length> chip-width: Bar.loading == "" ? 0px : min(chip-measure.preferred-width + 2 * Theme.pad-wide, pill.width * 0.5);
@@ -389,12 +434,14 @@ export component TopBar inherits Rectangle {
         font-size: Theme.button;
         text: Bar.loading;
     }
-    back-measure := Text {
-        visible: false;
-        font-size: Theme.button;
-        font-weight: 700;
-        text: "Back";
-    }
+    // As home.rs's APPS, which `BarShortcut.icon` counts in.
+    property <[image]> app-icons: [
+        @image-url("../../hosts/standalone/icons/piano.svg"),
+        @image-url("../../hosts/standalone/icons/library-big.svg"),
+        @image-url("../../hosts/standalone/icons/list-music.svg"),
+        @image-url("../../hosts/standalone/icons/audio-lines.svg"),
+        @image-url("../../hosts/standalone/icons/settings.svg"),
+    ];
     // The actions as they would be at full size and with icons, only to know how wide they come to.
     Rectangle {
         visible: false;
@@ -432,39 +479,36 @@ export component TopBar inherits Rectangle {
         padding-left: Theme.margin;
         padding-right: Theme.pad;
         spacing: root.gap;
-        if Bar.home-button: TouchArea {
-            width: Theme.touch;
-            clicked => { Bar.home(); }
-            Image {
-                width: Columns.icon;
-                height: Columns.icon;
-                source: @image-url("../../hosts/standalone/icons/house.svg");
-                colorize: Theme.text;
-            }
-        }
+        // Back, Home and the open apps, as a phone's: each on every screen, in its place.
         HorizontalLayout {
-            if Bar.back: ActionButton {
-                data: { label: "Back", enabled: true, cursor: Bar.back-cursor, icon: 0, on: false };
+            BarIcon {
+                icon: @image-url("../../hosts/standalone/icons/arrow-left.svg");
+                label: "Back";
+                active: Bar.back;
+                cursor: Bar.back-cursor;
                 clicked => { Bar.back-tapped(); }
             }
-            TouchArea {
-                width: Columns.apps;
-                accessible-role: button;
-                accessible-label: "Open apps";
+            BarIcon {
+                icon: @image-url("../../hosts/standalone/icons/house.svg");
+                label: "Home";
+                active: Bar.home-button;
+                cursor: Bar.home-cursor;
+                clicked => { Bar.home(); }
+            }
+            BarIcon {
+                icon: @image-url("../../hosts/standalone/icons/layers.svg");
+                label: "Open apps";
+                cursor: Bar.apps-cursor;
                 clicked => { Bar.apps-tapped(); }
-                Image {
-                    width: Columns.icon;
-                    height: Columns.icon;
-                    source: @image-url("../../hosts/standalone/icons/layers.svg");
-                    colorize: Theme.text;
-                }
-                Cursor {
-                    y: (parent.height - self.height) / 2;
-                    height: Columns.action;
-                    corner: Theme.button-radius(self.height);
-                    shown: Bar.apps-cursor;
-                    always: true;
-                }
+            }
+        }
+        if Bar.shortcuts.length > 0: HorizontalLayout {
+            for s[i] in Bar.shortcuts: BarIcon {
+                icon: root.app-icons[s.icon];
+                label: s.label;
+                here: s.here;
+                cursor: s.cursor;
+                clicked => { Bar.shortcut(i); }
             }
         }
         // The title: the path of what is open, as wide as what is left (at least `pill-min`); on Play the

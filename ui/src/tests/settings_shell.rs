@@ -640,8 +640,8 @@ fn installed_and_available_reachable_from_home_by_panel_moves() {
     let bar_tool = |s: &mut Shelf, nav: &mut dyn FnMut(&mut Shelf, &str, i64), label: &str| {
         let at = ui.global::<crate::Bar>().get_actions().iter().position(|a| a.label == label).expect("the bar action the test wants") as i32;
         nav(s, "move:2", 1); // the bar, at its first stop (Back)
-        for _ in 0..=at + 1 {
-            nav(s, "move", 1); // past the open apps
+        for _ in 0..=at + 4 {
+            nav(s, "move", 1); // past Home, the open apps and the two shortcuts
         }
         nav(s, "confirm", 1);
         s.serve();
@@ -1177,8 +1177,8 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
     let bar_tool = |s: &mut Shelf, nav: &mut dyn FnMut(&mut Shelf, &str, i64), label: &str| {
         let at = ui.global::<crate::Bar>().get_actions().iter().position(|a| a.label == label).expect("the bar action the test wants") as i32;
         nav(s, "move:2", 1); // the bar, at its first stop (Back)
-        for _ in 0..=at + 1 {
-            nav(s, "move", 1); // past the open apps
+        for _ in 0..=at + 4 {
+            nav(s, "move", 1); // past Home, the open apps and the two shortcuts
         }
         nav(s, "confirm", 1);
         s.serve();
@@ -1244,7 +1244,7 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
     // The rail to the Top bar page.
     to_page(&mut s, &mut nav, "Top bar");
     assert_eq!(title(&ui), "Settings › Top bar");
-    assert_eq!(labels(&ui), ["CPU", "RAM"]);
+    assert_eq!(labels(&ui), ["CPU", "RAM", "Shortcut 1", "Shortcut 2", "Shortcut 3"]);
     assert!(ui.global::<crate::Bar>().get_cpu_bar() && ui.global::<crate::Bar>().get_cpu_percent(), "CPU starts Bar and percent");
     // The CPU row: a press opens its choice, choosing Bar writes top-bar.json and the shell shows Bar at once.
     assert_eq!(rows(&ui).iter().position(|r| r.cursor), Some(0), "the dial reached CPU");
@@ -1276,6 +1276,35 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
     assert_eq!(std::fs::read_to_string(s.config.join("top-bar.json")).unwrap(), "{\"cpu\":\"bar\",\"ram\":\"none\"}\n", "choosing Hidden wrote it");
     assert!(!ui.global::<crate::Bar>().get_ram_bar() && !ui.global::<crate::Bar>().get_ram_percent(), "RAM Hidden now");
     assert_eq!(value_of(&ui, "RAM"), "Hidden ›");
+    // Shortcut 3 (#942): the dial reaches it and choosing Setlist adds that shortcut to the shell's bar at once.
+    nav(&mut s, "move", 3);
+    s.serve();
+    assert_eq!(rows(&ui).iter().position(|r| r.cursor), Some(4), "the dial reached Shortcut 3");
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    let mut tries = 0;
+    while !ui.global::<MenuState>().get_rows().iter().any(|r| r.cursor && r.label == "Setlist") {
+        nav(&mut s, "move", 1); // along the choice to Setlist
+        tries += 1;
+        assert!(tries < 8, "the dial reaches Setlist");
+    }
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    let shortcuts: Vec<String> = ui.global::<crate::Bar>().get_shortcuts().iter().map(|s| s.label.to_string()).collect();
+    assert_eq!(shortcuts, ["Performance", "Library", "Setlist"], "the bar shows the shortcut chosen");
+    // And None takes it out again, for the walks of the bar below.
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    for _ in 0..8 {
+        if ui.global::<MenuState>().get_rows().iter().any(|r| r.cursor && r.label == "None") {
+            break;
+        }
+        nav(&mut s, "move", -1); // up the choice to None
+    }
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    assert_eq!(ui.global::<crate::Bar>().get_shortcuts().row_count(), 2, "None took it out");
+    assert_eq!(std::fs::read_to_string(s.config.join("top-bar.json")).unwrap(), "{\"cpu\":\"bar\",\"ram\":\"none\"}\n", "the default shortcuts again");
     // The rail to the Appearance page, for the Install... tool.
     to_page(&mut s, &mut nav, "Appearance");
     assert_eq!(title(&ui), "Settings › Appearance");

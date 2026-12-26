@@ -124,11 +124,28 @@ impl App {
 
     /// Opens an app of the list: in its window where apps have windows, else on its screen; the Performance app where it was left.
     fn switch_to(&mut self, e: &Entry) {
-        let here = crate::windows::app_of(self.screen) == Some(e.app.as_str());
-        let Some(first) = crate::windows::APPS.iter().find(|a| a.0 == e.app).map(|a| a.1) else {
+        if !crate::windows::APPS.iter().any(|a| a.0 == e.app) {
             // shortcut: an app that runs as a program of its own has no screen in the shell yet; open it here once it has.
             return self.say(&format!("{} has no screen to show yet.", e.name));
-        };
+        }
+        self.open_shortcut(&e.app);
+    }
+
+    /// Home from the bar: in an app's window, Home is the window beside it, brought forward, and the app window stays.
+    pub(super) fn bar_home(&mut self) {
+        if self.id == 0 || !crate::windows::front_home() {
+            self.go(Screen::Home);
+        }
+    }
+
+    /// Opens an app of the shell's own as the switcher does (#942): a bar's shortcut. Nothing for an app it does not have; a
+    /// question or the text keyboard is answered first.
+    pub(super) fn open_shortcut(&mut self, app: &str) {
+        if self.question.is_some() || self.keyboard.is_some() {
+            return;
+        }
+        let here = crate::windows::app_of(self.screen) == Some(app);
+        let Some(first) = crate::windows::APPS.iter().find(|a| a.0 == app).map(|a| a.1) else { return };
         self.close_switcher();
         if here {
             return;
