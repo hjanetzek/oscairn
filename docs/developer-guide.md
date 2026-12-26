@@ -145,8 +145,8 @@ slowness would fail checks the crate's `sanitized` feature.
 A control curve's shape, a zone's velocity curve and a tempo ramp use the core's own `exp`, `log1p` and `pow` (`math.rs`, IEEE
 arithmetic alone), so they do not depend on the platform's libm, whose last bit differs between macOS and glibc.
 
-The Rust ports outside the engine core (`core/hardware`, `core/lv2-host`, `core/package`, `core/clap-host`, the sample
-store, `hosts/audio`) are compared with what the C++ answered to each question, kept in
+The Rust ports outside the engine core (`core/hardware`, `core/lv2-host`, `core/clap-host`, `hosts/audio`,
+`devices/roland-fantom0/rust`) are compared with what the C++ answered to each question, kept in
 `tests/recorded/` of each crate (`core/test-support/recorded.rs`). The records are never written again: a question a record
 does not hold fails, so a new case gets a test of its own. Windows replays the same records; a test gives a path to the
 record with their separators (`recorded::slashes`).

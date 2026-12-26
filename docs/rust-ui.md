@@ -562,6 +562,8 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   the knob is (`controllers`' `waiting`), until they meet. A control with one parameter target (not a relative one) shows that
   parameter's own text (`params.text`: Off and On, a choice, 1.2 kHz) in place of a percent, and a stepped one's bar at its step
   (issue #929): the node's `params.list` once at its `parameterRevision`, then `params.get` and `params.text`, one at a time.
+  A relative encoder on a stepped parameter moves it one whole step a detent (the engine's, also #929), so the popup's text
+  changes with each detent.
 - **The controls panel** (`play_controls.rs`, issue #513): a cell for each physical control the Performance assigns, and only
   those, in the order of the profile's control groups and then by number: the control's name, what it plays, its value in the
   target's own words and a bar of where that stands. The label is the target's name (a drawbar parameter's own, "16'"), the first
