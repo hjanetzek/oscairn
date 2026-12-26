@@ -58,7 +58,7 @@ How (a) works:
   screens run on a computer; for a device, the cargo feature `kms`: winit on Wayland, as the client
   of [the device's compositor](#the-devices-compositor), and `linuxkms` (no seat daemon:
   `backend-linuxkms-noseat`) straight on the display. `SLINT_BACKEND` picks. The feature `gpu` adds
-  OpenGL ES to the latter ([On the GPU](#on-the-gpu)). (The panel needs no code of the device's in the UI: the engine reads
+  OpenGL ES to both ([On the GPU](#on-the-gpu)). (The panel needs no code of the device's in the UI: the engine reads
   it and counts what it does to lists, below.)
 - CMake: `-DOSCAIRN_UI=ON` builds it with cargo and installs `bin/oscairn-ui`; off by default,
   as the JUCE options are, because cargo downloads its crates on the first build. The device
@@ -1196,11 +1196,11 @@ gives a DAW's main thread an `Editor` to make, put in a window, size, show, hide
 
 `ui/compositor` is `oscairn-compositor` (#263), a small Wayland compositor on
 [Smithay](https://github.com/Smithay/smithay): on a device it has the display (DRM, in memory the
-processor paints, no GPU) and the touch screen, mouse and keyboard (libinput), and shows the UI and
+processor paints, or [on the GPU](#on-the-gpu)) and the touch screen, mouse and keyboard (libinput), and shows the UI and
 other programs' windows. It is a package of its own, Linux only, installed as `/usr/bin/oscairn-compositor`
 by the same option as the UI.
 
-- **How it starts.** The start script runs `oscairn-compositor --rotation DEGREES -- oscairn-ui ...`. It
+- **How it starts.** The start script runs `oscairn-compositor --rotation DEGREES [--gpu] -- oscairn-ui ...`. It
   opens the display, starts the UI as its client over a connection it made beforehand, and ends when
   the UI ends, with the UI's status. Its status 69 says it could show nothing: no display it may use,
   no picture from the UI within 8 seconds (`OSCAIRN_FIRST_FRAME_SECS`), or the display lost. The start
@@ -1230,29 +1230,35 @@ by the same option as the UI.
   #390 brings the first plugin interfaces and the measurements on the FANTOM.
 
 `cargo test` in `ui/compositor` runs real Wayland clients against it with memory as the display (on Linux;
-elsewhere only the painting and the messages are tested). `os/build.sh test` starts a second program on a
+elsewhere only the painting and the messages are tested); `cargo test --features gpu` runs some of them again with the
+display drawn by OpenGL, Mesa's software device standing in for a GPU, and checks that it draws what the processor paints. `os/build.sh test` starts a second program on a
 QEMU image and checks that it shows below the top bar and that the UI comes back.
 
 ## On the GPU
 
-A board whose GPU has a driver in Mesa and the mainline kernel can draw the UI with it (#911): RK3588
+A board whose GPU has a driver in Mesa and the mainline kernel can draw the UI and apps with it (#911, #915): RK3588
 (Mali-G610, `panthor`), Raspberry Pi 5 (`v3d`), i.MX 8M (`etnaviv`), x86. No profile asks for it yet, and it
-has run on no such board: only in QEMU on 2026-12-25, whose virtual display has no GPU driver, so that OpenGL is refused and
-the session goes back to software (with the refusal taken out for the test, it drew Home through OpenGL).
+has run on no such board. The UI straight on the display ran in QEMU on 2026-12-25, whose virtual display has no GPU driver,
+so that OpenGL is refused and the session goes back to software (with the refusal taken out for the test, it drew Home
+through OpenGL). The compositor on the GPU has run only in its tests, on Mesa's software device.
 
 - **In the image only where the profile says so.** `"gpu": true` on the profile's first screen needs
   `BR2_PACKAGE_OSCAIRN_UI_GPU` (CMake's `OSCAIRN_UI_GPU`, the cargo feature `gpu`) with Mesa's GBM, EGL and
   OpenGL ES, and the GPU's drivers in Mesa and the kernel. Without it the program has no OpenGL and links no `libgbm`, and
   `os/scripts/check-image-profile.py` fails an image where the two disagree. A FANTOM-0 build with it is refused.
-- **How it runs.** The session starts the UI straight on the display with `SLINT_BACKEND=linuxkms-femtovg`:
-  Slint's KMS backend, drawing with FemtoVG over OpenGL ES 2.
-- **The way back to software.** No GPU driver, an error or a crash in it, or no first frame within 8 seconds ends the
-  UI; after any end but a clean one the session starts it in the compositor, drawn in software, until the
-  session starts again. OpenGL drawn on the CPU (llvmpipe) counts as no GPU. By hand, `SLINT_BACKEND=linuxkms` goes on to the software
-  renderer in the same process when OpenGL does not start.
-- **The compositor** takes pictures in shared memory only, so under it the UI draws in software in a GPU build too. While the
-  UI is on the GPU there is no compositor, and an app that draws a window has nowhere to show it, as on
-  a FANTOM. An app is never given the shell's KMS backend (`ui/src/apps/host.rs`, `given`).
+- **How it runs.** The session starts [the compositor](#the-devices-compositor) with `--gpu` (its cargo feature `gpu`
+  too): it draws each frame with OpenGL ES into buffers the display shows (GBM), turned as the panel is, and starts the UI
+  with `SLINT_BACKEND=winit-femtovg`, drawing with FemtoVG over OpenGL ES. It offers clients linux-dmabuf (version 4,
+  whose feedback names the display's device), so the UI's and an app's pictures stay on the GPU and are drawn from there,
+  never read back by the processor; one in shared memory is uploaded. A client's buffer the GPU cannot take is refused,
+  and one that fails as it is drawn ends that client. `ui/compositor/src/gpu.rs`.
+- **The way back to software.** Where the display has no GPU driver, or its OpenGL is drawn on the CPU (llvmpipe), the
+  compositor says so and paints in memory as without `--gpu`, the UI in software. Any end but a clean one (an error or a
+  crash in the driver, no first frame within 8 seconds) sends the session back to the compositor without `--gpu` until the
+  session starts again. By hand, `SLINT_BACKEND=linuxkms-femtovg` still runs the UI straight on the display with OpenGL
+  (`SLINT_BACKEND=linuxkms` goes on to the software renderer in the same process when OpenGL does not start); the session
+  no longer does. An app is never given the shell's KMS backend (`ui/src/apps/host.rs`, `given`).
+- **Not there yet:** every frame is drawn whole and waited for, and shared memory is uploaded whole; nothing is measured.
 
 ## On a device: the run recipe (not yet run on a unit)
 
