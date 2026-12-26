@@ -1099,7 +1099,8 @@ its place once it is chosen for it on Settings' Apps page. A launcher has no til
   names; any other goes to the launcher. Without touch the actions are the cursor's stops before the first tile.
 - **When it does not answer** (killed, hung, no memory for it) Home is the shell's own plain list of the apps, the person's view
   kept for later, and it is asked again every five seconds Home shows. The host starts one that keeps crashing three times a
-  minute at most. It never asks to let the next song go. The engine is another process: the sound goes on.
+  minute at most. It never asks to let the next song go. The engine is another process: the sound goes on. One that has
+  not answered yet since it was chosen or the engine came (as at boot) is starting, not gone: Home keeps the person's view.
 - On Windows no app runs as a program yet (#167): Home is the tiles, as it is wherever no launcher is installed.
 
 ## On a computer

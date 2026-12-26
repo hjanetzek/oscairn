@@ -188,6 +188,28 @@ fn without_the_launcher_home_is_the_shells_own_list_until_it_is_back() {
     assert_eq!((home(&ui).get_mode(), cards(&ui).len()), (0, 0));
 }
 
+// A launcher that has not answered yet is starting, not gone (#939): its first request failing at boot keeps the person's
+// tiles, with no list in between; it is asked again, and once it has answered and stops, Home is the list.
+#[test]
+fn a_launcher_that_never_answered_keeps_the_tiles() {
+    let _place = Place::new("starting", SLEEPS, &[]);
+    let f = shell_on("launcher-starting", None);
+    let ui = f.screen.ui.clone_strong();
+    assert_eq!(home(&ui).get_mode(), 0);
+    answered(1, Err("Launcher stopped (signal 9)"));
+    assert_eq!((home(&ui).get_mode(), cards(&ui).len()), (0, 0), "the tiles, not a list, before its first answer");
+    std::thread::sleep(Duration::from_millis(1100));
+    slint::platform::update_timers_and_animations();
+    answered(2, Err("Launcher stopped (signal 9)"));
+    assert_eq!(home(&ui).get_mode(), 0, "nor after it failed again");
+    std::thread::sleep(Duration::from_millis(1100));
+    slint::platform::update_timers_and_animations();
+    answered(3, Ok(json!({"revision": 1, "cards": [performance_card()]})));
+    assert_eq!((home(&ui).get_mode(), cards(&ui).len()), (0, 1));
+    answered(4, Err("Launcher stopped (signal 9)"));
+    assert_eq!(home(&ui).get_mode(), 2, "one that answered and stopped is the list");
+}
+
 // Another launcher chosen in Settings (apps.json) is Home's as soon as Home shows again, with no package changed.
 #[test]
 fn another_launcher_chosen_is_asked_once_home_shows_again() {
