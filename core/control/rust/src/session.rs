@@ -720,6 +720,8 @@ pub struct Session {
     // rungOut_): an off plugin's sound goes on until it has rung out.
     disabled: BTreeSet<u32>,
     rung_out: BTreeSet<u32>,
+    // Plugins switched off since the last commit: what their lanes moved settles once the plan without them is in (#918).
+    lanes_stopped: BTreeSet<u32>,
     // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
@@ -1059,6 +1061,7 @@ impl Session {
             link: link::State::default(),
             off_modes: BTreeMap::new(),
             disabled: BTreeSet::new(),
+            lanes_stopped: BTreeSet::new(),
             rung_out: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1644,8 +1647,10 @@ impl Session {
         if enabled {
             self.disabled.remove(&node);
             self.rung_out.remove(&node);
+            self.lanes_stopped.remove(&node);
         } else {
             self.disabled.insert(node);
+            self.lanes_stopped.insert(node);
         }
         self.graph.set_retiring(node, !enabled);
     }
@@ -1738,6 +1743,8 @@ impl Session {
             self.graph.commit(std::mem::take(&mut self.ramp_gains)).map_err(|r| r.0.to_owned())?;
         }
         self.staged = false;
+        let stopped = std::mem::take(&mut self.lanes_stopped);
+        self.settle_stopped_lanes(&stopped)?;
         self.sync_modulation(); // after the plan, so a new plugin has it from its first block
                                 // Levels moved live reach clients as values, with no graph to read again; a mute changes what the views show.
         if !live || mute {
