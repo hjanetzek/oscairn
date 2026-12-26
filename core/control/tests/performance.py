@@ -87,7 +87,7 @@ try:
             # The format guide's controller box, LFO (#934) and motion sequence set (#564): their wires, controls and
             # assignments as the schema takes them.
             guide = (schema.parent / 'performance-format.md').read_text()
-            root = json.loads(schema.read_text())
+            schema_root = json.loads(schema.read_text())
             for title in ['Controller boxes', 'Part and Sound LFOs', 'Motion sequences']:
                 section = guide.split(f'\n### {title}\n', 1)[1].split('\n##', 1)[0]
                 examples = re.findall(r'```json\n(.*?)\n```', section, re.S)
@@ -95,7 +95,7 @@ try:
                 for example in map(json.loads, examples):
                     for key in ['wires', 'controls', 'assignments']:
                         for item in example.get(key, []):
-                            jsonschema.validate(item, {'$defs': root['$defs'], **root['properties'][key]['items']})
+                            jsonschema.validate(item, {'$defs': schema_root['$defs'], **schema_root['properties'][key]['items']})
             # A live graph.get with a part and its wires (RFC 0011).
             part = rpc('parts.add', {'name': 'Check'})['result']['part']
             split = rpc('parts.addSplit', {'part': part, 'index': 0})['result']['split']
