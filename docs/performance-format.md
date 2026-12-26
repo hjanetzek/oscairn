@@ -263,6 +263,128 @@ that is to stop its modulation holds its Depth at 0.
 The versions did not change for this: a host from before 2026-12-25 reads such a file, but its part is silent (the LFO
 ended its chain).
 
+### Motion sequences
+
+A motion sequence set (a MODX's Part lanes, Common lanes, Super Knob sequence and their switches, #564) is built from
+nodes, controls and scenes the format already has, as the LFO above is. No field is its own:
+
+- **A lane** is a node, `org.oscairn.motion-sequencer` ([its parameters and state](../plugins/README.md#motion-sequencer)),
+  sending its steps on lane 0. Like the LFO it has no audio and no note output, so in a chain it lets the part's notes and
+  sound by. A Part's lane stands first in that part's `chain`, so it hears the part's notes (Key On Reset, Velocity
+  Low and High, and Sync's start from the note). A Common lane or the Super Knob's is a node in no part; to hear notes it has
+  a user note wire (`"owner": "user"`) from `"input"`.
+- **What a lane drives** is a control whose `source` is `{"node": <the lane's key>, "lane": 0}`. Its `targets` are the
+  lane's destinations, each a [controller box](#controller-boxes) with the lane as its source: the same curve, ratio and
+  polarity law, relative around the destination's `base`, one target per box, adding to the other boxes on that
+  destination. A Part's lane drives a control of that part (`"part": N`); a Common lane a control of the Performance
+  (`"part": 0`). The lane's value is added to the control's `value` and held to 0..1, as an LFO's: such a control keeps
+  `value` 0 (a bipolar lane rests at 0.5 by itself).
+- **The Super Knob sequence** is the `source` of the Performance's Super Knob control (its targets the Assign knobs'
+  controls and anything else the knob moves): the sequence is added to the knob's own `value`.
+- **The switches** are controls on the lanes' Switch (parameter 1): the Part's own, a control of the part with one
+  absolute target (`start` 0, `end` 1, `base` 1) on each of its lanes' Switch, and the one for all, a control of the
+  Performance with such a target on every lane's Switch. Both at `value` 1 play; either at 0 switches its lanes off, and
+  a lane switched off rests, at 0 or, bipolar, at 0.5 (the two offsets add on the one `base` and are clamped).
+- **The other sequences to choose from** are scenes with `parameters` in their `scope`: a scene's `values` hold every
+  lane's parameters, the steps and their curves included, as plain values (a list parameter by its index: Grid 2 is 1/16).
+  The Custom curves' points are in the node's state, which no scene holds.
+
+Part 1 with one lane on its synth's cutoff (parameter 12, stored at 0.4) through a unipolar box of ratio +32, a Super Knob
+sequence moving Part 1's Assign 1 (control 3), and the two switches; part 1's `chain` is
+`["node-1", "node-2"]` (the lane, then the synth), and `node-3` is the Super Knob's lane:
+
+```json
+{
+  "wires": [
+    {"kind": "notes", "owner": "user", "from": "input", "to": "node-3", "fromPort": 0, "toPort": 0,
+     "channels": [], "level": 1, "pan": 0, "mute": false, "solo": false, "zones": [], "send": 0, "split": 0, "lane": 0,
+     "fader": false, "enabled": true}
+  ],
+  "controls": [
+    {"id": 3, "part": 1, "name": "Assign 1", "value": 0, "targets": [
+      {"kind": "parameter", "node": "node-2", "param": 20,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 0.5, "offIn": []}
+    ]},
+    {"id": 10, "part": 1, "name": "Motion Lane 1", "value": 0, "source": {"node": "node-1", "lane": 0}, "targets": [
+      {"kind": "parameter", "node": "node-2", "param": 12,
+       "start": 0.5, "end": 0.75, "curve": "linear", "relative": true, "base": 0.4, "offIn": []}
+    ]},
+    {"id": 11, "part": 0, "name": "Super Knob", "value": 0, "source": {"node": "node-3", "lane": 0}, "targets": [
+      {"kind": "control", "control": 3, "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 0, "offIn": []}
+    ]},
+    {"id": 12, "part": 1, "name": "Part Motion", "value": 1, "targets": [
+      {"kind": "parameter", "node": "node-1", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []}
+    ]},
+    {"id": 13, "part": 0, "name": "Motion", "value": 1, "targets": [
+      {"kind": "parameter", "node": "node-1", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []},
+      {"kind": "parameter", "node": "node-3", "param": 1,
+       "start": 0, "end": 1, "curve": "linear", "relative": false, "base": 1, "offIn": []}
+    ]}
+  ]
+}
+```
+
+The box law's linear curve is a table, as under [controller boxes](#controller-boxes); `linear` keeps the example short.
+`control-motion` (`core/control/rust/tests/motion.rs`) saves such a set with its lanes in no part, loads it and plays every
+step at its sample: at two tempos, free, with each switch off and in a second scene, in the engine, in workers and in
+plugin hosts.
+
+Not in the format, as not in the plugin: a MODX's Random, Swing, Sync to the arpeggio and the trigger button. The
+versions did not change for this.
+
+### Envelope followers
+
+A MODX controller box whose source is an envelope follower (Envelope Follower 1 to 16, one for each part, or the A/D input's) is
+an Envelope Follower plugin with a parameter-target lane in the chain of the part it follows, and a control with that lane as its
+`source`, with one target per box, as for an LFO. No field is its own; a Performance and a Sound write it alike:
+
+- **The follower** is a node, `org.oscairn.envelope-follower` ([its parameters and law](../plugins/README.md#envelope-follower)),
+  in the followed part's `chain`. It passes the sound unchanged; at the chain's end it hears all of the part's plugins. Its lane
+  (0) is the level in decibels, 0 at −76 dB and 1 at +20 dB. Its snapshot holds Gain, Attack and Release (`parameters 1`,
+  [below](#snapshot-rules)).
+- **The A/D input** is a part whose `input` is `{"kind": "audio", "port": <the graph input port>}`, with the follower in its
+  chain; it plays the input through the part as any part does.
+- **Before the fader.** A chain is before its part's `level` and `pan`, the reference's follower after them: add the part's
+  level in dB (20 log10 `level`) to the follower's Gain, held to Gain's −24 to 24 dB. A follower does not hear the part's
+  `level` change once loaded.
+- **The control.** A box on the followed part itself: a control of that `part`. A box on another part: a control of the
+  Performance (`"part": 0`), as a part's control takes only a plugin of that part as its `source`; a file that breaks this is
+  refused ("a part's control is driven only by the part's plugins"). A Sound holds only its own part's follower.
+- **The box law** maps onto the target's fields as for any box ([above](#controller-boxes)): the follower's value takes the
+  source's place, through the box's curve as a `table`, its ratio and polarity as `start` and `end` around the `base`.
+- **On the followed sound itself** (the part's synth under its own follower) the values arrive 512 samples late, at every block
+  size ([RFC 0002](rfcs/0002-param-target.md#a-lane-on-the-plugin-it-follows)); on effects after it in the chain and on other
+  parts, at once.
+- **Not built:** the Master's follower, which follows the whole mix after the Master effects.
+
+Part 1 (drums) followed, its fader at 0.5 (−6 dB) and the reference's Gain at +4 dB, so the follower's Gain is −2 dB; its
+follower moves part 2's filter (parameter 3) up to a quarter of its range from a base of 0.3. And the A/D input, part 3, moving
+part 1's own effect:
+
+```json
+"nodes": [{"key": "part-1-follower", "plugin": {"id": "org.oscairn.envelope-follower", "version": "0.1.0"}, ...}, ...],
+"parts": [
+  {"id": 1, "chain": ["part-1-synth", "part-1-insertion-a", "part-1-follower"], "level": 0.5, ...},
+  {"id": 2, "chain": ["part-2-synth"], ...},
+  {"id": 3, "input": {"kind": "audio", "port": 0}, "chain": ["ad-follower"], ...}
+],
+"controls": [
+  {"id": 10, "part": 0, "name": "Drums follower", "value": 0, "source": {"node": "part-1-follower", "lane": 0}, "targets": [
+    {"kind": "parameter", "node": "part-2-synth", "param": 3,
+     "start": 0.5, "end": 0.75, "curve": "linear", "relative": true, "base": 0.3, "offIn": []}
+  ]},
+  {"id": 11, "part": 0, "name": "A/D follower", "value": 0, "source": {"node": "ad-follower", "lane": 0}, "targets": [
+    {"kind": "parameter", "node": "part-1-insertion-a", "param": 12,
+     "start": 0.5, "end": 1, "curve": "linear", "relative": true, "base": 0.2, "offIn": []}
+  ]}
+]
+```
+
+The versions did not change for this. A file made before 2026-12-26 with a part's control on another part's follower was read; it
+is now refused, and is written with the control on the Performance instead.
+
 ### Where plugins are published
 
 Specified 2026-11-11 for Performance version 14 and Sound version 9

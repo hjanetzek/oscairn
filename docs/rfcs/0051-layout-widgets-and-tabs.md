@@ -40,8 +40,9 @@ Checked when built and tested; the sections below say how.
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627). Built: the runtime for several
       windows in one process and the loader for a process that is not Oscairn's
       ([The DAW plugin and desktop windows](#the-daw-plugin-and-desktop-windows)), tested headless
-      (`ui/src/tests/widget_windows.rs`). Left: both real windows, which do not exist yet (the DAW plugin's editor is
-      #304)
+      (`ui/src/tests/widget_windows.rs`), and widgets in the DAW plugin's editor with the checker that ships beside it.
+      Left: a test of the example widget drawn in the DAW editor's Part Edit, and a plugin's own desktop window, which
+      does not exist yet
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
       example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
       "Tabs" and "Custom widgets", the example in the SDK's example instrument (`sdk/rust/examples/sine/Layouts/`),
@@ -759,8 +760,13 @@ As built (#627), ahead of the two windows themselves:
   window at scale 2, an editor's size at 1.25), each compared with the widget drawn alone at that scale; the loader in a
   child process with those variables set and another program's files in its working folder.
 
-For the DAW plugin's editor (#304): the install check runs the program it is in (`current_exe`, or
-`OSCAIRN_WIDGET_CHECK`), which in a DAW is the DAW, so the editor must name `oscairn-ui` for it.
+- **The DAW plugin's editor.** The plugin is built with widgets. The install check runs the program it is in
+  (`current_exe`, or `OSCAIRN_WIDGET_CHECK`), which in a DAW is the DAW, so the editor names the checker that ships
+  beside the plugin's binary instead, `oscairn-widget-check` (`hosts/plugin-clap/rust/src/bin/widget_check.rs`, the
+  same check as `oscairn-ui --check-widgets`). Without a checker there, as on Windows for now, nothing is checked and
+  each widget shows its fallback. ctest `plugin-widget-check` runs that checker from the built bundle with Slint's
+  variables set and the DAW's files in its working folder: the guide's example passes, and an import and an image
+  from the working folder are refused.
 
 ## Plugin developer documentation (step 8)
 

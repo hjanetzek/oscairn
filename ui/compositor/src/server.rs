@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The compositor: Oscairn's UI over the whole picture, and the app in front, if any, below its top bar. Clients draw
-//! into shared memory; a frame copies what changed into the back buffer and flips. Anything a client sends is hostile.
+//! into shared memory, or on the GPU (linux-dmabuf) when the compositor draws there too; a frame copies what changed into
+//! the back buffer, or draws it all on the GPU, and flips. Anything a client sends is hostile.
 
 use crate::control;
 use crate::paint::{self, Damage, Rect};
@@ -22,6 +23,8 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::{delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell};
+#[cfg(feature = "gpu")]
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +96,9 @@ pub struct Server {
     /// Since when the UI has had a surface, and whether a picture of its has been shown.
     since: Option<Instant>,
     shown: bool,
+    /// Clients' GPU buffers, offered only when the compositor draws on the GPU.
+    #[cfg(feature = "gpu")]
+    dmabuf: DmabufState,
 }
 
 impl BufferHandler for Server {
@@ -102,6 +108,24 @@ impl BufferHandler for Server {
         }
     }
 }
+
+#[cfg(feature = "gpu")]
+impl DmabufHandler for Server {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf
+    }
+
+    /// A client's buffer is taken only if the GPU can read it.
+    fn dmabuf_imported(&mut self, _: &DmabufGlobal, dmabuf: smithay::backend::allocator::dmabuf::Dmabuf, notifier: ImportNotifier) {
+        use smithay::backend::renderer::ImportDma;
+        match self.screen.gpu().map(|(gpu, _)| gpu.renderer.import_dmabuf(&dmabuf, None)) {
+            Some(Ok(_)) => drop(notifier.successful::<Server>()),
+            _ => notifier.failed(),
+        }
+    }
+}
+#[cfg(feature = "gpu")]
+smithay::delegate_dmabuf!(Server);
 
 impl ShmHandler for Server {
     fn shm_state(&self) -> &ShmState {
@@ -248,8 +272,20 @@ fn over(callbacks: &mut Vec<WlCallback>) -> Vec<WlCallback> {
 }
 
 impl Server {
-    pub fn new(display: &Display<Server>, screen: Screen, control: Option<UnixDatagram>) -> Server {
+    pub fn new(display: &Display<Server>, #[cfg_attr(not(feature = "gpu"), allow(unused_mut))] mut screen: Screen, control: Option<UnixDatagram>) -> Server {
         let dh = display.handle();
+        #[cfg(feature = "gpu")]
+        let dmabuf = {
+            use smithay::backend::renderer::ImportDma;
+            let mut state = DmabufState::new();
+            let formats = screen.gpu().map(|(gpu, _)| gpu.renderer.dmabuf_formats());
+            // Version 4, whose feedback names the device: Mesa's EGL on Wayland opens it from there.
+            let feedback = screen.device().zip(formats).and_then(|(device, formats)| DmabufFeedbackBuilder::new(device, formats).build().ok());
+            if let Some(feedback) = feedback {
+                state.create_global_with_default_feedback::<Server>(&dh, &feedback);
+            }
+            state
+        };
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&dh, "seat0");
         seat.add_pointer();
@@ -289,6 +325,8 @@ impl Server {
             ended: None,
             since: None,
             shown: false,
+            #[cfg(feature = "gpu")]
+            dmabuf,
         }
     }
 
@@ -561,6 +599,13 @@ impl Server {
             self.answer(callbacks);
             return Ok(());
         }
+        #[cfg(feature = "gpu")]
+        if self.screen.gpu().is_some() {
+            self.damage = Damage::default();
+            self.draw_gpu()?;
+            self.in_flight = callbacks;
+            return self.screen.flip();
+        }
         let damage = std::mem::take(&mut self.damage);
         let behind = std::mem::replace(&mut self.behind, damage.clone());
         let rects: Vec<Rect> = damage.rects().iter().chain(behind.rects()).copied().collect();
@@ -569,8 +614,8 @@ impl Server {
             self.paint(self.front, self.place(self.front), &rects);
         }
         if let Some((x, y)) = self.pointer {
-            if rects.iter().any(|r| r.meet(paint::pointer_rect(x, y)).is_some()) {
-                paint::paint_pointer(self.screen.back(), x, y);
+            if let Some(panel) = self.screen.back().filter(|_| rects.iter().any(|r| r.meet(paint::pointer_rect(x, y)).is_some())) {
+                paint::paint_pointer(panel, x, y);
             }
         }
         self.in_flight = callbacks;
@@ -585,7 +630,7 @@ impl Server {
             return;
         }
         let buffer = self.window(id).and_then(|w| w.buffer.clone());
-        let panel = self.screen.back();
+        let Some(panel) = self.screen.back() else { return };
         // An error: the memory was not there, and Smithay ends the client.
         let drawn = buffer.as_ref().map(|b| {
             with_buffer_contents(b, |memory, len, d| {
@@ -617,6 +662,45 @@ impl Server {
         if !matches!(drawn, Some(Ok(()))) {
             rects.iter().for_each(|r| panel.paint(*r, |_, _| 0));
         }
+    }
+
+    /// Draws the whole frame on the GPU: the UI where no app covers it, the app in front, the pointer. A client's buffer
+    /// the GPU cannot take ends that client, as memory cut short does. An error: the GPU is lost.
+    #[cfg(feature = "gpu")]
+    fn draw_gpu(&mut self) -> std::io::Result<()> {
+        use smithay::backend::renderer::buffer_dimensions;
+        use smithay::backend::renderer::ImportAll;
+        use smithay::utils::Rectangle;
+        let mut shown = vec![(UI, self.place(UI), self.ui_seen())];
+        if self.front != UI {
+            shown.push((self.front, self.place(self.front), self.place(self.front)));
+        }
+        let buffers: Vec<Option<WlBuffer>> = shown.iter().map(|&(id, ..)| self.window(id).and_then(|w| w.buffer.clone())).collect();
+        let (pointer, mut ended) = (self.pointer, None);
+        let Some((gpu, target)) = self.screen.gpu() else { return Ok(()) };
+        // shortcut: shared memory is uploaded whole each frame; by the surface's damage if a board shows it slow.
+        let textures: Vec<_> = buffers
+            .iter()
+            .map(|b| {
+                let b = b.as_ref()?;
+                let whole = [Rectangle::from_size(buffer_dimensions(b).unwrap_or_default())];
+                match gpu.renderer.import_buffer(b, None, &whole) {
+                    Some(Ok(texture)) => Some(texture),
+                    _ => {
+                        ended = b.client().map(|c| c.id());
+                        None
+                    }
+                }
+            })
+            .collect();
+        let layers: Vec<_> = shown.iter().zip(&textures).map(|(&(_, place, seen), t)| crate::gpu::Layer { texture: t.as_ref(), place, seen }).collect();
+        let drawn = match target {
+            crate::screen::Target::Scanout(dmabuf, _) => gpu.draw(dmabuf, &layers, pointer),
+            #[cfg(test)]
+            crate::screen::Target::Memory(memory) => gpu.draw(memory, &layers, pointer),
+        };
+        self.ended = self.ended.take().or(ended);
+        drawn.map_err(|e| std::io::Error::other(format!("the GPU: {e}")))
     }
 
     /// The frame painted last is on the display.

@@ -2041,6 +2041,21 @@ fn refused_at_install(key: &Key) -> Option<String> {
     verdicts(|v| v.get(&verdict_key(key)).filter(|why| !why.is_empty()).cloned())
 }
 
+/// The install check's program where it is not this one: in a DAW this program is the DAW, so the plugin's editor names
+/// the checker that ships beside it, or none (embed.rs).
+static CHECKER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Names the install check's program for the process, once; none: no widget is checked, so each shows its fallback.
+#[cfg(any(feature = "embed", test))]
+pub fn set_checker(program: Option<PathBuf>) {
+    let _ = CHECKER.set(program);
+}
+
+/// The install check's program: OSCAIRN_WIDGET_CHECK, else the one `set_checker` named, else this program.
+pub fn checker() -> Option<PathBuf> {
+    std::env::var_os("OSCAIRN_WIDGET_CHECK").map(PathBuf::from).or_else(|| CHECKER.get().map_or_else(|| std::env::current_exe().ok(), Clone::clone))
+}
+
 /// A package was installed (the Library's and Settings' installs call this): the shell checks the widgets it brought.
 pub fn installed() {
     INSTALLED.with(|i| i.set(true));

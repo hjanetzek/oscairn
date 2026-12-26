@@ -15,12 +15,6 @@ EXPAT_CONF_OPTS += --without-arc4random-buf --without-arc4random --without-geten
 # Known vulnerabilities that match a package by version and do not apply (os/README.md "Known vulnerabilities";
 # os/build.sh cve): each with what was checked. An entry goes when its package moves past it.
 
-# Fixed in 21.1.24: the NVD's range ends at "21.2.24", a version that does not exist. xorg-server 21.1.24 holds both
-# fixes (its commits f3df3c9a5 and d6d96084f).
-XSERVER_XORG_SERVER_IGNORE_CVES += CVE-2026-55999 CVE-2026-56000
-# Xvfb only, with several protocol screens: no image builds Xvfb.
-XSERVER_XORG_SERVER_IGNORE_CVES += CVE-2023-5574
-
 # Fixed before 2.44 was released (glibc's commits ca44a6609c and a7b60d23bb); the NVD's range has no end.
 GLIBC_IGNORE_CVES += CVE-2026-5435 CVE-2026-6238
 
@@ -30,6 +24,15 @@ UTIL_LINUX_LIBS_IGNORE_CVES += CVE-2026-13595
 
 # Fixed in GCC 14 and so in 15.3 (GCC's commit 3e4afea3b192); the NVD gives a date where a version belongs.
 GCC_FINAL_IGNORE_CVES += CVE-2023-4039
+# The same GCC built to build the images, under its own names.
+HOST_GCC_INITIAL_IGNORE_CVES += CVE-2023-4039
+HOST_GCC_FINAL_IGNORE_CVES += CVE-2023-4039
+
+# A build tool, never on a device. Each needs a crafted grammar: one names the program `bison --html` runs
+# (56389), one names where the output is written (56390). Bison reads only the grammars of the packages it
+# builds, from their source archives, which Buildroot checks by hash. Fixed by Bison's commits 3169c1e7a2 and
+# 8d101c19d4, which the NVD names without a release.
+HOST_BISON_IGNORE_CVES += CVE-2026-56389 CVE-2026-56390
 
 # Each needs its own program handed to the interpreter: a crafted awk program (38753) or shell script (38754, 38755).
 # Whoever can do that already runs commands. Nothing in an image passes text from outside to awk or sh as a

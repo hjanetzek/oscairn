@@ -143,7 +143,7 @@ impl Panel {
 }
 
 /// The mouse pointer's picture, for a computer mouse plugged into a device: '#' black, '.' white.
-const POINTER: [&[u8]; 16] = [
+pub const POINTER: [&[u8]; 16] = [
     b"#", b"##", b"#.#", b"#..#", b"#...#", b"#....#", b"#.....#", b"#......#", b"#.......#", b"#........#", b"#.....#####", b"#..#..#",
     b"#.# #..#", b"##  #..#", b"#    #..#", b"     ###",
 ];

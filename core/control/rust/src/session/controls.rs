@@ -1026,6 +1026,36 @@ impl Session {
         Ok(())
     }
 
+    /// Plugins switched off, with the plan that drops their lanes in (#918): what the lanes moved goes back where the
+    /// controls put it. Absolute targets settle; a parameter a lane modulated, directly or through a control, gets the
+    /// controls' amount again, as what the lane sent last is not in what sync_modulation remembers sending.
+    pub(super) fn settle_stopped_lanes(&mut self, nodes: &BTreeSet<u32>) -> Result<(), String> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let driven: Vec<u32> = self.controls.list.iter().filter(|m| nodes.contains(&m.source_node)).map(|m| m.id).collect();
+        for id in driven {
+            let _ = self.quietly(|s| s.settle(id));
+        }
+        let mut reached: BTreeSet<(u32, u32)> = self.graph.mappings().iter().filter(|m| nodes.contains(&m.source)).map(|m| (m.target, m.param)).collect();
+        for (_, targets) in self.graph.control_targets().iter().filter(|((source, _), _)| nodes.contains(source)) {
+            reached.extend(targets.iter().filter(|t| t.target != GRAPH_OUTPUT && t.modulate).map(|t| (t.target, t.param)));
+        }
+        for (node, param) in reached {
+            let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            if parameter_info(&self.graph, node, param).is_none_or(|p| p.flags & CLAP_PARAM_IS_MODULATABLE == 0) {
+                continue;
+            }
+            self.controls.modulation.retain(|x| !(x.param == param && x.host.upgrade().is_some_and(|h| std::sync::Arc::ptr_eq(&h, &host))));
+            let _ = self.graph.queue_modulation(node, param, 0.0); // sync_modulation sends a control's own amount after it
+        }
+        if self.staged {
+            self.graph.commit(false).map_err(|r| r.0.to_owned())?; // a fader a settled control moved
+            self.staged = false;
+        }
+        Ok(())
+    }
+
     /// Session::laneGains: what of the faders under the lanes' controls plays through a live gain. One that does not (a
     /// fader past the table's end or baked into another's gain) follows only the controls' knobs.
     fn lane_gains(&self) -> LaneGains {

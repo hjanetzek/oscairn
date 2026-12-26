@@ -15,7 +15,8 @@ crate-type = ["staticlib"]
 [dependencies]
 oscairn-plugin-core = { path = "../../plugin-core/rust" }
 # The editor: the UI, drawn into the DAW's window (src/gui.rs).
-oscairn-ui = { path = "../../../ui", default-features = false, features = ["embed", "fontconfig-dlopen"] }
+# With the widgets plugins ship (RFC 0051), which the checker below checks before the editor compiles them.
+oscairn-ui = { path = "../../../ui", default-features = false, features = ["embed", "fontconfig-dlopen", "widgets"] }
 clap-sys = { path = "../../../core/clap-host/rust/vendor/clap-sys-0.5.0" }
 
 [features]
@@ -28,6 +29,11 @@ oscairn-engine-core = { path = "../../../core/engine/rust" }
 objc2 = "0.5" # clap_gui's window
 [target.'cfg(not(target_os = "macos"))'.dev-dependencies]
 x11rb = "0.13.2"
+
+# The widget checker the editor's install check runs, beside the plugin's binary (src/bin/widget_check.rs).
+[[bin]]
+name = "oscairn-widget-check"
+path = "src/bin/widget_check.rs"
 
 # Built as an example, as plugin-core's: at a path of its own, run by ctest without cargo on the built Oscairn.clap.
 [[example]]

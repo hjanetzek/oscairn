@@ -174,7 +174,7 @@ fn part_edit_while_playing_costs() {
         f.screen.window.request_redraw();
         device_frame(&mut f.screen); // each buffer painted whole, then the first frames of two-old buffers
     }
-    let mut worst_meter = 0;
+    let (mut worst_meter, mut meters_and_cpu) = (0, 0);
     for phase in ["meters", "cpu", "meters+cpu", "values", "both"] {
         let (mut ms, mut painted, mut frames, mut handled) = (vec![], 0, 0, 0.);
         for k in 0..40 {
@@ -216,10 +216,16 @@ fn part_edit_while_playing_costs() {
             painted / frames.max(1),
             handled / 40.
         );
+        if phase == "meters+cpu" {
+            meters_and_cpu = painted / frames.max(1);
+        }
     }
     // A meter tick repaints the level bars (thin, at the foot of each tile carrying the part's sound), not the column
     // made anew (85 kpx here before #733; on the unit the whole page with it, 60 ms a frame while chords played).
     assert!(worst_meter < window / 20, "a meter tick repainted {worst_meter} px of {window}");
+    // The bars and the CPU figure, far apart, repaint as two boxes, not one spanning both (the top of the page: about
+    // 250 kpx here before Slint's dirty region merged its closest boxes, vendor/README.md).
+    assert!(meters_and_cpu < window / 20, "the bars and the CPU figure repainted {meters_and_cpu} px a frame of {window}");
 }
 
 /// Option B-style widgets on Part Edit at the FANTOM's 1280x720 at scale 1.55, drawn into the device's two buffers a

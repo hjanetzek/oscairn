@@ -51,6 +51,7 @@ fn compact_shows_more_rows_and_entries_and_is_kept() {
     let lib = ui.global::<LibraryState>();
     let t = ui.global::<crate::Theme>();
     let normal = counts(&ui);
+    let normal_view = ui.global::<PartState>().get_rows_view();
     assert!(!lib.get_compact());
     let touch = t.get_touch();
     assert!(touch >= 44., "the least touch target is {touch}");
@@ -60,8 +61,10 @@ fn compact_shows_more_rows_and_entries_and_is_kept() {
     assert!(lib.get_compact());
     assert!(s.e.calls.is_empty(), "a view is not a question for the engine");
     let compact = counts(&ui);
+    let compact_view = ui.global::<PartState>().get_rows_view();
     eprintln!("POLISH4 at 1280x720: rows in the list {} then {}, entries in the sidebar {} then {} (lines in a view), the touch target stays {touch}", normal.0, compact.0, normal.1, compact.1);
-    assert!(compact.0 > normal.0 && compact.1 > normal.1, "more of both: {normal:?} then {compact:?}");
+    // The list in thousandths of a row: at rest (no status line, #933) both may fit the same whole rows.
+    assert!(compact_view > normal_view && compact.1 > normal.1, "more of both: {normal:?} ({normal_view}) then {compact:?} ({compact_view})");
     // The gap is the spacing scale at 0.7: a theme with spacing 0.7 has that gap.
     let (gap, dense) = (t.get_gap(), t.invoke_dense(t.get_gap(), true));
     assert!((dense - gap * 0.7).abs() < 0.001, "{dense} of {gap}");
