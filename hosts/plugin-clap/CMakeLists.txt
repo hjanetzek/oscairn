@@ -28,6 +28,28 @@ if(APPLE)
 else()
     target_link_options(oscairn_clap PRIVATE -Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/clap-exports.ver)
 endif()
+# The editor's widget checker beside the binary, where the editor looks for it (ui/src/embed.rs) and the release has it.
+add_custom_command(TARGET oscairn_clap POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy "${plugin_widget_check}" $<TARGET_FILE_DIR:oscairn_clap> VERBATIM)
+# It checks in a DAW's process (RFC 0051 step 7, #627): with Slint's variables in its environment and the DAW's files in its
+# working folder, the guide's example passes, and widgets naming the working folder's files are refused.
+set(widget_check_dir "${CMAKE_CURRENT_BINARY_DIR}/widget-check")
+set(widget_head "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\n")
+file(WRITE "${widget_check_dir}/daw/project.slint" "export component Theirs inherits Rectangle { }\n")
+file(COPY "${PROJECT_SOURCE_DIR}/sdk/rust/examples/sine/Layouts" DESTINATION "${widget_check_dir}")
+file(COPY_FILE "${PROJECT_SOURCE_DIR}/sdk/rust/blank.png" "${widget_check_dir}/daw/project.png")
+file(WRITE "${widget_check_dir}/Layouts/widgets/imports.slint" "${widget_head}import { Theirs } from \"project.slint\";\nexport component W inherits OscairnWidget { Theirs { } }\n")
+file(WRITE "${widget_check_dir}/Layouts/widgets/image.slint" "${widget_head}export component W inherits OscairnWidget { Image { source: @image-url(\"project.png\"); } }\n")
+set(widget_rest "\"component\":\"W\",\"api\":1,\"parameters\":[{\"id\":1}],\"fallback\":{\"element\":\"knob\",\"parameter\":{\"id\":1}},\"place\":{\"w\":4,\"h\":2,\"y\":0,\"x\"")
+file(WRITE "${widget_check_dir}/Layouts/theirs.json" "{\"format\":\"oscairn.layout\",\"version\":2,\"screen\":{\"mode\":\"compact\",\"min\":{\"width\":320,\"height\":240}},\"pages\":[{\"id\":\"main\",\"elements\":[{\"element\":\"widget\",\"source\":\"widgets/imports.slint\",${widget_rest}:0}},{\"element\":\"widget\",\"source\":\"widgets/image.slint\",${widget_rest}:4}}]}]}")
+set(widget_env SLINT_EMBED_RESOURCES=true SLINT_STYLE=the-daws-style SLINT_SCALE_FACTOR=3 SLINT_ENABLE_EXPERIMENTAL_FEATURES=1)
+add_test(NAME plugin-widget-check COMMAND ${CMAKE_COMMAND} -E env ${widget_env} $<TARGET_FILE_DIR:oscairn_clap>/oscairn-widget-check
+    --check-widgets "${widget_check_dir}/Layouts/sine.json" WORKING_DIRECTORY "${widget_check_dir}/daw")
+add_test(NAME plugin-widget-check-refused COMMAND ${CMAKE_COMMAND} -E env ${widget_env} $<TARGET_FILE_DIR:oscairn_clap>/oscairn-widget-check
+    --check-widgets "${widget_check_dir}/Layouts/theirs.json" WORKING_DIRECTORY "${widget_check_dir}/daw")
+set_tests_properties(plugin-widget-check PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+    "^ok: widget sine.json/pages/0/elements/0 widgets/envelope.slint \\(Envelope\\) compiles and draws within the limits")
+set_tests_properties(plugin-widget-check-refused PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+    "^FAIL: widget theirs.json/pages/0/elements/0 widgets/imports.slint \\(W\\): [^\n]*\"project.slint\": outside the widget's folder\nFAIL: widget theirs.json/pages/0/elements/1 widgets/image.slint \\(W\\): [^\n]*in the widget's folder")
 
 # It follows the DAW's transport (#305), plays every event of a dense block and resets (#813).
 add_test(NAME plugin-clap-transport COMMAND "${plugin_clap_transport_test}" $<TARGET_FILE:oscairn_clap>

@@ -86,6 +86,27 @@ impl Rig {
     }
 }
 
+/// In a DAW this program is the DAW (#627): the install check runs the checker beside the plugin's binary, and with none
+/// there no program at all, so the widgets show their fallbacks.
+#[cfg(feature = "widgets")]
+#[test]
+fn the_widget_check_runs_the_checker_beside_the_plugin_never_the_daw() {
+    let dir = std::env::temp_dir().join(format!("oscairn-ui-embed-checker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plugin = dir.join("Oscairn");
+    std::fs::write(&plugin, "").unwrap();
+    assert_eq!(checker_beside(Some(plugin.clone())), None, "none beside it");
+    assert_eq!(checker_beside(None), None, "no module found");
+    std::fs::write(dir.join(CHECKER), "").unwrap();
+    assert_eq!(checker_beside(Some(plugin)), Some(dir.canonicalize().unwrap().join(CHECKER)));
+    std::fs::remove_dir_all(dir).unwrap();
+    // The editor's module is this test program, with no checker beside it.
+    assert!(std::env::var_os("OSCAIRN_WIDGET_CHECK").is_none(), "the test names no checker");
+    let r = Rig::new(false);
+    assert_eq!(crate::widgets::checker(), None, "not {:?}, this process's program", std::env::current_exe());
+    r.close();
+}
+
 /// Shown, hidden, sized and scaled as a DAW does before it gives a window.
 #[test]
 fn it_draws_at_the_daws_size_while_shown() {
