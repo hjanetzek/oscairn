@@ -188,8 +188,9 @@ pub struct Model {
     pub performances: u64,
     /// The cursor clip, when the selected part has a sequencer track.
     pub clip: Option<Clip>,
-    /// The step grids the controller asked for (its model setup's note clips), steps by rows.
-    pub grids: Vec<(u16, u16)>,
+    /// The step grids the controller asked for (its model setup's note clips): steps, rows, and the first step shown
+    /// (the page the controller scrolled to).
+    pub grids: Vec<(u16, u16, u32)>,
 }
 
 impl Default for Model {
@@ -264,8 +265,8 @@ pub struct View {
     pub performances: u64,
     /// The pattern the controller chose to show (a launch or select), else the one playing.
     pub pattern: Option<u32>,
-    /// The step grids the controller asked for.
-    pub grids: Vec<(u16, u16)>,
+    /// The step grids the controller asked for, with the first step each shows.
+    pub grids: Vec<(u16, u16, u32)>,
 }
 
 /// The model of the Session as the library is told it: its parts as tracks, the master, the
@@ -455,12 +456,14 @@ impl ModelReporter {
         r.flag("/clip/pinned", false);
         r.put("/clip/color", &if clip.is_some() { selected.map_or_else(|| "0 0 0".to_owned(), color) } else { "0 0 0".to_owned() });
         let mut steps = std::collections::BTreeSet::new();
-        for &(cols, rows) in &model.grids {
+        for &(cols, rows, offset) in &model.grids {
             let grid = format!("/clip/grid/{cols}x{rows}/");
-            r.int(&format!("{grid}playingStep"), clip.map_or(-1, |c| i64::from(c.playing_step)));
+            // The window of `cols` steps from `offset`: the playing step as its column there, -1 outside.
+            let window = |x: i64| (x >= i64::from(offset) && x < i64::from(offset) + i64::from(cols)).then(|| x - i64::from(offset));
+            r.int(&format!("{grid}playingStep"), clip.and_then(|c| window(i64::from(c.playing_step))).unwrap_or(-1));
             for &(x, note) in clip.map_or(&[][..], |c| c.steps.as_slice()) {
-                if x < u32::from(cols) && u16::from(note) < rows {
-                    let address = format!("{grid}step/0/{x}/{note}");
+                if let (Some(column), true) = (window(i64::from(x)), u16::from(note) < rows) {
+                    let address = format!("{grid}step/0/{column}/{note}");
                     r.put(&address, &step_wire(x % 4 == 0));
                     steps.insert(address);
                 }
@@ -606,7 +609,7 @@ mod tests {
     #[test]
     fn without_a_sequencer_there_are_no_slots_and_no_clip() {
         let mut model = two_parts();
-        model.grids = vec![(16, 128)];
+        model.grids = vec![(16, 128, 0)];
         let report = ModelReporter::default().report(&model, Duration::ZERO);
         assert!(
             report.contains("/track/0/slot/count 0\n") && report.contains("/clip/exists 0\n") && report.contains("/clip/grid/16x128/playingStep -1\n"),
@@ -616,9 +619,23 @@ mod tests {
     }
 
     #[test]
+    fn a_paged_grid_shows_its_window_and_the_playing_step_in_it() {
+        let mut model = two_parts();
+        model.grids = vec![(8, 128, 8)];
+        model.clip = Some(Clip { length: 16, playing_step: 10, steps: vec![(0, 45), (12, 60)] });
+        let report = ModelReporter::default().report(&model, Duration::ZERO);
+        assert!(report.contains("/clip/grid/8x128/step/0/4/60 1 0 0 0.125 1.0 "), "step 13 is column 5 of the second page: {report}");
+        assert!(!report.contains("/clip/grid/8x128/step/0/0/45"), "step 1 is on the first page");
+        assert!(report.contains("/clip/grid/8x128/playingStep 2\n"), "step 11 plays: column 3");
+        model.clip = Some(Clip { length: 16, playing_step: 3, steps: vec![] });
+        let report = ModelReporter::default().report(&model, Duration::ZERO);
+        assert!(report.contains("/clip/grid/8x128/playingStep -1\n"), "playing on the other page");
+    }
+
+    #[test]
     fn a_clip_is_reported_on_each_grid_asked_for_within_its_size() {
         let mut model = two_parts();
-        model.grids = vec![(16, 128), (8, 128)];
+        model.grids = vec![(16, 128, 0), (8, 128, 0)];
         model.clip = Some(Clip { length: 16, playing_step: 3, steps: vec![(0, 45), (12, 60)] });
         let report = ModelReporter::default().report(&model, Duration::ZERO);
         assert!(report.contains("/clip/grid/16x128/step/0/12/60 1 0 0 0.125 1.0 "), "step 13, a beat, on the 16-step grid");
