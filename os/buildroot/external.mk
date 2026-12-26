@@ -15,12 +15,6 @@ EXPAT_CONF_OPTS += --without-arc4random-buf --without-arc4random --without-geten
 # Known vulnerabilities that match a package by version and do not apply (os/README.md "Known vulnerabilities";
 # os/build.sh cve): each with what was checked. An entry goes when its package moves past it.
 
-# Fixed in 21.1.24: the NVD's range ends at "21.2.24", a version that does not exist. xorg-server 21.1.24 holds both
-# fixes (its commits f3df3c9a5 and d6d96084f).
-XSERVER_XORG_SERVER_IGNORE_CVES += CVE-2026-55999 CVE-2026-56000
-# Xvfb only, with several protocol screens: no image builds Xvfb.
-XSERVER_XORG_SERVER_IGNORE_CVES += CVE-2023-5574
-
 # Fixed before 2.44 was released (glibc's commits ca44a6609c and a7b60d23bb); the NVD's range has no end.
 GLIBC_IGNORE_CVES += CVE-2026-5435 CVE-2026-6238
 
