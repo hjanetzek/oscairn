@@ -327,8 +327,9 @@ impl Row {
                 crate::play::chain_nodes(&p["chain"], &p["splits"], 0, &mut nodes);
             }
         }
-        for t in self.overrides.iter().filter(|_| self.overridable()).map(|o| &o.target).chain(&self.watched) {
-            if let Target::Parameter { node, .. } = *t {
+        let lone = self.slots.iter().map(|s| s.target).chain(self.watched.iter().copied()).map(|t| self.shown_as(t));
+        for t in self.overrides.iter().filter(|_| self.overridable()).map(|o| o.target).chain(self.watched.iter().copied()).chain(lone) {
+            if let Target::Parameter { node, .. } = t {
                 nodes.push(node);
             }
         }
@@ -356,6 +357,7 @@ impl Row {
             self.page %= self.banks;
         }
         self.slots = self.source.resolve(&groups, which, owner, self.page % self.banks);
+        self.ask_needed(); // the parameters of the knobs' lone-parameter controls
         // The engine plays the same: the part the knobs follow, and the group's page.
         let place = self.group.map(|g| (g, self.page));
         if self.published != Some((owner, place)) && !self.graph.is_null() && !self.asking && !self.restoring {
@@ -367,8 +369,8 @@ impl Row {
             self.out.push((Request::View, "controllers.view", view));
         }
         let mut wanted: Vec<Value> = Vec::new();
-        for t in self.slots.iter().map(|s| &s.target).chain(&self.watched) {
-            if let Target::Parameter { node, param } = *t {
+        for t in self.slots.iter().map(|s| s.target).chain(self.watched.iter().copied()) {
+            if let Target::Parameter { node, param } = self.shown_as(t) {
                 wanted.push(json!({"node": node, "param": param}));
             }
         }
@@ -455,7 +457,7 @@ impl Row {
             }
             if let (Some(n), Some(p), Some(v)) = (c["node"].as_u64(), c["param"].as_u64(), c["value"].as_f64()) {
                 let moved = Target::Parameter { node: n, param: p as u32 };
-                if self.slots.iter().any(|s| s.target == moved) || self.watched.contains(&moved) {
+                if self.slots.iter().map(|s| s.target).chain(self.watched.iter().copied()).any(|t| self.shown_as(t) == moved) {
                     self.value_arrived(n, p as u32, v);
                 }
             }
@@ -469,7 +471,28 @@ impl Row {
                 if !matches!(self.local, Some((Target::Control(l), _)) if u64::from(l) == id) {
                     self.controls.insert(id as u32, v);
                 }
+                // A shown control on one parameter: that parameter's value (and so its text) is asked again.
+                let shown = self.slots.iter().map(|s| s.target).chain(self.watched.iter().copied()).any(|t| t == Target::Control(id as u32));
+                if let (true, Some(Target::Parameter { node, param })) = (shown, self.lone(id as u32)) {
+                    self.out.push((Request::Values, "params.get", json!({"values": [{"node": node, "param": param}]})));
+                }
             }
+        }
+    }
+
+    /// A control's only target when that is one parameter it sets (not modulates): the control shows that parameter's own
+    /// text and step (issue #945, as the control popup does, #929); any other shows a percent.
+    fn lone(&self, id: u32) -> Option<Target> {
+        let c = self.graph["controls"].as_array()?.iter().find(|c| c["id"].as_u64() == Some(u64::from(id)))?;
+        let t = c["targets"].as_array().filter(|t| t.len() == 1)?.first().filter(|t| t["kind"] == "parameter" && t["relative"] != true)?;
+        Some(Target::Parameter { node: t["node"].as_u64()?, param: t["param"].as_u64()? as u32 })
+    }
+
+    /// A target as it is shown and followed: a lone-parameter control as its parameter.
+    fn shown_as(&self, t: Target) -> Target {
+        match t {
+            Target::Control(id) => self.lone(id).unwrap_or(t),
+            t => t,
         }
     }
 
@@ -503,6 +526,12 @@ impl Row {
 
     /// Where a target stands, 0 to 1, and its text.
     pub fn standing(&self, t: Target, parts: &[Part], scene: u64) -> (f64, String) {
+        // A lone-parameter control, once its parameter is read: the parameter's own (issue #945).
+        if let Target::Parameter { node, param } = self.shown_as(t) {
+            if t != self.shown_as(t) && self.texts.contains_key(&(node, param, self.values.get(&(node, param)).copied().unwrap_or(f64::NAN).to_bits())) {
+                return self.standing(Target::Parameter { node, param }, parts, scene);
+            }
+        }
         if let Some((_, v)) = self.local.filter(|l| l.0 == t) {
             return self.described(t, v, parts, scene);
         }
@@ -1006,5 +1035,38 @@ mod tests {
         r.press_stop(Stop::Tile(2), &[], 0); // the transport's tile only says what the control plays
         let sent: Vec<_> = r.out.iter().map(|(_, m, p)| (*m, p.clone())).collect();
         assert_eq!(sent, vec![("parts.send", json!({"part": 1, "bus": 2, "level": 0.51})), ("graph.commit", json!({})), ("graph.enable", json!({"node": 5, "enabled": true})), ("graph.commit", json!({}))]);
+    }
+
+    // #945: a control whose only target is one parameter shows the parameter's own text and stands at its step, on
+    // Play's controls panel (`standing`) and in the bar of the screen's knobs (`knob_labels`), as the popup does (#929);
+    // a control on several targets keeps its percent.
+    #[test]
+    fn a_control_on_one_parameter_shows_its_text_and_step() {
+        let mut r = plain();
+        let one = |node: u64, param: u32| json!([{"kind": "parameter", "node": node, "param": param, "relative": false}]);
+        let both = json!([{"kind": "parameter", "node": 5, "param": 2}, {"kind": "parameter", "node": 5, "param": 3}]);
+        let controls = json!([{"id": 9, "name": "Bass Coupler", "value": 0.8, "targets": one(5, 2)}, {"id": 10, "name": "Cutoff", "value": 0.3, "targets": one(5, 3)}, {"id": 11, "name": "Macro", "value": 0.25, "targets": both}]);
+        r.graph(&json!({"nodes": [{"id": 5, "name": "Organ", "parameterRevision": 2}], "controls": controls}), false);
+        assert!(r.out.iter().any(|o| o.0 == Request::List(5)), "the parameter's node is read");
+        r.reply(Request::List(5), Ok(json!({"parameters": [{"id": 2, "name": "Bass Coupler", "minimum": 0.0, "maximum": 1.0, "stepped": true}, {"id": 3, "name": "Cutoff", "minimum": 20.0, "maximum": 20020.0}]})));
+        r.slots = [9, 10, 11].map(|id| Slot { target: Target::Control(id), label: "Organ: Knob".into(), ..Slot::default() }).to_vec();
+        assert_eq!(r.standing(Target::Control(9), &[], 0), (0.8, "80%".to_string()), "a percent until the parameter is read");
+        // A move of the control asks the parameter's value, and its text.
+        r.out.clear();
+        r.controls(&json!({"controls": [{"control": 9, "value": 0.8}, {"control": 10, "value": 0.3}, {"control": 11, "value": 0.25}]}));
+        let asked: Vec<_> = r.out.iter().filter(|o| o.1 == "params.get").map(|o| o.2["values"].clone()).collect();
+        assert_eq!(asked, [json!([{"node": 5, "param": 2}]), json!([{"node": 5, "param": 3}])]);
+        r.reply(Request::Values, Ok(json!({"values": [{"node": 5, "param": 2, "value": 1.0}, {"node": 5, "param": 3, "value": 1020.0}]})));
+        assert!(r.out.iter().any(|o| o.0 == Request::Text(5, 2, 1_f64.to_bits())));
+        r.reply(Request::Text(5, 2, 1_f64.to_bits()), Ok(json!({"text": "On"})));
+        r.reply(Request::Text(5, 3, 1020_f64.to_bits()), Ok(json!({"text": "1.0 kHz"})));
+        assert_eq!(r.standing(Target::Control(9), &[], 0), (1., "On".to_string()), "the step, not the control's 0.8");
+        assert_eq!(r.standing(Target::Control(10), &[], 0), (0.05, "1.0 kHz".to_string()), "its own units and range");
+        assert_eq!(r.standing(Target::Control(11), &[], 0), (0.25, "25%".to_string()), "several targets: a percent");
+        assert_eq!(r.knob_labels(3, &[], 0), ["Knob On", "Knob 1.0 kHz", "Knob 25%"]);
+        // A move of the parameter itself is followed too.
+        r.changed(&json!({"changes": [{"kind": "value", "node": 5, "param": 2, "value": 0.0}]}));
+        r.reply(Request::Text(5, 2, 0_f64.to_bits()), Ok(json!({"text": "Off"})));
+        assert_eq!(r.standing(Target::Control(9), &[], 0), (0., "Off".to_string()));
     }
 }
