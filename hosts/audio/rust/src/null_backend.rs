@@ -87,6 +87,8 @@ impl Default for Device {
 /// `AudioBackend.h:52-56` requires the device thread's callback to be real-time safe.
 pub trait AudioSink: Send + Sync + 'static {
     fn process(&self, inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], frames: u32);
+    /// Called once on a system stream's input thread, before its first block reaches `process`; real-time safe too.
+    fn input_thread(&self) {}
 }
 
 pub type MidiReceive = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;

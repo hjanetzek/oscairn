@@ -59,6 +59,12 @@ struct Sink {
     played: AtomicU32,
     bad_blocks: AtomicU32,
     inputs_heard: AtomicU32,
+    input_joins: AtomicU32, // input_thread's calls on cpal's input thread; any elsewhere count 100
+}
+
+/// 1 for a call on cpal's input thread, which the engine raises to its own priority (#937); 100 for one elsewhere.
+fn on_input_thread() -> u32 {
+    if std::thread::current().name() == Some("cpal_alsa_in") { 1 } else { 100 }
 }
 
 const COUNTED: u32 = 50;
@@ -88,6 +94,10 @@ impl AudioSink for Sink {
         self.played.store(played + frames, SeqCst);
         let calls = self.calls.fetch_add(1, SeqCst) + 1;
         COUNTING.with(|c| c.set(calls < COUNTED));
+    }
+
+    fn input_thread(&self) {
+        self.input_joins.fetch_add(on_input_thread(), SeqCst);
     }
 }
 
@@ -234,19 +244,26 @@ fn live_streams_match_the_cpp_and_play_what_the_sink_wrote() {
     until("the input's samples", || sink.inputs_heard.load(SeqCst) > 0);
     drop(stream);
     assert_eq!(sink.bad_blocks.load(SeqCst), 0);
+    assert_eq!(sink.input_joins.load(SeqCst), 1, "the input's thread joins the engine's priority once, on that thread");
 
     // An input by itself (USB audio from a computer, #438): its samples in the ring, in order; closed, no more come.
     let ring = Arc::new(Ring::new(1 << 16));
-    let input = oscairn_audio_device::open_input("Test input", 48000, 128, ring.clone()).unwrap();
+    let joins = Arc::new(AtomicU32::new(0));
+    let counted = joins.clone();
+    let input = oscairn_audio_device::open_input("Test input", 48000, 128, ring.clone(), Arc::new(move || {
+        counted.fetch_add(on_input_thread(), SeqCst);
+    }))
+    .unwrap();
     assert!(input.rate == 48000 && !input.lost());
     until("the input's own samples", || ring.available() >= 512);
     drop(input);
+    assert_eq!(joins.load(SeqCst), 1, "an input by itself joins on its own thread once too");
     let mut heard = vec![0.0; ring.available()];
     assert!(ring.read(&mut heard) && heard.chunks_exact(2).all(|frame| frame == [0.25, -0.5]), "{:?}", &heard[..8]);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!((ring.available(), Arc::strong_count(&ring)), (0, 1), "a closed input lets its ring go");
     for name in ["Test playback only", "no such device"] {
-        assert!(oscairn_audio_device::open_input(name, 48000, 128, ring.clone()).is_err(), "{name}");
+        assert!(oscairn_audio_device::open_input(name, 48000, 128, ring.clone(), Arc::new(|| {})).is_err(), "{name}");
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
