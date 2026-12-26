@@ -193,6 +193,8 @@ impl Editor {
     pub fn new(socket: PathBuf, picked: bool) -> std::io::Result<Editor> {
         #[cfg(unix)]
         stay_loaded();
+        #[cfg(feature = "widgets")]
+        crate::widgets::set_checker(checker_beside(module_file()));
         let shared = Arc::new(Shared::default());
         let (ui, tasks) = channel::<Task>();
         let (theirs, to_ui) = (shared.clone(), ui.clone());
@@ -299,18 +301,45 @@ impl Drop for Editor {
     }
 }
 
+/// The file of the module this code is in (the plugin's binary in a DAW), as the loader names it.
+#[cfg(unix)]
+fn module() -> Option<std::ffi::CString> {
+    // SAFETY: a function's own address; the name dladdr gives is the loaded module's, and lives as long.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        (libc::dladdr(module as *const c_void, &mut info) != 0 && !info.dli_fname.is_null()).then(|| std::ffi::CStr::from_ptr(info.dli_fname).to_owned())
+    }
+}
+
 /// This module stays in the process once an editor was open: a thread the UI started and left (a plugin scan) runs its code
 /// to the end, past the editor's.
 #[cfg(unix)]
 fn stay_loaded() {
-    // SAFETY: a function's own address; the name dladdr gives is the loaded module's, and lives as long.
-    unsafe {
-        let mut module: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(stay_loaded as *const c_void, &mut module) != 0 && !module.dli_fname.is_null() {
-            libc::dlopen(module.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE);
-        }
+    if let Some(file) = module() {
+        // SAFETY: the loaded module's own name.
+        unsafe { libc::dlopen(file.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE) };
     }
 }
+
+/// The widget checker that ships beside the plugin's binary `module` (tools/release-daw-plugins.sh), if it is there. The
+/// install check must never run the DAW, which is this process's program.
+#[cfg(feature = "widgets")]
+fn checker_beside(module: Option<PathBuf>) -> Option<PathBuf> {
+    Some(std::fs::canonicalize(module?).ok()?.parent()?.join(CHECKER)).filter(|c| c.is_file())
+}
+
+/// This module's file, for `checker_beside`.
+#[cfg(feature = "widgets")]
+fn module_file() -> Option<PathBuf> {
+    #[cfg(unix)]
+    return module().map(|f| PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(f.as_bytes())));
+    #[cfg(not(unix))]
+    None // shortcut: no checker on Windows, so its widgets show their fallbacks; find the DLL's path when the plugin is built there (RFC 0041)
+}
+
+/// The DAW plugin's widget checker (hosts/plugin-clap/rust/src/bin/widget_check.rs).
+#[cfg(feature = "widgets")]
+const CHECKER: &str = "oscairn-widget-check";
 
 /// Slint's platform on an editor's thread: its one window, a buffer.
 struct Embedded(Rc<MinimalSoftwareWindow>);

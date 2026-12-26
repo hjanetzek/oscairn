@@ -10,11 +10,13 @@ if(OSCAIRN_LV2)
 endif()
 set(cmds "")
 set(libs "")
+set(checkers "")
 foreach(triple IN LISTS _sp_triples)
     list(APPEND cmds COMMAND ${CMAKE_COMMAND} -E env ${OSCAIRN_CORE_CARGO_ENV} OSCAIRN_VERSION=${PROJECT_VERSION} CARGO_PROFILE_RELEASE_PANIC=unwind
-        ${SAMPLEPACK_CARGO} build --release --locked ${OSCAIRN_CORE_CARGO_SOURCE} -p oscairn-plugin-core -p oscairn-plugin-clap --lib --examples ${plugin_features}
+        ${SAMPLEPACK_CARGO} build --release --locked ${OSCAIRN_CORE_CARGO_SOURCE} -p oscairn-plugin-core -p oscairn-plugin-clap --lib --bins --examples ${plugin_features}
         --target ${triple} --target-dir "${plugin_cargo}")
     list(APPEND libs "${plugin_cargo}/${triple}/release/liboscairn_plugin_clap.a")
+    list(APPEND checkers "${plugin_cargo}/${triple}/release/oscairn-widget-check")
 endforeach()
 list(GET _sp_triples 0 triple)
 set(plugin_core_test "${plugin_cargo}/${triple}/release/examples/plugin_core")
@@ -23,11 +25,14 @@ set(plugin_formats_transport_test "${plugin_cargo}/${triple}/release/examples/fo
 set(plugin_clap_shell_test "${plugin_cargo}/${triple}/release/examples/clap_shell" PARENT_SCOPE) # and this one
 set(plugin_clap_gui_test "${plugin_cargo}/${triple}/release/examples/clap_gui" PARENT_SCOPE) # and this
 list(GET libs 0 lib)
-if(NOT libs STREQUAL lib) # several macOS architectures: one universal library
+list(GET checkers 0 checker)
+if(NOT libs STREQUAL lib) # several macOS architectures: one universal library, and checker
     set(lib "${plugin_cargo}/liboscairn_plugin_clap.a")
-    list(APPEND cmds COMMAND lipo -create ${libs} -output "${lib}")
+    set(checker "${plugin_cargo}/oscairn-widget-check")
+    list(APPEND cmds COMMAND lipo -create ${libs} -output "${lib}" COMMAND lipo -create ${checkers} -output "${checker}")
 endif()
-add_custom_target(oscairn_plugin_rust_build ALL ${cmds} BYPRODUCTS "${lib}" "${plugin_core_test}" "${plugin_cargo}/${triple}/release/examples/clap_transport" "${plugin_cargo}/${triple}/release/examples/clap_shell"
+set(plugin_widget_check "${checker}" PARENT_SCOPE) # the editor's widget checker (src/bin/widget_check.rs), which ../plugin-clap puts beside it
+add_custom_target(oscairn_plugin_rust_build ALL ${cmds} BYPRODUCTS "${lib}" "${checker}" "${plugin_core_test}" "${plugin_cargo}/${triple}/release/examples/clap_transport" "${plugin_cargo}/${triple}/release/examples/clap_shell"
     "${plugin_cargo}/${triple}/release/examples/clap_gui" "${plugin_cargo}/${triple}/release/examples/formats_transport"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the DAW plugin (${_sp_triples})" VERBATIM)
 add_library(oscairn_plugin_rust STATIC IMPORTED GLOBAL)
