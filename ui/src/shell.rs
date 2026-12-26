@@ -725,6 +725,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     let apps = ui.global::<crate::SwitcherState>();
     apps.on_tapped(move |row, stop| with_app(id, |a| a.switcher_tap(row, stop)));
     apps.on_close(move || with_app(id, |a| a.close_switcher()));
+    apps.on_clear(move || with_app(id, |a| a.switcher_clear()));
     apps.on_scrolled(move |offset| {
         with_app(id, |a| {
             if let Some(s) = a.switcher.as_mut() {
@@ -2450,7 +2451,7 @@ impl App {
 
     /// Play follows params.changed only while its controls panel shows a parameter's value (issue #513).
     fn follow_play_params(&mut self) {
-        self.follow_params(self.screen == Screen::Play && self.play.follows_params());
+        self.follow_params(self.screen == Screen::Play && self.play.follows_params() && self.switcher.is_none());
     }
 
     fn follow_params(&mut self, want: bool) {
