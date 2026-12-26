@@ -1144,7 +1144,7 @@ impl Session {
             ignored_inputs: Vec::new(),
             host_ignored: Vec::new(),
             #[cfg(feature = "drivenbymoss")]
-            drivenbymoss: crate::drivenbymoss::host::Host::default(),
+            drivenbymoss: crate::drivenbymoss::host::Host::from_env(),
             clock_outputs: Vec::new(),
             tempo_lamp: None,
             link: link::State::default(),
