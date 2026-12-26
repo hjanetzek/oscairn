@@ -153,6 +153,15 @@ fn choice(p: &Params, at: usize) -> usize {
     p.at(at).max(0.0) as usize
 }
 
+/// Where a lane rests: the middle when bipolar, else 0.
+fn rest(p: &Params) -> f64 {
+    if choice(p, POLARITY) == 1 {
+        0.5
+    } else {
+        0.0
+    }
+}
+
 impl Motion {
     fn clear(&mut self) {
         *self = Motion { points: std::mem::take(&mut self.points), beat: self.beat, ..Motion::resting(self.rate) };
@@ -215,7 +224,7 @@ impl Motion {
     }
     /// The sequence's value at `age`, unsmoothed; true when it has ended.
     fn at(&self, p: &Params) -> (f64, bool) {
-        let rest = if choice(p, POLARITY) == 1 { 0.5 } else { 0.0 };
+        let rest = rest(p);
         let age = self.age - p.at(DELAY);
         if self.resting || age < -EDGE {
             return (rest, false);
@@ -260,7 +269,7 @@ impl Motion {
         if smoothing > 0.0 {
             self.value += (self.target - self.value) * (1.0 - (-f64::from(self.since) / smoothing).exp());
         }
-        let (target, ended) = if on { self.at(p) } else { (0.0, true) };
+        let (target, ended) = if on { self.at(p) } else { (rest(p), true) };
         self.target = target;
         if smoothing <= 0.0 || self.snap || !on || (ended && (target - self.value).abs() < SETTLED) {
             self.value = target;
@@ -289,7 +298,7 @@ impl Plugin for Motion {
         id: c"org.oscairn.motion-sequencer",
         name: c"Oscairn Motion Sequencer",
         vendor: c"Oscairn",
-        version: c"0.1.0",
+        version: c"0.1.1",
         description: c"One lane of a motion sequence, for parameters and controls",
         features: &[CLAP_PLUGIN_FEATURE_NOTE_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY],
         ..Descriptor::DEFAULT

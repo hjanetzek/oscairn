@@ -259,12 +259,20 @@ fn smoothing_is_one_pole() {
 }
 
 #[test]
-fn the_switch_rests_at_zero_and_starts_again() {
+fn the_switch_rests_at_the_middle_when_bipolar_and_starts_again() {
     let mut t = Take::new(&hold(&[0.3, 0.6], &[at(POLARITY, 1.0)]), &[]);
+    let x = changes(&t.play(3 * STEP, 512, &[on(0), set(STEP + 10, SWITCH, 0.0)]));
+    assert_eq!(x, [(0, 0.3), (STEP, 0.6), (STEP + 10, 0.5)]);
+    assert_eq!(t.status, CLAP_PROCESS_SLEEP);
+    assert_eq!(changes(&t.play(2 * STEP, 512, &[set(77, SWITCH, 1.0)])), [(0, 0.5), (77, 0.3), (77 + STEP, 0.6)]);
+}
+
+#[test]
+fn the_switch_rests_at_zero_when_unipolar() {
+    let mut t = Take::new(&hold(&[0.3, 0.6], &[]), &[]);
     let x = changes(&t.play(3 * STEP, 512, &[on(0), set(STEP + 10, SWITCH, 0.0)]));
     assert_eq!(x, [(0, 0.3), (STEP, 0.6), (STEP + 10, 0.0)]);
     assert_eq!(t.status, CLAP_PROCESS_SLEEP);
-    assert_eq!(changes(&t.play(2 * STEP, 512, &[set(77, SWITCH, 1.0)])), [(0, 0.0), (77, 0.3), (77 + STEP, 0.6)]);
 }
 
 fn body(a: &[f64], b: &[f64]) -> Vec<u8> {
