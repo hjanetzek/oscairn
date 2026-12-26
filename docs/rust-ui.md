@@ -176,12 +176,13 @@ for its content.
 
 ## The top bar
 
-From the left: Back, Home and the open apps' icon, on every screen and never moving (#941): Back where there is nowhere
-to go back to and Home on Home are dimmed, not left out. Then the shortcuts (#942): an icon for each app the person chose
-in Settings' Top bar page, Performance and Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of
-app ids in order; an empty list, none), each opening its app as the switcher does, the Performance app where it was
-left, and drawn in the accent color while its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and
-Redo when folded) is drawn bare, with no button around it. Then where the musician is, the open Performance and its
+From the left: Back, Home, the open apps' icon and the shortcuts, on every screen and never moving (#941, #947), evenly
+spaced at the bar's gap: Back where there is nowhere to go back to and Home on Home are dimmed, not left out. The
+shortcuts (#942): an icon for each app the person chose in Settings' Top bar page, Performance (a musical note) and
+Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of app ids in order; an empty list, none),
+each opening its app as the switcher does, the Performance app where it was left, and drawn in the accent color while
+its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and Redo when folded) is drawn bare, with
+no button around it. Then where the musician is, the open Performance and its
 scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), the tempo
 (`transport.get`; a tap on it, or a press where the bar's cursor has the stop before its last, opens [the tempo popup](#the-tempo-popup))
 and the resource section. Everything right of the Performance has a fixed
@@ -279,9 +280,11 @@ with `running`'s `reason` and `locked`, read as it opens, after each thing done 
 |---|---|
 | In memory | the app's icon in the accent, its name, "In memory" or "On the screen" |
 | Busy (`reason`: the app reserved itself) | the reason as a chip with a steady dot ("Recording") |
-| Locked | a padlock and "Locked: stays in memory"; Unlock in place of Lock, Close off |
+| Locked | a padlock and "Locked: stays in memory"; the lock icon button shows locked/unlocked, the x icon button is off |
 | Let go by the engine for memory (`letGo`) | the icon without its color, the name in the muted ink, "Closed to free memory" |
-| Clear all, last | "Locked and busy apps stay"; off when nothing can be closed |
+
+Each row's buttons are icon buttons: a padlock (lock/lock-open) for Lock/Unlock, and an x for Close. The "Open apps" header
+has a Clear all button (trash icon) that closes every app neither locked nor busy.
 
 Every color is the theme's. A row opens its app: on its own screen, or in its window on a computer; the Performance app on
 the screen it was left on while the same Performance is open, else on Play. Lock and Unlock (`memory.lock`, `memory.unlock`)
@@ -289,10 +292,13 @@ are only on an app the engine runs as a program of its own: the shell's own apps
 `memory.letGo`; a busy app is asked about first and then closed with `force`. The app on the screen closed, the shell
 goes Home (on a computer its window is hidden).
 
+The switcher suppresses Play's `params.changed` subscription while it covers the screen (#948), so the software renderer
+does not repaint Play's region under the semi-transparent scrim.
+
 Without touch: the dial, the first knob and up and down move over the rows; DEC and INC, the second knob and left and
-right move to the row's Lock and Close; a press does what the cursor is on; EXIT puts it away. The cursor starts on the first
-app that is not on the screen, so opening it and pressing goes back to the app before. The bar is reached as on every
-screen: the dial up out of the first item, Home's tiles included.
+right move to the row's lock and close icon buttons; a press does what the cursor is on; EXIT puts it away. The cursor
+starts on the first app that is not on the screen, so opening it and pressing goes back to the app before. The bar is
+reached as on every screen: the dial up out of the first item, Home's tiles included.
 
 An app that runs as a program of its own has no screen in the shell yet, so its row says so when opened; and such an app
 is in the list only once its host starts it through `memory.launch`, which `apps/host.rs` does not do yet.

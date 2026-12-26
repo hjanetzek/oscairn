@@ -2,10 +2,10 @@
 //! The app switcher (#274): the apps opened, the one used last first (memory.state's `recent`), over the screen
 //! (slint/switcher.slint). Each says whether it is in memory or was let go for room, why it is busy (`running`'s
 //! `reason`: the app reserved itself) and whether the player locked it. Without touch: the dial, a knob and the up and
-//! down keys move over the rows; the second knob, DEC and INC and the left and right keys move to a row's Lock and Close;
-//! a press does what the cursor is on. The last row closes every app that is neither locked nor busy. The cursor stays
-//! on its app when the list changes, and starts on the first app that is not the one shown, so opening and pressing goes
-//! back to the app used before.
+//! down keys move over the rows; the second knob, DEC and INC and the left and right keys move to a row's lock and close
+//! icon buttons; a press does what the cursor is on. The header's Clear all button closes every app that is neither locked
+//! nor busy. The cursor stays on its app when the list changes, and starts on the first app that is not the one shown, so
+//! opening and pressing goes back to the app used before.
 
 use crate::nav::{Action, Cursor};
 use crate::{home, AppRow, Shell, SwitcherState};
@@ -113,15 +113,12 @@ impl Switcher {
     /// The engine's memory.state.
     pub fn read(&mut self, state: &Value, name: impl Fn(&str) -> Option<String>) {
         let on = self.cursor.at.and_then(|at| self.entries.get(at)).map(|e| e.app.clone());
-        let cleared = self.cursor.at.is_some_and(|at| at >= self.entries.len());
         self.entries = entries(state, name);
         let kept = on.as_ref().and_then(|app| self.entries.iter().position(|e| e.app == *app));
         self.cursor.at = if !self.read {
             self.entries.iter().position(|e| Some(e.app.as_str()) != self.front).or(Some(0))
-        } else if cleared {
-            Some(self.entries.len())
         } else {
-            kept.or(self.cursor.at).or(Some(0)) // its app gone, the one that took its place
+            kept.or(self.cursor.at).or(Some(0))
         };
         if kept.is_none() || !self.stops().contains(&self.stop) {
             self.stop = Stop::Row;
@@ -130,9 +127,8 @@ impl Switcher {
         self.show();
     }
 
-    /// The rows: the apps, then Clear all.
     fn count(&self) -> usize {
-        if self.entries.is_empty() { 0 } else { self.entries.len() + 1 }
+        self.entries.len()
     }
 
     /// The stops of the cursor's row.
@@ -160,14 +156,7 @@ impl Switcher {
     fn row(&self, i: usize) -> AppRow {
         let at = self.cursor.at == Some(i);
         let Some(e) = self.entries.get(i) else {
-            return AppRow {
-                name: "Clear all".into(),
-                line: "Locked and busy apps stay".into(),
-                icon: 6,
-                enabled: !self.clearable().is_empty(),
-                cursor: if at { 0 } else { -1 },
-                ..Default::default()
-            };
+            return AppRow::default();
         };
         AppRow {
             name: e.name.as_str().into(),
@@ -181,6 +170,13 @@ impl Switcher {
             can_close: !e.locked,
             enabled: true,
             cursor: if at { self.stop as i32 } else { -1 },
+        }
+    }
+
+    pub fn clear(&self) -> Outcome {
+        match self.clearable() {
+            apps if apps.is_empty() => Outcome::Stay,
+            apps => Outcome::Clear(apps),
         }
     }
 
@@ -226,10 +222,7 @@ impl Switcher {
             (Some(e), Stop::Lock) if e.running => Outcome::Lock(e.clone()),
             (Some(_), Stop::Lock) => Outcome::Stay,
             (Some(e), Stop::Close) => Outcome::Close(e.clone()),
-            (None, _) => match self.clearable() {
-                apps if apps.is_empty() => Outcome::Stay,
-                apps => Outcome::Clear(apps),
-            },
+            (None, _) => Outcome::Stay,
         }
     }
 
