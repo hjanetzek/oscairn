@@ -419,6 +419,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME session-reset-key COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/os/scripts/test_session_reset.py")
     add_test(NAME image-profile-consistency COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/os/scripts/test_image_profile.py")
     add_test(NAME session-headless-engine-args COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/os/scripts/test_engine_args.py")
+    add_test(NAME boot-test-ui-count COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/os/scripts/test_boot_ui_count.py")
     add_test(NAME release-plan COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_release_plan.py")
     add_test(NAME image-licenses COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/os/scripts/test_licenses.py")
     # core/clap-ext is oscairn-clap at the commit upstream.json pins; skipped without the network.
