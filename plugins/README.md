@@ -191,7 +191,7 @@ Its limits at high rates:
 
 ## Motion Sequencer
 
-`org.oscairn.motion-sequencer` (`oscairn-motion-sequencer.clap`, 0.1.0) has no audio output and no
+`org.oscairn.motion-sequencer` (`oscairn-motion-sequencer.clap`, 0.1.1) has no audio output and no
 sound. One instance is one lane of a motion sequence: 1 to 16 steps, each a value and a curve
 through it, sent on one param-target lane, **Motion** (lane 0, [RFC 0002](../docs/rfcs/0002-param-target.md)),
 which the user maps to a parameter or makes a control's source
@@ -209,7 +209,7 @@ starts again with the first note it is sent.
 
 | Parameter ID | Control | Values | Default | |
 | --- | --- | --- | --- | --- |
-| 1 | Switch | Off, On | On | Off, the lane says 0; turned on, it starts from step 1 |
+| 1 | Switch | Off, On | On | Off, the lane rests: 0, or the middle, 0.5, when bipolar; turned on, it starts from step 1 |
 | 2 | Loop | Off, On | On | Off, it plays once and holds the end of the last step |
 | 3 | Sync | Off, Tempo, Beat | Tempo | Off: Speed. Tempo: Grid and Unit Multiply at the host's tempo, from the note. Beat: as Tempo, starting on the next whole beat; until then a lane at rest rests and a playing one goes on |
 | 4 | Speed | 0 to 20 | 4.00 steps/s | With Sync off, whatever Grid and Unit Multiply say |

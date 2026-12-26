@@ -284,7 +284,7 @@ nodes, controls and scenes the format already has, as the LFO above is. No field
 - **The switches** are controls on the lanes' Switch (parameter 1): the Part's own, a control of the part with one
   absolute target (`start` 0, `end` 1, `base` 1) on each of its lanes' Switch, and the one for all, a control of the
   Performance with such a target on every lane's Switch. Both at `value` 1 play; either at 0 switches its lanes off, and
-  a lane switched off says 0 (the two offsets add on the one `base` and are clamped).
+  a lane switched off rests, at 0 or, bipolar, at 0.5 (the two offsets add on the one `base` and are clamped).
 - **The other sequences to choose from** are scenes with `parameters` in their `scope`: a scene's `values` hold every
   lane's parameters, the steps and their curves included, as plain values (a list parameter by its index: Grid 2 is 1/16).
   The Custom curves' points are in the node's state, which no scene holds.
