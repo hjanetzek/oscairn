@@ -13,8 +13,8 @@ of u-he and Bitwig. Oscairn is not affiliated with or endorsed by any of them.
 Checked when built and tested; the sections below say how.
 
 - [x] 1. Wrapper core around one Performance (#293)
-- [ ] 2. CLAP format (#294): built and tested in the build tree (Oscairn.clap: notes and MIDI, main stereo out, state, the universal controls as automatable parameters); clap-validator 0.4.1 passes (Linux); a run in a real CLAP host is left; learn waits for step 6, the Linux and macOS installs for step 14
-- [ ] 3. VST3 format (#295): Oscairn.vst3 through clap-wrapper (`OSCAIRN_DAW_FORMATS`) on macOS and Linux, around the Rust CLAP shell (and the C++ one before it was deleted), passing the VST 3 SDK's validator and a test host that plays a Performance, automates it and restores its state; Windows waits for the core's port (RFC 0041); a run in a real VST3 host is left
+- [ ] 2. CLAP format (#294): built and tested in the build tree (Oscairn.clap: notes and MIDI, main stereo out, state, the universal controls as automatable parameters); clap-validator 0.4.1 passes (Linux); REAPER 7.86 for Linux plays it with its automation and restores its state (`tools/reaper-check`); learn waits for step 6, the Linux and macOS installs for step 14
+- [ ] 3. VST3 format (#295): Oscairn.vst3 through clap-wrapper (`OSCAIRN_DAW_FORMATS`) on macOS and Linux, around the Rust CLAP shell (and the C++ one before it was deleted), passing the VST 3 SDK's validator and a test host that plays a Performance, automates it and restores its state; REAPER 7.86 for Linux plays it with its automation and restores its state (`tools/reaper-check`); Windows waits for the core's port (RFC 0041)
 - [ ] 4. AU format (#296): Oscairn.component (AU v2) through clap-wrapper on macOS, around either shell, checked by auval in CI and by the same test host; a run in Logic Pro is left
 - [ ] 5. AAX format, after the first public release if need be (#297)
 - [ ] 6. Parameter slots and learn (#298): built and tested in the Rust core and CLAP shell; turning learn on waits for the editor (step 12)
