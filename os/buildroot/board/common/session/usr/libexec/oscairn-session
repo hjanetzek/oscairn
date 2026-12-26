@@ -185,18 +185,16 @@ trap 'kill $keeper 2>/dev/null; exit 0' TERM
 # /run/oscairn/wayland-0; it ends with the UI. Its status 69 says it could show nothing: from then
 # on the UI runs straight on the display (Slint's KMS backend). XKB_CONFIG_ROOT is for the keymap;
 # the rotation is the profile's (OSCAIRN_UI_ROTATION).
-# A profile with a GPU (OSCAIRN_UI_GPU): the UI straight on the display with OpenGL ES, no compositor
-# and so no app's window. Any end of it but a clean one (no driver, no first frame, the GPU lost)
-# goes back to the compositor and software until the session starts again.
+# A profile with a GPU (OSCAIRN_UI_GPU): the compositor draws with OpenGL ES, the UI and apps on the
+# GPU too (#915); where the display has no GPU driver it draws on the CPU by itself. Any end of it but
+# a clean one (no first frame, the GPU lost) goes back to software until the session starts again.
 export XKB_CONFIG_ROOT=/usr/share/X11/xkb
 direct="" gpu=${OSCAIRN_UI_GPU:-}
 while true; do
 	# The UI, started by the compositor or here, moves itself into the cgroup; the compositor stays out of it.
 	set -- /usr/bin/oscairn-ui --profile "$OSCAIRN_PROFILE" --socket /run/oscairn/engine.sock
-	if [ -n "$gpu" ]; then
-		set -- env SLINT_BACKEND=linuxkms-femtovg SLINT_KMS_ROTATION="${OSCAIRN_UI_ROTATION:-0}" "$@"
-	elif [ -z "$direct" ]; then
-		set -- env XDG_RUNTIME_DIR=/run/oscairn /usr/bin/oscairn-compositor --rotation "${OSCAIRN_UI_ROTATION:-0}" -- "$@"
+	if [ -z "$direct" ]; then
+		set -- env XDG_RUNTIME_DIR=/run/oscairn /usr/bin/oscairn-compositor --rotation "${OSCAIRN_UI_ROTATION:-0}" ${gpu:+--gpu} -- "$@"
 	else
 		set -- env SLINT_BACKEND=linuxkms-software SLINT_KMS_ROTATION="${OSCAIRN_UI_ROTATION:-0}" "$@"
 	fi

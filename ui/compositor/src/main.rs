@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The device shell's Wayland compositor (docs/rust-ui.md, "The device's compositor"):
-//!   oscairn-compositor [--rotation 0|90|180|270] [--socket wayland-0] -- oscairn-ui ...
+//!   oscairn-compositor [--rotation 0|90|180|270] [--socket wayland-0] [--gpu] -- oscairn-ui ...
 //! It opens the display and the input devices, starts the UI as its one trusted client, and listens for apps on the
-//! socket (in XDG_RUNTIME_DIR). It ends with the UI, with the UI's status. Status 69: it could show nothing (no display
+//! socket (in XDG_RUNTIME_DIR). With --gpu (a build with the cargo feature `gpu`, #915) it draws with OpenGL ES where the
+//! display has a GPU driver, the UI on the GPU too, and takes clients' GPU buffers; else as without. It ends with the UI,
+//! with the UI's status. Status 69: it could show nothing (no display
 //! it may use, or no picture from the UI in time), and the start script runs the UI straight on the display instead.
 
 // The pure parts are built and tested everywhere.
@@ -11,6 +13,8 @@ mod control;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod paint;
 
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+mod gpu;
 #[cfg(target_os = "linux")]
 mod input;
 #[cfg(target_os = "linux")]
@@ -38,10 +42,11 @@ fn main() {
     let option = |name: &str| own.iter().position(|a| a == name).and_then(|i| own.get(i + 1)).map(String::as_str);
     let turn = paint::Turn::from_degrees(option("--rotation").unwrap_or("0"));
     let (Some(turn), false) = (turn, command.is_empty()) else {
-        eprintln!("usage: oscairn-compositor [--rotation 0|90|180|270] [--socket NAME] -- COMMAND [ARGUMENT...]");
+        eprintln!("usage: oscairn-compositor [--rotation 0|90|180|270] [--socket NAME] [--gpu] -- COMMAND [ARGUMENT...]");
         std::process::exit(2);
     };
-    if let Err(e) = linux::run(turn, option("--socket").unwrap_or("wayland-0"), command) {
+    let gpu = own.iter().any(|a| a == "--gpu");
+    if let Err(e) = linux::run(turn, option("--socket").unwrap_or("wayland-0"), gpu, command) {
         eprintln!("oscairn-compositor: {e}");
         std::process::exit(NO_PICTURE);
     }
@@ -60,8 +65,16 @@ mod linux {
     type Any = Box<dyn std::error::Error>;
 
     /// Runs until the UI ends (which ends the program) or the display is lost.
-    pub fn run(turn: Turn, socket: &str, command: &[String]) -> Result<(), Any> {
-        let screen = Screen::open(turn)?;
+    pub fn run(turn: Turn, socket: &str, gpu: bool, command: &[String]) -> Result<(), Any> {
+        if gpu && cfg!(not(feature = "gpu")) {
+            eprintln!("oscairn-compositor: built without the GPU: drawn on the CPU");
+        }
+        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+        let mut screen = Screen::open(turn, gpu)?;
+        #[cfg(feature = "gpu")]
+        let gpu = screen.gpu().is_some();
+        #[cfg(not(feature = "gpu"))]
+        let gpu = false;
         let display = Display::new()?;
         let listener = ListeningSocket::bind(socket)?;
         let input = Input::open();
@@ -75,7 +88,7 @@ mod linux {
         server.connect(server_end, true)?;
         // The UI may be this long with a window and no picture on it (0: as long as it likes), as under the KMS backend.
         let limit = std::env::var("OSCAIRN_FIRST_FRAME_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-        start(command, socket, client_end, uis)?;
+        start(command, socket, gpu, client_end, uis)?;
         let mut shell = Shell::new(display, server, Some(listener), input);
         loop {
             shell.turn(Duration::from_secs(1))?;
@@ -86,7 +99,8 @@ mod linux {
     }
 
     /// Starts the UI with its two sockets; it ends with this program, and this program with it.
-    fn start(command: &[String], socket: &str, wayland: UnixStream, control: UnixDatagram) -> Result<(), Any> {
+    /// `gpu`: the compositor draws on the GPU, and the UI does too.
+    fn start(command: &[String], socket: &str, gpu: bool, wayland: UnixStream, control: UnixDatagram) -> Result<(), Any> {
         let (program, args) = command.split_first().ok_or("no command")?;
         let fds: [RawFd; 2] = [wayland.as_raw_fd(), control.as_raw_fd()];
         let mut ui = Command::new(program);
@@ -95,7 +109,7 @@ mod linux {
             .env("OSCAIRN_COMPOSITOR_FD", fds[1].to_string())
             // For the apps it starts.
             .env("WAYLAND_DISPLAY", socket)
-            .env("SLINT_BACKEND", "winit-software");
+            .env("SLINT_BACKEND", if gpu { "winit-femtovg" } else { "winit-software" });
         // SAFETY: between fork and exec only async-signal-safe calls: fcntl and prctl.
         unsafe {
             ui.pre_exec(move || {

@@ -70,9 +70,10 @@ config BR2_PACKAGE_OSCAIRN_UI_GPU
 	depends on !BR2_PACKAGE_OSCAIRN_ROLAND_FANTOM0
 	depends on BR2_PACKAGE_HAS_LIBGBM && BR2_PACKAGE_HAS_LIBEGL && BR2_PACKAGE_HAS_LIBGLES
 	help
-	  For a product whose profile has "gpu" on its screen: the UI
-	  draws straight on the display with the GPU, and as without
-	  this option where that fails. Needs Mesa (BR2_PACKAGE_MESA3D
+	  For a product whose profile has "gpu" on its screen: the
+	  compositor draws with the GPU and takes the UI's and apps'
+	  GPU buffers (linux-dmabuf), and draws as without this option
+	  where that fails. Needs Mesa (BR2_PACKAGE_MESA3D
 	  with GBM, EGL, OpenGL ES and the board's Gallium driver:
 	  panfrost for RK3588, v3d for a Raspberry Pi 5, etnaviv for
 	  i.MX 8M) and the driver in the kernel.
