@@ -15,7 +15,7 @@ use super::super::{
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::super::budget::Sharing;
-use super::super::controls::parameter_info;
+use super::super::controls::{parameter_info, part_nodes};
 use super::super::morph::{apart, MORPH_VALUES};
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, RELEASE_SLOT, RETIRING_SLOT, SPLIT_VISITS};
 use super::super::export::{bundle_name, lexically_normal};
@@ -3269,6 +3269,10 @@ impl Session {
             }
             if mc.part != 0 && !part_is(mc.part) {
                 return Err(bad("a control of an unknown part"));
+            }
+            // As controls.source refuses it: a part's control follows only its own plugins (another part's needs a control of the Performance).
+            if mc.part != 0 && mc.source_node != 0 && !parts.iter().any(|p| p.id == mc.part && part_nodes(p).contains(&mc.source_node)) {
+                return Err(bad("a part's control is driven only by the part's plugins"));
             }
             if !(0.0..=1.0).contains(&mc.value) {
                 return Err(bad("invalid control value"));

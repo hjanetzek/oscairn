@@ -2057,7 +2057,7 @@
         },
         "source": {
           "type": "object",
-          "description": "The plugin lane that drives it (RFC 0002 and 0011), such as an LFO's or a motion sequencer's (docs/performance-format.md, Part and Sound LFOs, Motion sequences): the node's key and its param-target lane; absent: none",
+          "description": "The plugin lane that drives it (RFC 0002 and 0011): the node's key and its param-target lane, such as an LFO's, a Motion Sequencer's or an Envelope Follower's lane 0; absent: none. A part's control (part not 0) takes only a node in that part's chains or splits; a control of the Performance takes any node. So a box on one part driven by another part's envelope follower (the A/D input's included, in a part whose input is audio) is a Performance control. See docs/performance-format.md, Part and Sound LFOs, Motion sequences and Envelope followers",
           "properties": {
             "node": {
               "$ref": "#/$defs/NodeKey"

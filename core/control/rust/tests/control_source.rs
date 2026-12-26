@@ -355,6 +355,111 @@ fn a_follower_moves_one_sound_with_another() -> Res {
     Ok(())
 }
 
+/// A Session with an audio input (the A/D) besides Main and B.
+fn with_input() -> Res<Rig> {
+    let port = |id| Port { id, channels: 2 };
+    let folders = session(BLOCK)?.bundled_plugins().to_vec();
+    let mut s = Session::with_layout(RATE, BLOCK as u32, vec![port(0)], vec![port(0), port(1)])?;
+    s.set_bundled_plugins(folders);
+    let audio = s.take_audio().ok_or("no audio half")?;
+    Ok(Rig { audio, s })
+}
+
+/// Issue 16: a follower in a part whose input is the A/D (a part with `audio` input) moves B's gain, through a control of the
+/// Performance, with the loudness of what comes in, every sample checked; the same after a save and a load.
+#[test]
+fn a_follower_hears_the_audio_input() -> Res {
+    let Some([follower, fixture]) = fixtures(["OSCAIRN_TEST_ENVELOPE_FOLLOWER", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = begin("source-follower-input")?;
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        let mut s = with_input()?;
+        let (b, f) = (s.add("b", &fixture, "")?, s.add("follower", &follower, "")?);
+        s.connect_notes(GRAPH_INPUT, b)?;
+        wire(&mut s, b, 1, 0)?;
+        let part = s.add_part("A/D", PartInput { kind: InputKind::Audio, ..PartInput::default() }, None)?;
+        s.insert_into_part(part, 0, f, ChainPlace::default())?;
+        let control = s.add_macro("A/D follower", 0)?;
+        s.set_macro_targets(control, &[gain_of(b, 0.2, 0.6, false)])?;
+        s.set_macro_source(control, f, 0)?;
+        s.commit()?;
+        let saved = home.path(&format!("input-{name}"));
+        s.save_performance(&saved)?;
+        let mut t = with_input()?;
+        t.load_performance(&saved, false)?;
+        for (s, from) in [(&mut s, "played"), (&mut t, "loaded")] {
+            let what = format!("{name}, {from}");
+            let (mut level, mut value, mut least, mut most) = (0.0f64, 0.0f64, 1.0f64, 0.0f64);
+            let blocks = (0.9 * RATE) as usize / BLOCK;
+            for i in 0..blocks {
+                // A 440 Hz sine on the left, loud, then nearly silent, then loud again.
+                let loudness = if i < blocks / 3 { 0.5 } else if i < 2 * blocks / 3 { 0.01 } else { 0.9 };
+                let left: Vec<f32> = (0..BLOCK).map(|k| (loudness * (std::f64::consts::TAU * 440.0 * (i * BLOCK + k) as f64 / RATE).sin()) as f32).collect();
+                let right = vec![0f32; BLOCK];
+                s.service()?;
+                let mut out = [(); 4].map(|()| vec![0f32; BLOCK]);
+                let [l, r, bl, br] = &mut out;
+                let down = [Event::midi(0x90, 60, 100, 0)];
+                let events: &[Event] = if i == 0 { &down } else { &[] };
+                assert!(s.audio.process_with(&[left.as_ptr(), right.as_ptr()], &[l.as_mut_ptr(), r.as_mut_ptr(), bl.as_mut_ptr(), br.as_mut_ptr()], BLOCK as u32, events, &[], &[]), "the block renders");
+                for (k, (now, heard)) in left.iter().map(|x| f64::from(x.abs())).zip(bl.iter().map(|&x| f64::from(x))).enumerate() {
+                    if k % 32 == 0 {
+                        value = ((20.0 * level.log10() + 76.0) / 96.0).clamp(0.0, 1.0);
+                    }
+                    let expected = 0.2 + 0.4 * value;
+                    assert!((heard - expected).abs() < 1e-5, "{what}: sample {} is {heard}, not {expected}", i * BLOCK + k);
+                    let time = if now > level { 0.026 } else { 0.075 }; // its default Attack and Release
+                    level = now + (level - now) * (-1.0 / (time * RATE)).exp();
+                    if i >= blocks / 3 {
+                        (least, most) = (least.min(value), most.max(value)); // after the first loud third
+                    }
+                }
+            }
+            assert!(least < 0.6 && most > 0.7, "{what}: the input moved it, {least} to {most}");
+            assert_eq!(s.session_status().graph_event_drops, 0, "{what}: none dropped");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 16: another part's follower moves a part's sound through a control of the Performance, saved and loaded; a part's own
+/// control driven by another part's follower is refused in a file, as `controls.source` refuses it.
+#[test]
+fn only_a_performance_control_follows_another_part() -> Res {
+    let Some([follower, fixture]) = fixtures(["OSCAIRN_TEST_ENVELOPE_FOLLOWER", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let home = begin("source-follower-parts")?;
+    place("", 0);
+    let mut s = two_outputs(BLOCK)?;
+    let (a, f, b) = (s.add("a", &fixture, "")?, s.add("follower", &follower, "")?, s.add("b", &fixture, "")?);
+    let drums = s.add_part("Drums", PartInput::default(), None)?;
+    s.insert_into_part(drums, 0, a, ChainPlace::default())?;
+    s.insert_into_part(drums, 1, f, ChainPlace::default())?;
+    let pad = s.add_part("Pad", PartInput::default(), None)?;
+    s.insert_into_part(pad, 0, b, ChainPlace::default())?;
+    let control = s.add_macro("Drums follower", 0)?;
+    s.set_macro_targets(control, &[gain_of(b, 0.2, 0.6, false)])?;
+    s.set_macro_source(control, f, 0)?;
+    s.commit()?;
+    let own = s.add_macro("Pad's own", pad)?;
+    assert_eq!(s.set_macro_source(own, f, 0), Err("a part's control is driven only by the part's plugins".into()));
+    s.remove_macro(own)?;
+    let saved = home.path("parts");
+    s.save_performance(&saved)?;
+    let mut t = two_outputs(BLOCK)?;
+    t.load_performance(&saved, false)?;
+    assert!(t.macros().iter().any(|m| m.part == 0 && m.source_node == node(&t, "follower").unwrap_or(0)), "loaded, driven by the follower");
+
+    let file = Path::new(&saved).join("performance.json");
+    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let from = format!(r#"{{"id":{control},"part":0,"#);
+    assert!(text.contains(&from), "the control as saved");
+    std::fs::write(&file, text.replace(&from, &format!(r#"{{"id":{control},"part":{pad},"#))).map_err(|e| e.to_string())?;
+    let mut u = two_outputs(BLOCK)?;
+    let loaded = u.load_performance(&saved, false);
+    assert!(loaded.as_ref().is_err_and(|e| e.contains("a part's control is driven only by the part's plugins")), "{loaded:?}");
+    Ok(())
+}
+
 /// A square at 3 Hz has its two values only; at 1,000 Hz it is band-limited, with points between them at each step.
 #[test]
 fn a_fast_square_is_band_limited() -> Res {
