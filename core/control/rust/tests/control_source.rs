@@ -483,6 +483,49 @@ fn a_save_holds_no_modulation() -> Res {
     Ok(())
 }
 
+/// #918: an LFO switched off moves nothing, through a control (an absolute target and a modulated one) or a direct mapping
+/// (modulation on C), and what it moved goes back where the controls put it. Switched on again, it moves them again.
+#[test]
+fn a_switched_off_lfo_moves_nothing() -> Res {
+    let Some([lfo, fixture]) = fixtures(["OSCAIRN_TEST_LFO", "OSCAIRN_TEST_FIXTURE_V1"]) else { return Ok(()) };
+    let _home = begin("source-off")?;
+    for (name, worker, hosts) in placements() {
+        place(&worker, hosts);
+        let (mut s, l, nodes) = modulated(&lfo, &fixture, BLOCK, TRIANGLE, 3.0, 2, &gain_of(0, 0.2, 0.6, false), &gain_of(0, 0.3, 0.7, true))?;
+        let a = *nodes.first().ok_or("no node")?;
+        let c = s.add("c", &fixture, "")?;
+        s.connect_notes(GRAPH_INPUT, c)?;
+        wire(&mut s, c, 0, 1)?; // Main's right channel: output 2
+        s.map_parameter(l, 0, c, GAIN)?;
+        s.commit()?;
+        let mut at = 0;
+        let take = render(&mut s, BLOCK, &mut at, 0.1, true)?; // 0.3 of a cycle
+        let swung = |take: &Take, output: usize, rest: f64| (take.start..take.end()).any(|n| (take.at(output, n) - rest).abs() > 0.02);
+        for (output, rest) in [(0, 0.4), (1, 0.5), (2, 0.5)] {
+            assert!(swung(&take, output, rest), "{name}: on, the LFO moves output {output}");
+        }
+
+        s.set_node_enabled(l, false)?;
+        s.commit()?;
+        render(&mut s, BLOCK, &mut at, 0.01, false)?; // what was queued arrives
+        let take = render(&mut s, BLOCK, &mut at, 0.2, false)?;
+        for (output, rest) in [(0, 0.4), (1, 0.5), (2, 0.5)] {
+            for n in take.start..take.end() {
+                assert!(near(take.at(output, n), rest), "{name}: off, sample {n} of output {output} is {}, not {rest}", take.at(output, n));
+            }
+        }
+        assert!(near(s.parameter(a, GAIN)?, 0.4), "{name}: the absolute target where the control puts it: {}", s.parameter(a, GAIN)?);
+
+        s.set_node_enabled(l, true)?;
+        s.commit()?;
+        let take = render(&mut s, BLOCK, &mut at, 0.2, false)?;
+        for (output, rest) in [(0, 0.4), (1, 0.5), (2, 0.5)] {
+            assert!(swung(&take, output, rest), "{name}: on again, the LFO moves output {output}");
+        }
+    }
+    Ok(())
+}
+
 fn delivery(s: &Rig, control: u32) -> String {
     s.macros().iter().find(|m| m.id == control).and_then(|m| m.targets.first()).map(|t| format!("{:?}", t.delivery)).unwrap_or_default()
 }
