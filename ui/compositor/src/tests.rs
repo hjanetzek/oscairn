@@ -39,13 +39,24 @@ struct Running {
 
 impl Running {
     fn start() -> Running {
+        Running::start_on(|| Screen::memory(H as usize, W as usize, Turn::Quarter))
+    }
+
+    /// On a display the GPU draws (Mesa's software device standing in for it), clients' pictures as textures.
+    #[cfg(feature = "gpu")]
+    fn start_on_gpu() -> Running {
+        Running::start_on(|| Screen::gpu_memory(H as usize, W as usize, Turn::Quarter))
+    }
+
+    /// `screen` is made on the compositor's thread, as an OpenGL context is that thread's.
+    fn start_on(screen: impl FnOnce() -> Screen + Send + 'static) -> Running {
         let (jobs, todo) = channel::<Job>();
         let (ours, control) = UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         control.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let thread = std::thread::spawn(move || {
             let display = Display::new().unwrap();
-            let server = Server::new(&display, Screen::memory(H as usize, W as usize, Turn::Quarter), Some(ours));
+            let server = Server::new(&display, screen(), Some(ours));
             let mut shell = Shell::new(display, server, None, None);
             loop {
                 match todo.try_recv() {
@@ -300,7 +311,16 @@ delegate_noop!(Seen: ignore xdg_wm_base::XdgWmBase);
 
 #[test]
 fn an_app_shows_below_the_bar_and_goes_when_it_ends() {
-    let c = Running::start();
+    an_app_shows_below_the_bar_and_goes_when_it_ends_on(Running::start());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn an_app_shows_below_the_bar_and_goes_when_it_ends_on_the_gpu() {
+    an_app_shows_below_the_bar_and_goes_when_it_ends_on(Running::start_on_gpu());
+}
+
+fn an_app_shows_below_the_bar_and_goes_when_it_ends_on(c: Running) {
     let mut ui = c.ui();
     assert_eq!(ui.seen.size, (W, H), "the UI has the whole picture");
     let app = c.app("Stepper", GREEN);
@@ -318,7 +338,16 @@ fn an_app_shows_below_the_bar_and_goes_when_it_ends() {
 
 #[test]
 fn the_ui_hides_an_app_and_brings_it_back() {
-    let c = Running::start();
+    the_ui_hides_an_app_and_brings_it_back_on(Running::start());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn the_ui_hides_an_app_and_brings_it_back_on_the_gpu() {
+    the_ui_hides_an_app_and_brings_it_back_on(Running::start_on_gpu());
+}
+
+fn the_ui_hides_an_app_and_brings_it_back_on(c: Running) {
     let _ui = c.ui();
     let (mut a, mut b) = (c.app("A", GREEN), c.app("B", BLUE));
     c.shows(&[(0, 0, RED), (5, 20, BLUE)]);
@@ -402,7 +431,16 @@ fn the_panels_keys_reach_the_app_in_front_only() {
 
 #[test]
 fn a_mouse_has_a_pointer_and_a_click_on_the_bar_brings_the_ui_back() {
-    let c = Running::start();
+    a_mouse_has_a_pointer_and_a_click_on_the_bar_brings_the_ui_back_on(Running::start());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn a_mouse_has_a_pointer_and_a_click_on_the_bar_brings_the_ui_back_on_the_gpu() {
+    a_mouse_has_a_pointer_and_a_click_on_the_bar_brings_the_ui_back_on(Running::start_on_gpu());
+}
+
+fn a_mouse_has_a_pointer_and_a_click_on_the_bar_brings_the_ui_back_on(c: Running) {
     let mut ui = c.ui();
     let mut app = c.app("Stepper", GREEN);
     c.on(|s| s.server.pointer_to(20., 20.));
@@ -553,7 +591,16 @@ fn an_app_cannot_pass_for_the_ui() {
 
 #[test]
 fn a_buffer_smaller_than_the_window_leaves_black() {
-    let c = Running::start();
+    a_buffer_smaller_than_the_window_leaves_black_on(Running::start());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn a_buffer_smaller_than_the_window_leaves_black_on_the_gpu() {
+    a_buffer_smaller_than_the_window_leaves_black_on(Running::start_on_gpu());
+}
+
+fn a_buffer_smaller_than_the_window_leaves_black_on(c: Running) {
     let _ui = c.ui();
     let mut app = c.client(false);
     app.window("Small");
@@ -565,7 +612,16 @@ fn a_buffer_smaller_than_the_window_leaves_black() {
 
 #[test]
 fn a_client_that_cuts_its_memory_short_ends_alone() {
-    let c = Running::start();
+    a_client_that_cuts_its_memory_short_ends_alone_on(Running::start());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn a_client_that_cuts_its_memory_short_ends_alone_on_the_gpu() {
+    a_client_that_cuts_its_memory_short_ends_alone_on(Running::start_on_gpu());
+}
+
+fn a_client_that_cuts_its_memory_short_ends_alone_on(c: Running) {
     let mut ui = c.ui();
     let mut app = c.app("Cutter", GREEN);
     c.shows(&[(5, 20, GREEN)]);

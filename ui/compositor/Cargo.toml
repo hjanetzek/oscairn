@@ -8,6 +8,11 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
 
+[features]
+# Drawing with OpenGL ES through Mesa (#915), and clients' GPU buffers (linux-dmabuf), for a device whose profile has a
+# GPU: links libgbm, and opens libEGL as it runs. Without it, or without a GPU driver as it runs, the CPU paints.
+gpu = ["smithay/backend_gbm", "smithay/backend_egl", "smithay/renderer_gl"]
+
 [dependencies]
 libc = "0.2"
 serde_json = "1"
