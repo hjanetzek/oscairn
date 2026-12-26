@@ -263,6 +263,57 @@ that is to stop its modulation holds its Depth at 0.
 The versions did not change for this: a host from before 2026-12-25 reads such a file, but its part is silent (the LFO
 ended its chain).
 
+### Envelope followers
+
+A MODX controller box whose source is an envelope follower (Envelope Follower 1 to 16, one for each part, or the A/D input's) is
+an Envelope Follower plugin with a parameter-target lane in the chain of the part it follows, and a control with that lane as its
+`source`, with one target per box, as for an LFO. No field is its own; a Performance and a Sound write it alike:
+
+- **The follower** is a node, `org.oscairn.envelope-follower` ([its parameters and law](../plugins/README.md#envelope-follower)),
+  in the followed part's `chain`. It passes the sound unchanged; at the chain's end it hears all of the part's plugins. Its lane
+  (0) is the level in decibels, 0 at −76 dB and 1 at +20 dB. Its snapshot holds Gain, Attack and Release (`parameters 1`,
+  [below](#snapshot-rules)).
+- **The A/D input** is a part whose `input` is `{"kind": "audio", "port": <the graph input port>}`, with the follower in its
+  chain; it plays the input through the part as any part does.
+- **Before the fader.** A chain is before its part's `level` and `pan`, the reference's follower after them: add the part's
+  level in dB (20 log10 `level`) to the follower's Gain, held to Gain's −24 to 24 dB. A follower does not hear the part's
+  `level` change once loaded.
+- **The control.** A box on the followed part itself: a control of that `part`. A box on another part: a control of the
+  Performance (`"part": 0`), as a part's control takes only a plugin of that part as its `source`; a file that breaks this is
+  refused ("a part's control is driven only by the part's plugins"). A Sound holds only its own part's follower.
+- **The box law** maps onto the target's fields as for any box ([above](#controller-boxes)): the follower's value takes the
+  source's place, through the box's curve as a `table`, its ratio and polarity as `start` and `end` around the `base`.
+- **On the followed sound itself** (the part's synth under its own follower) the values arrive 512 samples late, at every block
+  size ([RFC 0002](rfcs/0002-param-target.md#a-lane-on-the-plugin-it-follows)); on effects after it in the chain and on other
+  parts, at once.
+- **Not built:** the Master's follower, which follows the whole mix after the Master effects.
+
+Part 1 (drums) followed, its fader at 0.5 (−6 dB) and the reference's Gain at +4 dB, so the follower's Gain is −2 dB; its
+follower moves part 2's filter (parameter 3) up to a quarter of its range from a base of 0.3. And the A/D input, part 3, moving
+part 1's own effect:
+
+```json
+"nodes": [{"key": "part-1-follower", "plugin": {"id": "org.oscairn.envelope-follower", "version": "0.1.0"}, ...}, ...],
+"parts": [
+  {"id": 1, "chain": ["part-1-synth", "part-1-insertion-a", "part-1-follower"], "level": 0.5, ...},
+  {"id": 2, "chain": ["part-2-synth"], ...},
+  {"id": 3, "input": {"kind": "audio", "port": 0}, "chain": ["ad-follower"], ...}
+],
+"controls": [
+  {"id": 10, "part": 0, "name": "Drums follower", "value": 0, "source": {"node": "part-1-follower", "lane": 0}, "targets": [
+    {"kind": "parameter", "node": "part-2-synth", "param": 3,
+     "start": 0.5, "end": 0.75, "curve": "linear", "relative": true, "base": 0.3, "offIn": []}
+  ]},
+  {"id": 11, "part": 0, "name": "A/D follower", "value": 0, "source": {"node": "ad-follower", "lane": 0}, "targets": [
+    {"kind": "parameter", "node": "part-1-insertion-a", "param": 12,
+     "start": 0.5, "end": 1, "curve": "linear", "relative": true, "base": 0.2, "offIn": []}
+  ]}
+]
+```
+
+The versions did not change for this. A file made before 2026-12-26 with a part's control on another part's follower was read; it
+is now refused, and is written with the control on the Performance instead.
+
 ### Where plugins are published
 
 Specified 2026-11-11 for Performance version 14 and Sound version 9
