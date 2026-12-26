@@ -115,7 +115,11 @@ pub fn param_command(session: &mut Session, part: u32, index: i32, op: &ValueOp)
     let _ = match a.kind {
         AssignmentKind::Parameter => {
             let info = session.find_parameter(a.node, a.param).ok()?;
-            session.set_parameter(a.node, a.param, info.minimum + v * (info.maximum - info.minimum)).map(|_| ())
+            let plain = info.minimum + v * (info.maximum - info.minimum);
+            // A stepped parameter (a switch, a note, a channel) to its nearest step: the plugin would cut the rest off, so
+            // a switch only came on at the knob's top.
+            let plain = if info.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0 { plain.round() } else { plain };
+            session.set_parameter(a.node, a.param, plain).map(|_| ())
         }
         AssignmentKind::Control => session.drivenbymoss_play_control(a.id, v),
         AssignmentKind::PartLevel => match session.parts().iter().find(|p| p.id == a.id).map(|p| p.mute) {
@@ -191,6 +195,30 @@ mod tests {
         let shown = device(&session, part, "Synth", usize::MAX).expect("device");
         assert_eq!(shown.page, shown.pages.len() - 1, "a page past the last shows the last");
         assert_eq!(param_command(&mut session, part, (PAGES * PER_PAGE) as i32, &ValueOp::Set(0.5)), None, "no knob past the eighth page");
+    }
+
+    #[test]
+    fn a_knob_on_a_stepped_parameter_goes_to_the_nearest_step() {
+        // The step sequencer's own part: its role banks hold its steps, each step's on a stepped 0-or-1.
+        let Some(path) = std::env::var("OSCAIRN_TEST_SEQUENCER").ok().filter(|p| !p.is_empty()) else { return };
+        let mut session = Session::new(48000.0, 256).expect("session");
+        let node = session.add("seq", &path, "org.oscairn.step-sequencer").expect("the step sequencer");
+        let part = session.add_part("Sequencer", Default::default(), None).expect("part");
+        session.insert_into_part(part, 0, node, Default::default()).expect("in the part");
+        session.commit().expect("commit");
+        let switch = banks(&session, part).iter().enumerate().find_map(|(page, (_, slots))| {
+            slots.iter().enumerate().find_map(|(k, (a, _))| {
+                let info = session.find_parameter(a.node, a.param).ok()?;
+                let stepped = info.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0;
+                (a.kind == AssignmentKind::Parameter && stepped && info.minimum == 0.0 && info.maximum == 1.0).then_some(((page * PER_PAGE + k) as i32, *a))
+            })
+        });
+        let Some((index, a)) = switch else { panic!("a stepped switch on the sequencer's pages") };
+        param_command(&mut session, part, index, &ValueOp::Set(0.0)).expect("taken");
+        param_command(&mut session, part, index, &ValueOp::Set(0.6)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), 1.0, "past the middle: on");
+        param_command(&mut session, part, index, &ValueOp::Set(0.4)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), 0.0, "below it: off");
     }
 
     #[test]
