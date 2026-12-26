@@ -23,6 +23,7 @@ use drivenbymoss::protocol::Cmd;
 
 use crate::json::{self, Value};
 
+pub mod device;
 pub mod host;
 pub mod report;
 pub mod sequencer;

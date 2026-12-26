@@ -29,12 +29,12 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use drivenbymoss::backend::BackendCall;
+use drivenbymoss::backend::{BackendCall, Processor};
 use drivenbymoss::protocol::{Arg, Cmd, Dir, GridId};
 
 use super::report::{self, View};
-use super::sequencer;
 use super::{controller_for_input, usb_controllers, usb_devices, Instance, UsbController, TICK_MS};
+use super::{device, sequencer};
 use crate::session::{MidiEndpoint, Session};
 
 /// The bytes of sysex sent each service (5 ms): about 200 KB/s, so a display's update cannot hold
@@ -117,6 +117,9 @@ struct Bound {
     no_drum: bool,
     /// Each grid's first step shown (the page the controller scrolled to), by its steps and rows.
     offsets: BTreeMap<(u16, u16), u32>,
+    /// The cursor device's page shown, and the part it was chosen for (another part shows its first page).
+    page: usize,
+    page_part: u32,
 }
 
 /// What the control thread asks of the library's thread.
@@ -430,6 +433,8 @@ impl Host {
                 grids: Vec::new(),
                 no_drum: false,
                 offsets: BTreeMap::new(),
+                page: 0,
+                page_part: 0,
             });
         }
         if self.controllers.is_empty() {
@@ -622,7 +627,12 @@ fn setup(json: &str) -> (Vec<(u16, u16)>, bool) {
 }
 
 fn tick(c: &mut Bound, library: &Library, session: &Session, performances: u64, elapsed: Duration) {
+    let part = selected_part(session);
+    if part != c.page_part {
+        (c.page, c.page_part) = (0, part);
+    }
     let view = View {
+        page: c.page,
         selected_part: session.control_part(),
         track_offset: c.track_offset,
         playing_notes: c.velocity.iter().enumerate().filter(|(_, v)| **v > 0).map(|(k, v)| (k as u8, *v)).collect(),
@@ -694,7 +704,7 @@ fn command(c: &mut Bound, library: &Library, session: &mut Session, cmd: &Cmd<'_
     if matches!(cmd, Cmd::Refresh {}) {
         return; // the instance reports everything again
     }
-    if sequencer_command(c, session, cmd) {
+    if device_command(c, library, session, cmd) || sequencer_command(c, session, cmd) {
         return;
     }
     let legacy = cmd.legacy();
@@ -789,6 +799,41 @@ fn pan_from(value: f64) -> f64 {
         (value.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0)
     } else {
         0.0
+    }
+}
+
+/// The part the controls follow, else the first: the one reported as the selected track; 0 without parts.
+fn selected_part(session: &Session) -> u32 {
+    let id = session.control_part();
+    let parts = session.parts();
+    parts.iter().find(|p| id != 0 && p.id == id).or(parts.first()).map_or(0, |p| p.id)
+}
+
+/// Step 4: the cursor device's knobs and pages, on the selected part's banks; false: not a device command.
+fn device_command(c: &mut Bound, library: &Library, session: &mut Session, cmd: &Cmd<'_>) -> bool {
+    let part = selected_part(session);
+    match cmd {
+        Cmd::ParamValue { dev: Processor::Device, param, op } => {
+            if part == 0 || device::param_command(session, part, *param, op).is_none() {
+                return false;
+            }
+            library.send(ToLibrary::ReportAgain(c.id, format!("/device/param/{param}/")));
+            true
+        }
+        Cmd::DeviceParameterPage { dev: Processor::Device, page } => {
+            let count = device::page_count(session, part);
+            if count > 0 {
+                c.page = usize::try_from(*page).unwrap_or(0).min(count - 1);
+            }
+            true
+        }
+        // One device, the part's Sound: no other to step to, nothing to select.
+        Cmd::ParamTouch { dev: Processor::Device, .. }
+        | Cmd::ParamIndicate { dev: Processor::Device, .. }
+        | Cmd::DeviceStep { .. }
+        | Cmd::DevicePageStep { .. }
+        | Cmd::DeviceSelected { dev: Processor::Device, .. } => true,
+        _ => false,
     }
 }
 

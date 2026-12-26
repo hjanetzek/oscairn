@@ -49,6 +49,11 @@ impl Session {
         self.graph.node(node).map(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned()))
     }
 
+    /// A control's value (0 to 1) played from a controller's knob, as a panel knob of its bank plays it.
+    pub fn drivenbymoss_play_control(&mut self, id: u32, value: f64) -> Result<(), String> {
+        self.play_macro(id, value, true)
+    }
+
     /// The inputs a DrivenByMoss controller is bound to.
     pub fn drivenbymoss_inputs(&self) -> Vec<String> {
         self.drivenbymoss.inputs()
