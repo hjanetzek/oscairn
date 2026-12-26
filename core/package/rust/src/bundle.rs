@@ -346,13 +346,17 @@ impl Device {
     }
 
     /// The release published at `url`, when it is newer than what runs. `curl` is the command that fetches, with its first
-    /// arguments. What it says is not signed: it decides only whether to download, never what is installed.
+    /// arguments. What it says is not signed: it decides only whether to download, never what is installed. None too when
+    /// nothing is published there yet (HTTP 404): that is no fault.
     pub fn published(&self, url: &str, curl: &[String]) -> Result<Option<String>> {
         let mut text = Vec::new();
-        fetch(curl, &format!("{url}/oscairn-{}.release", self.profile), 65, |b| {
+        let there = fetch(curl, &format!("{url}/oscairn-{}.release", self.profile), 65, |b| {
             text.extend_from_slice(b);
             Ok(())
         })?;
+        if !there {
+            return Ok(None);
+        }
         let release = String::from_utf8(text)
             .ok()
             .map(|t| t.trim().to_owned())
@@ -370,7 +374,10 @@ impl Device {
         let done = (|| {
             let most = (self.free)(&self.base).unwrap_or(0).saturating_sub(KEEP_FREE).min(MAX_SIZE);
             let mut out = File::create(&path).map_err(|e| Error::io(e, &path))?;
-            fetch(curl, &format!("{url}/oscairn-{}.oupdate", self.profile), most, |b| out.write_all(b).map_err(|e| Error::io(e, &path)))?;
+            let address = format!("{url}/oscairn-{}.oupdate", self.profile);
+            if !fetch(curl, &address, most, |b| out.write_all(b).map_err(|e| Error::io(e, &path)))? {
+                return Err(other(format!("cannot download {address}: nothing is published there")));
+            }
             self.install_locked(&path, false)
         })();
         let _ = fs::remove_file(&path);
@@ -390,8 +397,9 @@ impl Default for Device {
     }
 }
 
-/// Fetches `url` over HTTPS, at most `most` bytes, given up on after a minute with nothing coming.
-fn fetch(curl: &[String], url: &str, most: u64, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+/// Fetches `url` over HTTPS, at most `most` bytes, given up on after a minute with nothing coming. False: the server says
+/// there is nothing there (HTTP 404); any other failure is an error with what curl said.
+fn fetch(curl: &[String], url: &str, most: u64, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
     let (program, first) = curl.split_first().ok_or_else(|| other("no curl to download with"))?;
     if !url.starts_with("https://") {
         return Err(other(format!("not an https address: {url}")));
@@ -402,8 +410,17 @@ fn fetch(curl: &[String], url: &str, most: u64, mut sink: impl FnMut(&[u8]) -> R
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::io(e, Path::new(program)))?;
+    // Read beside stdout so a talkative curl cannot fill its pipe and stall.
+    let said = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = e.read_to_string(&mut text);
+            text
+        })
+    });
     let read = (|| {
         let mut from = child.stdout.take().ok_or_else(|| other("no output from curl"))?;
         let (mut buffer, mut got) = (vec![0; 64 << 10], 0u64);
@@ -423,10 +440,17 @@ fn fetch(curl: &[String], url: &str, most: u64, mut sink: impl FnMut(&[u8]) -> R
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| Error::io(e, Path::new(program)))?;
+    let said = said.and_then(|t| t.join().ok()).unwrap_or_default();
     read?;
-    if status.success() {
-        Ok(())
-    } else {
+    let said = said.trim();
+    // curl -f names the HTTP code ("The requested URL returned error: 404"); its exit is 22, or 56 over HTTP/2.
+    if !status.success() && said.contains("returned error: 404") {
+        Ok(false)
+    } else if status.success() {
+        Ok(true)
+    } else if said.is_empty() {
         Err(other(format!("cannot download {url} ({status})")))
+    } else {
+        Err(other(format!("cannot download {url} ({status}): {said}")))
     }
 }
