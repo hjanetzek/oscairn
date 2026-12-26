@@ -644,6 +644,12 @@ flash: past 256 KiB each is cut to its newest 128 KiB at the next start. In orde
 `var/oscairn/log/oscairn-fantom.log` in the bundle (the bundle's `var/log` is Buildroot's link to
 its `/tmp`, which `stop-chroot.sh` unmounts):
 
+0. Started from any systemd unit but the boot's own (`weston-term`, `oscairn-takeover`), it runs
+   again in a transient scope of its own (`systemd-run --scope`, `oscairn-start-*.scope`). A
+   start over SSH lives in `oscairn-ssh@eth1.service`, which is bound to the USB network
+   adapter: pulling the adapter stops that unit, and systemd kills everything in its control
+   group, `setsid` and `nohup` notwithstanding. Before this step, the engine, the UI and the
+   panel holder went with it, and the splash stayed on the screen (#940).
 1. It refuses to run while another start runs or Oscairn's app or engine already runs.
 2. It mounts the chroot (`start-chroot.sh`), before anything else changes, so that the next two
    steps follow each other at once.

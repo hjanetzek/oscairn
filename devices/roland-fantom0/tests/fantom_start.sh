@@ -33,6 +33,26 @@ mkdir -p "$bundle/etc/default"
 echo "OSCAIRN_ENGINE_ARGS='--output-device hw:1,0 --device-channels 6 --keyboard-device /dev/ttyGS0'" > "$bundle/etc/default/oscairn-engine"
 export OSCAIRN_PANEL_DEVICE="$bundle/panel"
 : > "$OSCAIRN_PANEL_DEVICE"
+# None by default: the runner's own unit (a CI service) is not the unit's SSH.
+export OSCAIRN_CGROUP="$bundle/cgroup"
+
+# A start over SSH, in the unit systemd stops when the USB network adapter is pulled (#940), runs
+# again in a scope of its own; the boot's units are kept, in either cgroup layout.
+printf '#!/bin/sh\necho "$@" > "%s/scoped"\n' "$bundle" > "$bundle/systemd-run"; chmod +x "$bundle/systemd-run"
+echo '1:name=systemd:/system.slice/system-oscairn\x2dssh.slice/oscairn-ssh@eth1.service' > "$bundle/cgroup"
+OSCAIRN_SYSTEMD_RUN="$bundle/systemd-run" "$bundle/oscairn-fantom-start" --engine-only > /dev/null 2>&1; status=$?
+check "started over SSH: run again in a scope of its own, with its options" "[ $status = 0 ] && grep -q -- '--scope .*--unit=oscairn-start-.* $bundle/oscairn-fantom-start --engine-only\$' '$bundle/scoped'"
+out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1)
+check "a dry run says so" "echo \"\$out\" | grep -q 'would run again in a scope of its own, out of oscairn-ssh@eth1.service'"
+for u in '1:name=systemd:/system.slice/weston-term.service' '0::/system.slice/oscairn-takeover.service' '1:name=systemd:/system.slice/oscairn-start-1-2.scope'; do
+	echo "$u" > "$bundle/cgroup"
+	out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1)
+	check "kept in ${u##*/}" "! echo \"\$out\" | grep -q 'scope of its own'"
+done
+echo '0::/user.slice/user-0.slice/session-3.scope' > "$bundle/cgroup"
+out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1)
+check "a login session's scope is left too" "echo \"\$out\" | grep -q 'out of session-3.scope'"
+rm -rf "$bundle/cgroup" "$bundle/scoped" "$bundle/var"
 
 out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1); status=$?
 check "a dry run with the panel free succeeds" "[ $status = 0 ]"
