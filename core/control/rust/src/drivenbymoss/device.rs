@@ -94,7 +94,15 @@ pub fn param_command(session: &mut Session, part: u32, index: i32, op: &ValueOp)
     let current = slot_value(session, &a);
     let v = match op {
         ValueOp::Set(v) | ValueOp::Immediately(v) => *v,
-        ValueOp::Inc(d) => current + d,
+        // A stepped parameter moves whole steps, as Oscairn's own mapping (ControllerMapping::play): one a detent
+        // (1/127), at least one a change, so a small turn still reaches the next choice and a switch flips.
+        ValueOp::Inc(d) => match steps(session, &a) {
+            Some(n) if *d != 0.0 => {
+                let by = (d.abs() * 127.0).round().max(1.0).copysign(*d);
+                ((current * n).round() + by).clamp(0.0, n) / n
+            }
+            _ => current + d,
+        },
         ValueOp::Reset => match a.kind {
             AssignmentKind::Parameter => {
                 let info = session.find_parameter(a.node, a.param).ok()?;
@@ -135,6 +143,16 @@ pub fn param_command(session: &mut Session, part: u32, index: i32, op: &ValueOp)
     Some(())
 }
 
+/// A stepped parameter's number of steps (its maximum less its minimum); None for any other slot.
+fn steps(session: &Session, a: &Assignment) -> Option<f64> {
+    if a.kind != AssignmentKind::Parameter {
+        return None;
+    }
+    let info = session.find_parameter(a.node, a.param).ok()?;
+    let n = info.maximum - info.minimum;
+    (info.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0 && n >= 1.0).then_some(n)
+}
+
 /// The number of pages the part's device has.
 pub fn page_count(session: &Session, part: u32) -> usize {
     banks(session, part).len()
@@ -153,6 +171,17 @@ mod tests {
         let mut session = Session::new(48000.0, 256).expect("session");
         let node = session.add("synth", &path, "").expect("the synth");
         let part = session.add_part("Synth", Default::default(), None).expect("part");
+        session.insert_into_part(part, 0, node, Default::default()).expect("in the part");
+        session.commit().expect("commit");
+        Some((session, part))
+    }
+
+    /// A Session whose one part plays the step sequencer (OSCAIRN_TEST_SEQUENCER); None without it.
+    fn sequencer() -> Option<(Session, u32)> {
+        let path = std::env::var("OSCAIRN_TEST_SEQUENCER").ok().filter(|p| !p.is_empty())?;
+        let mut session = Session::new(48000.0, 256).expect("session");
+        let node = session.add("seq", &path, "org.oscairn.step-sequencer").expect("the step sequencer");
+        let part = session.add_part("Sequencer", Default::default(), None).expect("part");
         session.insert_into_part(part, 0, node, Default::default()).expect("in the part");
         session.commit().expect("commit");
         Some((session, part))
@@ -200,12 +229,7 @@ mod tests {
     #[test]
     fn a_knob_on_a_stepped_parameter_goes_to_the_nearest_step() {
         // The step sequencer's own part: its role banks hold its steps, each step's on a stepped 0-or-1.
-        let Some(path) = std::env::var("OSCAIRN_TEST_SEQUENCER").ok().filter(|p| !p.is_empty()) else { return };
-        let mut session = Session::new(48000.0, 256).expect("session");
-        let node = session.add("seq", &path, "org.oscairn.step-sequencer").expect("the step sequencer");
-        let part = session.add_part("Sequencer", Default::default(), None).expect("part");
-        session.insert_into_part(part, 0, node, Default::default()).expect("in the part");
-        session.commit().expect("commit");
+        let Some((mut session, part)) = sequencer() else { return };
         let switch = banks(&session, part).iter().enumerate().find_map(|(page, (_, slots))| {
             slots.iter().enumerate().find_map(|(k, (a, _))| {
                 let info = session.find_parameter(a.node, a.param).ok()?;
@@ -219,6 +243,32 @@ mod tests {
         assert_eq!(session.parameter(a.node, a.param).unwrap(), 1.0, "past the middle: on");
         param_command(&mut session, part, index, &ValueOp::Set(0.4)).expect("taken");
         assert_eq!(session.parameter(a.node, a.param).unwrap(), 0.0, "below it: off");
+        // An encoder (valueInc): a detent is a whole step, the smallest turn too, clamped to the ends.
+        param_command(&mut session, part, index, &ValueOp::Inc(1.0 / 128.0)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), 1.0, "a detent right: on");
+        param_command(&mut session, part, index, &ValueOp::Inc(1.0 / 128.0)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), 1.0, "past its end: still on");
+        param_command(&mut session, part, index, &ValueOp::Inc(-0.001)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), 0.0, "the smallest turn left: off");
+    }
+
+    #[test]
+    fn an_encoder_steps_a_stepped_parameter_by_its_detents() {
+        // The step sequencer's step notes: stepped, 0 to 127.
+        let Some((mut session, part)) = sequencer() else { return };
+        let many = banks(&session, part).iter().enumerate().find_map(|(page, (_, slots))| {
+            slots.iter().enumerate().find_map(|(k, (a, _))| {
+                let n = steps(&session, a)?;
+                (n >= 3.0).then_some(((page * PER_PAGE + k) as i32, *a, n))
+            })
+        });
+        let Some((index, a, n)) = many else { panic!("a step's note on the sequencer's pages") };
+        let minimum = session.find_parameter(a.node, a.param).expect("its info").minimum;
+        param_command(&mut session, part, index, &ValueOp::Set(0.0)).expect("taken");
+        param_command(&mut session, part, index, &ValueOp::Inc(2.0 / 127.0)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), minimum + 2.0, "an accelerated turn of two detents: two steps");
+        param_command(&mut session, part, index, &ValueOp::Inc(-10.0)).expect("taken");
+        assert_eq!(session.parameter(a.node, a.param).unwrap(), minimum, "clamped to its start ({n} steps)");
     }
 
     #[test]
