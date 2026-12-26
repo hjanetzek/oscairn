@@ -2046,6 +2046,7 @@ fn refused_at_install(key: &Key) -> Option<String> {
 static CHECKER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// Names the install check's program for the process, once; none: no widget is checked, so each shows its fallback.
+#[cfg(any(feature = "embed", test))]
 pub fn set_checker(program: Option<PathBuf>) {
     let _ = CHECKER.set(program);
 }
