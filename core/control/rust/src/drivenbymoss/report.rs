@@ -157,6 +157,29 @@ pub struct Clip {
     pub steps: Vec<(u32, u8)>,
 }
 
+/// The cursor device: the selected part, its banks as parameter pages (step 4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub pages: Vec<DevicePage>,
+    /// The page shown.
+    pub page: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevicePage {
+    pub name: String,
+    pub params: Vec<DeviceParam>,
+}
+
+/// A parameter of a page: what a knob slot plays, its name (empty: a blank slot), its value 0 to 1 and its text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceParam {
+    pub name: String,
+    pub value: f64,
+    pub text: String,
+}
+
 /// A step of the grid as its value (`StepInfo::to_wire`'s 24 values): a note start, half a step long (the sequencer's
 /// gate), at the velocity it plays (the beat louder), the library's defaults for the rest.
 fn step_wire(beat: bool) -> String {
@@ -188,6 +211,8 @@ pub struct Model {
     pub performances: u64,
     /// The cursor clip, when the selected part has a sequencer track.
     pub clip: Option<Clip>,
+    /// The cursor device, when the selected part has banks.
+    pub device: Option<Device>,
     /// The step grids the controller asked for (its model setup's note clips): steps, rows, and the first step shown
     /// (the page the controller scrolled to).
     pub grids: Vec<(u16, u16, u32)>,
@@ -209,6 +234,7 @@ impl Default for Model {
             drum: true,
             performances: 0,
             clip: None,
+            device: None,
             grids: Vec::new(),
         }
     }
@@ -267,6 +293,8 @@ pub struct View {
     pub pattern: Option<u32>,
     /// The step grids the controller asked for, with the first step each shows.
     pub grids: Vec<(u16, u16, u32)>,
+    /// The cursor device's page shown.
+    pub page: usize,
 }
 
 /// The model of the Session as the library is told it: its parts as tracks, the master, the
@@ -310,6 +338,7 @@ pub fn model(session: &crate::session::Session, view: &View) -> Model {
         drum: !view.no_drum,
         performances: view.performances,
         clip: selected.and_then(|i| sequencer::track_of(session, i)).map(|t| sequencer::clip(session, t, transport.playing, view.pattern)),
+        device: selected.and_then(|i| parts.get(i)).and_then(|p| super::device::device(session, p.id, &p.name, view.page)),
         grids: view.grids.clone(),
     }
 }
@@ -442,6 +471,43 @@ impl ModelReporter {
         r.put("/master/pan/str", &pan_text(model.master_pan));
         r.flag("/project/canUndo", model.can_undo);
         r.flag("/project/canRedo", model.can_redo);
+        // The cursor device (step 4): the selected part's banks as eight parameter pages of eight.
+        let device = model.device.as_ref();
+        let exists = device.is_some();
+        let name = device.map_or("", |d| d.name.as_str());
+        r.int("/device/count", i64::from(exists));
+        r.flag("/device/exists", exists);
+        r.int("/device/position", if exists { 0 } else { -1 });
+        r.put("/device/name", name);
+        r.flag("/device/bypass", false);
+        r.flag("/device/window", false);
+        r.flag("/device/pinned", false);
+        r.flag("/device/expand", false);
+        for i in 1..=8 {
+            let p = format!("/device/sibling/{i}/");
+            let here = exists && i == 1;
+            r.put(&format!("{p}name"), if here { name } else { "" });
+            r.flag(&format!("{p}bypass"), false);
+            r.int(&format!("{p}position"), if here { 0 } else { -1 });
+            r.flag(&format!("{p}selected"), here);
+        }
+        let pages = device.map_or(&[][..], |d| d.pages.as_slice());
+        for i in 0..super::device::PAGES * super::device::PER_PAGE {
+            let p = format!("/device/param/{i}/");
+            let param = pages.get(i / super::device::PER_PAGE).and_then(|page| page.params.get(i % super::device::PER_PAGE));
+            let value = param.map_or(0.0, |x| x.value);
+            r.put(&format!("{p}name"), param.map_or("", |x| x.name.as_str()));
+            r.number(&format!("{p}value"), value);
+            r.put(&format!("{p}value/str"), param.map_or("", |x| x.text.as_str()));
+            r.int(&format!("{p}steps"), -1);
+            r.number(&format!("{p}modulated"), value);
+        }
+        r.int("/device/param/count", (pages.len() * super::device::PER_PAGE) as i64);
+        for (i, page) in pages.iter().enumerate() {
+            r.put(&format!("/device/page/{i}/name"), &page.name);
+        }
+        r.int("/device/page/count", pages.len() as i64);
+        r.int("/device/page/selected", device.map_or(-1, |d| d.page as i64));
         // The cursor clip (step 4): the sequencer track's shown pattern, on each grid the controller asked for.
         let clip = model.clip.as_ref();
         let length = clip.map_or(0, |c| c.length);

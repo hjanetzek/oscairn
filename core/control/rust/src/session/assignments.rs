@@ -1112,6 +1112,13 @@ impl Session {
         knob_banks(&source, part, width).into_iter().map(|b| b.slots.into_iter().map(|slot| slot.0).collect()).collect()
     }
 
+    /// RFC drivenbymoss (draft): knobBanks with each bank's name and each slot's label, for a controller's parameter pages.
+    #[cfg(feature = "drivenbymoss")]
+    pub fn knob_bank_pages(&self, part: u32, width: u32) -> Vec<(String, Vec<(Assignment, String)>)> {
+        let source = self.assignment_source(self.physical.assignments.clone());
+        knob_banks(&source, part, width).into_iter().map(|b| (b.name, b.slots)).collect()
+    }
+
     /// ControllerInput::functions: each control with a function and the function's name ("modulation").
     fn functions(&self) -> BTreeMap<String, String> {
         resolve_controls(&AssignmentSource::default(), &self.controller.groups, 0, &[])
