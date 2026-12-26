@@ -25,6 +25,7 @@ use crate::json::{self, Value};
 
 pub mod host;
 pub mod report;
+pub mod sequencer;
 
 /// The commit of drivenbymoss-rust this crate is pinned to (`Cargo.toml`'s `rev`): its recorded
 /// sessions are the ones the replay test plays (tests/drivenbymoss_replay.rs).
@@ -199,6 +200,14 @@ impl Instance {
     pub fn enable_device_transport(&mut self) {
         #[cfg(target_os = "linux")]
         self.call("enable_device_transport", |app| app.enable_device_transport(Rc::new(drivenbymoss::nihost::SystemProvider)));
+    }
+
+    /// The controller's model setup as JSON (the library's `ModelSetup`): the note clips its views asked for, whether it
+    /// wants a drum device and the like; `{}` before it runs.
+    pub fn model_setup(&mut self) -> String {
+        let mut json = String::from("{}");
+        self.call("model_setup_json", |app| json = app.model_setup_json());
+        json
     }
 
     /// Reads what the device sent since the last call, when the controller drives it over USB: a
@@ -381,7 +390,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("config dir");
         let mut mk2 = Instance::new(&mk2().uuid, &dir, "Oscairn").expect("an instance");
         let model = report::Model {
-            tracks: vec![report::Track { name: "Drums".into(), kind: report::TrackKind::Instrument, level: 1.0, pan: 0.0, mute: false, solo: false }],
+            tracks: vec![report::Track { name: "Drums".into(), kind: report::TrackKind::Instrument, level: 1.0, pan: 0.0, mute: false, solo: false, slots: Vec::new() }],
             ..report::Model::default()
         };
         mk2.report(&model);
