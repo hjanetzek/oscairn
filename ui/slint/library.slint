@@ -203,7 +203,7 @@ export component Library inherits Rectangle {
     out property <length> content-y: Theme.margin + root.head;
     out property <length> content-width: max(0px, root.width - root.content-x - Theme.margin);
     out property <length> content-height: max(0px, root.height - root.content-y - Theme.margin);
-    property <length> side-height: max(0px, root.content-height - Theme.footer(LibraryState.compact) - Theme.gap);
+    property <length> side-height: max(0px, root.content-height - (PartState.message != "" ? Theme.status-line(true) + Theme.gap : 0px));
     // Bubbles are as far apart as the dense gap (a joined theme has no gap between its lines, but pills are apart).
     property <length> step-gap: LibraryState.bubbles ? Theme.dense(Theme.gap, LibraryState.compact) : root.gap;
     // The sidebar's view: all the room its lines have (they vary in height: a heading is compact), in thousandths of a pixel.

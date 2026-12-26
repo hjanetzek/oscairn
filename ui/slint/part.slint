@@ -360,12 +360,13 @@ export component Part inherits Rectangle {
     // The Library's list may be compact (its rows' gap and the footer line, ui/LIBRARY-APP.md); the other screens' never are.
     property <bool> dense: root.list-only && PartState.compact;
     property <length> gap: Theme.dense(Theme.list-gap, root.dense);
-    property <length> footer: Theme.footer(root.dense);
+    property <length> footer: root.list-only ? Theme.status-line(PartState.message != "") : Theme.footer(root.dense);
     property <length> list-width: root.list-only ? self.width - 2 * Theme.margin : (self.width - 3 * Theme.margin) * 0.58;
     property <length> list-y: Theme.margin;
-    out property <length> list-height: self.height - list-y - footer - Theme.margin - Theme.gap;
+    out property <length> list-height: self.height - list-y - Theme.margin - (footer > 0px ? footer + Theme.gap : 0px);
     // The count line's own top (the box the text sits in), read by a test that holds it directly under the last row.
     out property <length> count-y: count.y;
+    out property <length> count-h: root.footer;
     // The rows' pitch, and the view: the whole list area, rows scrolled continuously through it (a row may show in part at the
     // top and the bottom), the count line directly under it. `per-view` the whole rows it holds, `view` its height in thousandths of a pitch.
     // The Library's rows (list-only) are the compact list row, the other screens' a touch target.
@@ -507,6 +508,7 @@ export component Part inherits Rectangle {
         y: root.list-y + root.list-height + root.gap;
         width: root.width - 2 * Theme.margin;
         height: root.footer;
+        visible: root.footer > 0px;
         vertical-alignment: center;
         overflow: elide;
         font-size: Theme.small;

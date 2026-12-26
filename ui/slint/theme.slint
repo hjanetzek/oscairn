@@ -178,6 +178,10 @@ export global Theme {
     pure public function footer(compact: bool) -> length {
         return compact ? body + 2 * pad-tight : touch;
     }
+    // The Library's status line (#933): the small type and two tight paddings, about half a touch target; none at rest.
+    pure public function status-line(shown: bool) -> length {
+        return shown ? small + 2 * pad-tight : 0px;
+    }
     // A cursor's border and a cursor on the piano keys; the rule between neighbors.
     out property <length> cursor-width: 2px;
     out property <length> key-cursor-width: 3px;
