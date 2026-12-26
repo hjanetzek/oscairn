@@ -345,8 +345,10 @@ fn a_drive_gives_its_newest_update_and_says_why_not_the_others() {
 /// A stand-in curl, serving `<root>/web`: its last argument is the address.
 fn curl(u: &Unit) -> Vec<String> {
     let script = u.root.join("curl");
-    fs::write(&script, "for a; do :; done\ncase \" $* \" in *' --proto =https '*) ;; *) exit 9 ;; esac\nexec cat \"$(dirname \"$0\")/web/${a##*/}\"\n")
-        .unwrap();
+    let serve = "for a; do :; done\ncase \" $* \" in *' --proto =https '*) ;; *) exit 9 ;; esac\n\
+        case $a in https://nowhere.invalid/*) echo 'curl: (6) Could not resolve host: nowhere.invalid' >&2; exit 6 ;; esac\n\
+        f=\"$(dirname \"$0\")/web/${a##*/}\"\n[ -e \"$f\" ] || { echo 'curl: (22) The requested URL returned error: 404' >&2; exit 56; }\nexec cat \"$f\"\n";
+    fs::write(&script, serve).unwrap();
     vec!["sh".into(), script.display().to_string()]
 }
 
@@ -358,7 +360,9 @@ fn an_update_is_downloaded_only_when_newer_and_checked_as_any_other() {
         put(&web.join("oscairn-fantom-07.release"), &format!("{release}\n"));
         fs::copy(file, web.join("oscairn-fantom-07.oupdate")).unwrap();
     };
-    assert!(u.device.published(url, &curl).unwrap_err().to_string().contains("cannot download"), "nothing published");
+    assert_eq!(u.device.published(url, &curl).unwrap(), None, "nothing published yet is not a fault");
+    let lost = u.device.published("https://nowhere.invalid/latest", &curl).unwrap_err().to_string();
+    assert!(lost.contains("cannot download") && lost.contains("Could not resolve host"), "{lost}");
     publish("1.0.0", &u.update("1.0.0"));
     assert_eq!(u.device.published(url, &curl).unwrap(), None);
     publish("1.1.0", &u.update("1.1.0"));
