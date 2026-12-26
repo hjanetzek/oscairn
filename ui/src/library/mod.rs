@@ -786,11 +786,20 @@ impl Screen {
         self.total == 0 && !self.filters.narrowed() && !self.sourcing
     }
 
+    /// The Library's list has had no answer since it was opened: at start it is refused as busy until the last Performance
+    /// is open, and it is not empty until an answer says so (#944).
+    fn unlisted(&self) -> bool {
+        self.pick.is_none() && self.answered == 0
+    }
+
     /// The number of rows without constructing any of their contents.
     fn row_count(&self) -> usize {
         if self.mode == Mode::List {
             if self.pick.is_some() {
                 return 1 + if self.answered != self.generation { 1 } else { self.items.len() };
+            }
+            if self.unlisted() {
+                return 1;
             }
             return self.items.len() + usize::from(self.offers_catalog() && self.for_slot.is_none());
         }
@@ -824,6 +833,9 @@ impl Screen {
             let item = self.items.get(i)?;
             let playing = !p.chosen.is_empty() && item.id == p.chosen && item.hash == p.chosen_hash;
             return Some((Row::Item(i), SettingData { on: playing, fluid: true, detail: item.description.as_str().into(), value: if playing { "Playing".into() } else { self.detail(item).into() }, ..row(item.title().into(), String::new(), 2) }));
+        }
+        if self.unlisted() {
+            return (at == 0).then(|| (Row::Loading, SettingData { busy: true, fluid: true, ..row("Loading…".into(), String::new(), 2) }));
         }
         if let Some(item) = self.items.get(at) {
             let tint = color(&item.color);
@@ -958,6 +970,7 @@ impl Screen {
         } else {
             lines.push(head("Library"));
             match &self.mode {
+                Mode::List if self.unlisted() => lines.push(line(format!("Loading {}…", self.kind.plural()))),
                 Mode::List => {
                     lines.push(line(format!("{} of {}", self.items.len(), count(self.total, self.kind))));
                     if self.total == 0 && !self.filters.narrowed() && !self.setup.is_empty() {
@@ -1077,6 +1090,9 @@ impl Screen {
     fn view_line(&self) -> String {
         let shown = self.b.cursor.whole();
         let (from, to) = (shown.start + 1, shown.end);
+        if self.unlisted() {
+            return "Loading…".into();
+        }
         let loading = self.pick.is_some() && self.answered != self.generation;
         let (noun, count) = if self.pick.is_some() { ("Choices", if loading { 2 } else { self.items.len() + 1 }) } else { (self.kind.plural(), self.items.len()) };
         let text = if to >= from { format!("{noun} {from}–{to} of {count}") } else { String::new() };
@@ -1838,6 +1854,33 @@ mod tests {
         // The entry without a `tag` is dropped; the one with it is kept.
         assert_eq!(s.tag_colors.len(), 1);
         assert_eq!((s.tag_colors[0].0.as_str(), s.tag_colors[0].1.as_str()), ("hard", "#111"));
+    }
+
+    /// Before the first list comes back, also while it is refused as busy, the screen says Loading, not "0"; an empty
+    /// answer is the first to say empty, and a later query keeps what was listed (#944).
+    #[test]
+    fn the_list_loads_calmly_until_its_first_answer() {
+        let (_ui, mut s) = screen();
+        let says = |s: &Screen| s.info().iter().map(|l| l.text.to_string()).collect::<Vec<_>>().join("\n");
+        let loading = |s: &Screen| {
+            assert_eq!((s.row_count(), s.row(0).map(|r| r.0)), (1, Some(Row::Loading)));
+            assert!(says(s).contains("Loading Performances…") && !says(s).contains("0 of"), "{}", says(s));
+            assert_eq!(s.view_line(), "Loading…");
+        };
+        loading(&s);
+        s.query();
+        loading(&s);
+        s.out.clear();
+        s.reply(Request::Query(s.generation), Err(Error { code: BUSY, message: String::new(), data: Default::default() }));
+        loading(&s);
+        assert!(s.out.iter().any(|o| o.method == "library.query" && o.after.is_some()), "asked again in a moment");
+        s.reply(Request::Query(s.generation), Ok(json!({"items":[],"total":0})));
+        assert_eq!(s.row(0).map(|r| r.0), Some(Row::Browse), "empty only once answered");
+        assert!(says(&s).contains("0 of"), "{}", says(&s));
+        s.query();
+        assert_eq!(s.row(0).map(|r| r.0), Some(Row::Browse), "a later query does not flash Loading");
+        s.reply(Request::Query(s.generation), Ok(json!({"items":[{"id":"a","name":"A"}],"total":1})));
+        assert_eq!((s.row_count(), s.row(0).map(|r| r.0)), (1, Some(Row::Item(0))));
     }
 
     /// Unicode and very long text in an answer come through whole.
