@@ -296,16 +296,17 @@ pub struct Host {
     midi_inputs: Vec<MidiEndpoint>,
     usb: Vec<UsbController>,
     scanned: Option<Instant>,
+    scans: u64,
     /// Counts the Performances loaded, as far as the host sees them.
     pub performances: u64,
 }
 
+/// Switched off, with nothing scanned: cheap, as the Session swaps a default in while it lends its host out on every
+/// service tick (`std::mem::take`). The Session's own host is [`Host::from_env`].
 impl Default for Host {
     fn default() -> Self {
-        let enabled = std::env::var("OSCAIRN_DRIVENBYMOSS").is_ok_and(|v| !v.is_empty() && v != "0");
-        // The USB controllers are known before the engine opens its MIDI ports (claimed_ports).
-        let mut host = Host {
-            enabled,
+        Host {
+            enabled: false,
             usb_scan: true,
             device_transport: true,
             controllers: Vec::new(),
@@ -318,11 +319,25 @@ impl Default for Host {
             usb: Vec::new(),
             scanned: None,
             performances: 0,
-        };
+            scans: 0,
+        }
+    }
+}
+
+impl Host {
+    /// The Session's host: switched on by `OSCAIRN_DRIVENBYMOSS`, the USB controllers looked for at once, so they are
+    /// known before the engine opens its MIDI ports (claimed_ports).
+    pub fn from_env() -> Host {
+        let mut host = Host { enabled: std::env::var("OSCAIRN_DRIVENBYMOSS").is_ok_and(|v| !v.is_empty() && v != "0"), ..Host::default() };
         if host.enabled {
             host.scan_usb(Instant::now());
         }
         host
+    }
+
+    /// How often the USB controllers were looked for (once a second at most while running).
+    pub fn usb_scans(&self) -> u64 {
+        self.scans
     }
 }
 
@@ -514,6 +529,7 @@ impl Host {
     /// Looks for the USB controllers connected; true when that changed.
     fn scan_usb(&mut self, now: Instant) -> bool {
         self.scanned = Some(now);
+        self.scans += 1;
         let devices = usb_devices();
         let connected: Vec<UsbController> = usb_controllers().into_iter().filter(|u| devices.contains(&(u.vendor_id, u.product_id))).collect();
         let changed = connected != self.usb;
