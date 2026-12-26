@@ -70,7 +70,25 @@ Slint's software renderer, which draws every window of the UI, on a computer and
   still then kept its old words on the screen until something else repainted its place. Slint 1.19 keeps
   the dependency when it sweeps, so this crate can go once the UI moves there.
 
-To move to a newer Slint: vendor the new release's KMS backend the same way, apply its patch (or
-redo it by hand), update the version, hash and commit above and the `=` versions in
+## i-slint-core 1.18.1
+
+Slint's core: the item tree, properties and the dirty region the software renderer repaints.
+
+- **Origin:** crates.io, `i-slint-core` 1.18.1
+  (`https://static.crates.io/crates/i-slint-core/i-slint-core-1.18.1.crate`,
+  SHA-256 `ed2ea15059d70bc31b1a8b1eb4c34f2c5df04cb7e53f36179b43c0261231d646`), from the same commit as
+  the backend, `internal/core`. Every file is as published except `partial_renderer.rs`.
+- **License:** as the backend's (its `Cargo.toml`; the texts in `LICENSES/`).
+- **The patch:** `dirty-region.patch` (apply with `patch -p1` inside the crate's folder), in
+  `partial_renderer.rs`'s `DirtyRegion::add_box` (#733). A frame's dirty region holds three boxes; a fourth
+  is merged. Upstream merges the new box into the held one it grows least, so once three boxes from one place
+  (a column of level bars) are held, a box far away (the top bar's CPU figure) joins one of them and the
+  frame repaints the rectangle spanning both. Here the two of the four that grow least together are merged,
+  so the far box keeps a box of its own. Measured with Part Edit's cost test (`ui/src/tests/fm_cost.rs`,
+  the FANTOM's screen at scale 1.55, drawn as the device draws): the level bars with the CPU figure repainted
+  213-284 kpx a frame before, about 30 kpx after.
+
+To move to a newer Slint: vendor the new release's three crates the same way, apply their patches (or
+redo them by hand), update the version, hash and commit above and the `=` versions in
 `ui/Cargo.toml`.
 </content>

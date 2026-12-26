@@ -612,11 +612,13 @@ pub(crate) fn plan(input: &Input, out: &mut Output) -> Result<(), Fail> {
         steps.get_mut(t as usize).ok_or(Fail::Range)?.lanes_in = true;
         Ok(())
     };
-    for m in &input.mappings {
+    // A plugin switched off (or going) moves nothing: its lanes reach no parameter and no gain (#918).
+    let off = |source: u32| nodes.get(&source).is_some_and(|n| n.retiring);
+    for m in input.mappings.iter().filter(|m| !off(m.source)) {
         let Some(p) = find_param(m.target, m.param)? else { continue }; // the plugin no longer has it
         lane_route(m.source, m.lane, m.target, m.param, p, -1, steps)?;
     }
-    for (g, from) in input.controls.iter().enumerate() {
+    for (g, from) in input.controls.iter().enumerate().filter(|(_, from)| !off(from.source)) {
         for (k, t) in from.targets.iter().enumerate() {
             if (t.target == GRAPH_OUTPUT || t.yields) && !kept.contains(&(g, k)) {
                 continue;
@@ -788,5 +790,30 @@ mod tests {
         let port = || vec![Port { id: 0, channels: 2 }];
         let input = Input { max_frames: 128, layout_inputs: port(), layout_outputs: port(), nodes: nodes(), routes: routes(), controls: to(false), ..Input::default() };
         assert_eq!(plan(&input, &mut Output::default()), Err(Fail::Cycle));
+    }
+
+    // Issue 918: a plugin switched off (retiring) moves nothing, by a control's lane or a direct mapping.
+    #[test]
+    fn a_retiring_plugins_lanes_reach_nothing() {
+        let with = |id| Node { params: vec![Param { id: 1, minimum: 0.0, maximum: 1.0, stepped: false, readonly: false }], ..node(id) };
+        let mapped = |retiring| {
+            let port = || vec![Port { id: 0, channels: 2 }];
+            let controls = vec![ControlLane { source: 9, lane: 0, targets: vec![ControlTarget { target: 3, param: 1, yields: false }] }];
+            let input = Input {
+                max_frames: 128,
+                layout_inputs: port(),
+                layout_outputs: port(),
+                nodes: vec![with(3), with(4), Node { retiring, ..with(9) }],
+                routes: vec![route(GRAPH_INPUT, 3, SLOT)],
+                controls,
+                mappings: vec![Mapping { source: 9, lane: 1, target: 4, param: 1 }],
+                ..Input::default()
+            };
+            let mut out = Output::default();
+            assert_eq!(plan(&input, &mut out), Ok(()));
+            (out.steps[place(&out, 9)].routes.len(), out.steps.iter().filter(|s| s.lanes_in).count())
+        };
+        assert_eq!(mapped(false), (2, 2), "on: the control's target and the mapping's");
+        assert_eq!(mapped(true), (0, 0), "off: neither");
     }
 }

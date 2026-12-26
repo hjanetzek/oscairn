@@ -913,7 +913,10 @@ cd /home/root/oscairn-current
 ./oscairn-fantom-update previous             # back to the bundle before, at the next power-on
 ```
 
-Settings › Update does the same without a shell (all but `install` and `--older`): the engine's chroot reaches
+Settings › Update (#219; shown only on a profile whose `install.update` is `bundle-swap`, the FANTOM-07's) does the
+same without a shell (all but `install` and `--older`). Its six rows are Version, Check online, Check USB drive,
+Install update, Go back and Next power-on ([ui/SETTINGS-APP.md](../ui/SETTINGS-APP.md#u-update-kind-h-new-in-the-rust-app-rfc-0028-219));
+it offers no restart, since the update is tried at the next power-on. The engine's chroot reaches
 neither the other bundles nor the boot folder, so `oscairn-fantom-start` starts `oscairn-fantom-update serve`
 outside it, which takes the page's words through the pipe `var/oscairn/run/update` at the lowest CPU and drive
 priority, and `oscairn-fantom-stop` ends it. Its log is `var/oscairn/log/update.log`.
@@ -963,6 +966,18 @@ compared and the new bundle ran. The folder `/home/root/oscairn-data` on the uni
 leave the data folder as it was, and that the copy of step 3 gives a new bundle's start the same
 content as the old one's.
 
+### The folders on the unit
+
+Everything of Oscairn's is under `/home/root`, beside Roland's files:
+
+| Path | What | Kept across an update |
+|---|---|---|
+| `oscairn-<build>` | a bundle: the programs, plugins, profile, `etc/default` and `var/oscairn` (logs, running state) | no: replaced; the one before stays as the way back until the next update needs its room |
+| `oscairn-current` | the link naming the bundle in use; the boot hook runs `oscairn-fantom-boot` through it | moved to the new bundle only once it has run for a minute |
+| `oscairn-boot` | the boot folder: `boot.log`; the choices `roland-first`, `dry-run`, `stock-next-boot`; `attempt` (a takeover that never finished); `userdata`; `update-keys/`; and the update's own `update-next`, `update-trying`, `update-result` and `update-spare` | yes |
+| `oscairn-boot/userdata` | one line naming the data folder outside the bundle, `/home/root/oscairn-data` | yes |
+| `oscairn-data` | the user's content (Performances, Setlists, libraries, samples, recordings, settings) once it is [outside the bundle](#the-data-folder-outside-the-bundle) | yes: no update touches it |
+
 ### The data folder outside the bundle
 
 `start-chroot.sh` mounts the folder that `/home/root/oscairn-boot/userdata` names as the bundle's
@@ -994,8 +1009,8 @@ expect a running bundle, so the first install is done by hand.
    FANTOM-06 or -08 needs its own profile and panel map. Read the System Program version under
    MENU › SYSTEM › INFO. The root-access installer accepts 1.08 and 1.50 only.
 2. **Root SSH.** Use the SSH-only installer from
-   [RolandRevEng](https://github.com/oscairn/RolandRevEng/blob/main/packages/README.md) (1.50
-   support: [RolandRevEng#3](https://github.com/oscairn/RolandRevEng/pull/3)). Put your
+   [RolandRevEng](https://github.com/oscairn/RolandRevEng/blob/main/packages/README.md) (it
+   accepts 1.08 and 1.50 since [RolandRevEng#3](https://github.com/oscairn/RolandRevEng/pull/3)). Put your
    Ed25519 public key on the drive, hold WRITE at power-on and wait for the board1 update
    screen. Only `OSCAIRN SSH INSTALL OK` counts as success; the screen's End alone does not.
    Then power off, remove the drive and start normally. The drive never goes into EXT DEVICE.
@@ -1036,6 +1051,25 @@ expect a running bundle, so the first install is done by hand.
 
 Expect a later Roland System Program update to put back Roland's own `go.sh`. The unit then
 starts Roland's app, which is safe; add the line again (step 6).
+
+### Roland System Program 1.50
+
+Version 1.50 (November 2026) was compared with 1.08 file by file (#801). Nine of its 352 files
+changed and none were added or removed; it installs the same way.
+
+- **Unchanged:** the boot loader, partitions, recovery image, kernel and modules, device tree,
+  Roland's start script `go.sh`, the command-line tools and the factory content. The boot hook
+  line is the same on both, and the i.MX side Oscairn runs on is the same, so the bundle starts.
+- **Changed:** Roland's app and factory test tool; all six sub-CPU firmware images; and the system
+  ALSA configuration, whose default device is now a dmix/dsnoop pair on `hw:1,0`. The engine opens
+  `hw:1,0` directly from the chroot, so the new default does not reach it; whether Roland's app
+  leaves dmix state behind for a warm takeover is not tested.
+- **Not yet checked on a 1.50 keyboard:** the panel, keys, lamps, the sub-CPU control link and
+  the audio link were measured against 1.08's sub-CPU firmware, which 1.50 replaces. Step 8 of
+  [Bringing up a fresh unit](#bringing-up-a-fresh-unit) lists the checks.
+- **Installers:** the [USB installer](devices/roland-fantom-0/usb-install.md) and the SSH installer
+  accept the 1.08 and 1.50 apps only and refuse any other before changing the keyboard. Installing a
+  Roland System Program, 1.50 included, is expected to put back Roland's `go.sh` and so remove the hook.
 
 ## Starting at power-on
 

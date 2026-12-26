@@ -22,9 +22,9 @@ fontconfig-dlopen = ["dep:fontique"]
 # A device's: a client of its compositor (compositor/), and straight to the display (DRM dumb buffers, else /dev/fb),
 # touch and keys through libinput, where that cannot run. SLINT_BACKEND says which, winit-software or linuxkms-software.
 kms = ["slint/backend-winit-wayland", "slint/backend-linuxkms-noseat"]
-# A device's whose profile has a GPU with a Mesa driver (`screens[].gpu`, #911): the KMS backend's OpenGL ES renderer too,
-# SLINT_BACKEND=linuxkms-femtovg. Of the KMS backend alone: under the compositor the UI draws into shared memory.
-gpu = ["kms", "dep:i-slint-backend-linuxkms", "i-slint-backend-linuxkms/renderer-femtovg"]
+# A device's whose profile has a GPU with a Mesa driver (`screens[].gpu`, #911, #915): OpenGL ES, under the compositor
+# drawing on the GPU (SLINT_BACKEND=winit-femtovg) and straight on the display (linuxkms-femtovg).
+gpu = ["kms", "slint/renderer-femtovg", "dep:i-slint-backend-linuxkms", "i-slint-backend-linuxkms/renderer-femtovg"]
 # Widgets a plugin ships as .slint files, compiled at run time and drawn in the shell's own tree (RFC 0051: the
 # runtime, src/widgets.rs). Off, a widget's place shows its fallback.
 widgets = ["dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler"]
@@ -78,9 +78,10 @@ fontique = { version = "0.11.1", default-features = false, features = ["fontconf
 [build-dependencies]
 slint-build = "=1.18.1"
 
-# The KMS backend with a frame cap and frame statistics, and the software renderer repainting a text whose shaping was let go
-# (vendor/README.md).
+# The KMS backend with a frame cap and frame statistics, the software renderer repainting a text whose shaping was let go,
+# and the core's dirty region merging its closest boxes (vendor/README.md).
 [patch.crates-io]
+i-slint-core = { path = "vendor/i-slint-core-1.18.1" }
 i-slint-backend-linuxkms = { path = "vendor/i-slint-backend-linuxkms-1.18.1" }
 i-slint-renderer-software = { path = "vendor/i-slint-renderer-software-1.18.1" }
 

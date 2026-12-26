@@ -59,6 +59,9 @@ sign() { # FILE... on macOS, ad hoc without an identity
 system=$(uname -s)
 worker=$build/core/oscairn-plugin-worker
 [ -x "$worker" ] || fail "the build left no $worker"
+checker=$build/hosts/plugin-clap/oscairn-widget-check # beside Oscairn.clap's binary (hosts/plugin-clap/CMakeLists.txt)
+[ "$system" = Darwin ] && checker=$build/hosts/plugin-clap/Oscairn.clap/Contents/MacOS/oscairn-widget-check
+[ -x "$checker" ] || fail "the build left no $checker"
 [ ! -e "$out" ] || fail "$out is already there"
 mkdir -p "$out"
 case $system in
@@ -78,6 +81,9 @@ for format in $formats; do
 		# other developers' plugins, so it has the app's entitlements.
 		cp "$worker" "$plugin/Contents/MacOS/"
 		sign --entitlements "$here/release-macos.entitlements" "$plugin/Contents/MacOS/oscairn-plugin-worker"
+		# The editor's widget checker, beside the binary too (ui/src/embed.rs); it loads no plugin.
+		cp "$checker" "$plugin/Contents/MacOS/"
+		sign "$plugin/Contents/MacOS/oscairn-widget-check"
 		sign "$plugin"
 		codesign --verify --strict "$plugin"
 	else
@@ -88,6 +94,11 @@ for format in $formats; do
 		check_linux "$binary"
 		beside=$(dirname "$binary")/oscairn-plugin-worker # as above; Oscairn.clap is a file, so it ships beside it
 		cp "$worker" "$beside"
+		strip "$beside"
+		missing=$(ldd "$beside" | grep 'not found' || true)
+		[ -z "$missing" ] || fail "$beside needs a library that is not there: $missing"
+		beside=$(dirname "$binary")/oscairn-widget-check
+		cp "$checker" "$beside"
 		strip "$beside"
 		missing=$(ldd "$beside" | grep 'not found' || true)
 		[ -z "$missing" ] || fail "$beside needs a library that is not there: $missing"

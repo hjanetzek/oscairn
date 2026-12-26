@@ -84,6 +84,16 @@ try:
             # The arranger guide's requests and notification (#848); arranger.rs runs them.
             for example in re.findall(r'```json\n(.*?)\n```', (schema.parent / 'developing/arrangers.md').read_text(), re.S):
                 protocol_validator.validate(json.loads(example))
+            # The format guide's motion sequence set (#564): its wires and controls as the schema takes them.
+            guide = (schema.parent / 'performance-format.md').read_text()
+            section = guide.split('\n### Motion sequences\n', 1)[1].split('\n##', 1)[0]
+            examples = re.findall(r'```json\n(.*?)\n```', section, re.S)
+            assert examples, 'the motion sequence section has no example'
+            defs = json.loads(schema.read_text())['$defs']
+            for example in map(json.loads, examples):
+                for key, kind in [('wires', 'Wire'), ('controls', 'Control')]:
+                    for item in example[key]:
+                        jsonschema.validate(item, {'$defs': defs, '$ref': f'#/$defs/{kind}'})
             # A live graph.get with a part and its wires (RFC 0011).
             part = rpc('parts.add', {'name': 'Check'})['result']['part']
             split = rpc('parts.addSplit', {'part': part, 'index': 0})['result']['split']

@@ -16,6 +16,8 @@ if(OSCAIRN_UI_GPU)
         message(FATAL_ERROR "OSCAIRN_UI_GPU is for a device's image whose GPU has a Mesa driver, not the FANTOM-0 or a computer's build")
     endif()
     list(APPEND ui_features --features gpu)
+    # The compositor draws on the GPU too, and takes clients' GPU buffers (#915).
+    set(compositor_features --features gpu)
 endif()
 # A measurement build (#734): the probe that opens screens for frame-time measurements on a device. Never a product's.
 if(OSCAIRN_UI_PROBE)
@@ -81,7 +83,7 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (OSCAIRN_ROLAND_FANTOM0 OR CMAKE_CROSSCOMPILING))
     get_filename_component(compositor_dir "${ui_binary}" DIRECTORY)
     add_custom_target(oscairn_compositor ALL
-        COMMAND ${CMAKE_COMMAND} -E env ${ui_env} ${SAMPLEPACK_CARGO} build --release --locked ${ui_options} --target-dir "${ui_dir}"
+        COMMAND ${CMAKE_COMMAND} -E env ${ui_env} ${SAMPLEPACK_CARGO} build --release --locked ${ui_options} ${compositor_features} --target-dir "${ui_dir}"
         BYPRODUCTS "${compositor_dir}/oscairn-compositor"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/compositor"
         COMMENT "cargo build oscairn-compositor"

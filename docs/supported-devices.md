@@ -49,9 +49,9 @@ The measurements behind this are in [running on a FANTOM-0](fantom-0.md).
 Check yours under MENU › SYSTEM › INFO before you begin. On 1.50:
 
 - **Root access.** Installing Oscairn by hand needs root over SSH. The
-  [published installer](https://github.com/oscairn/RolandRevEng/blob/main/packages/README.md) is for 1.08 only.
-  Support for 1.50 is [proposed](https://github.com/oscairn/RolandRevEng/pull/3) and has run only in a container
-  against the 1.50 files.
+  [published installer](https://github.com/oscairn/RolandRevEng/blob/main/packages/README.md) accepts 1.08 and,
+  since [RolandRevEng#3](https://github.com/oscairn/RolandRevEng/pull/3), 1.50. On 1.50 it has run only in a
+  container against the 1.50 files, not yet on a keyboard.
 - **The keyboard's other processors.** 1.50 replaces the firmware that serves the panel, keys, lamps and audio
   link. Oscairn's support for those was measured against 1.08, so each needs checking again
   ([the checks](fantom-0.md#bringing-up-a-fresh-unit)).
