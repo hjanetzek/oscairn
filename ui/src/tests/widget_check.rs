@@ -647,3 +647,59 @@ fn a_long_value_text_reaches_a_widget_cut() {
     assert_eq!(widgets::cut(&("a".to_string() + &"\u{e9}".repeat(400))), "a".to_string() + &"\u{e9}".repeat(127));
     assert_eq!(widgets::cut("1 dB"), "1 dB");
 }
+
+/// Sixteen placements of the same (source, component) with the same parameters compile and check the widget once (#951):
+/// a layout like classical-organ's (16 division pages, each showing `StopTabs`) finishes within the check's time.
+/// Without the cache, 16 compilations + 16 trials take 2 s+; with it, one compilation + one trial runs once.
+#[test]
+fn identical_placements_compile_once() {
+    let dir = scratch("dedup");
+    // A widget that repaints whole: its single rectangle covers everything.
+    let whole = "import { OscairnWidget, Theme, Stop } from \"@oscairn/widget-1.slint\";\n\
+         export component W inherits OscairnWidget { in property <[float]> values; \
+         out property <[Stop]> stops: [{ x: 0, y: 0, w: 1, h: 1, label: \"A\", kind: \"value\", index: 0 }]; \
+         Rectangle { opacity: 0.5 + root.values[0] / 2; background: Theme.ink; } }\n";
+    std::fs::write(dir.join("widgets/w.slint"), whole).unwrap();
+    let pairs: Vec<(&str, &str)> = (0..16).map(|_| ("w.slint", "W")).collect();
+    let file = layout(&dir, &pairs);
+    let t = std::time::Instant::now();
+    let (passed, lines) = widgets::check_layout(&file);
+    let took = t.elapsed();
+    assert!(passed, "{lines:#?}");
+    let ok_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("ok: ")).collect();
+    assert_eq!(ok_lines.len(), 16, "each placement reported: {lines:#?}");
+    // Every placement gets the whole-repaint warning: the cached result is reused.
+    let whole_warnings = lines.iter().filter(|l| l.contains("repaints the whole widget")).count();
+    assert_eq!(whole_warnings, 16, "every placement gets the warning from the cached result: {lines:#?}");
+    // With the cache, 16 identical placements finish well under the time one compilation + trial takes 16 times.
+    assert!(took < std::time::Duration::from_secs(2), "16 identical placements in {took:?}, expected under 2 s with dedup");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A widget that declares `in property <[string]> names` receives the bound parameters' names (#951); a widget
+/// without it keeps working unchanged.
+#[test]
+fn a_widget_receives_names_when_declared() {
+    let dir = scratch("names");
+    // A widget that declares `names` and reads names[0] into a text: the trial sets sample names, and the widget
+    // compiles and draws with them.
+    let with_names = format!(
+        "{HEAD}export component W inherits OscairnWidget {{ in property <[string]> names; in property <[float]> values; \
+         Text {{ text: root.names.length > 0 ? root.names[0] : \"none\"; color: Theme.ink; }} }}\n"
+    );
+    // A widget without `names`: only `values`.
+    let without_names = format!("{HEAD}export component Plain inherits OscairnWidget {{ in property <[float]> values; }}\n");
+    std::fs::write(dir.join("widgets/named.slint"), &with_names).unwrap();
+    std::fs::write(dir.join("widgets/plain.slint"), &without_names).unwrap();
+    let file = layout(&dir, &[("named.slint", "W"), ("plain.slint", "Plain")]);
+    let (passed, lines) = widgets::check_layout(&file);
+    assert!(passed, "both pass: {lines:#?}");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("ok: ")).count(), 2, "{lines:#?}");
+    // The widget with `names` compiles and its properties include `names`.
+    let d = widgets::compile_widget(dir.join("widgets").as_ref(), "named.slint", "W").unwrap();
+    assert!(d.properties().any(|(n, _)| n == "names"), "the widget declares names");
+    // The widget without `names` compiles and has no `names` property.
+    let d2 = widgets::compile_widget(dir.join("widgets").as_ref(), "plain.slint", "Plain").unwrap();
+    assert!(!d2.properties().any(|(n, _)| n == "names"), "plain has no names");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -70,6 +70,7 @@ What the host sets; the widget only reads them.
 | `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits (0 to 1), or -1 |
 | `data` | `[[float]]` | the latest numbers of each of the element's `data` feeds, in that order ([Data feeds](#data-feeds)) |
+| `names` | `[string]` | each bound parameter's name, in `parameters` order (optional: a widget without it keeps working) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
 | `selected` | `int` | the entry chosen of the page's selection the widget shares, from 0, or -1 when it shares none ([A shared selection](#a-shared-selection)) |
 
