@@ -146,7 +146,7 @@ fn search_is_reached_typed_and_cleared() {
     s.serve();
     assert_eq!(ui.global::<LibraryState>().get_search().as_str(), "bright");
     assert_eq!(s.e.called("library.query").last().unwrap()["text"], "bright");
-    assert_eq!(footer(&ui).1, "Performances 1–7 of 9", "the one without it in its name is gone");
+    assert_eq!(footer(&ui).1, "Performances 1–9 of 9", "the one without it in its name is gone");
     s.f.screen.frame();
     s.f.screen.frame();
     lib_png(&s, "lib-B-search");
@@ -156,7 +156,7 @@ fn search_is_reached_typed_and_cleared() {
     shell::act(Action::Confirm(None));
     s.serve();
     assert_eq!(ui.global::<LibraryState>().get_search().as_str(), "");
-    assert_eq!(footer(&ui).1, "Performances 1–7 of 10");
+    assert_eq!(footer(&ui).1, "Performances 1–9 of 10");
     assert!(ui.global::<LibraryState>().get_search_cursor(), "the cursor stays by the box");
 }
 
@@ -378,4 +378,30 @@ fn the_whole_library_screen_by_panel_moves() {
     s.e.calls.clear();
     s.f.screen.frame();
     assert!(s.e.calls.is_empty());
+}
+
+// #933: the status line under the Library's list was a touch target tall and always there. It is now about half that (the
+// small type and two tight paddings) and only while there is something to say; at rest the list takes its room.
+#[test]
+fn the_status_line_is_slim_and_folds_away_at_rest() {
+    use crate::Theme;
+    for compact in [false, true] {
+        let mode = if compact { "Compact" } else { "Normal" };
+        let mut s = band_rig(&format!("f933-status-{}", mode.to_lowercase()), 1280, 720, 1.55, compact);
+        let ui = s.ui();
+        let t = ui.global::<Theme>();
+        assert_eq!(footer(&ui).0, "", "{mode}: nothing to say yet");
+        assert_eq!(ui.get_count_h(), 0.0, "{mode}: at rest the status line takes no room");
+        let rest_y = ui.get_count_y();
+        // A row opened: the line says so (down from the row of tools in Compact, which its button press left the cursor on).
+        shell::act(if compact { Action::Arrow { dx: 0, dy: 1 } } else { Action::Move { pane: None, by: 1 } });
+        shell::act(Action::Confirm(None));
+        s.serve();
+        s.f.screen.frame();
+        assert!(!footer(&ui).0.is_empty(), "{mode}: the opening is said");
+        let h = ui.get_count_h();
+        assert!(h >= t.get_small() && h <= 0.6 * t.get_touch(), "{mode}: the status line is {h} px, not about half the {} px touch target", t.get_touch());
+        assert!(rest_y >= ui.get_count_y() + h, "{mode}: at rest the list keeps the line's room ({rest_y} vs {})", ui.get_count_y());
+        lib_png(&s, &format!("f933-status-{}", mode.to_lowercase()));
+    }
 }
