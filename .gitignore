@@ -11,7 +11,7 @@ build-asan/
 __pycache__/
 *.pyc
 
-# (note removed)
+# Local gate output and stray cargo targets: never committed.
 gate-logs/
 core/target/
 
