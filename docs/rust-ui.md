@@ -580,7 +580,10 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   the automatic label back. The cells follow the master on pane 1's cursor, which goes back up out of the first one; Up and Down go
   by the panel's rows; a panel longer than its place scrolls with the cursor, and has the shared scroll bar. While Learn is on the
   strips show, as they are what it is told to play. Values come by `params.changed` (subscribed only while a cell shows a parameter)
-  and `controls.changed`; the meters are not asked while no strips show.
+  and `controls.changed`; the meters are not asked while no strips show. A control with one parameter target (not a relative one)
+  shows that parameter's own text and stands at its step, here, on the knob row's tiles and in the bar of the screen's knobs, as the
+  control popup does (issue #945, row.rs `lone`): each move of the control asks the parameter's `params.get`, then its `params.text`;
+  a percent until those come, and always for a control on several targets.
 - **Nothing is handed over to the JUCE app from here any more:** Edit is a top bar action and opens the
   Parts list in this UI (the footer's "Edit, knob banks, Learn: Oscairn app" button is gone). Not ported
   either: a part's pan and sends have no control in Play (the JUCE Play has none; the Part screen has
