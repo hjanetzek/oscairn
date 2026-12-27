@@ -756,13 +756,12 @@ fn editor(p: &Plugin, w: &Window, loudest: &AtomicU32) {
     assert!(holds(&p.state()), "the state holds it");
     p.until(w, "and it shows", || w.picture().pixels != library);
 
-    // By clicks: Back to Home and into the Library, whose tab shows again.
+    // By clicks: Escape on Play stays on Play (#954: no Home in DAW mode), and the Library shortcut in the top bar opens the Library.
     w.key(Key::Escape);
-    w.key(Key::Escape);
-    p.until(w, "Home shows", || !orange(w.picture().at(13, 76, 1000)));
     std::thread::sleep(Duration::from_millis(100));
     p.idle(w);
-    w.click(500, 110); // the middle tile
+    assert!(!orange(w.picture().at(13, 76, 1000)), "Escape on Play stays on Play");
+    w.click(102, 24); // the Library shortcut in the top bar
     p.until(w, "a click opens the Library", || orange(w.picture().at(13, 76, 1000)));
 
     assert!(gui!(p, hide) && !w.shown());
