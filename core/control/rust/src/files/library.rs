@@ -807,9 +807,11 @@ impl ItemListing {
     pub fn take_opened(&self) -> Option<Library> {
         lock(&self.opened).take()
     }
-    /// The session let its library go (its types changed): the next list opens it again.
+    /// The session let its library go (its types or items changed): the next list opens it again, and one opened before is
+    /// as old as what was listed (#957).
     pub fn forget(&self) {
         *lock(&self.listed) = None;
+        *lock(&self.opened) = None;
     }
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
