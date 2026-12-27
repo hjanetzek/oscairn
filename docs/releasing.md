@@ -535,6 +535,14 @@ plugins. The macOS job then runs
 `README.txt` beside them ([its text](../tools/daw-plugins-README.txt)) says where each format goes, and the
 [installers](desktop-installer.md) put them there. Windows has no DAW plugin yet (RFC 0041).
 
+Before a release, play the Linux formats in a real DAW with
+[`tools/reaper-check/run.sh`](../tools/reaper-check/run.sh) `<build>`, on a Linux build with
+`-DOSCAIRN_DAW_FORMATS=ON` (a folder or a Docker volume). In Docker it runs REAPER for Linux headless, downloaded at a
+pinned version and hash, and for CLAP and VST3 each: inserts Oscairn on a track with the CLAP shell test's library,
+plays two notes, automates Slider 1 so that the second is silent, renders, saves the project, and renders it again in a
+new REAPER that has only the project's state. It fails unless the notes sound, the automation silences the second, and
+the two renders are equal sample for sample. REAPER is evaluation software, so CI does not run it.
+
 ## Preinstalled packages
 
 A release ships Oscairn's own published packages, which the engine installs at its first start

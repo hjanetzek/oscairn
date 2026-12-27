@@ -5,7 +5,6 @@
 //! RFC 0019 step 4), CLAP's render mode, oscairn.assets' library_root and a worker writing huge sizes into the shared block.
 //! The C++ test's "a plugin asleep in a worker reports sleep" is worker_sleep.rs's first case.
 //! Its own test binary: the environment and the placement policy are the process's.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod common;
 use clap_sys::events::{clap_event_note, clap_event_param_value, clap_event_transport, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_END, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT};
@@ -472,8 +471,8 @@ fn a_window_edits_while_audio_plays_also_over_a_restart() -> Res {
             assert_eq!(silent.load(SeqCst), 0, "no block was silent while its window opened, edited and closed: {} of {}", silent.load(SeqCst), blocks.load(SeqCst));
             restarting.store(true, SeqCst);
             let pid = effect.worker().ok_or("a worker")?.worker_pid();
-            // SAFETY: the pid of a worker process of ours.
-            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0, "its worker killed");
+            assert!(workers().contains(&pid), "its worker is ours");
+            oscairn_engine_core::kill_worker(pid);
             assert!(until(&|| effect.statistics().restarts == 1 && level_now() > 0.0), "its worker restarted: {}", effect.worker().map(|w| w.failure()).unwrap_or_default());
             std::thread::sleep(Duration::from_millis(50)); // past the fade-in
             restarting.store(false, SeqCst);
@@ -503,7 +502,7 @@ fn the_render_mode_reaches_the_plugin() -> Res {
     let told = |in_worker: bool, offline: bool| -> Res<String> {
         let _ = std::fs::remove_file(&log);
         let _plugin = if in_worker { remote(&worker, &fixture, "org.kick.test.effect", 48000.0, 64, offline)? } else { local(&fixture, "org.kick.test.effect", 48000.0, 64, offline)? };
-        Ok(std::fs::read_to_string(&log).unwrap_or_default())
+        Ok(std::fs::read_to_string(&log).unwrap_or_default().replace("\r\n", "\n")) // the fixture writes a text file
     };
     assert_eq!(told(false, true)?, "offline\n", "offline in the engine");
     assert_eq!(told(false, false)?, "realtime\n", "realtime in the engine");
@@ -528,7 +527,7 @@ fn library_root_answers_a_plugin_in_a_worker_as_in_the_engine() -> Res {
     place("", 0);
     oscairn_engine_core::set_answer(oscairn_control::asset_store::answer);
     // An installed library: its folder under AssetLibraries, one folder a version (the data folder's layout).
-    let installed = home.0.join("data/AssetLibraries/org.kick.test.factory/1.2");
+    let installed = home.0.join("data").join("AssetLibraries").join("org.kick.test.factory").join("1.2");
     std::fs::create_dir_all(&installed).map_err(|e| e.to_string())?;
     let installed = installed.to_string_lossy().into_owned();
     let answer = |host: &Plugin, library: &str, min_version: &str| -> Res<String> {

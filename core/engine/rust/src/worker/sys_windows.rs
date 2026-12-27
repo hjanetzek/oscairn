@@ -113,6 +113,8 @@ extern "system" {
 extern "system" {
     fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> Handle;
     fn AvSetMmThreadPriority(h: Handle, priority: c_int) -> i32;
+    #[cfg(test)]
+    pub(crate) fn AvRevertMmThreadCharacteristics(h: Handle) -> i32;
 }
 extern "C" {
     fn signal(number: c_int, handler: usize) -> usize;
@@ -276,16 +278,39 @@ pub fn wake(_: &AtomicU32, event: Event) {
     unsafe { SetEvent(event as Handle) };
 }
 
+/// make_realtime's slot for the engine's own audio threads, as on POSIX; Windows' scheduling takes no slot.
+pub const ENGINE_AUDIO: i32 = -2;
+
+thread_local! {
+    /// The calling thread's MMCSS task, once it has joined one: a thread joins once, however often it is asked.
+    static TASK: std::cell::Cell<Handle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
 /// MMCSS's Pro Audio task at critical priority: the thread joins the multimedia scheduler's real-time class for as long as
-/// it lives. The period is the scheduler's to know from the task.
+/// it lives. The period is the scheduler's to know from the task. Allocates nothing: the engine's audio callback calls it.
 pub fn make_realtime(_period_us: f64, _slot: i32) -> bool {
-    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    const TASK_NAME: [u16; 10] = [b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0];
+    if !realtime_task().is_null() {
+        return true;
+    }
     let mut index = 0u32;
     // SAFETY: our task name and index; the thread's own characteristics.
     unsafe {
-        let joined = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index);
-        !joined.is_null() && AvSetMmThreadPriority(joined, 2) != 0 // AVRT_PRIORITY_CRITICAL
+        let joined = AvSetMmThreadCharacteristicsW(TASK_NAME.as_ptr(), &mut index);
+        if joined.is_null() || AvSetMmThreadPriority(joined, 2) == 0 /* AVRT_PRIORITY_CRITICAL */ {
+            return false;
+        }
+        TASK.with(|t| t.set(joined));
     }
+    true
+}
+/// The calling thread's MMCSS task from make_realtime; null if it has not joined one.
+pub fn realtime_task() -> Handle {
+    TASK.with(|t| t.get())
+}
+/// The calling thread's last Windows error, as the error numbers the engine's hosts report.
+pub fn last_error() -> i32 {
+    // SAFETY: no arguments.
+    unsafe { GetLastError() as i32 }
 }
 
 /// steady_clock's time, nanoseconds, as MSVC's computes it from the performance counter: the engine's clock.

@@ -120,8 +120,9 @@ impl App {
             None => {
                 // Empty: the engine canceled the request, as the launcher's connection closed.
                 self.launcher.failed = Some(Instant::now());
+                // One that has not answered yet is starting (at boot, #939), not gone: the person's view stays.
+                self.home.plain |= self.launcher.seen != 0;
                 self.launcher.seen = 0;
-                self.home.plain = true;
                 self.show_cards(vec![]);
             }
         }

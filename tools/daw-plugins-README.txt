@@ -10,7 +10,7 @@ macOS
     Oscairn.component    ~/Library/Audio/Plug-Ins/Components/    (Audio Unit)
 
 Linux
-    Oscairn.clap         ~/.clap/    (with oscairn-plugin-worker beside it)
+    Oscairn.clap         ~/.clap/    (with oscairn-plugin-worker and oscairn-widget-check beside it)
     Oscairn.vst3         ~/.vst3/
 
 To remove a format, delete it from its folder.
@@ -19,7 +19,7 @@ The instruments and effects of a Performance run in a process of their own, osca
 so that one that crashes does not take the DAW down. It is inside the bundles; on Linux,
 Oscairn.clap looks for it in its own folder, and without it runs them in the DAW.
 
-The plugin has no window yet, so a Performance cannot be picked in the DAW: until then it is for
-trying whether a DAW loads it.
+Open the plugin's window in the DAW to pick a Performance from your Oscairn library. The DAW's
+project saves the Performance with it.
 
 VST is a trademark of Steinberg Media Technologies GmbH, Audio Units of Apple Inc.

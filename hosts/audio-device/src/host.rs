@@ -21,6 +21,10 @@ pub struct Caps {
     pub buffer_max: u32,
 }
 
+/// Called once on each input stream's own thread, at its first block: a capture thread left at normal priority overruns
+/// whenever real-time threads hold the cores for its two periods (#937). Made off that thread; it must not allocate.
+pub type Join = Arc<dyn Fn() + Send + Sync>;
+
 /// A stream to open: names as listed (or an address; empty: the default); 0 for the device's own rate or frames.
 pub struct Request<'a> {
     pub output: &'a str,
@@ -371,9 +375,16 @@ fn build_output<T: Sample + cpal::SizedSample>(device: &Device, config: StreamCo
     )
 }
 
-fn build_input<T: Sample + cpal::SizedSample>(device: &Device, config: StreamConfig, ring: Arc<Ring>, stats: Arc<Stats>, error: Arc<Mutex<Option<Error>>>) -> Result<cpal::Stream, Error> {
-    let s = stats.clone();
-    device.build_input_stream::<T, _, _>(config, move |data: &[T], _: &InputCallbackInfo| input_block(&ring, &s, data), move |err| on_error(&stats, &error, err), None::<Duration>)
+fn build_input<T: Sample + cpal::SizedSample>(device: &Device, config: StreamConfig, ring: Arc<Ring>, stats: Arc<Stats>, error: Arc<Mutex<Option<Error>>>, join: Join) -> Result<cpal::Stream, Error> {
+    let (s, mut joined) = (stats.clone(), false);
+    let block = move |data: &[T], _: &InputCallbackInfo| {
+        if !joined {
+            joined = true;
+            join();
+        }
+        input_block(&ring, &s, data);
+    };
+    device.build_input_stream::<T, _, _>(config, block, move |err| on_error(&stats, &error, err), None::<Duration>)
 }
 
 fn format_name(f: SampleFormat) -> &'static str {
@@ -384,8 +395,8 @@ fn format_name(f: SampleFormat) -> &'static str {
     }
 }
 
-/// Opens a stream, stopped. `process` is called on the device's thread until the stream is dropped.
-pub fn open(r: &Request, process: Process) -> Result<(Stream, Info), String> {
+/// Opens a stream, stopped. `process` is called on the device's thread until the stream is dropped, `join` on the input's.
+pub fn open(r: &Request, process: Process, join: Join) -> Result<(Stream, Info), String> {
     let out = find(r.output, false)?;
     let (out_config, out_format) = choose(&out.device, false, r.output_channels, r.exact_channels, r.rate, r.frames)?;
     let in_side = if r.input_channels > 0 {
@@ -418,9 +429,9 @@ pub fn open(r: &Request, process: Process) -> Result<(Stream, Info), String> {
     let to_error = |e: Error| e.to_string();
     let input_stream = match (&in_side, &ring) {
         (Some((device, config, format)), Some(ring)) => Some(match format {
-            SampleFormat::F32 => build_input::<f32>(&device.device, *config, ring.clone(), stats.clone(), error.clone()),
-            SampleFormat::I32 => build_input::<i32>(&device.device, *config, ring.clone(), stats.clone(), error.clone()),
-            _ => build_input::<i16>(&device.device, *config, ring.clone(), stats.clone(), error.clone()),
+            SampleFormat::F32 => build_input::<f32>(&device.device, *config, ring.clone(), stats.clone(), error.clone(), join),
+            SampleFormat::I32 => build_input::<i32>(&device.device, *config, ring.clone(), stats.clone(), error.clone(), join),
+            _ => build_input::<i16>(&device.device, *config, ring.clone(), stats.clone(), error.clone(), join),
         }
         .map_err(to_error)?),
         _ => None,
@@ -461,15 +472,15 @@ impl Input {
 }
 
 /// Opens and starts a stereo input by itself: its samples go into `ring`, whose only producer it is. `rate` where the device
-/// has it, else the device's own.
-pub fn open_input(name: &str, rate: u32, frames: u32, ring: Arc<Ring>) -> Result<Input, String> {
+/// has it, else the device's own. `join` is called on its thread.
+pub fn open_input(name: &str, rate: u32, frames: u32, ring: Arc<Ring>, join: Join) -> Result<Input, String> {
     let device = find(name, true)?.device;
     let (config, format) = choose(&device, true, 2, true, rate, frames).or_else(|_| choose(&device, true, 2, true, 0, frames))?;
     let (stats, error) = (Arc::new(Stats::default()), Arc::default());
     let input = match format {
-        SampleFormat::F32 => build_input::<f32>(&device, config, ring, stats.clone(), error),
-        SampleFormat::I32 => build_input::<i32>(&device, config, ring, stats.clone(), error),
-        _ => build_input::<i16>(&device, config, ring, stats.clone(), error),
+        SampleFormat::F32 => build_input::<f32>(&device, config, ring, stats.clone(), error, join),
+        SampleFormat::I32 => build_input::<i32>(&device, config, ring, stats.clone(), error, join),
+        _ => build_input::<i16>(&device, config, ring, stats.clone(), error, join),
     }
     .map_err(|e| e.to_string())?;
     input.play().map_err(|e| e.to_string())?;

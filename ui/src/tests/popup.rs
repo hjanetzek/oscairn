@@ -348,6 +348,18 @@ fn asked(f: &mut Fixture, method: &str) -> serde_json::Value {
     }
 }
 
+/// Every request for `method` answered with `result` (Play's knob row asks the same as the popup, #945) until `done`; the
+/// last of them.
+fn answered(f: &mut Fixture, method: &str, result: serde_json::Value, done: impl Fn(&Fixture) -> bool) -> serde_json::Value {
+    loop {
+        let r = asked(f, method);
+        f.reply(&r, json!({"result": result}));
+        if done(f) {
+            return r;
+        }
+    }
+}
+
 // #929: a control on one parameter shows the parameter's own text (Off and On, a choice, 1.2 kHz), not a percent, and a
 // stepped one's bar at its step; each move asks the value and its text.
 #[test]
@@ -360,13 +372,11 @@ fn a_control_on_one_parameter_shows_its_text_and_step() {
     let text = |f: &Fixture| f.screen.ui.global::<ControlPopupState>().get_text().to_string();
     for (at, plain, said) in [(0.8, 1.0, "On"), (0.3, 0.0, "Off")] {
         moved(&mut f, 9, at);
-        let r = asked(&mut f, "params.get");
+        let r = answered(&mut f, "params.get", json!({"values": [{"node": 5, "param": 2, "value": plain}]}), |f| popup(&f.screen.ui).2 == plain as f32);
         assert_eq!(r["params"]["values"], json!([{"node": 5, "param": 2}]), "{at}");
-        f.reply(&r, json!({"result": {"values": [{"node": 5, "param": 2, "value": plain}]}}));
         assert_eq!(popup(&f.screen.ui), (true, "Bass Coupler".to_string(), plain as f32), "the bar at the step, not the control's {at}");
-        let r = asked(&mut f, "params.text");
+        let r = answered(&mut f, "params.text", json!({"text": said}), |f| text(f) == said);
         assert_eq!((r["params"]["param"].clone(), r["params"]["value"].as_f64()), (json!(2), Some(plain)));
-        f.reply(&r, json!({"result": {"text": said}}));
         assert_eq!(text(&f), said, "the plugin's own text, no percent");
     }
     moved(&mut f, 3, 0.25);

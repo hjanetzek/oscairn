@@ -89,6 +89,10 @@ def differs(a, b, box):
     return sum(histogram[9:]) / sum(histogram)
 
 
+# Run in the guest: "ui N", the UIs running. The log readers are links to oscairn-ui and BusyBox's pidof lists them too,
+# so each process found is counted by its own name (#935).
+UI_COUNT = "echo ui $(for p in $(pidof oscairn-ui); do cat /proc/$p/comm; done | grep -cx oscairn-ui)"
+
 def second_app(guest, sock, out, home):
     """An app beside the UI: shown below the top bar, left by the Super key, ended. True when all hold."""
     width, height = home.size
@@ -117,7 +121,7 @@ def second_app(guest, sock, out, home):
     ended = guest.run("cat /tmp/app.log; kill $!; XDG_RUNTIME_DIR=/tmp oscairn-compositor -- true; echo second $?")
     checks["the app ended, its tile gone"] = until("screen-ended", lambda first, second: first < 0.02 and second < 0.02) is not None
     checks["a second compositor says it can show nothing"] = ["second", "69"] in [l.split() for l in ended.splitlines()]
-    facts = guest.run("echo ui $(pidof oscairn-ui | wc -w); echo compositor $(pidof oscairn-compositor | wc -w)")
+    facts = guest.run(UI_COUNT + "; echo compositor $(pidof oscairn-compositor | wc -w)")
     lines = [l.split() for l in facts.splitlines()]
     checks["the UI and the compositor run on"] = ["ui", "1"] in lines and ["compositor", "1"] in lines
     for name, ok in checks.items():
@@ -332,7 +336,7 @@ def main():
             guest.login()
             # The Rust UI came up: its process runs, alone (no Oscairn app, no X server), and its log
             # says the display showed its first frame.
-            facts = guest.run("echo ui $(pidof oscairn-ui | wc -w); echo compositor $(pidof oscairn-compositor | wc -w); echo others $(pidof Oscairn Xorg); grep -c 'oscairn-timing: shell first frame' /var/log/oscairn-ui.log")
+            facts = guest.run(UI_COUNT + "; echo compositor $(pidof oscairn-compositor | wc -w); echo others $(pidof Oscairn Xorg); grep -c 'oscairn-timing: shell first frame' /var/log/oscairn-ui.log")
             text = guest.text
             flines = [l.split() for l in facts.splitlines()]
             ui = ["ui", "1"] in flines and ["compositor", "1"] in flines and ["others"] in flines and any(len(l) == 1 and l[0].isdigit() and int(l[0]) > 0 for l in flines)

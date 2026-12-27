@@ -4,7 +4,6 @@
 //! library, chosen items, another device's archive, the plugin store, signatures and claims, library updates, asset
 //! libraries, two libraries sharing an ID, samples and waveforms as content, and what does not fit a device's budget. Not here: version 3 archives, which the Rust does not install, built-in
 //! keys stood in for (no setter), and oscairn-sign's own checks; those stay with the C++ test. Exports of models (RFC 0052) are in library_export.rs.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use oscairn_control::files::library::{LibraryItem, LibraryQuery};
@@ -21,6 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
+include!("common/open_folder.rs");
 
 const SYNTH: &str = "org.kick.test.synth";
 const SAMPLE_TYPES: &str = "org.oscairn.sample-types";
@@ -311,6 +311,7 @@ fn an_archive_made_for_another_device() {
 }
 
 #[test]
+#[cfg(unix)] // symlinks, which Windows gives only to administrators
 fn what_an_install_cut_short_left_is_cleared() {
     let Some(t) = bench("stale") else { return };
     let home = t.at("o");
@@ -352,6 +353,7 @@ fn the_index_is_used_while_a_file_is_unchanged() {
 }
 
 #[test]
+#[cfg(unix)] // a loaded plugin's file moved over, which Windows refuses
 fn a_plugin_rebuilt_in_place_is_exported_as_rebuilt() {
     let Some(t) = bench("rebuilt") else { return };
     let build = t.build("f/Synth.clap", "");
@@ -370,6 +372,7 @@ fn a_plugin_rebuilt_in_place_is_exported_as_rebuilt() {
 }
 
 #[test]
+#[cfg(unix)] // symlinks, which Windows gives only to administrators
 fn a_store_reached_through_a_link_says_the_open_performance_plays_its_build() {
     let Some(t) = bench("link") else { return };
     t.packed();
@@ -552,8 +555,11 @@ fn a_signed_export_and_who_is_trusted() {
     let version = signed_export(&t, &author, false, "Signed.olib");
     let signed = t.file("Signed.olib");
     let mut h = t.device("Signed.olib-home");
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(fs::metadata(t.at("Signed.olib-home/Keys/mine.key")).unwrap().permissions().mode() & 0o777, 0o600, "only the user reads the key");
+    #[cfg(unix)] // Windows has no such modes
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(t.at("Signed.olib-home/Keys/mine.key")).unwrap().permissions().mode() & 0o777, 0o600, "only the user reads the key");
+    }
     let mine = h.signing_keys().unwrap().remove(0);
     assert_eq!((mine.name.as_str(), &mine.id), ("mine", &key_id(&mine.key)));
     assert!(h.make_signing_key("mine").is_err(), "a key is not made over another");
@@ -774,6 +780,7 @@ fn a_library_id_names_its_folder() {
 }
 
 #[test]
+#[cfg(unix)] // symlinks, which Windows gives only to administrators
 fn a_link_where_an_item_goes_is_kept() {
     let Some(t) = bench("links") else { return };
     let root = t.at("m-root");
@@ -818,6 +825,7 @@ fn a_copy_under_the_archives_own_id_is_skipped() {
 
 /// RFC 0031's Updates: a locked library's new version replaces, adds and drops items; nothing else moves.
 #[test]
+#[cfg(unix)] // hard links compared by inode
 fn a_librarys_new_version() {
     let Some(t) = bench("update") else { return };
     use std::os::unix::fs::MetadataExt;
@@ -861,6 +869,7 @@ fn a_librarys_new_version() {
 }
 
 #[test]
+#[cfg(unix)] // hard links compared by inode, and file modes
 fn an_asset_library_its_versions_and_who_needs_it() {
     let Some(t) = bench("assets") else { return };
     use std::os::unix::fs::MetadataExt;
@@ -1078,7 +1087,8 @@ fn one_bundle_of_two_plugins_is_packed_once_installed_each_and_exported_with_its
     let builds = &read.parts[0].builds;
     assert!(read.id == "org.oscairn.splitters" && read.plugins.len() == 2 && builds.len() == 2 && builds[0].path == builds[1].path && builds.iter().all(|b| b.signatures.len() == 1), "the bundle is in it once, listed and signed for each plugin");
     assert!(read.license == "AGPL-3.0-or-later" && read.source_url == "https://github.com/oscairn/oscairn" && read.source_revision == revision && read.parts.iter().any(|p| p.kind == Kind::Licenses), "it carries its license, its license text and its source");
-    let listed = std::process::Command::new("unzip").args(["-Z1", &package]).output().unwrap();
+    let (lister, list) = if cfg!(windows) { ("tar", "-tf") } else { ("unzip", "-Z1") }; // Windows has bsdtar, no unzip
+    let listed = std::process::Command::new(lister).args([list, &package]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().count(), 6, "the archive holds the bundle once, and the license text (manifest, signature, and each part's listing and pack)");
     // A signature over another ID, such as a preset-discovery provider's, is not packed.
     let provider = t.at("s-provider/oscairn-splitters.clap");
@@ -1226,7 +1236,7 @@ fn the_newest_library_wins_a_shared_id() {
     assert_eq!(hits.iter().map(|i| i.item.name.as_str()).collect::<Vec<_>>(), ["New"]);
     // By install time, not the order the folder lists them in.
     for e in fs::read_dir(t.at("host/Libraries")).unwrap().flatten().filter(|e| e.file_name() != "shadownew") {
-        fs::File::open(e.path()).unwrap().set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        open_folder(&e.path()).unwrap().set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
     }
     assert_eq!(opened(&mut t.device("host")), "Old");
     b.uninstall_library("shadownew").unwrap();

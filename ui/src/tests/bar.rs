@@ -91,11 +91,15 @@ fn undo_redo_and_save_on_the_top_bar() {
     assert_eq!(labels(&f), [("Undo".into(), false, false), ("Redo Volume of Keys".into(), true, false), ("Save".into(), true, false), ("Scene".into(), true, false), ("Learn".into(), true, false), ("Edit".into(), true, false), ("Record".into(), true, false), ("Capture".into(), false, false)]);
     // A disabled one does nothing.
     ui.global::<Bar>().invoke_action(0);
-    // The third pane enters the bar at Back; the cursor then goes to the open apps, the name (Save As New) and along the actions.
+    // The third pane enters the bar at Back; the cursor then goes to Home, the open apps, the shortcuts, the name (Save As New) and along the actions.
     shell::act(Action::Move { pane: Some(2), by: 1 });
     assert!(ui.global::<Bar>().get_back_cursor() && !ui.global::<Bar>().get_pill_cursor());
     shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_home_cursor(), "Home");
+    shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_apps_cursor(), "the open apps");
+    shell::act(Action::Move { pane: None, by: 2 }); // over the shortcuts, Performance and Library
+    assert!(ui.global::<Bar>().get_shortcuts().iter().any(|s| s.cursor && s.label == "Library"));
     shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_pill_cursor() && !ui.global::<Bar>().get_back_cursor());
     shell::act(Action::Move { pane: None, by: 1 });
@@ -134,7 +138,11 @@ fn undo_redo_and_save_on_the_top_bar() {
     assert!(shell::key("\t") && labels(&f).iter().all(|l| !l.2));
     assert!(shell::key("\t") && ui.global::<Bar>().get_back_cursor(), "Tab enters at the first stop, Back");
     shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_home_cursor(), "Home");
+    shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_apps_cursor(), "the open apps");
+    shell::act(Action::Move { pane: None, by: 2 }); // over the shortcuts, Performance and Library
+    assert!(ui.global::<Bar>().get_shortcuts().iter().any(|s| s.cursor && s.label == "Library"));
     shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_pill_cursor());
     // The name: Save As New asks for the name on the keyboard, which starts as the Performance's.
@@ -150,7 +158,7 @@ fn undo_redo_and_save_on_the_top_bar() {
     f.screen.save("bar-notice");
     png(&f.screen, "bar-notice");
     // Cancel is Back in one step, with the cursor on the bar as anywhere: Play goes back to Home.
-    shell::act(Action::Move { pane: None, by: -2 }); // from the name past the open apps to Back
+    shell::act(Action::Move { pane: None, by: -5 }); // from the name past the shortcuts, the open apps and Home to Back
     assert!(ui.global::<Bar>().get_back_cursor());
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 0, "Cancel with the cursor on the bar left Play");
@@ -285,6 +293,28 @@ fn a_narrow_bar_folds_its_actions_before_it_cuts_anything() {
     }
 }
 
+// #941: every icon of the bar is drawn bare, More's three dots too: no button's fill around them, in the theme's raised
+// color, anywhere in More's place (the cursor elsewhere, so nothing else is drawn there but the dots).
+#[test]
+fn more_is_a_bare_icon_as_the_other_icons_of_the_bar() {
+    let mut f = play_on_the_shell("bar-bare", json!({"id": "p1", "name": "Grand", "unsaved": false}), play_graph());
+    f.screen.set_scale(2.0);
+    f.screen.frame();
+    f.screen.frame();
+    let ui = f.screen.ui.clone_strong();
+    assert!(ui.global::<Bar>().get_more(), "folded at 640");
+    let (raised, background) = (ui.global::<crate::Theme>().get_raised(), ui.global::<crate::Theme>().get_background());
+    assert_ne!(raised, background, "a button's fill is seen on the bar");
+    let k = f.screen.scale;
+    let (x0, x1) = ((ui.get_more_x() * k) as usize, ((ui.get_more_x() + ui.get_more_width()) * k) as usize);
+    let height = (ui.global::<crate::Theme>().get_bar_height() * k) as usize;
+    let filled = (0..height).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| {
+        let p = f.screen.pixels[y * f.screen.w + x];
+        (p.r, p.g, p.b) == (raised.red(), raised.green(), raised.blue())
+    });
+    assert_eq!(filled.count(), 0, "no button around More's dots");
+}
+
 // On the shell: at 640 across the actions are one "More" stop; it opens a menu of them (a disabled one cannot be chosen)
 // by the dial and by touch, and a choice does what the action does.
 #[test]
@@ -296,11 +326,15 @@ fn more_opens_a_menu_of_the_actions_by_the_dial_and_by_touch() {
     let ui = f.screen.ui.clone_strong();
     assert!(ui.global::<Bar>().get_more(), "folded at 640");
     f.screen.frame();
-    // The stops are Back, the open apps, the name and More: the third pane enters at Back, the dial goes on to More.
+    // The stops are Back, Home, the open apps, the shortcuts, the name and More: the third pane enters at Back, the dial goes on to More.
     shell::act(Action::Move { pane: Some(2), by: 1 });
     assert!(ui.global::<Bar>().get_back_cursor());
     shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_home_cursor(), "Home");
+    shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_apps_cursor(), "the open apps");
+    shell::act(Action::Move { pane: None, by: 2 }); // over the shortcuts, Performance and Library
+    assert!(ui.global::<Bar>().get_shortcuts().iter().any(|s| s.cursor && s.label == "Library"));
     shell::act(Action::Move { pane: None, by: 1 });
     assert!(ui.global::<Bar>().get_pill_cursor());
     shell::act(Action::Move { pane: None, by: 1 });

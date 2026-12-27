@@ -170,6 +170,32 @@ fn an_empty_library_says_what_is_installed() {
     assert!(info(r.ui()).contains(&"Nothing matches".to_string()));
 }
 
+// Until the first list is answered, also while the engine is busy opening the last Performance at start, the list says
+// it is loading, calmly, and never "0" or the empty library's way to the Catalog; asked again, it fills (#944). An empty
+// library says so only once an answer said it is empty.
+#[test]
+fn the_list_loads_calmly_until_the_first_answer() {
+    for items in [library(), vec![]] {
+        let mut r = Rig::asked(items.clone());
+        r.e.busy = 20; // everything refused, as during startup's performance.reopen
+        r.settle();
+        assert_eq!(labels(r.ui()), ["Loading…"]);
+        assert!(rows(r.ui())[0].busy && !rows(r.ui())[0].warn, "a calm loading row, not a warning");
+        assert!(!footer(r.ui()).1.contains("of 0"), "{:?}", footer(r.ui()));
+        assert!(info(r.ui()).contains(&"Loading Performances…".to_string()) && !info(r.ui()).join(" ").contains("No Performances yet"), "{:?}", info(r.ui()));
+        assert!(r.c.said().is_empty(), "busy is no message: {:?}", r.c.said());
+        r.e.busy = 0;
+        r.later_all();
+        if items.is_empty() {
+            assert_eq!(labels(r.ui()), ["Browse the Catalog"], "empty once an answer said so");
+            assert!(info(r.ui()).join(" ").contains("0 of 0 Performances No Performances yet."), "{:?}", info(r.ui()));
+        } else {
+            assert_eq!(labels(r.ui()), ["Untitled", "Brass Corner", "Evening Strings", "Glass Choir"]);
+            assert_eq!(footer(r.ui()).1, "Performances 1–4 of 4");
+        }
+    }
+}
+
 // While the packages that come with the release install, one line says so and the screen asks again each second, and
 // only while it runs; when it ends the list is asked again.
 #[test]
