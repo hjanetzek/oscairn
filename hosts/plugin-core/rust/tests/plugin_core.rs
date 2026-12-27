@@ -17,6 +17,7 @@ use oscairn_engine_core::graph::Port;
 use oscairn_plugin_core::{Config, HostTransport, Instance, Load, Learned, MidiEvent, OUTPUTS};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -134,8 +135,19 @@ fn says_missing(i: &Instance) -> bool {
 }
 /// The worker processes this test started.
 fn workers() -> usize {
-    let out = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap();
-    out.stdout.iter().filter(|&&b| b == b'\n').count()
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap();
+        out.stdout.iter().filter(|&&b| b == b'\n').count()
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq oscairn-plugin-worker.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains("oscairn-plugin-worker.exe")).count()
+    }
 }
 
 struct Library {
@@ -188,7 +200,8 @@ fn library(home: &Path, [synth, delay, asset_synth, sequencer, transpose, edited
         document.push("performance.json");
     }
     let mut text = std::fs::read_to_string(&document).unwrap();
-    for (before, now) in [("\"plugin\":{\"format\":\"clap\",\"id\":\"", NOT_INSTALLED), ("\"pathHint\":\"", &home.join("gone.clap").to_string_lossy())] {
+    let gone = home.join("gone.clap").to_string_lossy().replace('\\', "/");
+    for (before, now) in [("\"plugin\":{\"format\":\"clap\",\"id\":\"", NOT_INSTALLED), ("\"pathHint\":\"", gone.as_str())] {
         let from = text.find(before).expect("the saved document names its plugin") + before.len();
         let to = from + text[from..].find('"').unwrap();
         text.replace_range(from..to, now);
@@ -217,6 +230,8 @@ fn main() {
     std::fs::create_dir_all(home.join("assets")).unwrap();
     std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
     std::env::set_var("TMPDIR", &home); // and its instances' work folders, no other test's
+    std::env::set_var("TEMP", &home);
+    std::env::set_var("TMP", &home);
     // The plugins bundled, copied: a Performance's plugin loads from there, the store or a build this process added (#646).
     // Beside the data folder, as installed: nothing in there but the store is ever code.
     let bundle = home.with_extension("bundled");
@@ -262,7 +277,9 @@ fn main() {
 
     let i = new();
     let mine = scratch();
-    assert!(mine.len() == 1 && mine[0].metadata().unwrap().permissions().mode() & 0o077 == 0, "one folder, this user's alone: {mine:?}");
+    assert_eq!(mine.len(), 1, "one folder: {mine:?}");
+    #[cfg(unix)]
+    assert!(mine[0].metadata().unwrap().permissions().mode() & 0o077 == 0, "this user's alone: {mine:?}");
     i.pick(&lib.missing);
     ready(&i, "a Performance naming a plugin that is not here opens");
     assert!(says_missing(&i), "and says the plugin is missing");
@@ -301,8 +318,8 @@ fn main() {
     drop(i);
     drop(Instance::new(Config::default()).unwrap());
     assert!(scratch().is_empty(), "no work folder is left: {:?}", scratch());
-    std::fs::remove_dir_all(&home).unwrap();
-    std::fs::remove_dir_all(&bundle).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&bundle);
     println!("plugin core (Rust): all checks passed");
 }
 
@@ -927,6 +944,7 @@ fn sampled(home: &Path, sampling: &str) -> String {
     s.insert_into_part(part, 0, node, ChainPlace::default()).unwrap();
     s.commit().unwrap();
     let id = s.save_performance_to_library("DAW Samples", true).unwrap();
+    drop(s);
     std::fs::remove_file(build).unwrap();
     id
 }
@@ -1006,7 +1024,10 @@ fn shared(home: &Path, new: &dyn Fn() -> Instance, samples: &str, worker: &str) 
     let pid = loaded().trim().to_owned();
     assert!(pid != std::process::id().to_string() && workers() == 1, "in one worker for both");
     assert!(a.status().crashed.is_empty() && b.status().crashed.is_empty());
+    #[cfg(unix)]
     assert!(std::process::Command::new("kill").args(["-9", &pid]).status().unwrap().success());
+    #[cfg(windows)]
+    assert!(std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).status().unwrap().success());
     let until = Instant::now() + Duration::from_secs(30);
     while a.status().crashed.is_empty() || b.status().crashed.is_empty() {
         assert!(Instant::now() < until, "the DAW plays on, and is told");
@@ -1016,7 +1037,8 @@ fn shared(home: &Path, new: &dyn Fn() -> Instance, samples: &str, worker: &str) 
     }
     for i in [&a, &b] {
         let s = i.status();
-        assert!(s.load == Load::Ready && s.crashed.len() == 1 && s.crashed[0].starts_with("Kick: Plugin worker crashed (signal 9)"), "{s:?}");
+        let expected = if cfg!(windows) { "Kick: Plugin worker " } else { "Kick: Plugin worker crashed (signal 9)" };
+        assert!(s.load == Load::Ready && s.crashed.len() == 1 && s.crashed[0].starts_with(expected), "{s:?}");
     }
     heard(&[&a, &b], "started again");
     // One that comes to the same worker later was not there when it failed.

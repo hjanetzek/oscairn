@@ -10,7 +10,6 @@ use super::{Learned, Performance, SLOTS, UNIVERSAL};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"OSPS";
@@ -144,7 +143,7 @@ impl State {
         fn walk(folder: &Path, prefix: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> std::io::Result<()> {
             for entry in fs::read_dir(folder)? {
                 let entry = entry?;
-                let path = [prefix, entry.file_name().as_bytes()].concat();
+                let path = [prefix, entry.file_name().as_encoded_bytes()].concat();
                 if entry.file_type()?.is_dir() {
                     walk(&entry.path(), &[&path, &b"/"[..]].concat(), out)?;
                 } else if entry.path().is_file() {
@@ -161,7 +160,8 @@ impl State {
     /// The files written into `folder`, a new one.
     pub fn write_files(&self, folder: &Path) -> Result<(), String> {
         for (path, contents) in &self.files {
-            let file = folder.join(OsStr::from_bytes(path));
+            // SAFETY: the bytes came from as_encoded_bytes on the same platform, or from a portable (UTF-8) path in a saved state.
+            let file = folder.join(unsafe { OsStr::from_encoded_bytes_unchecked(path) });
             let parent = file.parent().unwrap_or(folder);
             fs::create_dir_all(parent).and_then(|()| fs::write(&file, contents)).map_err(|e| format!("could not write {}: {e}", file.display()))?;
         }

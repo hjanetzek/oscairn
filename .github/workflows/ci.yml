@@ -556,12 +556,12 @@ jobs:
         run: tools/release-daw-plugins.sh build-formats build-formats/daw-plugins
 
   windows:
-    # RFC 0041 (#257): the engine, the plugin worker, the scan helper and the desktop app (OSCAIRN_STANDALONE, OSCAIRN_ENGINE,
-    # OSCAIRN_UI) on MSVC, with the tests that run there: the engine core's (engine-core-cargo), the control layer's
-    # (control-rust) and desktop-rust-ui (the app on --audio null); the UI's headless ones run on Linux (ui-rust). The app's
-    # folder is kept as a zip, unsigned. Not ported yet, and switched off here: OSCAIRN_POSIX_HOST (the tests that use POSIX processes, hosts/' POSIX
-    # tests, the CLAP tools, devices/); OSCAIRN_LV2 stays at its default, off. Each port moves a part out of
-    # OSCAIRN_POSIX_HOST; the list only shrinks.
+    # RFC 0041 (#257): the engine, the plugin worker, the scan helper, the desktop app (OSCAIRN_STANDALONE, OSCAIRN_ENGINE,
+    # OSCAIRN_UI) and the DAW plugin (Oscairn.clap, #943) on MSVC, with the tests that run there: the engine core's
+    # (engine-core-cargo), the control layer's (control-rust) and desktop-rust-ui (the app on --audio null); the UI's headless
+    # ones run on Linux (ui-rust). The app's folder is kept as a zip, unsigned. Not ported yet, and switched off here:
+    # OSCAIRN_POSIX_HOST (the tests that use POSIX processes, hosts/' POSIX tests, the CLAP tools, devices/); OSCAIRN_LV2 stays
+    # at its default, off. Each port moves a part out of OSCAIRN_POSIX_HOST; the list only shrinks.
     # Two shards, each with a build of its own; shard 0 also packages the app and its installer.
     name: windows (MSVC, partial, shard ${{ matrix.shard }} of 2)
     needs: changes
@@ -604,8 +604,10 @@ jobs:
           mkdir build/package/Oscairn/Licenses
           . tools/release-licenses.sh
           copy_licenses build/package/Oscairn/Licenses build
-          (cd build/package && 7z a -tzip ../oscairn-windows-x86_64.zip Oscairn > /dev/null)
-          ls -la build/package/Oscairn
+          mkdir -p "build/package/DAW Plugins"
+          cp build/hosts/plugin-clap/Oscairn.clap "build/package/DAW Plugins/"
+          (cd build/package && 7z a -tzip ../oscairn-windows-x86_64.zip Oscairn "DAW Plugins" > /dev/null)
+          ls -la build/package/Oscairn "build/package/DAW Plugins"
       - name: Keep the desktop app
         if: matrix.shard == 0
         uses: actions/upload-artifact@v4

@@ -22,9 +22,32 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+#[cfg(unix)]
+unsafe fn load_clap_entry(path: &CStr) -> &'static clap_plugin_entry {
+    // SAFETY: the caller's NUL-ended path, and the entry it names.
+    unsafe {
+        let library = dlopen(path.as_ptr(), 2);
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap()
+    }
+}
+#[cfg(windows)]
+unsafe fn load_clap_entry(path: &CStr) -> &'static clap_plugin_entry {
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
+    }
+    // SAFETY: the caller's NUL-ended path, and the entry it names.
+    unsafe {
+        let library = LoadLibraryA(path.as_ptr().cast());
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        std::mem::transmute::<_, &'static clap_plugin_entry>(GetProcAddress(library, c"clap_entry".as_ptr().cast()).unwrap())
+    }
 }
 
 const FRAMES: usize = 4096;
@@ -227,7 +250,7 @@ fn lv2(clap: &str, bundle: &str) {
         assert_eq!(x, if (700..3000).contains(&at) { 0.125 } else { 0.0 }, "at frame {at}");
     }
     p.destroy();
-    std::fs::remove_dir_all(&home).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
     println!("Oscairn.clap plays LV2 plugins");
 }
 
@@ -348,12 +371,26 @@ fn main() {
     p.destroy();
 
     // As it ships, with the worker beside its binary (#303): its plugins run there.
-    let children = || std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap().stdout;
-    assert!(children().is_empty(), "with none beside it they run in the DAW");
+    let children = || -> bool {
+        #[cfg(unix)]
+        {
+            !std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap().stdout.is_empty()
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", "IMAGENAME eq oscairn-plugin-worker.exe", "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap()
+                .stdout;
+            String::from_utf8_lossy(&out).contains("oscairn-plugin-worker.exe")
+        }
+    };
+    assert!(!children(), "with none beside it they run in the DAW");
     let shipped = home.join("shipped");
     std::fs::create_dir(&shipped).unwrap();
     std::fs::copy(clap, shipped.join("Oscairn.clap")).unwrap();
-    std::fs::copy(worker, shipped.join("oscairn-plugin-worker")).unwrap();
+    std::fs::copy(worker, shipped.join(format!("oscairn-plugin-worker{}", std::env::consts::EXE_SUFFIX))).unwrap();
     std::env::set_var("OSCAIRN_WORKER_BUDGET_US", "50000"); // blocks as fast as they come, on a busy machine
     std::env::set_var("OSCAIRN_CLAP_PERFORMANCE", &notes_performance);
     let p = Plugin::new(opened(&shipped.join("Oscairn.clap")), &host);
@@ -362,9 +399,9 @@ fn main() {
         assert!(Instant::now() < until, "the Performance loads, and plays");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!children().is_empty(), "in a worker process");
+    assert!(children(), "in a worker process");
     p.destroy();
-    std::fs::remove_dir_all(&home).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
     println!("Oscairn.clap follows the DAW's transport, ends its notes, resets, plays its outs and names its slots");
 }
 
@@ -373,9 +410,7 @@ fn opened(clap: &Path) -> *const clap_plugin_factory {
     let path = CString::new(clap.to_str().unwrap()).unwrap();
     // SAFETY: the plugin's own entry and factory.
     unsafe {
-        let library = dlopen(path.as_ptr(), 2); // RTLD_NOW
-        assert!(!library.is_null(), "{} loads", clap.display());
-        let entry = dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap();
+        let entry = load_clap_entry(&path);
         assert!(entry.init.unwrap()(path.as_ptr()));
         entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>()
     }

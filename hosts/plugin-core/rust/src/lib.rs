@@ -2,7 +2,7 @@
 //! RFC 0047 step 1: the core every DAW plugin format wraps, one Performance per plugin instance, on the Rust Session
 //! (hosts/plugin-core/plugin_core.cpp is the C++ one it replaces at RFC 0049's flip). No format's types here: each format
 //! is a thin shell over `Instance`.
-#![cfg(unix)] // as the C++ (hosts/CMakeLists.txt): RFC 0041
+#![cfg(any(unix, windows))]
 
 mod state;
 
@@ -391,7 +391,7 @@ impl Control {
     /// to be saved.
     fn serve(&mut self) {
         // The windows of plugins in this process; a worker runs its own.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         oscairn_engine_core::run_window_events(-1, 0);
         let now = self.began.elapsed().as_nanos() as u64;
         // Around the poll alone: the DAW's automation, played at the tick, is an edit to the Session too. A Performance

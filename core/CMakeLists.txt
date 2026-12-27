@@ -310,6 +310,12 @@ set_target_properties(oscairn-audio-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 add_library(oscairn-level-fixture MODULE engine/tests/level_fixture.cpp)
 target_link_libraries(oscairn-level-fixture PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-level-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
+# RFC 0018 step 3: the shared budget keeps a chart that passes it under it, offline, rendering
+# one node after another, on the audio helpers and in workers. Each voice of the fixture costs 60 us a
+# 128-frame block.
+add_library(oscairn-voice-fixture MODULE engine/tests/voice_fixture.cpp)
+target_link_libraries(oscairn-voice-fixture PRIVATE oscairn_clap_headers)
+set_target_properties(oscairn-voice-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 # A worker writing huge sizes into the shared block: the engine keeps its own.
 oscairn_rust_worker(oscairn-size-hostile-worker oscairn_size_hostile_worker_main)
 # The logs' crate (log/rust, RFC 0038): the rings, the line, what is kept on the disk.
@@ -477,12 +483,6 @@ add_library(oscairn-follower-fixture MODULE engine/tests/follower_fixture.cpp)
 target_link_libraries(oscairn-follower-fixture PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-follower-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 
-# RFC 0018 step 3: the shared budget keeps a chart that passes it under it, offline, rendering
-# one node after another, on the audio helpers and in workers. Each voice of the fixture costs 60 us a
-# 128-frame block.
-add_library(oscairn-voice-fixture MODULE engine/tests/voice_fixture.cpp)
-target_link_libraries(oscairn-voice-fixture PRIVATE oscairn_clap_headers)
-set_target_properties(oscairn-voice-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 # The worker is untrusted: one writing an out-of-range voice report is bounded by the engine.
 oscairn_rust_worker(oscairn-hostile-worker oscairn_hostile_worker_main)
 
