@@ -3,8 +3,6 @@
 race:ld-linux
 # Built-in Rust .clap modules are not instrumented with TSan: OnceLock synchronization inside oscairn_plugin
 # (initializing clap_plugin_descriptor on first load) is not seen by TSan when the host reads the descriptor.
-called_from_lib:oscairn-basic-synth.clap
-called_from_lib:oscairn-lfo.clap
-called_from_lib:oscairn-splitters.clap
-called_from_lib:oscairn-transpose.clap
-called_from_lib:oscairn-midi-delay.clap
+race:oscairn_clap_host::discovery::inspect_library
+race:oscairn_clap_host::host::load
+race:oscairn_clap_host::host::describe
