@@ -7,7 +7,7 @@
 // steady square wave (no notes needed), else silence. In a worker the request goes to the engine and back
 // (engine-rust-assets).
 #define clap_entry basic_synth_entry
-#include "../../../plugins/basic-synth/basic_synth.cpp"
+#include "../../../core/engine/tests/basic_synth_fixture.cpp"
 #undef clap_entry
 #include <oscairn-clap/assets.h>
 #include <atomic>

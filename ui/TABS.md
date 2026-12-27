@@ -67,7 +67,7 @@ So the family has three users today: the parameter pages (two levels), and Play'
 - A layout file's own placement (RFC 0051 step 3, #623; docs/layout-file.md "Tabs"): a third level (the tabs of a tab),
   and each level on a side of its own (`top`, `bottom`, `left`, `right` or the host's), over the person's setting. Levels on
   one side stack, the first outermost; a level left to the host goes where the level over it went. A rail at the right is
-  the left one mirrored (a folder's selected tab reaches left, to the page). A declared rail where a rail would not get the
+  the left one mirrored (flush with the right edge, the rule at its left). A declared rail where a rail would not get the
   theme's width, or levels that leave the content less than half the surface, fall back to the host's placement.
   `TabPages` publishes each level's side (`page-side`, `tab-side`, `sub-side`: 0 top, 1 left, 2 bottom, 3 right), the
   shell as `grid-page-side` and so on. The cursor reads the rows on top and at the left before the tiles (outermost first)
@@ -110,9 +110,8 @@ So the family has three users today: the parameter pages (two levels), and Play'
   Shrunk text is as crisp as full-size text (compared enlarged: `rail-long-names-*`).
 - **Shapes** follow the `tabs` style. `segmented`: the track is the raised color, edge to edge; the selected tab is a cell
   lifted out of it (the soft shadow where `depth` is soft), inset by the tab padding, rounded by the radius + 1. `folder`:
-  the track is the surface color with the rule along its right edge; every tab is a piece rounded at the left, the unselected
-  ones 4 px back from the rule, the selected one reaching over the rule to the page it opens (the first rail's selected tab
-  to the second rail, the last rail's to the content). The cursor is the same ring round the tab's own part, in both.
+  the track is the surface color with the rule along its right edge; every tab is a piece rounded at the left, all the same
+  width, flush with the rail's outer edge and stopping at the rule, the selected one told by its fill (#958). The cursor is the same ring round the tab's own part, in both.
 - **Gap to the content, and the tile area** (826 x 465 logical, segmented, dark; tests/tabs.rs): see "Placement" below.
 
 ### Shared words
@@ -145,8 +144,8 @@ is a literal.
   the theme's gap between them, the first one at the row's left edge, rounded by the corner: the selected one differs by fill
   and ink only, not size, and the row is as tall as what stands beside it (the Library's search box: tests/library_tabs.rs, in
   every theme at 1.55 and 1). In a column or rail every tab is likewise the whole height of its row, the theme's gap
-  between them (none in a segmented style, and none where the theme joins them, `tabJoin` above); the selected one reaches
-  the rule and the page past it, the others stop short of it and sit 4 px back, outlined by the hairline. The gap is
+  between them (none in a segmented style, and none where the theme joins them, `tabJoin` above); every tab is the same
+  width, flush with the outer edge and stopping at the rule (#958), the unselected ones outlined by the hairline. The gap is
   designed: a strip of the screen between two tabs is not a seam (tests/vertical_tabs.rs measures each tab's height and
   the gap between neighbors in every theme at 1.55 and 1).
 - The selected tab is told by its fill, not an outline: `Theme.tab-on` with its text `Theme.tab-on-ink` in

@@ -210,6 +210,7 @@ pub enum Outcome {
 /// An action of the page on the top bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BarTool {
+    Default,
     Search,
     Morph,
     View,
@@ -1328,6 +1329,14 @@ impl Screen {
             self.begin(p.id);
         }
         self.dial(k, 0, by);
+    }
+
+    fn cursor_can_reset(&self) -> bool {
+        let Some(k) = self.cursor else { return false };
+        let Some(t) = self.laid.tiles.get(k) else { return false };
+        let low = &self.params[t.param];
+        let high = if t.control == Control::Range { self.high(low) } else { None };
+        std::iter::once(low).chain(high).any(|p| !p.readonly() && differs_from_default(p, self.value(p)))
     }
 
     /// Puts the cursor's tile back at the default the plugin reported (`params.list` `defaultValue`), through the same
@@ -3048,12 +3057,14 @@ impl Screen {
         &self.name
     }
 
-    /// The page's actions, which the top bar carries: the search, for a plugin of more than 24 parameters (the text
-    /// searched for while one is on), the morph between the part's two versions (#497), the view toggle,
-    /// Take up and Assign.
+    /// The page's actions, which the top bar carries: Default (enabled when the cursor's tile differs, #511),
+    /// the search, the morph between the part's two versions (#497), the view toggle, Take up and Assign.
     fn bar(&self) -> Vec<(BarTool, crate::topbar::Tool)> {
         use crate::topbar::Tool;
         let mut tools = vec![];
+        if !self.local {
+            tools.push((BarTool::Default, Tool { enabled: self.cursor_can_reset(), ..Tool::new("Default") }));
+        }
         if self.search_shown() {
             tools.push((BarTool::Search, Tool::new(if self.search.is_empty() { "Search".to_string() } else { format!("Search: {}", self.search) })));
         }
@@ -3079,6 +3090,7 @@ impl Screen {
     /// The bar's action `i` of `bar_tools`.
     pub fn tool(&mut self, i: usize) -> Outcome {
         match self.bar().get(i).map(|t| t.0) {
+            Some(BarTool::Default) => { self.reset_tile(); self.publish(); self.show(); }
             Some(BarTool::Search) => return self.search_tap(),
             Some(BarTool::Morph) => match &self.morph {
                 Some(m) => (self.ready_menu, self.assigning) = (Some(Screen::morph_menu(m)), Default::default()),

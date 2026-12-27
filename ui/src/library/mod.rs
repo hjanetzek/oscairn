@@ -31,6 +31,7 @@ mod open;
 mod pick;
 pub(crate) mod setlist;
 mod side;
+pub(crate) mod version_plan;
 
 pub use filters::Installed;
 pub use catalog::{offers, older, why_not, CodeQuestion, Installed as InstalledPackage, Listing, Offer, Package};
@@ -88,6 +89,12 @@ pub enum Request {
     Audition(open::Aud),
     /// An edit of an item or a tag: the answer says what happened.
     Do(Do),
+    /// plugins.compatibilityReport: which library items can move to a newer version.
+    Compat,
+    /// versions.plan or versions.move: the job has started.
+    VersionStart,
+    /// versions.job: polling a plan or move in progress.
+    VersionPoll(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +237,10 @@ enum NoticeFor {
     Yanked,
     /// The install prompt (#710): the install it holds back, and the prompt at the page shown.
     Apps(AppsAfter, Box<crate::apps::prompt::Prompt>),
+    /// The version plan dialog: Move or Cancel (RFC 0043 step 7).
+    VersionPlan,
+    /// A catalog install ended and items can move: Update or Not now (RFC 0043 step 7).
+    CatalogUpgrade(version_plan::UpgradeInfo),
 }
 
 /// The install an app's install prompt holds back, sent again with the person's yes.
@@ -374,6 +385,12 @@ pub struct Screen {
     lookups: u64,
     /// The Performance whose parts and scenes are being read: its name and folder.
     importing: Option<(String, String)>,
+    /// Which library items can move to a newer plugin version (RFC 0043 step 7).
+    upgrades: Vec<version_plan::UpgradeInfo>,
+    /// A version plan or move in progress.
+    plan: Option<version_plan::PlanCtx>,
+    /// The plugin ID just installed, to check for upgradeable items after a catalog install.
+    catalog_just_installed: Option<String>,
     pub out: Vec<Out>,
 }
 
@@ -448,6 +465,9 @@ impl Screen {
             installing: None,
             lookups: 0,
             importing: None,
+            upgrades: vec![],
+            plan: None,
+            catalog_just_installed: None,
             out: vec![],
         }
     }
@@ -620,6 +640,7 @@ impl Screen {
         self.push(Request::Libraries, "library.libraries", json!({}));
         self.push(Request::Plugins, "packages.installed", json!({}));
         self.push(Request::Setup, "packages.preinstalled", json!({}));
+        self.push(Request::Compat, "plugins.compatibilityReport", json!({"open": false}));
         self.look_inactive();
     }
 
@@ -1323,6 +1344,50 @@ impl Screen {
             Request::Pkg(r) => self.pkg_reply(r, result),
             Request::Audition(what) => self.auditioned(what, result),
             Request::Do(what) => self.done(what, result),
+            Request::Compat => {
+                if let Ok(r) = result {
+                    self.upgrades = version_plan::parse_compat(&r);
+                    if let Some(id) = self.catalog_just_installed.take() {
+                        if let Some(upgrade) = self.upgrades.iter().find(|u| u.id == id).cloned() {
+                            let n = upgrade.items.len();
+                            self.notice = Some((
+                                format!("Update sounds using {} {}?", upgrade.name, upgrade.to),
+                                format!("{n} items use an older version."),
+                                vec!["Update".into(), "Not now".into()],
+                            ));
+                            self.notice_for = Some(NoticeFor::CatalogUpgrade(upgrade));
+                        }
+                    }
+                }
+                false
+            }
+            Request::VersionStart => {
+                match result {
+                    Ok(r) => {
+                        if let Some(job) = r["job"].as_u64() {
+                            if let Some(plan) = self.plan.as_mut() {
+                                plan.job = job;
+                            }
+                            self.push_after(Duration::from_millis(200), Request::VersionPoll(job), "versions.job", json!({"job": job}));
+                        }
+                    }
+                    Err(e) => {
+                        self.say(e.message);
+                        self.plan = None;
+                    }
+                }
+                false
+            }
+            Request::VersionPoll(_job) => {
+                match result {
+                    Ok(r) => self.version_polled(&r),
+                    Err(e) => {
+                        self.say(e.message);
+                        self.plan = None;
+                    }
+                }
+                false
+            }
         };
         self.show();
         changed
@@ -1791,6 +1856,51 @@ impl Screen {
             self.show();
         }
     }
+
+    // ---- version plan (RFC 0043 step 7) ----
+
+    pub(super) fn start_version_plan(&mut self, upgrade: &version_plan::UpgradeInfo, scope: Value) {
+        let params = version_plan::plan_params(upgrade, scope);
+        self.plan = Some(version_plan::PlanCtx {
+            plugin: json!({"format": &upgrade.format, "id": &upgrade.id, "version": &upgrade.version}),
+            to: upgrade.to.clone(),
+            name: upgrade.name.clone(),
+            job: 0,
+            phase: version_plan::Phase::Planning,
+            movable: vec![],
+            summary: version_plan::PlanSummary { sound_changes: upgrade.sound_changes.clone(), ..Default::default() },
+        });
+        self.push(Request::VersionStart, "versions.plan", params);
+        self.say(format!("Checking {}...", upgrade.name));
+    }
+
+    fn version_polled(&mut self, result: &Value) {
+        let Some(plan) = self.plan.as_mut() else { return };
+        let action = match plan.phase {
+            version_plan::Phase::Planning => version_plan::plan_reply(plan, result),
+            version_plan::Phase::Moving => version_plan::move_reply(plan, result),
+            _ => return,
+        };
+        match action {
+            version_plan::PlanAction::Poll(job) => {
+                self.push_after(Duration::from_millis(200), Request::VersionPoll(job), "versions.job", json!({"job": job}));
+            }
+            version_plan::PlanAction::ShowPlan(title, message, choices) => {
+                self.notice = Some((title, message, choices));
+                self.notice_for = Some(NoticeFor::VersionPlan);
+            }
+            version_plan::PlanAction::Done(msg) => {
+                self.say(msg);
+                self.plan = None;
+                self.query();
+                self.push(Request::Compat, "plugins.compatibilityReport", json!({"open": false}));
+            }
+            version_plan::PlanAction::Failed(msg) => {
+                self.say(msg);
+                self.plan = None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1824,6 +1934,7 @@ mod tests {
             Request::Lib(libraries::Req::Folders),
             Request::Pkg(catalog_flow::Req::Installed(0)), Request::Do(Do::Favorite), Request::Do(Do::Edit("x".into())),
             Request::Do(Do::Copy("x".into(), true)), Request::Do(Do::Delete("x".into())), Request::Do(Do::Tag),
+            Request::Compat, Request::VersionStart, Request::VersionPoll(1),
         ] {
             assert!(!Screen::waits(&r), "{r:?}");
         }

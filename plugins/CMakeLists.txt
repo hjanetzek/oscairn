@@ -1,17 +1,21 @@
 # First-party CLAP plugins. Each builds as a loadable .clap module.
-function(oscairn_add_plugin target output source)
-    add_library(${target} MODULE ${source})
-    target_link_libraries(${target} PRIVATE oscairn_clap_headers)
-    target_compile_options(${target} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-    set_target_properties(${target} PROPERTIES
-        PREFIX ""
-        SUFFIX ".clap"
-        OUTPUT_NAME ${output}
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON)
-    # lib/clap is where CLAP hosts look on Linux (/usr/lib/clap).
-    install(TARGETS ${target} LIBRARY DESTINATION lib/clap)
-endfunction()
+
+# Shared cargo environment for the built-in plugins ported from C++ (#452), following the pattern
+# the motion sequencer (motion-sequencer/CMakeLists.txt) and envelope follower established.
+set(builtin_flags ${SAMPLEPACK_RUSTFLAGS})
+if(CMAKE_CROSSCOMPILING)
+    list(APPEND builtin_flags "-Clinker=${CMAKE_C_COMPILER}")
+endif()
+if(OSCAIRN_RUST_SANITIZER)
+    list(APPEND builtin_flags -Cforce-frame-pointers=yes)
+endif()
+if(MSVC)
+    list(APPEND builtin_flags "-Clink-arg=legacy_stdio_definitions.lib")
+endif()
+string(ASCII 31 builtin_us)
+list(JOIN builtin_flags "${builtin_us}" builtin_flags)
+set(builtin_cargo ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} "CARGO_ENCODED_RUSTFLAGS=${builtin_flags}"
+    ${SAMPLEPACK_CARGO})
 
 # The step sequencer is Rust (step-sequencer/rust, #441), on every system: a cdylib built by cargo for this build's targets with
 # the engine core's flags, as hosts/CMakeLists.txt's programs are. It has no crates.io crates.
@@ -50,87 +54,159 @@ add_library(oscairn_step_sequencer MODULE IMPORTED GLOBAL)
 set_target_properties(oscairn_step_sequencer PROPERTIES IMPORTED_LOCATION "${step_sequencer_file}")
 add_dependencies(oscairn_step_sequencer oscairn_step_sequencer_build)
 install(PROGRAMS "${step_sequencer_file}" DESTINATION lib/clap)
-oscairn_add_plugin(oscairn_basic_synth oscairn-basic-synth basic-synth/basic_synth.cpp)
-# Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md), so the plugins sharing the folder
-# do not read it, and is installed the same way.
-add_custom_command(TARGET oscairn_basic_synth POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "$<TARGET_FILE_DIR:oscairn_basic_synth>/Layouts")
+
+# The Basic Synth: a small polyphonic instrument for tests and demos, in Rust (basic-synth/rust, #452).
+set(basic_synth_dir "${CMAKE_BINARY_DIR}/basic-synth-cargo")
+set(basic_synth_cmds)
+set(basic_synth_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND basic_synth_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --target ${triple} --target-dir "${basic_synth_dir}")
+    list(APPEND basic_synth_libs "${basic_synth_dir}/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_basic_synth${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(basic_synth_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-basic-synth.clap")
+list(LENGTH basic_synth_libs basic_synth_architectures)
+if(basic_synth_architectures GREATER 1)
+    list(APPEND basic_synth_cmds COMMAND lipo -create ${basic_synth_libs} -output "${basic_synth_clap}")
+else()
+    list(APPEND basic_synth_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${basic_synth_libs} "${basic_synth_clap}")
+endif()
+# Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md).
+list(APPEND basic_synth_cmds COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "${CMAKE_CURRENT_BINARY_DIR}/Layouts")
+add_custom_target(oscairn_basic_synth_build ALL ${basic_synth_cmds} BYPRODUCTS "${basic_synth_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/rust" COMMENT "cargo build the basic synth (${_sp_triples})" VERBATIM)
+add_library(oscairn_basic_synth MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_basic_synth PROPERTIES IMPORTED_LOCATION "${basic_synth_clap}")
+add_dependencies(oscairn_basic_synth oscairn_basic_synth_build)
+install(PROGRAMS "${basic_synth_clap}" DESTINATION lib/clap)
 install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
-# A modulator with no sound: sends on a param-target lane (RFC 0002) to parameters and controls.
-oscairn_add_plugin(oscairn_lfo oscairn-lfo lfo/lfo.cpp)
-# Keep the LFO's arithmetic unfused like Rust's default, so the Rust differential compares exact bits
-# on clang and GCC alike (lfo.cpp has multiply-adds in wave/blep).
-target_compile_options(oscairn_lfo PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
+if(NOT CMAKE_CROSSCOMPILING)
+    list(GET _sp_triples 0 basic_synth_triple)
+    add_test(NAME basic-synth-cargo COMMAND ${builtin_cargo} test --release --locked --offline
+        --target ${basic_synth_triple} --target-dir "${basic_synth_dir}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/rust")
+    set_tests_properties(basic-synth-cargo PROPERTIES TIMEOUT 300)
+endif()
+
+# The LFO: a modulator that sends on a param-target lane (RFC 0002), in Rust (lfo/rust, #452).
+set(lfo_dir "${CMAKE_BINARY_DIR}/lfo-cargo")
+set(lfo_cmds)
+set(lfo_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND lfo_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --target ${triple} --target-dir "${lfo_dir}")
+    list(APPEND lfo_libs "${lfo_dir}/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_lfo${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(lfo_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-lfo.clap")
+list(LENGTH lfo_libs lfo_architectures)
+if(lfo_architectures GREATER 1)
+    list(APPEND lfo_cmds COMMAND lipo -create ${lfo_libs} -output "${lfo_clap}")
+else()
+    list(APPEND lfo_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${lfo_libs} "${lfo_clap}")
+endif()
+add_custom_target(oscairn_lfo_build ALL ${lfo_cmds} BYPRODUCTS "${lfo_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lfo/rust" COMMENT "cargo build the LFO (${_sp_triples})" VERBATIM)
+add_library(oscairn_lfo MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_lfo PROPERTIES IMPORTED_LOCATION "${lfo_clap}")
+add_dependencies(oscairn_lfo oscairn_lfo_build)
+install(PROGRAMS "${lfo_clap}" DESTINATION lib/clap)
+if(NOT CMAKE_CROSSCOMPILING)
+    list(GET _sp_triples 0 lfo_triple)
+    add_test(NAME lfo-cargo COMMAND ${builtin_cargo} test --release --locked --offline
+        --target ${lfo_triple} --target-dir "${lfo_dir}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lfo/rust")
+    set_tests_properties(lfo-cargo PROPERTIES TIMEOUT 300)
+endif()
+
 # One lane of a motion sequence (#564), in Rust alone.
 add_subdirectory(motion-sequencer)
 # How loud the sound through it is, as a control source (#16), in Rust alone.
 add_subdirectory(envelope-follower)
-# Split and Join, the nodes at either end of a part's left/right, mid/side and band lanes.
-oscairn_add_plugin(oscairn_splitters oscairn-splitters splitters/splitters.cpp)
-# GCC 13.3 miscompiles lround inside a conditional array's subscript at -O2.
-# Build the production source at that level for the focused Join text test.
-add_library(oscairn_splitters_o2 MODULE splitters/splitters.cpp)
-target_link_libraries(oscairn_splitters_o2 PRIVATE oscairn_clap_headers)
-target_compile_options(oscairn_splitters_o2 PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>")
-set_target_properties(oscairn_splitters_o2 PROPERTIES
-    PREFIX "" SUFFIX ".clap" OUTPUT_NAME "oscairn-splitters-o2"
-    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gcc-round-test"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gcc-round-test")
-add_executable(oscairn-splitters-value-text-test splitters/value_text_test.cpp)
-target_link_libraries(oscairn-splitters-value-text-test PRIVATE oscairn_clap_headers ${CMAKE_DL_LIBS})
-target_compile_options(oscairn-splitters-value-text-test PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-add_dependencies(oscairn-splitters-value-text-test oscairn_splitters_o2)
-add_test(NAME splitters-value-text COMMAND oscairn-splitters-value-text-test $<TARGET_FILE:oscairn_splitters_o2>)
 
-oscairn_add_plugin(oscairn_transpose oscairn-transpose midi-effects/midi_effect.cpp)
-oscairn_add_plugin(oscairn_midi_delay oscairn-midi-delay midi-effects/midi_effect.cpp)
-target_compile_definitions(oscairn_midi_delay PRIVATE OSCAIRN_MIDI_DELAY=1)
+# Split and Join: the nodes at either end of a part's left/right, mid/side and band lanes, in Rust (splitters/rust, #452).
+set(splitters_dir "${CMAKE_BINARY_DIR}/splitters-cargo")
+set(splitters_cmds)
+set(splitters_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND splitters_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --target ${triple} --target-dir "${splitters_dir}")
+    list(APPEND splitters_libs "${splitters_dir}/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_splitters${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(splitters_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-splitters.clap")
+list(LENGTH splitters_libs splitters_architectures)
+if(splitters_architectures GREATER 1)
+    list(APPEND splitters_cmds COMMAND lipo -create ${splitters_libs} -output "${splitters_clap}")
+else()
+    list(APPEND splitters_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${splitters_libs} "${splitters_clap}")
+endif()
+add_custom_target(oscairn_splitters_build ALL ${splitters_cmds} BYPRODUCTS "${splitters_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/splitters/rust" COMMENT "cargo build Split and Join (${_sp_triples})" VERBATIM)
+add_library(oscairn_splitters MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_splitters PROPERTIES IMPORTED_LOCATION "${splitters_clap}")
+add_dependencies(oscairn_splitters oscairn_splitters_build)
+install(PROGRAMS "${splitters_clap}" DESTINATION lib/clap)
+if(NOT CMAKE_CROSSCOMPILING)
+    list(GET _sp_triples 0 splitters_triple)
+    add_test(NAME splitters-cargo COMMAND ${builtin_cargo} test --release --locked --offline
+        --target ${splitters_triple} --target-dir "${splitters_dir}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/splitters/rust")
+    set_tests_properties(splitters-cargo PROPERTIES TIMEOUT 300)
+endif()
 
-# The Rust port of midi-effects (plugins/midi-effects/rust, #452), beside the C++ plugins until the cutover: both
-# modes are built with cargo and the differential test compares every output against the C++ CLAP modules.
-if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
-    set(midi_effects_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust")
-    set(midi_effects_rust_target "${CMAKE_BINARY_DIR}/midi-effects-rust-cargo")
-    set(midi_effects_rust_env ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION})
-    set(midi_effects_rust_dir_out "${CMAKE_CURRENT_BINARY_DIR}/midi-effects-rust")
-    set(midi_effects_rust_transpose "${midi_effects_rust_dir_out}/oscairn-transpose-rust.clap")
-    set(midi_effects_rust_delay "${midi_effects_rust_dir_out}/oscairn-midi-delay-rust.clap")
-    set(midi_effects_rust_lib "${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_midi_effects${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    set(midi_effects_rust_sources
-        "${midi_effects_rust_dir}/Cargo.toml"
-        "${midi_effects_rust_dir}/Cargo.lock"
-        "${midi_effects_rust_dir}/rust-toolchain.toml"
-        "${midi_effects_rust_dir}/src/lib.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/Cargo.toml"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/lib.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/ffi.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/contexts.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/presets.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/voices.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/state.rs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/testing.rs")
-    add_custom_command(
-        OUTPUT "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}"
-        COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${midi_effects_rust_target}/transpose"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${midi_effects_rust_dir_out}"
-        COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/transpose/release/${midi_effects_rust_lib}" "${midi_effects_rust_transpose}"
-        COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --features delay --target-dir "${midi_effects_rust_target}/delay"
-        COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/delay/release/${midi_effects_rust_lib}" "${midi_effects_rust_delay}"
-        DEPENDS ${midi_effects_rust_sources}
-        WORKING_DIRECTORY "${midi_effects_rust_dir}" COMMENT "cargo build the Rust midi-effects plugins" VERBATIM)
-    add_custom_target(oscairn_midi_effects_rust ALL DEPENDS "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}")
-    add_test(NAME rust-midi-effects-cargo COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline
-        --target-dir "${midi_effects_rust_target}/test" WORKING_DIRECTORY "${midi_effects_rust_dir}")
-    add_test(NAME rust-midi-effects-cargo-delay COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline
-        --features delay --target-dir "${midi_effects_rust_target}/test-delay" WORKING_DIRECTORY "${midi_effects_rust_dir}")
-    set_tests_properties(rust-midi-effects-cargo rust-midi-effects-cargo-delay PROPERTIES TIMEOUT 300)
-    add_executable(oscairn-midi-effects-differential midi-effects/rust/tests/differential.cpp)
-    target_link_libraries(oscairn-midi-effects-differential PRIVATE oscairn_clap_headers ${CMAKE_DL_LIBS})
-    target_compile_options(oscairn-midi-effects-differential PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-    add_dependencies(oscairn-midi-effects-differential oscairn_transpose oscairn_midi_delay oscairn_midi_effects_rust)
-    add_test(NAME rust-midi-effects-differential COMMAND oscairn-midi-effects-differential
-        $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}")
-    set_tests_properties(rust-midi-effects-differential PROPERTIES TIMEOUT 300)
+# Transpose and MIDI Delay: one crate (midi-effects/rust), two plugins built with different features (#452).
+set(midi_effects_dir "${CMAKE_BINARY_DIR}/midi-effects-cargo")
+# Transpose (default features).
+set(transpose_cmds)
+set(transpose_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND transpose_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --target ${triple} --target-dir "${midi_effects_dir}/transpose")
+    list(APPEND transpose_libs "${midi_effects_dir}/transpose/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_midi_effects${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(transpose_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-transpose.clap")
+list(LENGTH transpose_libs transpose_architectures)
+if(transpose_architectures GREATER 1)
+    list(APPEND transpose_cmds COMMAND lipo -create ${transpose_libs} -output "${transpose_clap}")
+else()
+    list(APPEND transpose_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${transpose_libs} "${transpose_clap}")
+endif()
+add_custom_target(oscairn_transpose_build ALL ${transpose_cmds} BYPRODUCTS "${transpose_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust" COMMENT "cargo build Transpose (${_sp_triples})" VERBATIM)
+add_library(oscairn_transpose MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_transpose PROPERTIES IMPORTED_LOCATION "${transpose_clap}")
+add_dependencies(oscairn_transpose oscairn_transpose_build)
+install(PROGRAMS "${transpose_clap}" DESTINATION lib/clap)
+# MIDI Delay (delay feature).
+set(delay_cmds)
+set(delay_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND delay_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --features delay --target ${triple} --target-dir "${midi_effects_dir}/delay")
+    list(APPEND delay_libs "${midi_effects_dir}/delay/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_midi_effects${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(delay_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-midi-delay.clap")
+list(LENGTH delay_libs delay_architectures)
+if(delay_architectures GREATER 1)
+    list(APPEND delay_cmds COMMAND lipo -create ${delay_libs} -output "${delay_clap}")
+else()
+    list(APPEND delay_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${delay_libs} "${delay_clap}")
+endif()
+add_custom_target(oscairn_midi_delay_build ALL ${delay_cmds} BYPRODUCTS "${delay_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust" COMMENT "cargo build MIDI Delay (${_sp_triples})" VERBATIM)
+add_library(oscairn_midi_delay MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_midi_delay PROPERTIES IMPORTED_LOCATION "${delay_clap}")
+add_dependencies(oscairn_midi_delay oscairn_midi_delay_build)
+install(PROGRAMS "${delay_clap}" DESTINATION lib/clap)
+if(NOT CMAKE_CROSSCOMPILING)
+    list(GET _sp_triples 0 midi_effects_triple)
+    add_test(NAME midi-effects-cargo COMMAND ${builtin_cargo} test --release --locked --offline
+        --target ${midi_effects_triple} --target-dir "${midi_effects_dir}/test"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust")
+    add_test(NAME midi-effects-delay-cargo COMMAND ${builtin_cargo} test --release --locked --offline
+        --features delay --target ${midi_effects_triple} --target-dir "${midi_effects_dir}/test-delay"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust")
+    set_tests_properties(midi-effects-cargo midi-effects-delay-cargo PROPERTIES TIMEOUT 300)
 endif()
 
 # The sampler the host's tests use (a stand-in for org.oscairn.sampler, which has its own repository): a sound's SFZ-shaped
@@ -145,90 +221,3 @@ set_target_properties(oscairn-test-sampler PROPERTIES PREFIX "" SUFFIX ".clap" C
 add_library(oscairn-test-delay MODULE ../core/engine/tests/test_delay.cpp)
 target_link_libraries(oscairn-test-delay PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-test-delay PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-
-# The Rust port of Split and Join (issue #452): built with cargo as its own crate, and proven equal to the C++ build
-# through the CLAP C API by a differential over scripted and hostile inputs. For this computer only.
-if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
-    set(splitters_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/splitters/rust")
-    set(splitters_rust_target "${CMAKE_BINARY_DIR}/splitters-rust-cargo")
-    set(splitters_rust_env ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION})
-    set(splitters_rust_built "${splitters_rust_target}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_splitters${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    set(splitters_rust_bundle "${CMAKE_CURRENT_BINARY_DIR}/rust-splitters/oscairn-splitters-rust.clap")
-    add_custom_command(
-        OUTPUT "${splitters_rust_bundle}"
-        COMMAND ${splitters_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${splitters_rust_target}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/rust-splitters"
-        COMMAND ${CMAKE_COMMAND} -E copy "${splitters_rust_built}" "${splitters_rust_bundle}"
-        DEPENDS "${splitters_rust_dir}/Cargo.toml" "${splitters_rust_dir}/Cargo.lock" "${splitters_rust_dir}/rust-toolchain.toml"
-                "${splitters_rust_dir}/src/lib.rs" "${splitters_rust_dir}/tests/splitters.rs"
-                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
-                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
-                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/contexts.rs"
-                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/presets.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/voices.rs"
-        WORKING_DIRECTORY "${splitters_rust_dir}"
-        COMMENT "cargo build the Rust Split and Join" VERBATIM)
-    add_custom_target(oscairn_rust_splitters ALL DEPENDS "${splitters_rust_bundle}")
-
-    add_executable(oscairn-splitters-rust-differential splitters/rust/tests/differential.cpp)
-    target_include_directories(oscairn-splitters-rust-differential PRIVATE
-        "${PROJECT_SOURCE_DIR}/core/clap-host/third_party/clap/include"
-        "${PROJECT_SOURCE_DIR}/core/clap-host/tests") # AllocationGuard.h
-    target_link_libraries(oscairn-splitters-rust-differential PRIVATE ${CMAKE_DL_LIBS})
-    target_compile_options(oscairn-splitters-rust-differential PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-    add_dependencies(oscairn-splitters-rust-differential oscairn_splitters oscairn_rust_splitters)
-    add_test(NAME splitters-rust-differential COMMAND oscairn-splitters-rust-differential $<TARGET_FILE:oscairn_splitters> "${splitters_rust_bundle}")
-    set_tests_properties(splitters-rust-differential PROPERTIES TIMEOUT 300)
-    add_test(NAME splitters-rust-cargo COMMAND ${splitters_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline --target-dir "${splitters_rust_target}"
-        WORKING_DIRECTORY "${splitters_rust_dir}")
-    set_tests_properties(splitters-rust-cargo PROPERTIES TIMEOUT 300)
-endif()
-
-# The Rust LFO (issue #452) and its differential against the C++ build, for the build computer only.
-if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
-    add_subdirectory(lfo/rust)
-endif()
-
-# The Rust port of Basic Synth (plugins/basic-synth/rust), built beside the C++ plugin without replacing it, and
-# compared to it sample by sample and state by state. Only where a POSIX host can dlopen both.
-if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
-    set(basic_synth_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/rust")
-    set(basic_synth_rust_target "${CMAKE_BINARY_DIR}/basic-synth-rust")
-    set(basic_synth_rust_built "${basic_synth_rust_target}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_basic_synth${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    add_custom_command(
-        OUTPUT "${basic_synth_rust_built}"
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO}
-            build --release --locked --offline --target-dir "${basic_synth_rust_target}"
-        WORKING_DIRECTORY "${basic_synth_rust_dir}"
-        DEPENDS
-            "${basic_synth_rust_dir}/Cargo.toml"
-            "${basic_synth_rust_dir}/Cargo.lock"
-            "${basic_synth_rust_dir}/rust-toolchain.toml"
-            "${basic_synth_rust_dir}/src/lib.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/contexts.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/presets.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/voices.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
-            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs"
-            "${CMAKE_SOURCE_DIR}/core/clap-host/rust/vendor/oscairn-clap-sys/src/bindings.rs"
-        COMMENT "cargo build the Rust Basic Synth"
-        VERBATIM)
-    add_custom_target(oscairn_rust_basic_synth ALL DEPENDS "${basic_synth_rust_built}")
-    add_executable(oscairn-basic-synth-rust-differential basic-synth/rust/tests/differential.cpp)
-    target_include_directories(oscairn-basic-synth-rust-differential PRIVATE
-        "${CMAKE_SOURCE_DIR}/core/clap-ext/include"
-        "${CMAKE_SOURCE_DIR}/core/clap-host/third_party/clap/include"
-        "${CMAKE_SOURCE_DIR}/core/clap-host/tests")
-    target_link_libraries(oscairn-basic-synth-rust-differential PRIVATE ${CMAKE_DL_LIBS})
-    add_dependencies(oscairn-basic-synth-rust-differential oscairn_basic_synth oscairn_rust_basic_synth)
-    add_test(NAME basic-synth-rust-differential
-        COMMAND oscairn-basic-synth-rust-differential $<TARGET_FILE:oscairn_basic_synth> "${basic_synth_rust_built}")
-    set_tests_properties(basic-synth-rust-differential PROPERTIES TIMEOUT 300)
-    add_test(NAME basic-synth-rust-cargo
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO}
-            test --release --locked --offline --target-dir "${basic_synth_rust_target}"
-        WORKING_DIRECTORY "${basic_synth_rust_dir}")
-    set_tests_properties(basic-synth-rust-cargo PROPERTIES TIMEOUT 300)
-endif()

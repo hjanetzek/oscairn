@@ -12,7 +12,7 @@ use crate::client::Error;
 
 /// The graph with the Rhodes' plugin as the engine words it: its name, ID and file.
 fn with_plugin(mut graph: serde_json::Value) -> serde_json::Value {
-    graph["nodes"][0]["plugin"] = json!({"name": "Surge XT", "id": "org.surge", "path": "/plugins/Surge.clap"});
+    graph["nodes"][0]["plugin"] = json!({"name": "Synth", "id": "org.example.synth", "path": "/plugins/Synth.clap"});
     graph
 }
 
@@ -40,7 +40,7 @@ fn a_plugin_is_reloaded_with_a_preset() {
     assert!(info(ui).iter().any(|l| l.text.starts_with("Replacing stops its notes and tails")), "the reference's hint, in short lines");
     // Bright: graph.replace with the plugin's own file and ID and the preset's URI, and nothing after it.
     press_row(&mut c, ui, "Bright");
-    assert_eq!(sent(&mut c.out), [("graph.replace", json!({"node": 1, "path": "/plugins/Surge.clap", "pluginId": "org.surge", "preset": "clap-preset:bright"}))]);
+    assert_eq!(sent(&mut c.out), [("graph.replace", json!({"node": 1, "path": "/plugins/Synth.clap", "pluginId": "org.example.synth", "preset": "clap-preset:bright"}))]);
     assert_eq!(message(ui), "Reloading with “Bright”...");
     assert_eq!(ui.global::<crate::PartState>().get_title().as_str(), "Rhodes", "the actions are back");
     assert!(!c.reply(Request::Replace, Ok(json!({"revision": 4}))));

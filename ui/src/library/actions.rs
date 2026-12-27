@@ -58,6 +58,7 @@ mod entry {
     pub const NEW_PERFORMANCE: usize = 11;
     /// A submenu of colors: None, then the nine.
     pub const COLOR: usize = 100;
+    pub const USE_NEWER: usize = 12;
     /// A tag's menu.
     pub const HIDE: usize = 1;
 }
@@ -112,6 +113,9 @@ impl Screen {
             items.push(menu::Item::choice("Import into the open Performance...", entry::IMPORT));
         }
         items.push(menu::Item::choice("Delete...", entry::DELETE).enabled(!item.in_place));
+        if let Some(upgrade) = super::version_plan::upgrade_for(&self.upgrades, &item.id) {
+            items.push(menu::Item::choice(format!("Use {} {}", upgrade.name, upgrade.to), entry::USE_NEWER));
+        }
         self.menu = Some((item.title().to_string(), items));
         self.menu_for = Some(MenuFor::Item(item.id));
     }
@@ -186,6 +190,11 @@ impl Screen {
                             self.start_audition(&id);
                         }
                     }
+                    entry::USE_NEWER => {
+                        if let Some(upgrade) = super::version_plan::upgrade_for(&self.upgrades, &id).cloned() {
+                            self.start_version_plan(&upgrade, json!({"items": [id]}));
+                        }
+                    }
                     n if n >= entry::COLOR && item.writable() => {
                         if let Some(color) = color_of(n) {
                             self.push(
@@ -237,6 +246,25 @@ impl Screen {
                         let name = item.title().to_string();
                         self.push(Request::Do(Do::Delete(name)), "library.delete", json!({"id": id}));
                     }
+                }
+                Outcome::Stay
+            }
+            Some(NoticeFor::VersionPlan) => {
+                if choice == Some(0) {
+                    if let Some(plan) = self.plan.as_mut() {
+                        let params = super::version_plan::move_params_from_ctx(plan);
+                        plan.phase = super::version_plan::Phase::Moving;
+                        self.push(Request::VersionStart, "versions.move", params);
+                        self.say("Moving...");
+                    }
+                } else {
+                    self.plan = None;
+                }
+                Outcome::Stay
+            }
+            Some(NoticeFor::CatalogUpgrade(upgrade)) => {
+                if choice == Some(0) {
+                    self.start_version_plan(&upgrade, json!({"all": true}));
                 }
                 Outcome::Stay
             }

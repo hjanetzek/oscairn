@@ -97,7 +97,7 @@ fn the_search_by_the_cursor() {
     let mut p = open_with(&mut s, big_plugin(), &[], &text);
     let on_tile = || ui.global::<crate::GridState>().get_tiles().iter().position(|t| t.cursor);
     let label = |p: &crate::params::Screen| p.bar_tools().into_iter().map(|t| t.label).collect::<Vec<_>>();
-    assert_eq!(label(&p), ["Search"]);
+    assert_eq!(label(&p), ["Default", "Search"]);
     assert!(!p.at_top(), "no cursor yet");
     p.act(Action::Move { pane: None, by: 1 });
     assert_eq!(on_tile(), Some(0));
@@ -111,14 +111,14 @@ fn the_search_by_the_cursor() {
     assert_eq!(p.search_tap(), Outcome::Prompt("Search parameters".into(), String::new()));
     p.entered("res");
     assert_eq!(names(ui), ["Resonance"]);
-    assert_eq!(label(&p), ["Search: res"]);
+    assert_eq!(label(&p), ["Default", "Search: res"]);
     // Back leaves the screen from anywhere; a dropdown that is open closes first.
     assert_eq!(p.back(), Outcome::Back);
     // Turning the page ends a search, too.
     p.entered("pan");
     p.act(Action::Page(1));
     assert_eq!((g.get_search().as_str(), g.get_page()), ("", 1));
-    assert_eq!(label(&p), ["Search"]);
+    assert_eq!(label(&p), ["Default", "Search"]);
 }
 
 // Pictures for a look by eye: the search button in the header, with a search and the cursor on it, at 1 and at the
@@ -213,9 +213,9 @@ fn the_search_on_the_shell_uses_the_keyboard() {
     assert_eq!(ui.get_screen(), 7);
     answer(&mut f, "params.list", big_plugin());
     assert!(ui.global::<crate::GridState>().get_search_shown());
-    // The search is the top bar's first action: the dial up out of the first row reaches the bar, which ends
-    // in the actions; a tap on the bar's Search opens the keyboard over the page.
-    ui.global::<crate::Bar>().invoke_action(0);
+    // The search is the top bar's second action (after Default, #511): the dial up out of the first row reaches the bar,
+    // which ends in the actions; a tap on the bar's Search opens the keyboard over the page.
+    ui.global::<crate::Bar>().invoke_action(1);
     assert!(ui.global::<crate::KeyboardState>().get_open());
     assert_eq!(ui.global::<crate::KeyboardState>().get_title().as_str(), "Search parameters");
     for c in ["c", "u", "t"] {
@@ -226,7 +226,7 @@ fn the_search_on_the_shell_uses_the_keyboard() {
     assert_eq!(ui.global::<crate::GridState>().get_search().as_str(), "cut");
     assert_eq!(ui.global::<crate::GridState>().get_tiles().iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["Cutoff"]);
     // Again, and Escape closes it with nothing: the search is as it was.
-    ui.global::<crate::Bar>().invoke_action(0);
+    ui.global::<crate::Bar>().invoke_action(1);
     assert!(ui.global::<crate::KeyboardState>().get_open());
     assert!(shell::key(&slint::SharedString::from(slint::platform::Key::Escape)));
     assert!(!ui.global::<crate::KeyboardState>().get_open());

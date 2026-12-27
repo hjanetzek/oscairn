@@ -322,9 +322,9 @@ fn a_touch_primary_device_keeps_touch_target_rows() {
     assert!(rows(&s).iter().all(|r| r.h < s.ui.global::<crate::Theme>().get_touch()), "compact rows on the FANTOM's profile");
 }
 
-// A rail's selected tab reaches a margin past the rail's edge (slint/theme.slint Rail's `reach`), so the content leaves
-// the theme's margin after the rails as well: the list starts a margin to the right of the rail, not on it (#430). The
-// gap is measured in the drawn pixels between the rail's fill and the content, at the FANTOM's size and at 1.
+// The content leaves the theme's margin after the rails (slint/theme.slint Rail's `reach`): the list starts a margin to
+// the right of the rail, not on it (#430). The gap is measured in the drawn pixels between the rail's rule, where its
+// tabs stop (#958), and the content, at the FANTOM's size and at 1.
 #[test]
 fn the_content_starts_a_margin_after_the_rail() {
     for (size, scale) in SIZES {
@@ -342,8 +342,11 @@ fn the_content_starts_a_margin_after_the_rail() {
             let p = s.pixels[y * s.w + x];
             (p.r, p.g, p.b) == (tab.red(), tab.green(), tab.blue())
         };
-        // The rail's fill ends at the selected tab's reach; the content starts after the background that follows it.
-        let rail = (0..s.w).rev().find(|&x| ink(x)).unwrap_or(0);
+        // The rail's fill ends at its rule; the content starts after the background that follows it.
+        let fill = (0..s.w).rev().find(|&x| ink(x)).unwrap_or(0);
+        // The rule is translucent, so drawn blended: at most its own width of pixels.
+        let rule = (t.get_hair() * scale).ceil() as usize + 1;
+        let rail = fill + (fill + 1..s.w).take(rule).take_while(|&x| !at(x)).count();
         let gap = (rail + 1..s.w).take_while(|&x| at(x)).count();
         let want = t.get_margin() * scale;
         assert!(gap as f32 >= want - 2., "{size}: the rail's fill ends at {rail} and the content starts at {}, a gap of {gap} px, want at least {want:.1}", rail + 1 + gap);
@@ -488,6 +491,28 @@ fn a_continuous_row_within_half_a_display_step_of_its_default_is_not_marked() {
         let past = sets(&mut p);
         assert_eq!(past.len(), 1, "{size}: the second drag set one value");
         assert!((past[0].1 - half * 1.2).abs() < 1e-6, "{size}: the value past half a step is {}", past[0].1);
+    }
+}
+
+// The top bar's Default action resets the cursor's tile to its default, the same as Backspace (#511). It is reachable
+// by the panel's knobs and confirm button, so a device without a keyboard can reset a parameter.
+#[test]
+fn the_bars_default_action_resets_the_cursor_to_its_default() {
+    for (size, scale) in SIZES {
+        let (mut s, mut p) = open(&grouped(), scale);
+        assert!(!p.bar_tools()[0].enabled, "{size}: Default is disabled when nothing differs");
+        // Move to Detune, edit it away from its default.
+        act(&mut s, &mut p, Action::Move { pane: None, by: 1 });
+        act(&mut s, &mut p, Action::Move { pane: None, by: 2 });
+        act(&mut s, &mut p, Action::Move { pane: Some(1), by: 3 });
+        assert!(rows(&s).iter().any(|t| t.default), "{size}: a marker appeared");
+        assert!(p.bar_tools()[0].enabled, "{size}: Default is enabled after an edit away");
+        sets(&mut p);
+        p.tool(0);
+        s.frame();
+        assert_eq!(sets(&mut p), [(3, 0.)], "{size}: the Default action sent the default value");
+        assert!(rows(&s).iter().all(|t| !t.default), "{size}: the marker cleared");
+        assert!(!p.bar_tools()[0].enabled, "{size}: Default is disabled again at the default");
     }
 }
 

@@ -3035,7 +3035,10 @@ fn session_status_json(session: &Session) -> String {
         .iter()
         .map(|m| {
             let versions: Vec<String> = m.versions.iter().map(|v| json::quote(v)).collect();
-            format!(r#"{{"format":{},"id":{},"versions":[{}]}}"#, json::quote(&m.format), json::quote(&m.id), versions.join(","))
+            format!(
+                r#"{{"format":{},"id":{},"name":{},"versions":[{}],"claimed":{},"soundChanges":{}}}"#,
+                json::quote(&m.format), json::quote(&m.id), json::quote(&m.name), versions.join(","), m.claimed, if m.sound_changes.is_empty() { "null".into() } else { json::quote(&m.sound_changes) },
+            )
         })
         .collect();
     let failures: Vec<String> =

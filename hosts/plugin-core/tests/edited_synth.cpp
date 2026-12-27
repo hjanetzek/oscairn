@@ -6,7 +6,7 @@
 // renders offline (clap.render), it plays at half the level, so that a test hears the mode.
 #include <atomic>
 #define clap_entry basic_synth_entry
-#include "../../../plugins/basic-synth/basic_synth.cpp"
+#include "../../../core/engine/tests/basic_synth_fixture.cpp"
 #undef clap_entry
 
 namespace

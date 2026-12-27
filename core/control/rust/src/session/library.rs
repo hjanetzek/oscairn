@@ -595,4 +595,18 @@ mod tests {
         assert_eq!(warnings.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
         assert_eq!(listings, 1);
     }
+
+    /// A plugin that lists items before the session opens its library leaves one opened then; a save drops it, so the session
+    /// finds what it saved (#957).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_save_drops_the_library_a_plugins_list_opened() {
+        let folder = Folder::new("listed-save", 0, "").unwrap();
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let mut s = Session::new(48_000.0, 64).unwrap();
+        assert!(s.item_listing.listed().is_some(), "the list opens the library");
+        let id = s.save_performance_to_library("Check", false).unwrap();
+        assert!(s.library().unwrap().find(&id).is_some(), "the saved Performance is in the session's library");
+        s.load_performance_from_library(&id, false).unwrap();
+    }
 }
