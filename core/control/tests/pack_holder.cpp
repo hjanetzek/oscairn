@@ -7,7 +7,7 @@
 // oscairn.memory before it allocates them (RFC 0025). Each instance holds its own copy, as the
 // Sampler's instances in different worker processes do.
 #define clap_entry basic_synth_entry
-#include "../../engine/tests/basic_synth_fixture.cpp"
+#include "../../../plugins/basic-synth/basic_synth.cpp"
 #undef clap_entry
 #include <oscairn-clap/memory.h>
 #include <fstream>

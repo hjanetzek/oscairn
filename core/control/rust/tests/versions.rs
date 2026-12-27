@@ -635,7 +635,7 @@ fn session_status_says_which_plugins_play_at_mixed_versions() -> Result<(), Stri
     };
     assert_eq!(mixed(&mut session, &mut rpc), "[]", "one version");
     use_version(&mut session, &mut rpc, &format!(r#","nodes":[{first}]"#));
-    let both = format!(r#"[{{"format":"clap","id":"{MODEL_PLUGIN}","versions":["1","2"]}}]"#);
+    let both = format!(r#"[{{"format":"clap","id":"{MODEL_PLUGIN}","name":"Stepped","versions":["1","2"],"claimed":true,"soundChanges":null}}]"#);
     assert_eq!(mixed(&mut session, &mut rpc), both, "one node moved");
     use_version(&mut session, &mut rpc, "");
     assert_eq!(mixed(&mut session, &mut rpc), "[]", "both moved");

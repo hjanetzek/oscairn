@@ -6,7 +6,7 @@
 // uses it. Each time it really loads the file it adds a line, its process's ID, to the file OSCAIRN_SAMPLING_REPORT names.
 // Key 127 crashes its process.
 #define clap_entry basic_synth_entry
-#include "../../../core/engine/tests/basic_synth_fixture.cpp"
+#include "../../../plugins/basic-synth/basic_synth.cpp"
 #undef clap_entry
 #include <oscairn-clap/assets.h>
 #include <atomic>
