@@ -648,11 +648,14 @@ fn part_edit_chooses_a_sidechain_by_the_dial_and_touch() {
     let tap_sidechain = |ui: &Shell, f: &mut Fixture, choice: Option<&str>| {
         ui.global::<Bar>().invoke_more_tapped();
         f.screen.frame();
-        let at = |label: &str| menu_rows(ui).iter().position(|r| r.0 == label).unwrap() as i32;
-        ui.global::<crate::MenuState>().invoke_tapped(at("Sidechain"));
+        while menu_rows(ui).iter().find(|r| r.2).map(|r| r.0.as_str()) != Some("Sidechain") {
+            shell::act(Action::Move { pane: None, by: 1 });
+        }
+        shell::act(Action::Confirm(None));
         f.screen.frame();
         if let Some(choice) = choice {
-            ui.global::<crate::MenuState>().invoke_tapped(at(choice));
+            let at = menu_rows(ui).iter().position(|r| r.0 == choice).unwrap() as i32;
+            ui.global::<crate::MenuState>().invoke_tapped(at);
         }
     };
     let with = |wire: serde_json::Value| {
