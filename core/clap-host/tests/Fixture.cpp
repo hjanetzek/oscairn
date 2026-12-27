@@ -80,7 +80,7 @@ bool guiShown = false;
 std::string guiTitle;
 #ifdef _WIN32
 // With KICK_FIXTURE_GUI_EMBEDDED, the effect's window goes in the host's: a child of 320 x 200 pixels at 100 %, resizable.
-bool guiEmbeds() { return std::getenv("KICK_FIXTURE_GUI_EMBEDDED") != nullptr; }
+bool guiEmbeds() { return variable("KICK_FIXTURE_GUI_EMBEDDED") != nullptr; }
 HWND guiChild = nullptr;
 double guiScale = 1;
 uint32_t guiWidth = 0, guiHeight = 0;
