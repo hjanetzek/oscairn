@@ -11,8 +11,9 @@ in progress on macOS), reliability levels ([RFC 0027](0027-reliability-levels.md
 
 Checked when built and tested; the sections below say how.
 
-- [ ] 1. The core libraries built with MSVC, and the core and control tests passing in one
-  process: the engine in the app, plugins in-process, no workers (#165)
+- [x] 1. The core libraries built with MSVC, and the core and control tests passing in one
+  process: the engine in the app, plugins in-process, no workers (#165) (the Windows CI job,
+  `365bf644f`; control tests on Windows, #884)
 - [ ] 2. The desktop app on Windows: play and edit a Performance with bundled plugins (#165)
 - [ ] 3. The cross-platform process, shared-memory, wake and local-IPC layer; the engine and
   plugin workers as separate processes again, the control socket over a named pipe with
