@@ -18,7 +18,11 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace
 {
@@ -62,7 +66,11 @@ namespace
             self.sample = std::make_shared<const std::string>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             cache = self.sample;
             if(const char* report = std::getenv("OSCAIRN_SAMPLING_REPORT"))
+#ifdef _WIN32
+                std::ofstream(report, std::ios::app) << _getpid() << "\n";
+#else
                 std::ofstream(report, std::ios::app) << getpid() << "\n";
+#endif
         }
         self.ready = *self.sample == "kick";
     }

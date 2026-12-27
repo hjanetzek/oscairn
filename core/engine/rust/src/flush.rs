@@ -154,10 +154,11 @@ mod tests {
             y
         }
 
-        let workloads: &[(&str, fn(usize) -> f64)] = &[
+        type Workload = (&'static str, fn(usize) -> f64);
+        let workloads: &[Workload] = &[
             ("one-pole f32", |n| one_pole(n) as f64),
             ("biquad f32", |n| biquad_f32(n) as f64),
-            ("biquad f64", |n| biquad_f64(n) as f64),
+            ("biquad f64", biquad_f64),
             ("comb f32", |n| comb(n) as f64),
             ("gain f32", |n| gain_tail(n) as f64),
         ];
