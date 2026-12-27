@@ -757,13 +757,14 @@ fn editor(p: &Plugin, w: &Window, loudest: &AtomicU32) {
     p.until(w, "and it shows", || w.picture().pixels != library);
 
     // By clicks: Escape on Play stays on Play (#954: no Home in DAW mode), and the Library shortcut in the top bar opens the Library.
+    let body = |px: &[u32]| &px[px.len() / 5..]; // below the top bar's live CPU/RAM meters
     let play_screen = w.picture().pixels;
     w.key(Key::Escape);
     std::thread::sleep(Duration::from_millis(100));
     p.idle(w);
-    assert!(w.picture().pixels == play_screen, "Escape on Play stays on Play");
+    assert!(body(&w.picture().pixels) == body(&play_screen), "Escape on Play stays on Play");
     w.click(102, 24); // the Library shortcut in the top bar
-    p.until(w, "a click opens the Library", || w.picture().pixels != play_screen && orange(w.picture().at(13, 76, 1000)));
+    p.until(w, "a click opens the Library", || body(&w.picture().pixels) != body(&play_screen) && orange(w.picture().at(13, 76, 1000)));
 
     assert!(gui!(p, hide) && !w.shown());
     assert!(gui!(p, show) && w.shown());
