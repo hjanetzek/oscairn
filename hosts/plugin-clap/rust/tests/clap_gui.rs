@@ -757,7 +757,9 @@ fn editor(p: &Plugin, w: &Window, loudest: &AtomicU32) {
     p.until(w, "and it shows", || w.picture().pixels != library);
 
     // By clicks: Escape on Play stays on Play (#954: no Home in DAW mode), and the Library shortcut in the top bar opens the Library.
-    let body = |px: &[u32]| &px[px.len() / 5..]; // below the top bar's live CPU/RAM meters
+    fn body(px: &[u32]) -> &[u32] {
+        &px[px.len() / 5..] // below the top bar's live CPU/RAM meters
+    }
     let play_screen = w.picture().pixels;
     w.key(Key::Escape);
     std::thread::sleep(Duration::from_millis(100));
