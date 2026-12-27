@@ -371,12 +371,26 @@ fn main() {
     p.destroy();
 
     // As it ships, with the worker beside its binary (#303): its plugins run there.
-    let children = || std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap().stdout;
-    assert!(children().is_empty(), "with none beside it they run in the DAW");
+    let children = || -> bool {
+        #[cfg(unix)]
+        {
+            !std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap().stdout.is_empty()
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", "IMAGENAME eq oscairn-plugin-worker.exe", "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap()
+                .stdout;
+            String::from_utf8_lossy(&out).contains("oscairn-plugin-worker.exe")
+        }
+    };
+    assert!(!children(), "with none beside it they run in the DAW");
     let shipped = home.join("shipped");
     std::fs::create_dir(&shipped).unwrap();
     std::fs::copy(clap, shipped.join("Oscairn.clap")).unwrap();
-    std::fs::copy(worker, shipped.join("oscairn-plugin-worker")).unwrap();
+    std::fs::copy(worker, shipped.join(format!("oscairn-plugin-worker{}", std::env::consts::EXE_SUFFIX))).unwrap();
     std::env::set_var("OSCAIRN_WORKER_BUDGET_US", "50000"); // blocks as fast as they come, on a busy machine
     std::env::set_var("OSCAIRN_CLAP_PERFORMANCE", &notes_performance);
     let p = Plugin::new(opened(&shipped.join("Oscairn.clap")), &host);
@@ -385,7 +399,7 @@ fn main() {
         assert!(Instant::now() < until, "the Performance loads, and plays");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!children().is_empty(), "in a worker process");
+    assert!(children(), "in a worker process");
     p.destroy();
     std::fs::remove_dir_all(&home).unwrap();
     println!("Oscairn.clap follows the DAW's transport, ends its notes, resets, plays its outs and names its slots");
