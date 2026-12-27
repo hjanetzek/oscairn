@@ -182,12 +182,13 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
     if let Some(room) = room(into, selection).filter(|r| need_room > *r) {
         return Err(refused(format!("{NO_ROOM}: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
     }
-    for (part, listing) in manifest.parts.iter().zip(listings) {
+    for (i, (part, listing)) in manifest.parts.iter().zip(listings).enumerate() {
         let Some(listing) = listing else {
             parts.push(PartState::Absent);
             continue;
         };
-        let root = into.join(&part.listing);
+        // Short name: a 64-hex listing hash here exceeded Windows MAX_PATH (#837).
+        let root = into.join(format!("p{i}"));
         fs::create_dir(&root).map_err(|e| Error::io(e, &root))?;
         stage(c, &listing, &root, into)?;
         if part.kind == Kind::App {
