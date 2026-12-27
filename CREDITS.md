@@ -83,7 +83,8 @@ authoritative.
   `app-window.svg` `18ae537ec0ee4339aac93cec5bf43bfc12f87bc867e1068931eda1361d2c3b8f`,
   `layers.svg` `ac5db701628c809cb3176bfaff319e7ceac602be902c3e3d0a7693e3e9bf417b`,
   `lock.svg` `b0001b252d0bd91163b15bb3c87815622d93a7c245b93eaacdca1ce780d82650`,
-  `arrow-left.svg` `36e308511d88b74cf4f32714a12a7259b60c0db0b62bfb0c93fb58e8cc326161`.
+  `arrow-left.svg` `36e308511d88b74cf4f32714a12a7259b60c0db0b62bfb0c93fb58e8cc326161`,
+  `octagon-x.svg` `0c4e88560562eae840120c3ec2465faa568a4b69dad62aadedd50927bb48edba`.
   [ui/slint/icons](ui/slint/icons) carries one more, unmodified from the same package:
   `flame.svg` `bf6ad66347ac9072436062b9722eaf801ee10f9c205fb95aa341982bc2621a04`.
 

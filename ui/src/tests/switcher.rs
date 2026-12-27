@@ -146,6 +146,7 @@ fn the_setlists_play_stays_a_button_beside_the_icon() {
     let mut f = on("switch-room", S::Setlist);
     serve(&mut f, &full());
     f.screen.set_scale(1.55);
+    // With the Panic icon (#960), at the bar's own icon spacing (the FANTOM's wider spacing, #961, folds it).
     f.screen.frame();
     f.screen.frame();
     assert!(!f.screen.ui.global::<Bar>().get_more(), "folded into More");

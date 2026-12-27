@@ -138,3 +138,39 @@ fn a_vertical_tab_row_and_a_rail_are_tall_and_the_gap_between_them_is_the_themes
 fn pos(px: &usize, touch: f32, scale: f32) -> bool {
     (*px as f32).abs() >= (touch * scale - 3. * scale) && (*px as f32) <= (touch * scale + 3. * scale)
 }
+
+/// A folder rail's tabs (#958) are all one width: each, the selected one too, is flush with the screen's left edge and stops
+/// at the rail's rule, so none sticks out past the others or leaves a strip of the screen at its left. In every theme at
+/// 1.55 and 1.
+#[test]
+fn a_rails_tabs_are_flush_left_and_one_width() {
+    fit_to_window();
+    let mut wrong = Vec::new();
+    for t in &all_themes() {
+        for scale in [1.55f32, 1.] {
+            let (s, _p) = placed(&five_pages(), (1280, 720), scale, t, TabStyle::Folder, TabPlacement::Side);
+            let th = s.ui.global::<Theme>();
+            if th.get_tabs() == TabStyle::Segmented {
+                continue;
+            }
+            let (surface, background) = (th.get_surface(), th.get_background());
+            let empty = [(surface.red(), surface.green(), surface.blue()), (background.red(), background.green(), background.blue())];
+            let void = |p: &Rgb8Pixel| (p.r, p.g, p.b) == empty[0] || (p.r, p.g, p.b) == empty[1];
+            let (pages, tabs) = rails(&s, scale);
+            // Each tab's middle row: the tabs share the rail's height (a joined rail is one run, so not found by runs).
+            let n = s.ui.global::<GridState>().get_pages().row_count();
+            let mut spans = Vec::new();
+            for i in 0..n {
+                let row = pages.1 + (2 * i + 1) * (s.h - pages.1) / (2 * n);
+                // Up to the second rail: a tab that reaches past its own rail's rule shows in the gap between them.
+                let drawn: Vec<usize> = (0..tabs.0).filter(|&x| !void(&s.pixels[row * s.w + x])).collect();
+                spans.push((drawn.first().copied().unwrap_or(usize::MAX), drawn.last().copied().unwrap_or(0)));
+            }
+            let what = format!("{} at {scale}: tabs from..to {spans:?}, rail ends at {}", t.id, pages.2);
+            if spans.len() < 2 || spans.iter().any(|&(l, r)| l > 0 || r >= pages.2 || r != spans[0].1) {
+                wrong.push(what);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
