@@ -399,6 +399,8 @@ pub struct App {
     saving: Option<bool>,
     /// The window was closed (or the desktop app is quitting): where the question about unsaved changes is.
     quit: Quit,
+    /// A DAW plugin's editor: one Performance, no Home, Setlist, Recorder, App Switcher or device settings.
+    embedded: bool,
 }
 
 /// The window closed: the Performance read, "Save changes before quitting?" asked if it has some, and its save, before the UI ends.
@@ -901,7 +903,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             bar_list: vec![],
             shown_path: vec![],
             bar_at: None,
-            shortcuts: crate::settings::top_bar_shortcuts(),
+            shortcuts: if profile.embedded { crate::settings::SHORTCUTS.to_vec() } else { crate::settings::top_bar_shortcuts() },
             bar_more: false,
             bar_menu: false,
             edit_adds: Vec::new(),
@@ -911,6 +913,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             notice: slint::Timer::default(),
             saving: None,
             quit: Quit::Idle,
+            embedded: profile.embedded,
         };
         app.part.keys = profile.on_screen_keyboard;
         app.routing.offer_keyboard(profile.on_screen_keyboard);
@@ -2473,8 +2476,11 @@ impl App {
     }
 
     /// Whether the bar has a Back button: every screen but Home has somewhere to go back to, and so has Home while its apps are
-    /// moved, and a sub window that takes the whole screen.
+    /// moved, and a sub window that takes the whole screen. In embedded mode Play is the root, so no Back there.
     fn back_shown(&self) -> bool {
+        if self.embedded {
+            return self.screen != Screen::Play || self.sub_shown.is_some();
+        }
         self.screen != Screen::Home || self.home.arranging || self.sub_shown.is_some()
     }
 
@@ -2519,8 +2525,11 @@ impl App {
     }
 
     /// The bar's icons as stops: Back where there is somewhere to go back to, Home but on Home, the open apps and each
-    /// shortcut. A dimmed icon is no stop.
+    /// shortcut. A dimmed icon is no stop. In embedded mode: no Home or Apps icon.
     fn bar_icons(&self) -> usize {
+        if self.embedded {
+            return usize::from(self.back_shown()) + self.bar_shortcuts().count();
+        }
         usize::from(self.back_shown()) + usize::from(self.screen != Screen::Home) + 1 + self.bar_shortcuts().count()
     }
 
@@ -2640,9 +2649,12 @@ impl App {
             list.extend(topbar::actions(&self.history, then).into_iter().map(|(what, label, enabled)| topbar::Act { what, label, enabled: enabled && (what != topbar::Do::Scene || scene), on: false, menu_only: false }));
         }
         // Record and Capture, on every screen as the JUCE bar has them over every app: icons, and in More as words.
-        let recording = self.shown.recording.clone();
-        list.push(topbar::Act { what: topbar::Do::Record, label: if recording.is_some() { "Stop recording" } else { "Record" }.into(), enabled: true, on: recording.is_some(), menu_only: false });
-        list.push(topbar::Act { what: topbar::Do::Capture, label: "Capture".into(), enabled: self.retro > 0., on: false, menu_only: false });
+        // Not in embedded mode: the DAW has its own recording.
+        if !self.embedded {
+            let recording = self.shown.recording.clone();
+            list.push(topbar::Act { what: topbar::Do::Record, label: if recording.is_some() { "Stop recording" } else { "Record" }.into(), enabled: true, on: recording.is_some(), menu_only: false });
+            list.push(topbar::Act { what: topbar::Do::Capture, label: "Capture".into(), enabled: self.retro > 0., on: false, menu_only: false });
+        }
         // Play view, New Performance and Reload fresh are only in "More", never buttons, whatever the width.
         if self.screen == Screen::Play {
             list.push(topbar::Act { what: topbar::Do::PlayView, label: "Play view".into(), enabled: true, on: false, menu_only: true });
@@ -2659,7 +2671,7 @@ impl App {
         self.bar_list = list;
         let path = topbar::path_options(&self.path());
         let sub = self.sub_shown.is_some();
-        let (back, field, home) = (self.back_shown(), self.screen == Screen::Play && !sub, self.screen != Screen::Home);
+        let (back, field, home) = (self.back_shown(), self.screen == Screen::Play && !sub, !self.embedded && self.screen != Screen::Home);
         let Some(ui) = self.ui() else { return };
         self.bar_more = ui.global::<Bar>().get_more() && !self.bar_list.is_empty();
         if self.bar_at.is_some_and(|a| a >= self.bar_stops()) {
@@ -2720,18 +2732,26 @@ impl App {
         if bar.get_home_cursor() != on_home {
             bar.set_home_cursor(on_home);
         }
-        let apps = usize::from(back) + usize::from(home);
-        let on_apps = self.bar_at == Some(apps);
-        if bar.get_apps_cursor() != on_apps {
-            bar.set_apps_cursor(on_apps);
+        if bar.get_embedded() != self.embedded {
+            bar.set_embedded(self.embedded);
         }
+        let shortcut_base = if self.embedded {
+            usize::from(back)
+        } else {
+            let apps = usize::from(back) + usize::from(home);
+            let on_apps = self.bar_at == Some(apps);
+            if bar.get_apps_cursor() != on_apps {
+                bar.set_apps_cursor(on_apps);
+            }
+            apps + 1
+        };
         let here = crate::windows::app_of(self.screen);
         let shortcuts: Vec<crate::BarShortcut> = self
             .bar_shortcuts()
             .enumerate()
             .map(|(i, id)| {
                 let (icon, app) = crate::home::APPS.iter().enumerate().find(|(_, a)| a.id == id).expect("a shortcut is an app of the shell's own");
-                crate::BarShortcut { icon: icon as i32, label: app.name.into(), here: here == Some(id), cursor: self.bar_at == Some(apps + 1 + i) }
+                crate::BarShortcut { icon: icon as i32, label: app.name.into(), here: here == Some(id), cursor: self.bar_at == Some(shortcut_base + i) }
             })
             .collect();
         if bar.get_shortcuts().iter().ne(shortcuts.iter().cloned()) {
@@ -2749,15 +2769,21 @@ impl App {
         if stop < back {
             return self.go_back();
         }
-        let home = usize::from(self.screen != Screen::Home);
-        if stop < back + home {
-            return self.bar_home();
-        }
-        if stop == back + home {
-            return self.switch_apps();
-        }
-        if let Some(id) = stop.checked_sub(back + home + 1).and_then(|i| self.bar_shortcuts().nth(i)) {
-            return self.open_shortcut(id);
+        if self.embedded {
+            if let Some(id) = stop.checked_sub(back).and_then(|i| self.bar_shortcuts().nth(i)) {
+                return self.open_shortcut(id);
+            }
+        } else {
+            let home = usize::from(self.screen != Screen::Home);
+            if stop < back + home {
+                return self.bar_home();
+            }
+            if stop == back + home {
+                return self.switch_apps();
+            }
+            if let Some(id) = stop.checked_sub(back + home + 1).and_then(|i| self.bar_shortcuts().nth(i)) {
+                return self.open_shortcut(id);
+            }
         }
         if stop + 1 == self.bar_stops() {
             return self.quick_settings();
@@ -3660,6 +3686,7 @@ impl App {
             Screen::Setlist if self.setlist.panel_open() => self.on_setlist(setlist::Screen::close_panel),
             Screen::Setlist if self.setlist.editing() => self.on_setlist(setlist::Screen::back_editor),
             Screen::Setlist => self.go(Screen::Home),
+            Screen::Play if self.embedded => {}
             Screen::Play => self.go(self.play_from),
             Screen::Params if self.edit.has_focus() => self.go(self.part_from),
             Screen::Parts => self.go(Screen::Play),

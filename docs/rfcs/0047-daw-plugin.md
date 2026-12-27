@@ -154,9 +154,12 @@ saved in the plugin and opened on the device, plays to the first one, and the lo
 The Rust UI is embedded in the DAW's window, scaling with it ([RFC 0019](0019-adaptive-ui.md)).
 Plugins that draw their own editors open them in their own windows, as in the host.
 
-- It is the desktop's UI, with the Performance, Library and Settings apps ([rust-ui](../rust-ui.md#in-a-daw)),
+- It is the desktop's UI in a thin single-Performance wrapper (#954, [rust-ui](../rust-ui.md#in-a-daw)),
   one for each instance, a client of the instance's Session through a control socket in the instance's
   private folder. The instance's control thread answers it; the audio thread has no part in it.
+  The top bar shows Back (when inside a sub-screen), Performance and Library shortcut icons, and the
+  More menu with Performance actions only. Home, App Switcher, Setlist, Recorder and device settings
+  are hidden. Escape on Library goes to Play; Escape on Play stays on Play.
 - It opens on the Library until a Performance is picked, then on that Performance.
 - What is changed in it marks the DAW's project as changed; what the DAW automates does not. An open
   Performance replaces a saved one that did not open, which the project otherwise keeps as it came.

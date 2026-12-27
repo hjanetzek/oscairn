@@ -1208,6 +1208,10 @@ gives a DAW's main thread an `Editor` to make, put in a window, size, show, hide
   window. A plugin scan it began may run on, so the module stays loaded.
 - **Not there**: the clipboard, other pointer shapes, plugins' own `.slint` widgets (their check runs this program, which in a DAW
   is the DAW; their fallbacks show), and Undo by a key, which is the DAW's.
+- **Thin wrapper** (#954): the editor is `embedded` (profile flag), a single-Performance wrapper with no Home, App Switcher,
+  Setlist, Recorder or device settings. The top bar has Back (when inside a sub-screen), Performance and Library shortcut icons,
+  the title, and the More menu (Performance actions only, no Record/Capture). Escape on Library goes to Play; Escape on Play
+  stays on Play. Standalone and device modes are unchanged.
 - **Tests**: `embed/tests.rs` with no window; ctest `plugin-clap-gui`, a host that opens the built Oscairn.clap's editor in an
   NSWindow never on the screen, or on an Xvfb.
 

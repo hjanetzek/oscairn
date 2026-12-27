@@ -351,10 +351,10 @@ impl Platform for Embedded {
 
 /// A computer's profile, with the apps the plugin has: no Setlists or Recordings, and the DAW's audio device.
 fn profile() -> Profile {
-    let apps = ["oscairn.performance", "oscairn.library", "oscairn.settings"].map(String::from).to_vec();
+    let apps = ["oscairn.performance", "oscairn.library"].map(String::from).to_vec();
     let mut profile = Profile::default();
     (profile.id, profile.apps) = ("daw-plugin".into(), apps);
-    (profile.audio_fixed, profile.on_screen_keyboard) = (true, true);
+    (profile.audio_fixed, profile.on_screen_keyboard, profile.embedded) = (true, true, true);
     profile
 }
 

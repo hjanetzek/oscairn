@@ -70,6 +70,8 @@ pub struct Profile {
     pub updates: bool,
     /// `clock`: what tells the device the time; the top bar shows it only where something does.
     pub clock: Clock,
+    /// The UI is a DAW plugin's editor (embed.rs): one Performance, no Home, Setlist, Recorder or device settings.
+    pub embedded: bool,
 }
 
 /// What tells a device the time (the profile's `clock`).
@@ -138,6 +140,7 @@ impl Profile {
                 _ => Clock::None,
             },
             updates: doc["install"]["update"] == "bundle-swap",
+            embedded: false,
         })
     }
 
