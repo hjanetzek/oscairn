@@ -88,7 +88,7 @@ fn only_one_cursor_shows_the_bars_or_the_screens() {
     let (top, below) = (focus_pixels(&f.screen, 0, 48), focus_pixels(&f.screen, 48, f.screen.h));
     assert!(top > 0 && below == 0, "the bar's alone: {top} in the bar, {below} below");
     // The dial past the bar's last stop gives the cursor back to the list.
-    for _ in 0..12 {
+    for _ in 0..20 {
         if ui.global::<crate::Theme>().get_bar_cursor() {
             shell::act(Action::Move { pane: None, by: 1 });
         }

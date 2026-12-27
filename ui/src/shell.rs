@@ -380,6 +380,8 @@ pub struct App {
     /// The title's options as last set on the bar.
     shown_path: Vec<String>,
     bar_at: Option<usize>,
+    /// The top bar's shortcuts (#942), app ids in order: the user's `top-bar.json`.
+    shortcuts: Vec<&'static str>,
     /// The bar is too narrow for its actions and shows one "More", a menu of them (`Bar.more`).
     bar_more: bool,
     /// The menu open is the bar's "More": a choice is an action of `bar_list`.
@@ -570,15 +572,14 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_quick_tapped(move || with_app(id, |a| a.quick_settings()));
     ui.global::<HomeState>().on_scrolled(move |first| with_app(id, |a| a.scroll_home(first)));
     // In an app's window Home is the window beside it, brought forward; the app window stays.
-    ui.global::<Bar>().on_home(move || {
-        let mut locked = false;
-        with_app(id, |a| locked = a.touch_locked());
-        if locked {
-            return;
-        }
-        if id == 0 || !crate::windows::front_home() {
-            with_app(id, |a| a.go(Screen::Home))
-        }
+    ui.global::<Bar>().on_home(move || with_app(id, |a| if !a.touch_locked() { a.bar_home() }));
+    ui.global::<Bar>().on_shortcut(move |i| {
+        with_app(id, |a| {
+            let app = a.bar_shortcuts().nth(i.max(0) as usize);
+            if let Some(app) = app.filter(|_| !a.touch_locked()) {
+                a.open_shortcut(app);
+            }
+        })
     });
     let bar_rows = Rc::new(VecModel::<BarAction>::default());
     ui.global::<Bar>().set_actions(bar_rows.clone().into());
@@ -899,6 +900,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             bar_list: vec![],
             shown_path: vec![],
             bar_at: None,
+            shortcuts: crate::settings::top_bar_shortcuts(),
             bar_more: false,
             bar_menu: false,
             edit_adds: Vec::new(),
@@ -2510,12 +2512,23 @@ impl App {
         }
     }
 
-    /// The stops before the actions: Back, the open apps, then the Performance's name.
-    fn bar_lead(&self) -> usize {
-        usize::from(self.back_shown()) + 1 + usize::from(self.pill_shown())
+    /// The shortcuts the bar shows: those the user chose of the apps the profile offers.
+    fn bar_shortcuts(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.shortcuts.iter().copied().filter(|id| self.home.offers(id))
     }
 
-    /// The stops the top bar's cursor visits: Back, the open apps, the Performance's name (Save As New) when it is the
+    /// The bar's icons as stops: Back where there is somewhere to go back to, Home but on Home, the open apps and each
+    /// shortcut. A dimmed icon is no stop.
+    fn bar_icons(&self) -> usize {
+        usize::from(self.back_shown()) + usize::from(self.screen != Screen::Home) + 1 + self.bar_shortcuts().count()
+    }
+
+    /// The stops before the actions: the icons, then the Performance's name.
+    fn bar_lead(&self) -> usize {
+        self.bar_icons() + usize::from(self.pill_shown())
+    }
+
+    /// The stops the top bar's cursor visits: Back, Home, the open apps, the shortcuts, the Performance's name (Save As New) when it is the
     /// title, then each action, or "More" alone when the bar folds them into it, then the tempo (its
     /// popup), and last the status marks (quick settings).
     fn bar_stops(&self) -> usize {
@@ -2702,11 +2715,28 @@ impl App {
         if bar.get_tempo_cursor() != on_tempo {
             bar.set_tempo_cursor(on_tempo);
         }
-        let on_apps = self.bar_at == Some(usize::from(back));
+        let on_home = home && self.bar_at == Some(usize::from(back));
+        if bar.get_home_cursor() != on_home {
+            bar.set_home_cursor(on_home);
+        }
+        let apps = usize::from(back) + usize::from(home);
+        let on_apps = self.bar_at == Some(apps);
         if bar.get_apps_cursor() != on_apps {
             bar.set_apps_cursor(on_apps);
         }
-        let on_pill = self.pill_shown() && self.bar_at == Some(usize::from(back) + 1);
+        let here = crate::windows::app_of(self.screen);
+        let shortcuts: Vec<crate::BarShortcut> = self
+            .bar_shortcuts()
+            .enumerate()
+            .map(|(i, id)| {
+                let (icon, app) = crate::home::APPS.iter().enumerate().find(|(_, a)| a.id == id).expect("a shortcut is an app of the shell's own");
+                crate::BarShortcut { icon: icon as i32, label: app.name.into(), here: here == Some(id), cursor: self.bar_at == Some(apps + 1 + i) }
+            })
+            .collect();
+        if bar.get_shortcuts().iter().ne(shortcuts.iter().cloned()) {
+            bar.set_shortcuts(slint::ModelRc::new(VecModel::from(shortcuts)));
+        }
+        let on_pill = self.pill_shown() && self.bar_at == Some(self.bar_icons());
         if bar.get_pill_cursor() != on_pill {
             bar.set_pill_cursor(on_pill);
         }
@@ -2718,13 +2748,20 @@ impl App {
         if stop < back {
             return self.go_back();
         }
-        if stop == back {
+        let home = usize::from(self.screen != Screen::Home);
+        if stop < back + home {
+            return self.bar_home();
+        }
+        if stop == back + home {
             return self.switch_apps();
+        }
+        if let Some(id) = stop.checked_sub(back + home + 1).and_then(|i| self.bar_shortcuts().nth(i)) {
+            return self.open_shortcut(id);
         }
         if stop + 1 == self.bar_stops() {
             return self.quick_settings();
         }
-        if self.pill_shown() && stop == back + 1 {
+        if self.pill_shown() && stop == self.bar_icons() {
             return self.save(true);
         }
         if Some(stop) == self.tempo_stop() {

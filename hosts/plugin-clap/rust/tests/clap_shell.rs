@@ -553,7 +553,10 @@ fn main() {
     create(factory, &host).expect("a fourth instance is created").destroy();
 
     unsafe { entry.deinit.unwrap()() };
-    let _ = std::fs::remove_dir_all(&home);
+    // Kept when asked, for its library to play in a real DAW (tools/reaper-check).
+    if std::env::var_os("OSCAIRN_KEEP_TEST_HOME").is_none() {
+        let _ = std::fs::remove_dir_all(&home);
+    }
     check(ALLOCATED.load(SeqCst) == 0, format!("the blocks allocated {} times", ALLOCATED.load(SeqCst)));
     let failures = FAILURES.load(SeqCst);
     assert_eq!(failures, 0, "{failures} failures");

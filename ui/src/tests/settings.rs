@@ -277,7 +277,7 @@ fn a_tab_shows_its_page_by_touch_and_by_the_dial() {
     r.settle();
     assert_eq!(r.c.path(), ["Settings", "Top bar"]);
     assert_eq!(r.ui().global::<SettingsState>().get_page(), 1);
-    assert_eq!(labels(r.ui()), ["CPU", "RAM"]);
+    assert_eq!(labels(r.ui()), ["CPU", "RAM", "Shortcut 1", "Shortcut 2", "Shortcut 3"]);
     // Up from the first row reaches the tabs, the dial walks them, a press shows one.
     r.act(Action::Move { pane: None, by: 1 });
     r.act(Action::Move { pane: None, by: -1 });
@@ -489,7 +489,7 @@ fn a_theme_that_cannot_be_used_is_said() {
 fn the_top_bar_choices_are_stored_and_shown() {
     let mut r = Rig::desktop("topbar");
     r.page(Id::TopBar);
-    assert_eq!(labels(r.ui()), ["CPU", "RAM"]);
+    assert_eq!(labels(r.ui()), ["CPU", "RAM", "Shortcut 1", "Shortcut 2", "Shortcut 3"]);
     assert_eq!(value_of(r.ui(), "CPU"), "Bar and percent ›");
     r.press_row("CPU");
     assert_eq!(r.menu_labels(), ("CPU".to_string(), ["Bar and percent", "Bar", "Percent", "Hidden"].map(String::from).to_vec()));
@@ -511,6 +511,42 @@ fn the_top_bar_choices_are_stored_and_shown() {
     r.page(Id::Appearance);
     r.page(Id::TopBar);
     assert_eq!((value_of(r.ui(), "CPU"), value_of(r.ui(), "RAM")), ("Percent ›".to_string(), "Bar and percent ›".to_string()));
+    assert!(r.e.calls.is_empty());
+}
+
+// The bar's shortcuts (#942): Performance and Library at first and one row more to add one, each a choice of the shell's own
+// apps. An app chosen again moves to its new place, None takes one out, and the file keeps the list only when it is not the
+// default; the page shown again reads it back.
+#[test]
+fn the_top_bar_shortcuts_are_chosen_in_order_and_stored() {
+    let mut r = Rig::desktop("topbar-shortcuts");
+    r.page(Id::TopBar);
+    let file = |r: &Rig| std::fs::read_to_string(r.config.join("top-bar.json")).unwrap();
+    assert_eq!(labels(r.ui()), ["CPU", "RAM", "Shortcut 1", "Shortcut 2", "Shortcut 3"]);
+    assert_eq!((value_of(r.ui(), "Shortcut 1"), value_of(r.ui(), "Shortcut 2"), value_of(r.ui(), "Shortcut 3")), ("Performance ›".into(), "Library ›".into(), "None ›".into()));
+    r.press_row("Shortcut 3");
+    assert_eq!(r.menu_labels(), ("Shortcut 3".to_string(), ["None", "Performance", "Library", "Setlist", "Recordings", "Settings"].map(String::from).to_vec()));
+    assert_eq!(r.ticked(), ["None"]);
+    r.choose("Setlist");
+    assert_eq!(file(&r), "{\"shortcuts\":[\"oscairn.performance\",\"oscairn.library\",\"oscairn.setlist\"]}\n");
+    r.press_row("Shortcut 1");
+    r.choose("Setlist");
+    assert_eq!(file(&r), "{\"shortcuts\":[\"oscairn.setlist\",\"oscairn.library\"]}\n", "chosen again, it moves");
+    r.press_row("Shortcut 2");
+    r.choose("None");
+    assert_eq!(file(&r), "{\"shortcuts\":[\"oscairn.setlist\"]}\n");
+    assert_eq!(labels(r.ui()), ["CPU", "RAM", "Shortcut 1", "Shortcut 2"]);
+    r.page(Id::Appearance);
+    r.page(Id::TopBar);
+    assert_eq!((value_of(r.ui(), "Shortcut 1"), value_of(r.ui(), "Shortcut 2")), ("Setlist ›".into(), "None ›".into()));
+    r.press_row("Shortcut 1");
+    r.choose("None");
+    assert_eq!(file(&r), "{\"shortcuts\":[]}\n", "none at all is kept");
+    r.press_row("Shortcut 1");
+    r.choose("Performance");
+    r.press_row("Shortcut 2");
+    r.choose("Library");
+    assert_eq!(file(&r), "{}\n", "the default again leaves the key out");
     assert!(r.e.calls.is_empty());
 }
 

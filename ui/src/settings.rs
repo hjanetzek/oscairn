@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The user's choices the shell reads, in the configuration folder
 //! (hosts/standalone/Theme.cpp): `appearance.txt`, the theme chosen, and `top-bar.json`, what the
-//! top bar's resource section shows, which the Settings app's Top bar page writes. Read at
+//! top bar's resource section and shortcuts show, which the Settings app's Top bar page writes. Read at
 //! start.
 
 use crate::topbar::{MeterSettings, Show};
@@ -288,6 +288,27 @@ pub fn over(base: MeterSettings, doc: &Value) -> MeterSettings {
     MeterSettings { cpu: pick("cpu", base.cpu), ram: pick("ram", base.ram) }
 }
 
+/// The shortcuts the top bar shows after the open apps (#942), as app ids of the shell's own, in order.
+pub const SHORTCUTS: [&str; 2] = ["oscairn.performance", "oscairn.library"];
+
+/// The user's shortcuts in `top-bar.json`, else `SHORTCUTS`.
+pub fn top_bar_shortcuts() -> Vec<&'static str> {
+    shortcuts(&read("top-bar.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null))
+}
+
+/// `shortcuts`, a list of app ids: those of the shell's own apps (home.rs's APPS), each once; no list, the default; an empty
+/// list, none.
+pub fn shortcuts(doc: &Value) -> Vec<&'static str> {
+    let Some(list) = doc["shortcuts"].as_array() else { return SHORTCUTS.to_vec() };
+    let mut out: Vec<&'static str> = vec![];
+    for id in list.iter().filter_map(Value::as_str) {
+        if let Some(app) = crate::home::APPS.iter().find(|a| a.id == id).filter(|a| !out.contains(&a.id)) {
+            out.push(app.id);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +348,15 @@ mod tests {
         assert_eq!(over(profile, &doc), MeterSettings { cpu: Show::Both, ram: Show::Bar });
         let doc: Value = serde_json::from_str(r#"{"ram":"none"}"#).unwrap();
         assert_eq!(over(profile, &doc), MeterSettings { cpu: Show::Bar, ram: Show::None });
+    }
+
+    #[test]
+    fn shortcuts_are_known_apps_once_each_and_default_to_performance_and_library() {
+        let of = |t: &str| shortcuts(&serde_json::from_str::<Value>(t).unwrap());
+        assert_eq!(of("{}"), ["oscairn.performance", "oscairn.library"], "no list: the default");
+        assert_eq!(of(r#"{"shortcuts":"oscairn.library"}"#), SHORTCUTS, "not a list: the default");
+        assert_eq!(of(r#"{"shortcuts":[]}"#), Vec::<&str>::new(), "an empty list: none");
+        assert_eq!(of(r#"{"shortcuts":["oscairn.setlist",3,"com.example.x","oscairn.setlist","oscairn.performance"]}"#), ["oscairn.setlist", "oscairn.performance"]);
     }
 
     #[test]

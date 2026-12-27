@@ -157,7 +157,8 @@ used, with the built-in Inter font.
 ## The top bar carries the chrome
 
 Every screen but Home has Back on the bar, and no screen draws a Back button or a title row of its own (a test reads
-the screens' .slint for one). The bar's left side is Home, Back, the open apps (below) and the title: the path of what is open (the
+the screens' .slint for one). The bar's left side is Back (an arrow), Home and the open apps (below), side by side in the
+places a phone has them, then the shortcuts and the title: the path of what is open (the
 Performance's name and scene in a field on Play, where a tap is Save As New; "Keys", "Keys › Insert effects › Chorus",
 "Parts › Mixer" below it), shortened from the left (`… › `), then its last part shrunk to 70% of the type, then cut. Then
 the screen's own actions (the parameter pages' Search, Routing's "+ Plugin", "Parts collapsed" and "Meters", the Mixer's
@@ -165,7 +166,7 @@ strip and send pagers), then Undo, Redo, Save and the rest, then the recording m
 folds all the actions to icons and then into one "More" before it cuts anything; Back and the recording mark stay. "More" is
 an icon button (the three dots, `ellipsis-vertical.svg`, labeled "More" for accessibility) at the right end of the action
 area, directly left of the meters, in the cursor's same order (after the title); the room it gives up goes to the title.
-Without touch: Back is the bar's first cursor stop and the open apps the second, and Cancel (Escape; a device's back button, `cancel` in its panel
+Without touch: Back is the bar's first cursor stop, Home the second, then the open apps and each shortcut (a dimmed icon is no stop), and Cancel (Escape; a device's back button, `cancel` in its panel
 map, which the engine counts in `controllers`' `navigation`) is Back in one step from anywhere on a screen, whatever the
 screen's cursor or a value being changed is doing; a menu, a keyboard or a dropdown over the screen takes the Cancel
 first. The bar is entered with the list's cursor left on its row, for the actions on that row, by the third pane's control
@@ -175,7 +176,12 @@ for its content.
 
 ## The top bar
 
-From the left: Home (not on Home itself), Back (the same), the open apps' icon, where the musician is, the open Performance and its
+From the left: Back, Home and the open apps' icon, on every screen and never moving (#941): Back where there is nowhere
+to go back to and Home on Home are dimmed, not left out. Then the shortcuts (#942): an icon for each app the person chose
+in Settings' Top bar page, Performance and Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of
+app ids in order; an empty list, none), each opening its app as the switcher does, the Performance app where it was
+left, and drawn in the accent color while its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and
+Redo when folded) is drawn bare, with no button around it. Then where the musician is, the open Performance and its
 scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), the tempo
 (`transport.get`; a tap on it, or a press where the bar's cursor has the stop before its last, opens [the tempo popup](#the-tempo-popup))
 and the resource section. Everything right of the Performance has a fixed
@@ -299,8 +305,8 @@ Performance was opened meanwhile). A question or the text keyboard is answered f
 
 - **The button is the device's**, chosen in its [panel map](panel-map.schema.json), so there is no setting for it: on the
   FANTOM it is SINGLE TONE, whose own job on that keyboard is choosing a sound and which did nothing here.
-- **By touch** the way is the app switcher's icon and the row of the other app, the one the cursor starts on. The bar has no icon
-  of its own for this: at the FANTOM's scale one more folds the Setlist's Play into More.
+- **By touch** the way is the bar's Performance and Library shortcuts (#942), which are there unless the person took them
+  out, or the app switcher's icon and the row of the other app, the one the cursor starts on.
 
 ## Waits
 
@@ -574,7 +580,10 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   the automatic label back. The cells follow the master on pane 1's cursor, which goes back up out of the first one; Up and Down go
   by the panel's rows; a panel longer than its place scrolls with the cursor, and has the shared scroll bar. While Learn is on the
   strips show, as they are what it is told to play. Values come by `params.changed` (subscribed only while a cell shows a parameter)
-  and `controls.changed`; the meters are not asked while no strips show.
+  and `controls.changed`; the meters are not asked while no strips show. A control with one parameter target (not a relative one)
+  shows that parameter's own text and stands at its step, here, on the knob row's tiles and in the bar of the screen's knobs, as the
+  control popup does (issue #945, row.rs `lone`): each move of the control asks the parameter's `params.get`, then its `params.text`;
+  a percent until those come, and always for a control on several targets.
 - **Nothing is handed over to the JUCE app from here any more:** Edit is a top bar action and opens the
   Parts list in this UI (the footer's "Edit, knob banks, Learn: Oscairn app" button is gone). Not ported
   either: a part's pan and sends have no control in Play (the JUCE Play has none; the Part screen has
@@ -1099,7 +1108,8 @@ its place once it is chosen for it on Settings' Apps page. A launcher has no til
   names; any other goes to the launcher. Without touch the actions are the cursor's stops before the first tile.
 - **When it does not answer** (killed, hung, no memory for it) Home is the shell's own plain list of the apps, the person's view
   kept for later, and it is asked again every five seconds Home shows. The host starts one that keeps crashing three times a
-  minute at most. It never asks to let the next song go. The engine is another process: the sound goes on.
+  minute at most. It never asks to let the next song go. The engine is another process: the sound goes on. One that has
+  not answered yet since it was chosen or the engine came (as at boot) is starting, not gone: Home keeps the person's view.
 - On Windows no app runs as a program yet (#167): Home is the tiles, as it is wherever no launcher is installed.
 
 ## On a computer

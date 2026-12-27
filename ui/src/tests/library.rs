@@ -60,6 +60,13 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(items: Vec<Stored>) -> Rig {
+        let mut r = Rig::asked(items);
+        r.settle();
+        r
+    }
+
+    /// The screen opened, with nothing it asked answered yet.
+    pub fn asked(items: Vec<Stored>) -> Rig {
         let s = super::Screen::new();
         tall(&s.ui);
         let mut c = Library::new(&s.ui);
@@ -68,9 +75,7 @@ impl Rig {
         c.shown();
         let mut e = Fake::new(items);
         e.libraries = vec![("friend".into(), "A Friend's".into())];
-        let mut r = Rig { s, c, e, delayed: vec![], waiting: vec![], again: false };
-        r.settle();
-        r
+        Rig { s, c, e, delayed: vec![], waiting: vec![], again: false }
     }
 
     /// Answers what the screen asked, and what that made it ask, until it asks no more (a request to be asked later

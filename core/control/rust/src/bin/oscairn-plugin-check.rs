@@ -158,7 +158,6 @@ fn new_session() -> Res<Rig> {
     if OFFLINE.load(SeqCst) {
         s.set_offline(true)?;
     }
-    #[cfg(unix)]
     s.use_own_assets(); // no host lends a sample store to this process
     let audio = s.take_audio().ok_or("no audio half")?;
     Ok(Rig { audio, s })
