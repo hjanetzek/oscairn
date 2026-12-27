@@ -4,21 +4,24 @@
 // The plugin is a polyphonic CLAP instrument: each voice is a band-limited saw, detuned saw pair or
 // square with a pitch LFO, through a two-pole low-pass filter whose cutoff follows the amplitude
 // envelope. The Engine in sound-contexts-plugin.hpp and the voice-budget order in
-// voice-budget-plugin.hpp are ported alongside the Synth itself. The Rust SDK has no sound-contexts,
-// sound-snapshots or preset-discovery extension and no audio-ports activation, so this build has
-// one default context, no factory presets and all nine output buses active; its clap.state is the
-// same text snapshot the C++ build's sound-contexts state saves.
+// voice-budget-plugin.hpp are ported alongside the Synth itself; its sounds are the SDK's contexts
+// (oscairn.sound-contexts draft 5, oscairn.sound-snapshots with ring-out, one sound saved alone), its
+// factory presets are listed through CLAP preset discovery and prepared as sounds, and a sound on a bus
+// the host has not activated (clap.audio-ports-activation) plays into main. Its clap.state is the
+// C++ build's text snapshot of every sound.
 use oscairn_plugin::clap_sys::events::{CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_VOLUME};
 use oscairn_plugin::clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_STEPPED};
 use oscairn_plugin::sys::{
     oscairn_field, oscairn_role, oscairn_voice_budget_least, oscairn_widget, OSCAIRN_VOICE_BUDGET_LEGATO, OSCAIRN_VOICE_BUDGET_MONO,
     OSCAIRN_VOICE_BUDGET_SELECTED,
 };
+use oscairn_plugin::contexts::{Change, Contexts, Playing, Snapshot, Sound, SoundContexts, Sounds};
 use oscairn_plugin::{
-    AudioPort, Block, Descriptor, Event, Host, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceImportance,
-    VoiceNote,
+    Asset, AudioPort, Block, Declarations, Descriptor, Event, Host, Listing, Note, NotePort, Param, Params, Plugin, PresetLocation,
+    Presets, SoundParameter, Status, VoiceContext, VoiceImportance, VoiceNote,
 };
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::ffi::{c_char, c_int, c_uint, CStr};
 
 const CONTEXTS: usize = 8;
@@ -46,6 +49,40 @@ const STEPPED: [bool; 14] = [false, false, false, true, false, false, false, tru
 const UNITS: [&str; 14] = ["%", "%", "%", "", "cents", "Hz", "cents", "", "semitones", "", "s", "s", "%", "s"];
 const OSCILLATORS: [&str; 3] = ["Saw", "Detuned saws", "Square"];
 const WHEEL_TARGETS: [&str; 2] = ["Vibrato", "Off"];
+
+// Factory presets, inside the plugin: each sets these parameters (id, value) over the defaults.
+struct FactoryPreset {
+    name: &'static str,
+    key: &'static str,
+    values: &'static [(u32, f64)],
+}
+const FACTORY_PRESETS: [FactoryPreset; 5] = [
+    FactoryPreset { name: "Warm", key: "warm", values: &[(1, 0.15), (2, 0.7), (3, 0.5)] },
+    FactoryPreset { name: "Bright", key: "bright", values: &[(1, 0.9), (2, 0.7), (3, 0.5)] },
+    FactoryPreset { name: "Pressure swell", key: "pressure-swell", values: &[(1, 0.05), (2, 0.7), (3, 1.0)] },
+    FactoryPreset { name: "Detuned saws", key: "detuned-saws", values: &[(1, 0.65), (2, 0.5), (3, 0.5), (4, 1.0), (5, 7.0)] },
+    FactoryPreset { name: "Square vibrato", key: "square-vibrato", values: &[(1, 0.8), (2, 0.4), (3, 0.5), (4, 2.0), (6, 18.0), (7, 70.0)] },
+];
+
+pub struct Factory;
+impl Presets for Factory {
+    const ID: &'static CStr = c"org.oscairn.basic-synth.presets";
+    const NAME: &'static CStr = c"Basic Synth presets";
+    const VENDOR: &'static CStr = c"Oscairn";
+    const PLUGIN_ID: &'static CStr = c"org.oscairn.basic-synth";
+    fn declare(to: &mut Declarations) {
+        to.inside("Factory");
+    }
+    fn list(location: PresetLocation, to: &mut Listing) {
+        if location == PresetLocation::Plugin {
+            for p in &FACTORY_PRESETS {
+                if !to.add(p.name, Some(p.key)) {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 const KNOB: u32 = oscairn_widget::OSCAIRN_WIDGET_KNOB;
 const BUTTONS: u32 = oscairn_widget::OSCAIRN_WIDGET_BUTTONS;
@@ -256,34 +293,69 @@ const FREE_VOICE: Voice = Voice {
     low2: 0.0,
 };
 
-#[derive(Clone, Copy)]
-struct Patch {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Patch {
     values: [f64; 14],
     modulation: [f64; 14],
 }
 
 const DEFAULT_PATCH: Patch = Patch { values: DEFAULTS, modulation: [0.0; 14] };
 
-#[derive(Clone, Copy)]
-struct Context {
-    prepared: bool,
-    id: u32,
-    name: [u8; 64],
-    patch: Patch,
-    users: u32,
-    selected: u32,
-    voices: u32,
+impl Default for Patch {
+    fn default() -> Patch {
+        DEFAULT_PATCH
+    }
 }
 
-const EMPTY_CONTEXT: Context = Context {
-    prepared: false,
-    id: 0,
-    name: [0; 64],
-    patch: DEFAULT_PATCH,
-    users: 0,
-    selected: 0,
-    voices: 0,
-};
+/// The sounds as the host prepares them on the main thread (basic_synth.cpp's prepare, readPreset, readPatch
+/// and patchValues).
+pub struct SynthSounds(Arc<Contexts<Patch>>);
+
+impl Sounds for SynthSounds {
+    type Patch = Patch;
+    fn contexts(&self) -> &Contexts<Patch> {
+        &self.0
+    }
+    fn build(&self, values: &[SoundParameter], text: Option<&str>, base: Option<&Asset>) -> Result<Patch, String> {
+        if text.is_some() || base.is_some() {
+            return Err("the Basic Synth has no patch text".into());
+        }
+        if values.len() > DEFAULTS.len() {
+            return Err("too many parameters".into());
+        }
+        let mut patch = DEFAULT_PATCH;
+        let mut seen = [false; 14];
+        for v in values {
+            let i = (v.id as usize).wrapping_sub(1);
+            if i >= DEFAULTS.len() || seen[i] || !v.value.is_finite() {
+                return Err("unknown or repeated parameter".into());
+            }
+            if v.value < 0.0 || v.value > MAX[i] || (STEPPED[i] && v.value != v.value.round()) {
+                return Err("parameter value out of range".into());
+            }
+            seen[i] = true;
+            patch.values[i] = v.value;
+        }
+        Ok(patch)
+    }
+    fn preset(&self, location: PresetLocation, key: Option<&str>) -> Result<Patch, String> {
+        let preset = FACTORY_PRESETS.iter().find(|p| location == PresetLocation::Plugin && key == Some(p.key)).ok_or("no such preset")?;
+        let mut patch = DEFAULT_PATCH;
+        for &(id, value) in preset.values {
+            patch.values[id as usize - 1] = value;
+        }
+        Ok(patch)
+    }
+    fn read_snapshot(&self, bytes: &[u8]) -> Result<Snapshot<Patch>, String> {
+        parse_snapshot(bytes)
+    }
+    fn values(&self, patch: &Patch, out: &mut [SoundParameter]) -> usize {
+        for (i, o) in out.iter_mut().take(DEFAULTS.len()).enumerate() {
+            *o = SoundParameter { id: i as u32 + 1, value: patch.values[i] };
+        }
+        DEFAULTS.len()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -718,14 +790,6 @@ fn follow(value: f64, target: f64, control_glide: f64) -> f64 {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Snapshot {
-    used: [bool; CONTEXTS],
-    name: [[u8; 64]; CONTEXTS],
-    patch: [Patch; CONTEXTS],
-    selection: [u32; 16],
-}
-
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -849,7 +913,7 @@ fn parse_state_number(token: &[u8]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn parse_snapshot(data: &[u8]) -> Result<Snapshot, String> {
+fn parse_snapshot(data: &[u8]) -> Result<Snapshot<Patch>, String> {
     if data.len() > MAX_STATE_BYTES {
         return Err("state too large".into());
     }
@@ -858,20 +922,15 @@ fn parse_snapshot(data: &[u8]) -> Result<Snapshot, String> {
     if version != STATE_VERSION_TEXT {
         return Err("not an Oscairn Basic Synth snapshot".into());
     }
-    let mut snap = Snapshot {
-        used: [false; CONTEXTS],
-        name: [[0; 64]; CONTEXTS],
-        patch: [DEFAULT_PATCH; CONTEXTS],
-        selection: [0; 16],
-    };
+    let mut snap = Snapshot { sounds: (0..CONTEXTS).map(|_| None).collect(), selection: [0; 16] };
     for slot in 0..CONTEXTS {
         let used = p.unsigned(1).ok_or_else(|| "bad sound line".to_string())?;
         if used == 0 {
             continue;
         }
-        snap.used[slot] = true;
         let name = p.quoted_name().ok_or_else(|| "bad sound name".to_string())?;
-        snap.name[slot][..name.len()].copy_from_slice(&name);
+        let name = String::from_utf8(name).map_err(|_| "bad sound name".to_string())?;
+        let mut patch = DEFAULT_PATCH;
         let tokens = p.line_tokens().ok_or_else(|| "bad patch line".to_string())?;
         if tokens.len() != 14 && tokens.len() != 10 {
             return Err("wrong number of patch values".into());
@@ -881,18 +940,19 @@ fn parse_snapshot(data: &[u8]) -> Result<Snapshot, String> {
             if !value.is_finite() || value < 0.0 || value > MAX[i] || (STEPPED[i] && value != value.round()) {
                 return Err("patch value out of range".into());
             }
-            snap.patch[slot].values[i] = value;
+            patch.values[i] = value;
         }
+        snap.sounds[slot] = Some(Sound { name, patch });
     }
-    if !snap.used[0] {
+    if snap.sounds[0].is_none() {
         return Err("Default sound missing".into());
     }
     for ch in 0..16 {
         let slot = p.unsigned((CONTEXTS - 1) as u32).ok_or_else(|| "bad channel selection".to_string())?;
-        if !snap.used[slot as usize] {
+        if snap.sounds[slot as usize].is_none() {
             return Err("channel selects an unused sound".into());
         }
-        snap.selection[ch] = slot;
+        snap.selection[ch] = slot as usize;
     }
     p.skip_space();
     if p.pos != data.len() {
@@ -970,15 +1030,17 @@ fn write_quoted(out: &mut Vec<u8>, name: &[u8]) {
     out.push(b'"');
 }
 
-fn write_snapshot(contexts: &[Context; CONTEXTS], selected: &[u32; 16], out: &mut Vec<u8>) {
+// Every slot's sound, or None, and the slot each channel plays.
+type Saved = [Option<(String, Patch)>; CONTEXTS];
+
+fn write_snapshot(sounds: &Saved, selected: &[usize; 16], out: &mut Vec<u8>) {
     out.extend_from_slice(STATE_VERSION_TEXT);
     out.push(b'\n');
-    for c in contexts {
-        if c.prepared {
+    for sound in sounds {
+        if let Some((name, patch)) = sound {
             out.extend_from_slice(b"1 ");
-            let end = c.name.iter().position(|&b| b == 0).unwrap_or(c.name.len());
-            write_quoted(out, &c.name[..end]);
-            for v in c.patch.values {
+            write_quoted(out, name.as_bytes());
+            for v in patch.values {
                 out.push(b' ');
                 out.extend_from_slice(fmt_g17(v).as_bytes());
             }
@@ -998,13 +1060,13 @@ pub struct BasicSynth {
     sample_rate: f64,
     voices: [Voice; VOICES],
     notes_started: u64,
-    contexts: [Context; CONTEXTS],
-    selected: [u32; 16],
+    sounds: Arc<SynthSounds>,
+    playing: Playing<Patch>,
+    slot_voices: [u32; CONTEXTS], // each slot's sounding voices
     sustain_down: [bool; 16],
     channel_bend: [f64; 16],
     channel_mod_wheel: [f64; 16],
-    fading: [bool; CONTEXTS],
-    next_context: u32,
+    fading: [bool; CONTEXTS], // choked by ChokeRetiring, ringing out through the fading pair until its voices end
     choke_frames: u32,
     voice_limits: Limits,
     importance_report: RefCell<Importance>,
@@ -1013,7 +1075,6 @@ pub struct BasicSynth {
     steady_known: bool,
     steady_base: i64,
     control_glide: f64,
-    block_start: std::cell::Cell<bool>,
 }
 
 impl BasicSynth {
@@ -1038,19 +1099,13 @@ impl BasicSynth {
         let note = Note { id: v.note_id, port: 0, channel: v.channel, key: v.key };
         self.voices[index].active = false;
         let ctx = v.context as usize;
-        if ctx < CONTEXTS {
-            let c = &mut self.contexts[ctx];
-            if c.voices > 0 {
-                let previous = c.voices;
-                c.voices -= 1;
-                if previous == 1 {
-                    self.fading[ctx] = false;
-                }
-            }
-            if c.users > 0 {
-                c.users -= 1;
+        if self.slot_voices[ctx] > 0 {
+            self.slot_voices[ctx] -= 1;
+            if self.slot_voices[ctx] == 0 {
+                self.fading[ctx] = false;
             }
         }
+        self.playing.voice_ended(ctx);
         Some(note)
     }
 
@@ -1088,15 +1143,15 @@ impl BasicSynth {
     }
 
     fn candidate(&self, v: &Voice) -> Candidate {
-        let c = self.contexts[v.context as usize];
+        let slot = v.context as usize;
         let age_ms = if !self.steady_known || v.started_at < 0 {
             -1.0
         } else {
             (self.steady_base + i64::from(self.event_time) - v.started_at) as f64 * 1000.0 / self.voice_rate
         };
         Candidate {
-            context: c.id,
-            selected: c.selected != 0,
+            context: self.playing.id(slot),
+            selected: self.playing.is_selected(slot),
             held: v.held,
             ending: v.choke_length != 0,
             mono: false,
@@ -1148,13 +1203,14 @@ impl BasicSynth {
 
     fn keep_within_limits(&mut self) {
         for slot in 0..CONTEXTS {
-            let c = self.contexts[slot];
-            if c.users == 0 {
+            let selected = self.playing.is_selected(slot);
+            if !selected && self.slot_voices[slot] == 0 {
                 continue;
             }
-            let settings = self.voice_limits.of(c.id, c.selected != 0);
+            let id = self.playing.id(slot);
+            let settings = self.voice_limits.of(id, selected);
             while settings.limit != 0 && self.sounding(Some(slot)) > settings.limit {
-                let i = self.listed_victim(c.id);
+                let i = self.listed_victim(id);
                 if i < 0 {
                     break;
                 }
@@ -1170,30 +1226,50 @@ impl BasicSynth {
         }
     }
 
-    fn begin_block(&mut self, block: &Block) {
-        let offset = block.offset();
-        let steady = block.steady_time();
-        self.steady_known = steady >= 0;
-        self.steady_base = if steady >= 0 { steady - i64::from(offset) } else { -1 };
-        self.event_time = offset;
+    // basic_synth.cpp's selectedGlobally: a sound every channel plays sets the parameters, and the host hears it.
+    fn selected_globally(&mut self, slot: usize, block: &mut Block) {
+        let values = self.playing.patch(slot).map_or(DEFAULTS, |p| p.values);
+        for (i, &value) in values.iter().enumerate() {
+            let _ = block.send(&Event::Param { id: i as u32 + 1, value, note: Note::ANY }, 0);
+        }
+    }
+
+    // The Engine's applySelections: the selections and chokes the main thread queued.
+    fn apply_selections(&mut self, block: &mut Block) {
+        while let Some(change) = self.playing.next_change() {
+            match change {
+                Change::ChokeRetiring => {
+                    // Every retiring sound, before the selections queued after the request: its voices fade out.
+                    for v in &mut self.voices {
+                        if v.active && !self.playing.is_selected(v.context as usize) {
+                            self.fading[v.context as usize] = true;
+                            v.held = false;
+                            if v.choke_length == 0 {
+                                v.choke_length = self.choke_frames;
+                                v.choke_left = self.choke_frames;
+                            }
+                        }
+                    }
+                }
+                Change::Selected { slot, channel: None } => self.selected_globally(slot, block),
+                Change::Selected { .. } => {}
+            }
+        }
     }
 
     fn note_on(&mut self, note: Note, velocity: f64, block: &mut Block) {
         if note.port != 0 || note.channel < 0 || note.channel > 15 || note.key < 0 || note.key > 127 {
             return;
         }
-        let slot = self.selected[note.channel as usize] as usize;
-        if slot >= CONTEXTS {
-            return;
-        }
-        let c = self.contexts[slot];
-        let settings = self.voice_limits.of(c.id, c.selected != 0);
+        let slot = self.playing.slot(note.channel as usize);
+        let id = self.playing.id(slot);
+        let settings = self.voice_limits.of(id, self.playing.is_selected(slot));
         if settings.limit != 0 && self.sounding(Some(slot)) >= settings.limit {
-            let i = self.voice_victim(c.id, c.id);
+            let i = self.voice_victim(id, id);
             self.fade_out(i);
         }
         if self.voice_limits.limit != 0 && self.sounding(None) >= self.voice_limits.limit {
-            let i = self.voice_victim(c.id, OSCAIRN_VOICE_BUDGET_SELECTED);
+            let i = self.voice_victim(id, OSCAIRN_VOICE_BUDGET_SELECTED);
             self.fade_out(i);
         }
         let mut chosen: Option<usize> = None;
@@ -1213,7 +1289,7 @@ impl BasicSynth {
                 }
             }
             if fading_voice.is_none() {
-                let i = self.voice_victim(c.id, OSCAIRN_VOICE_BUDGET_SELECTED);
+                let i = self.voice_victim(id, OSCAIRN_VOICE_BUDGET_SELECTED);
                 if i >= 0 {
                     fading_voice = Some(i as usize);
                 }
@@ -1238,6 +1314,7 @@ impl BasicSynth {
         let started = self.notes_started;
         let started_at = if self.steady_known { self.steady_base + i64::from(self.event_time) } else { -1 };
         let channel = note.channel as usize;
+        let output_bus = self.playing.patch(slot).map_or(0.0, |p| p.values[7]) as u32;
         self.voices[index] = FREE_VOICE;
         let v = &mut self.voices[index];
         v.active = true;
@@ -1252,9 +1329,9 @@ impl BasicSynth {
         v.bend = self.channel_bend[channel];
         v.mod_wheel = self.channel_mod_wheel[channel];
         v.increment = 440.0 * 2.0_f64.powf((f64::from(note.key) - 69.0) / 12.0) / self.sample_rate;
-        v.output_bus = self.contexts[slot].patch.values[7] as u32;
-        self.contexts[slot].users += 1;
-        self.contexts[slot].voices += 1;
+        v.output_bus = output_bus;
+        self.playing.voice_started(channel);
+        self.slot_voices[slot] += 1;
     }
 
     fn matches(v: &Voice, id: i32, key: i16, channel: i16) -> bool {
@@ -1394,10 +1471,12 @@ impl BasicSynth {
         let mut changed = [false; CONTEXTS];
         for ch in 0..16 {
             if note.channel < 0 || note.channel == ch as i16 {
-                let slot = self.selected[ch] as usize;
-                if slot < CONTEXTS && !changed[slot] {
+                let slot = self.playing.slot(ch);
+                if !changed[slot] {
                     changed[slot] = true;
-                    self.contexts[slot].patch.values[index] = v;
+                    if let Some(p) = self.playing.patch_mut(slot) {
+                        p.values[index] = v;
+                    }
                 }
             }
         }
@@ -1417,10 +1496,12 @@ impl BasicSynth {
         let mut changed = [false; CONTEXTS];
         for ch in 0..16 {
             if note.channel < 0 || note.channel == ch as i16 {
-                let slot = self.selected[ch] as usize;
-                if slot < CONTEXTS && !changed[slot] {
+                let slot = self.playing.slot(ch);
+                if !changed[slot] {
                     changed[slot] = true;
-                    self.contexts[slot].patch.modulation[index] = amount;
+                    if let Some(p) = self.playing.patch_mut(slot) {
+                        p.modulation[index] = amount;
+                    }
                 }
             }
         }
@@ -1429,10 +1510,7 @@ impl BasicSynth {
     fn event(&mut self, event: &Event, block: &mut Block) {
         let flush = block.output_ports() == 0;
         if !flush {
-            self.begin_block(block);
-            if self.block_start.replace(false) {
-                self.keep_within_limits();
-            }
+            self.event_time = block.offset();
         }
         match *event {
             Event::Param { id, value, note } => self.apply_param_value(id, value, note, block),
@@ -1449,10 +1527,7 @@ impl BasicSynth {
 
     fn render(&mut self, block: &mut Block) {
         let frames = block.frames();
-        self.begin_block(block);
-        if self.block_start.replace(false) {
-            self.keep_within_limits();
-        }
+        self.event_time = block.offset();
         if frames == 0 {
             return;
         }
@@ -1470,7 +1545,7 @@ impl BasicSynth {
             if v.active && !copied[v.context as usize] {
                 let ctx = v.context as usize;
                 copied[ctx] = true;
-                let patch = self.contexts[ctx].patch;
+                let patch = self.playing.patch(ctx).copied().unwrap_or(DEFAULT_PATCH);
                 for p in 0..14 {
                     let sum = patch.values[p] + patch.modulation[p];
                     settings[ctx][p] = sum.clamp(0.0, MAX[p]);
@@ -1483,6 +1558,16 @@ impl BasicSynth {
                 release_coefficient[ctx] = if e[13] > 0.0 { (-1.0 / (e[13] * rate)).exp() } else { 0.0 };
             }
         }
+        // Each bus, or main where the host has not activated it; the sounds no channel plays ring out.
+        let mut bus_to = [0usize; 9];
+        for (bus, to) in bus_to.iter_mut().enumerate().skip(1) {
+            *to = if block.output_routed(bus) { bus } else { 0 };
+        }
+        let mut retiring = [false; CONTEXTS];
+        for (slot, r) in retiring.iter_mut().enumerate() {
+            *r = copied[slot] && !self.playing.is_selected(slot);
+        }
+        let ring_fading = self.fading;
         let mut pending = [(0u32, Note::ANY); VOICES];
         let mut pending_n = 0usize;
         let channel_bend = self.channel_bend;
@@ -1575,7 +1660,7 @@ impl BasicSynth {
                 v.low1 += g * (oscillator - v.low1);
                 v.low2 += g * (v.low1 - v.low2);
                 let bus = v.output_bus as usize;
-                let bus = if bus < 9 { bus } else { 0 };
+                let bus = if bus < 9 { bus_to[bus] } else { 0 };
                 mix[ctx][bus] += v.low2 * v.level * v.velocity * 0.35 * Self::amplitude(v, si as u32);
             }
             for bus in 0..9 {
@@ -1586,8 +1671,21 @@ impl BasicSynth {
                 let mut any = false;
                 for c in 0..CONTEXTS {
                     if mix[c][bus] != 0.0 {
-                        any = true;
-                        sum += (mix[c][bus] * levels[c]).tanh();
+                        let y = (mix[c][bus] * levels[c]).tanh();
+                        // A retiring sound's main output goes to the host's ring-out pair when it gave one.
+                        let rung = bus == 0
+                            && retiring[c]
+                            && block
+                                .ring_out(ring_fading[c])
+                                .map(|[left, right]| {
+                                    left[si] += y as f32;
+                                    right[si] += y as f32;
+                                })
+                                .is_some();
+                        if !rung {
+                            any = true;
+                            sum += y;
+                        }
                     }
                 }
                 if any {
@@ -1622,44 +1720,20 @@ impl BasicSynth {
         }
     }
 
-    fn apply_snapshot(&mut self, snap: Snapshot, params: &Params) -> Result<(), String> {
-        let needed = snap.used.iter().filter(|&&u| u).count();
-        let extra = needed.saturating_sub(1) as u32;
-        if extra > u32::MAX - self.next_context {
-            return Err("sound ids exhausted".into());
+    // A loaded snapshot counts every voice as ended (Playing::restore); end ours without unpinning.
+    fn restored(&mut self, params: &Params) {
+        for v in &mut self.voices {
+            v.active = false;
         }
-        self.reset_voices();
-        for slot in 0..CONTEXTS {
-            let used = snap.used[slot];
-            self.contexts[slot] = EMPTY_CONTEXT;
-            self.contexts[slot].prepared = used;
-            if used {
-                self.contexts[slot].patch = snap.patch[slot];
-                self.contexts[slot].name = snap.name[slot];
-                self.contexts[slot].id = if slot == 0 {
-                    0
-                } else {
-                    let id = self.next_context;
-                    self.next_context += 1;
-                    id
-                };
-            }
-        }
-        self.selected = snap.selection;
-        for ch in 0..16 {
-            let slot = self.selected[ch] as usize;
-            if slot < CONTEXTS {
-                self.contexts[slot].users += 1;
-                self.contexts[slot].selected |= 1u32 << ch;
-            }
-        }
+        self.slot_voices = [0; CONTEXTS];
         self.fading = [false; CONTEXTS];
-        let first = self.selected[0] as usize;
-        for i in 0..14 {
-            let _ = params.set((i + 1) as u32, self.contexts[first].patch.values[i]);
+        self.sustain_down = [false; 16];
+        self.channel_bend = [0.0; 16];
+        self.channel_mod_wheel = [0.0; 16];
+        let values = self.playing.patch(self.playing.slot(0)).map_or(DEFAULTS, |p| p.values);
+        for (i, &value) in values.iter().enumerate() {
+            let _ = params.set(i as u32 + 1, value);
         }
-        self.block_start.set(true);
-        Ok(())
     }
 }
 
@@ -1668,7 +1742,7 @@ impl Plugin for BasicSynth {
         id: c"org.oscairn.basic-synth",
         name: c"Oscairn Basic Synth",
         vendor: c"Oscairn",
-        version: c"0.3.1",
+        version: c"0.3.2",
         description: c"A small polyphonic subtractive synth for tests and demos",
         url: c"https://github.com/oscairn/oscairn",
         features: &[c"instrument", c"synthesizer", c"stereo"],
@@ -1693,26 +1767,26 @@ impl Plugin for BasicSynth {
     const VOICE_BUDGET: bool = true;
     const VOICE_IMPORTANCE: bool = true;
     const HONORS_VOLUME: bool = true;
+    const PORT_ACTIVATION: bool = true;
+    const SOUND_CONTEXTS: bool = true;
+    const PRESET_CONTEXTS: bool = true;
+    const SOUND_SNAPSHOTS: bool = true;
+    const RING_OUT: bool = true;
+    const SAVES_SOUNDS: bool = true;
 
     fn new(_host: Host) -> Self {
-        let mut contexts = [EMPTY_CONTEXT; CONTEXTS];
-        contexts[0].prepared = true;
-        contexts[0].users = 16;
-        contexts[0].selected = 65535;
-        let mut name = [0u8; 64];
-        name[..7].copy_from_slice(b"Default");
-        contexts[0].name = name;
+        let (contexts, playing) = Contexts::new(CONTEXTS, DEFAULT_PATCH);
         BasicSynth {
             sample_rate: 48000.0,
             voices: [FREE_VOICE; VOICES],
             notes_started: 0,
-            contexts,
-            selected: [0; 16],
+            sounds: Arc::new(SynthSounds(contexts)),
+            playing,
+            slot_voices: [0; CONTEXTS],
             sustain_down: [false; 16],
             channel_bend: [0.0; 16],
             channel_mod_wheel: [0.0; 16],
             fading: [false; CONTEXTS],
-            next_context: 1,
             choke_frames: 144,
             voice_limits: EMPTY_LIMITS,
             importance_report: RefCell::new(Importance::new()),
@@ -1721,7 +1795,6 @@ impl Plugin for BasicSynth {
             steady_known: false,
             steady_base: -1,
             control_glide: 1.0 - (-1.0 / 240.0_f64).exp(),
-            block_start: std::cell::Cell::new(true),
         }
     }
 
@@ -1729,12 +1802,27 @@ impl Plugin for BasicSynth {
         self.sample_rate = rate;
         self.set_sample_rate(rate);
         self.reset_voices();
-        self.block_start.set(true);
     }
 
     fn reset(&mut self) {
         self.reset_voices();
-        self.block_start.set(true);
+    }
+
+    fn sound_contexts(&self) -> Option<Arc<dyn SoundContexts>> {
+        Some(self.sounds.clone())
+    }
+
+    // At a block's start (and a flush): the queued selections, then, with audio to render, the voice limits.
+    fn begin_block(&mut self, block: &mut Block) {
+        self.apply_selections(block);
+        if block.output_ports() == 0 {
+            return;
+        }
+        let steady = block.steady_time();
+        self.steady_known = steady >= 0;
+        self.steady_base = if steady >= 0 { steady - i64::from(block.offset()) } else { -1 };
+        self.event_time = block.offset();
+        self.keep_within_limits();
     }
 
     fn event(&mut self, event: &Event, block: &mut Block) {
@@ -1746,19 +1834,36 @@ impl Plugin for BasicSynth {
     }
 
     fn status(&self, _input_silent: bool) -> Status {
-        self.block_start.set(true);
         Status::Continue
     }
 
-    // The state is the C++ plugin's own bytes, with no crate container.
+    // The state is the C++ plugin's own bytes, with no crate container: every sound, and what each channel plays.
     fn save_state(&self, _params: &Params, out: &mut Vec<u8>) -> bool {
-        write_snapshot(&self.contexts, &self.selected, out);
+        let mut sounds = Saved::default();
+        let selection = self.playing.save(|slot, name, patch| sounds[slot] = Some((name.to_owned(), *patch)));
+        write_snapshot(&sounds, &selection, out);
         true
     }
 
     fn load_foreign(&mut self, body: &[u8], params: &Params) -> Result<(), String> {
-        let snap = parse_snapshot(body)?;
-        self.apply_snapshot(snap, params)
+        self.playing.restore(parse_snapshot(body)?)?;
+        self.restored(params);
+        Ok(())
+    }
+
+    // One sound as a whole snapshot of its own: its Default, on every channel and the main output.
+    fn save_sound(&self, id: u32, out: &mut Vec<u8>) -> bool {
+        let Some(at) = self.playing.find(id) else { return false };
+        let mut sounds = Saved::default();
+        self.playing.save(|slot, name, patch| {
+            if slot == at {
+                let mut patch = *patch;
+                patch.values[7] = 0.0; // its Output bus: Main
+                sounds[0] = Some((name.to_owned(), patch));
+            }
+        });
+        write_snapshot(&sounds, &[0; 16], out);
+        true
     }
 
     fn value_to_text(id: u32, value: f64) -> Result<String, ()> {
@@ -1842,7 +1947,7 @@ impl Plugin for BasicSynth {
     }
 }
 
-oscairn_plugin::entry!(BasicSynth);
+oscairn_plugin::entry!(BasicSynth; presets = Factory);
 
 fn parse_text(param: &Param, text: &CStr) -> Option<f64> {
     let id = param.id;

@@ -147,7 +147,8 @@ fn it_draws_at_the_daws_size_while_shown() {
     r.close();
 }
 
-/// Keys and the pointer reach the screens, and the DAW keeps its own keys.
+/// Keys and the pointer reach the screens, and the DAW keeps its own keys. The thin wrapper (#954) has no Home, Switcher
+/// or Settings: Escape on Library goes to Play, Escape on Play stays on Play.
 #[test]
 fn events_reach_the_screens() {
     let mut r = Rig::new(false);
@@ -158,27 +159,25 @@ fn events_reach_the_screens() {
     for own in [" ", "a", "1", ""] {
         assert!(!key(&r.editor.shared, &r.editor.ui, own.into(), Stroke::Down), "{own:?} is the DAW's");
     }
+    // Escape on the Library goes to Play, not Home.
     let library = r.picture().2;
     assert!(r.key(Key::Escape, Stroke::Down) && r.key(Key::Escape, Stroke::Up));
-    until("Escape shows Home", || r.picture().2 != library);
-    // The first tile, by Home's keys, then by a click.
-    assert!(r.key(Key::Home, Stroke::Down) && r.key(Key::Home, Stroke::Up));
-    assert!(r.key(Key::Return, Stroke::Down) && r.key(Key::Return, Stroke::Up));
+    until("Escape on Library goes to Play", || r.picture().2 != library);
     r.front("oscairn.performance");
+    // Escape on Play stays on Play (the root in embedded mode).
     r.key(Key::Escape, Stroke::Down);
     r.key(Key::Escape, Stroke::Up);
+    std::thread::sleep(Duration::from_millis(200));
+    r.front("oscairn.performance");
+    // Text is typed: every key is the UI's, until that ends.
     let click = |x: f64, y: f64| {
         for what in [Pointer::Move, Pointer::Down(PointerEventButton::Left), Pointer::Up(PointerEventButton::Left)] {
             pointer(&r.editor.ui, what, x * r.editor.scale, y * r.editor.scale);
         }
     };
-    click(1000., 120.); // the last tile
-    r.front("oscairn.settings");
-    r.key(Key::Escape, Stroke::Down);
-    r.key(Key::Escape, Stroke::Up);
-    click(600., 120.);
+    // Switch to Library through the shell on the editor's thread, then type in the search field.
+    let _ = r.editor.ui.send(Box::new(|_| crate::shell::go_in(0, crate::shell::Screen::Library)));
     r.front("oscairn.library");
-    // Text is typed: every key is the UI's, until that ends.
     click(640., 76.); // the search field
     until("the search field is typed in", || r.editor.shared.typing.load(Relaxed));
     let empty = r.picture().2;
@@ -322,7 +321,7 @@ fn in_a_windows_window() {
             let library = r.picture().2;
             SendMessageW(child, WM_KEYDOWN, 0x1b, 1); // Escape
             SendMessageW(child, WM_KEYUP, 0x1b, 1);
-            until("Escape shows Home", || r.picture().2 != library);
+            until("Escape on Library goes to Play", || r.picture().2 != library);
             r.editor.resize(1000, 700);
             r.shows(1000, 700);
             r.editor.show(false);

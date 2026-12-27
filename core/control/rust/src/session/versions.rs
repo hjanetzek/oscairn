@@ -838,12 +838,17 @@ fn played(host: &Host) -> Option<PluginVersion> {
 pub struct MixedVersions {
     pub format: String,
     pub id: String,
+    pub name: String,
     pub versions: Vec<String>,
+    /// The newest version claims to open the oldest's state (RFC 0043).
+    pub claimed: bool,
+    pub sound_changes: String,
 }
 
 impl Session {
     /// `Session::sessionStatus`'s mixedVersions (RFC 0043): the versions compared as `older` does, so 1 and 1.0 are one.
     pub(super) fn mixed_versions(&self) -> Vec<MixedVersions> {
+        use super::packages_read::{store_folder, stored_identity};
         let mut plugins: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for p in self.nodes.keys().filter_map(|&n| played(&self.graph.node(n)?.host)) {
             let versions = plugins.entry((p.format, p.id)).or_default();
@@ -852,7 +857,17 @@ impl Session {
                 versions.insert(at, p.version);
             }
         }
-        plugins.into_iter().filter(|(_, v)| v.len() > 1).map(|((format, id), versions)| MixedVersions { format, id, versions }).collect()
+        plugins
+            .into_iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|((format, id), versions)| {
+                let name = versions.last().and_then(|v| store_folder(&format, &id, v).ok()).map(|f| stored_identity(&f).name).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+                let oldest = PluginVersion { format: format.clone(), id: id.clone(), version: versions.first().cloned().unwrap_or_default() };
+                let newest = versions.last().cloned().unwrap_or_default();
+                let (claimed, sound_changes) = self.version_claim(&oldest, &newest).ok().flatten().map_or((false, String::new()), |c| (true, c.sound_changes));
+                MixedVersions { format, id, name, versions, claimed, sound_changes }
+            })
+            .collect()
     }
 
     /// `Session::useVersion`: move the open Performance's nodes to a newer installed plugin version.

@@ -39,6 +39,8 @@ pub struct Profile {
     pub scale: f64,
     /// screens[0].topBar: what the top bar's resource section shows.
     pub top_bar: MeterSettings,
+    /// screens[0].topBar.iconSpacing: the space between the top bar's icons in design units (#961); 0: the bar's own gap.
+    pub bar_spacing: f32,
     /// compute.memory in bytes; 0 when the profile does not say.
     pub memory: u64,
     /// The apps Home offers; none: every one (a computer).
@@ -70,6 +72,8 @@ pub struct Profile {
     pub updates: bool,
     /// `clock`: what tells the device the time; the top bar shows it only where something does.
     pub clock: Clock,
+    /// The UI is a DAW plugin's editor (embed.rs): one Performance, no Home, Setlist, Recorder or device settings.
+    pub embedded: bool,
 }
 
 /// What tells a device the time (the profile's `clock`).
@@ -121,6 +125,7 @@ impl Profile {
             frame_rate: screen["frameRate"].as_u64().map(|f| f.min(1000) as u32),
             scale: screen_scale(screen),
             top_bar: crate::settings::over(MeterSettings::default(), &screen["topBar"]),
+            bar_spacing: screen["topBar"]["iconSpacing"].as_f64().map_or(0., |v| v.clamp(0., 64.)) as f32, // the schema's maximum
             memory: doc["compute"]["memory"].as_u64().unwrap_or(0).min(1 << 24) << 20,
             apps: doc["apps"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
             text_on_screen: screen["textEntry"] == "onScreen",
@@ -138,6 +143,7 @@ impl Profile {
                 _ => Clock::None,
             },
             updates: doc["install"]["update"] == "bundle-swap",
+            embedded: false,
         })
     }
 
@@ -197,6 +203,9 @@ mod tests {
         assert!(Profile::parse("[]").is_err() && Profile::parse("{").is_err());
         let p = Profile::parse(r#"{"format":"oscairn.profile","screens":[{"topBar":{"cpu":"bar","ram":"none"}}]}"#).unwrap();
         assert_eq!(p.top_bar, MeterSettings { cpu: Show::Bar, ram: Show::None });
+        // The top bar's icon spacing (#961): what is asked, within the schema's 0 to 64; odd, none.
+        let spacing = |v: &str| Profile::parse(&format!(r#"{{"format":"oscairn.profile","screens":[{{"topBar":{{"iconSpacing":{v}}}}}]}}"#)).unwrap().bar_spacing;
+        assert_eq!([spacing("16"), spacing("1e9"), spacing("-5"), spacing("\"wide\"")], [16., 64., 0., 0.]);
     }
 
     #[test]

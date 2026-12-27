@@ -29,7 +29,7 @@ fn on_setlist(name: &str) -> Fixture {
     f.engine.answer(); // session.hello
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(2); // Setlist
-    f.serve(12, &content());
+    f.serve(13, &content());
     f
 }
 
@@ -344,7 +344,7 @@ fn play_keeps_the_open_performance_and_shows_the_chip() {
     f.engine.answer(); // session.hello
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(2); // Setlist, to choose from
-    f.serve(12, &content());
+    f.serve(13, &content());
     shell::goto(shell::Screen::Play);
     // The connection's requests, answered as an engine does, until it is quiet.
     while let Some(request) = f.engine.try_request(Duration::from_millis(150)) {
@@ -490,7 +490,7 @@ fn a_long_name_is_cut_and_moves_nothing() {
     assert!(chip > 0. && chip <= pill / 2. + 0.5, "the chip {chip} of the title's {pill}");
     shots(&mut f, "loading-long-name", (100, 0, 600, 56));
     // And with the keyboard's narrowest bar's neighbors: a short name takes only its own width.
-    bar.set_loading("Loading Dusk".into());
+    bar.set_loading("Loading A".into()); // short enough beside Panic's icon too (#960)
     f.screen.frame();
     assert!(ui.get_loading_width() < chip);
     assert_eq!(place(&ui), before);

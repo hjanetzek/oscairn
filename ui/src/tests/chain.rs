@@ -12,7 +12,7 @@ use crate::client::Error;
 pub(super) fn marks_graph() -> serde_json::Value {
     json!({
         "nodes": [
-            {"id": 1, "name": "Rhodes", "plugin": {"name": "Surge XT"}, "audioInputs": [], "audioOutputs": [{"channels": 2}], "noteInputs": 1, "noteOutputs": 0, "enabled": true},
+            {"id": 1, "name": "Rhodes", "plugin": {"name": "Synth"}, "audioInputs": [], "audioOutputs": [{"channels": 2}], "noteInputs": 1, "noteOutputs": 0, "enabled": true},
             {"id": 2, "name": "Chorus", "plugin": {"name": "Chorus"}, "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}], "noteInputs": 0, "noteOutputs": 0, "enabled": false},
             {"id": 3, "name": "Scope", "plugin": {"name": "Scope"}, "audioInputs": [{"channels": 2}], "audioOutputs": [], "noteInputs": 0, "noteOutputs": 0, "enabled": true},
         ],

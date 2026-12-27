@@ -193,6 +193,7 @@ struct Instance<P: Plugin> {
     reset_pending: AtomicBool, // a reset came while Inner was held: done at the next block
     beside: OnceLock<Beside>,
     active: [AtomicU64; 2],        // the input and output ports the host activated, a bit each
+    routed: AtomicU64,             // the output ports the host has set active and not since inactive
     ring_out: AtomicPtr<*mut f32>, // the next process call's ring-out channels, or null
     inner: UnsafeCell<Inner<P>>,
 }
@@ -294,6 +295,7 @@ unsafe fn create_with<P: Plugin>(host: *const clap_host, desc: *const clap_plugi
         reset_pending: AtomicBool::new(false),
         beside: OnceLock::new(),
         active: [const { AtomicU64::new(!0) }; 2],
+        routed: AtomicU64::new(0),
         ring_out: AtomicPtr::new(null_mut()),
         inner: UnsafeCell::new(Inner { plugin, rate: 48000.0, max_frames: 0 }),
     }));
@@ -575,13 +577,15 @@ pub(crate) unsafe fn decode(h: &clap_event_header, params: &Params, clamp_first:
             let e = get::<clap_event_note>(h)?;
             let n = note(e.note_id, e.port_index, e.channel, e.key);
             match h.type_ {
+                CLAP_EVENT_NOTE_ON if !e.velocity.is_finite() => return None,
                 CLAP_EVENT_NOTE_ON => Event::NoteOn { note: n, velocity: e.velocity },
-                CLAP_EVENT_NOTE_OFF => Event::NoteOff { note: n, velocity: e.velocity },
+                CLAP_EVENT_NOTE_OFF => Event::NoteOff { note: n, velocity: if e.velocity.is_finite() { e.velocity } else { 0.0 } },
                 _ => Event::Choke(n),
             }
         }
         CLAP_EVENT_NOTE_EXPRESSION => {
             let e = get::<clap_event_note_expression>(h)?;
+            if !e.value.is_finite() { return None; }
             Event::Expression { note: note(e.note_id, e.port_index, e.channel, e.key), kind: e.expression_id, value: e.value }
         }
         CLAP_EVENT_PARAM_VALUE => {
@@ -672,6 +676,7 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
             target_space: s.beside.get().and_then(|b| b.target),
             ring_out,
             active: [s.active[0].load(Relaxed), s.active[1].load(Relaxed)],
+            routed: s.routed.load(Relaxed),
         };
         plugin.begin_block(&mut block);
         if P::EVENTS_BEFORE_RENDER {
@@ -954,7 +959,12 @@ unsafe extern "C" fn params_flush<P: Plugin>(p: *const clap_plugin, input: *cons
             target_space: s.beside.get().and_then(|b| b.target),
             ring_out: None,
             active: [!0; 2],
+            routed: 0,
         };
+        // A flush is a boundary between blocks too: the selections queued since the last block take effect first.
+        if let (true, Some(plugin)) = (P::SOUND_CONTEXTS, g.as_mut().and_then(|g| g.plugin.as_mut())) {
+            plugin.begin_block(&mut block);
+        }
         for i in 0..events.1 {
             let Some(h) = events.get(i) else { continue };
             match g.as_mut().and_then(|g| g.plugin.as_mut()) {
@@ -1244,11 +1254,13 @@ unsafe extern "C" fn ports_set_active<P: Plugin>(p: *const clap_plugin, input: b
         return false;
     }
     // SAFETY: as init.
-    let mask = &unsafe { Instance::<P>::of(p) }.active[usize::from(!input)];
-    if active {
-        mask.fetch_or(1 << index, Relaxed);
-    } else {
-        mask.fetch_and(!(1 << index), Relaxed);
+    let s = unsafe { Instance::<P>::of(p) };
+    for mask in std::iter::once(&s.active[usize::from(!input)]).chain((!input).then_some(&s.routed)) {
+        if active {
+            mask.fetch_or(1 << index, Relaxed);
+        } else {
+            mask.fetch_and(!(1 << index), Relaxed);
+        }
     }
     true
 }
@@ -1640,5 +1652,105 @@ mod tests {
         assert!(run());
         assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2);
         assert!(output.iter().all(|x| x.to_bits() == 0));
+    }
+
+    #[test]
+    fn default_accepts_rate_rejects_non_finite_and_non_positive() {
+        use crate::{Descriptor, Plugin};
+        struct Bare;
+        impl Plugin for Bare {
+            const DESCRIPTOR: Descriptor = Descriptor { id: c"test", name: c"T", ..Descriptor::DEFAULT };
+            fn new(_: Host) -> Self { Bare }
+            fn render(&mut self, _: &mut Block) {}
+        }
+        assert!(Bare::accepts_rate(48000.0));
+        assert!(Bare::accepts_rate(44100.0));
+        assert!(Bare::accepts_rate(1.0));
+        assert!(!Bare::accepts_rate(f64::NAN));
+        assert!(!Bare::accepts_rate(f64::INFINITY));
+        assert!(!Bare::accepts_rate(f64::NEG_INFINITY));
+        assert!(!Bare::accepts_rate(0.0));
+        assert!(!Bare::accepts_rate(-48000.0));
+        assert!(!Bare::accepts_rate(-0.0));
+    }
+
+    fn note_header(type_: u16) -> clap_event_note {
+        clap_event_note {
+            header: clap_event_header {
+                size: std::mem::size_of::<clap_event_note>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_,
+                flags: 0,
+            },
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.0,
+        }
+    }
+
+    fn expression_header(value: f64) -> clap_event_note_expression {
+        clap_event_note_expression {
+            header: clap_event_header {
+                size: std::mem::size_of::<clap_event_note_expression>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_: CLAP_EVENT_NOTE_EXPRESSION,
+                flags: 0,
+            },
+            expression_id: CLAP_NOTE_EXPRESSION_VOLUME,
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 60,
+            value,
+        }
+    }
+
+    #[test]
+    fn non_finite_note_on_velocity_is_dropped() {
+        let params = Params::new(&[]);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut e = note_header(CLAP_EVENT_NOTE_ON);
+            e.velocity = bad;
+            // SAFETY: the header is a stack-local event of the right size and type.
+            let result = unsafe { decode(&e.header, &params, false) };
+            assert!(result.is_none(), "NoteOn with {bad} velocity must be dropped");
+        }
+        let mut e = note_header(CLAP_EVENT_NOTE_ON);
+        e.velocity = 0.8;
+        // SAFETY: as above.
+        let result = unsafe { decode(&e.header, &params, false) };
+        assert!(matches!(result, Some(Event::NoteOn { velocity, .. }) if velocity == 0.8));
+    }
+
+    #[test]
+    fn non_finite_note_off_velocity_is_clamped_to_zero() {
+        let params = Params::new(&[]);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut e = note_header(CLAP_EVENT_NOTE_OFF);
+            e.velocity = bad;
+            // SAFETY: the header is a stack-local event of the right size and type.
+            let result = unsafe { decode(&e.header, &params, false) };
+            assert!(matches!(result, Some(Event::NoteOff { velocity, .. }) if velocity == 0.0),
+                "NoteOff with {bad} velocity must pass through with velocity 0.0");
+        }
+    }
+
+    #[test]
+    fn non_finite_note_expression_is_dropped() {
+        let params = Params::new(&[]);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = expression_header(bad);
+            // SAFETY: the header is a stack-local event of the right size and type.
+            let result = unsafe { decode(&e.header, &params, false) };
+            assert!(result.is_none(), "Expression with {bad} must be dropped");
+        }
+        let e = expression_header(1.0);
+        // SAFETY: as above.
+        let result = unsafe { decode(&e.header, &params, false) };
+        assert!(matches!(result, Some(Event::Expression { value, .. }) if value == 1.0));
     }
 }

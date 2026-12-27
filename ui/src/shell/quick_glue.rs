@@ -67,10 +67,15 @@ impl App {
         self.quick = does;
     }
 
+    /// All notes off (the bar's Panic, #960, and quick settings' row): every note let go and every plugin taking notes reset.
+    pub(super) fn panic(&mut self) {
+        self.send(Request::Quick, "notes.panic", json!({}));
+    }
+
     pub(super) fn quick_do(&mut self, what: Quick) {
         match what {
             Quick::Failed => self.go(Screen::Parts),
-            Quick::NotesOff => self.send(Request::Quick, "notes.panic", json!({})),
+            Quick::NotesOff => self.panic(),
             Quick::Stop => self.send(Request::Quick, "transport.set", json!({"playing": false})),
             Quick::Level(level) => {
                 let pan = self.last_graph["master"]["pan"].as_f64().unwrap_or(0.);

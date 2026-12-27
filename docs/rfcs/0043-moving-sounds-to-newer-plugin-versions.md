@@ -36,8 +36,8 @@ Checked when built and tested; the sections below say how.
       old version's build must be here for the claim to count)
 - [ ] 3. Moving the open Performance's parts (`parts.useVersion`) and the mixed-versions line (#179)
       (`parts.useVersion` and `session.status`'s `mixedVersions` built 2026-11-27; the Parts view's
-      line is not, nor the line for a part loaded from a locked Sound; a node sharing an instance
-      is refused rather than moved)
+      mixed-versions line and **Use X for all** built 2026-12-27 (#179); not built: the line for a
+      part loaded from a locked Sound; a node sharing an instance is refused rather than moved)
 - [ ] 4. Comparing the two versions by audition (`audition.start`'s `versions`, `audition.switch`) (#181)
       (the engine's part built 2026-12-03: side `b` is the tried item moved as `parts.useVersion`
       moves it, the claim needed; side `a` what it set aside; keeping on side `a` stops; the budget
@@ -64,6 +64,9 @@ Checked when built and tested; the sections below say how.
       and an audition's set-aside Performance keep the builds they hold, `keptBy` `undo` and
       `audition`, built 2026-12-03, #185)
 - [ ] 7. The offers: the Library, the Catalog's **Update sounds using this**, the Setlist's scope (#185)
+      (the Library item menu's **Use X Y**, the Catalog's offer after an install, and the Setlist's
+      **Update** tool with setlist scope built 2026-12-27 in the Rust UI; each opens a `versions.plan`,
+      shows the plan, and Cancel changes nothing)
 - [x] 8. A version that is not here (#893, [below](#when-the-version-is-not-here)): a newer one that
       sounds the same plays in its place, `plugins.compatibilityReport` and `plugins.upgradeItems`,
       a read-only library's sounds at a chosen version, Settings' **Plugins** page, the question

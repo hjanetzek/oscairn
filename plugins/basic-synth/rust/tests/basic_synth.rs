@@ -5,6 +5,7 @@
 use oscairn_plugin::clap_sys::audio_buffer::clap_audio_buffer;
 use oscairn_plugin::clap_sys::entry::clap_plugin_entry;
 use oscairn_plugin::clap_sys::events::*;
+use oscairn_plugin::clap_sys::ext::audio_ports_activation::{clap_plugin_audio_ports_activation, CLAP_EXT_AUDIO_PORTS_ACTIVATION};
 use oscairn_plugin::clap_sys::ext::params::{
     clap_plugin_params, clap_param_info, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM,
     CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_STEPPED,
@@ -274,6 +275,18 @@ impl Instance {
         }
     }
 
+    fn set_active(&self, port: u32, active: bool) -> bool {
+        // SAFETY: as params; the call CLAP allows between blocks.
+        unsafe {
+            let p = &*self.plugin;
+            let x = (p.get_extension.expect("get_extension"))(self.plugin, CLAP_EXT_AUDIO_PORTS_ACTIVATION.as_ptr().cast())
+                .cast::<clap_plugin_audio_ports_activation>()
+                .as_ref()
+                .expect("audio-ports-activation extension");
+            (x.set_active.expect("set_active"))(self.plugin, false, port, active, 32)
+        }
+    }
+
     fn value(&self, id: u32) -> Option<f64> {
         let params = self.params();
         let mut value = f64::NAN;
@@ -488,16 +501,26 @@ fn modes_buses_rates_and_note_paths() {
             assert_eq!(synth.process(&mut out, &mut ev, 64), CLAP_PROCESS_CONTINUE);
             assert!(out.iter().all(|c| c.iter().take(64).all(|x| x.is_finite())));
         }
-        // Every output bus carries its sound when selected.
-        for bus in 0..9 {
-            let mut ev = [
-                param_event(0, 8, f64::from(bus)),
-                note_event(CLAP_EVENT_NOTE_ON, 0, 48, 0.9, 0, 10 + bus),
-                note_event(CLAP_EVENT_NOTE_OFF, 8, 48, 0.0, 0, 10 + bus),
-            ];
-            assert_eq!(synth.process(&mut out, &mut ev, 64), CLAP_PROCESS_CONTINUE);
-            let peak = out[bus as usize * 2].iter().take(64).fold(0.0f32, |a, b| a.max(b.abs()));
-            assert!(peak > 0.0, "bus {bus} produced sound at {rate}");
+        // A bus the host has not activated plays into main; once activated, it carries its sound.
+        for activated in [false, true] {
+            for bus in 0..9 {
+                if activated {
+                    assert!(synth.set_active(bus, true));
+                }
+                for c in &mut out {
+                    c.fill(0.0);
+                }
+                let mut ev = [
+                    param_event(0, 8, f64::from(bus)),
+                    note_event(CLAP_EVENT_NOTE_ON, 0, 48, 0.9, 0, 10 + bus as i32),
+                    note_event(CLAP_EVENT_NOTE_OFF, 8, 48, 0.0, 0, 10 + bus as i32),
+                ];
+                assert_eq!(synth.process(&mut out, &mut ev, 64), CLAP_PROCESS_CONTINUE);
+                let peak = |port: u32| out[port as usize * 2].iter().take(64).fold(0.0f32, |a, b| a.max(b.abs()));
+                let to = if activated { bus } else { 0 };
+                assert!(peak(to) > 0.0, "bus {bus} produced sound on port {to} at {rate}");
+                assert!(bus == 0 || activated || peak(bus) == 0.0, "bus {bus} plays into main until activated");
+            }
         }
         // Sustain pedal holds a released key, then the pedal releases it; choke fades a voice.
         let mut ev = [

@@ -10,6 +10,9 @@ use crate::switcher::{Entry, Outcome, Switcher};
 impl App {
     /// Opens the switcher, or puts it away when it is open. A question or the text keyboard is answered first.
     pub(super) fn switch_apps(&mut self) {
+        if self.embedded {
+            return;
+        }
         // Under an app's surface on the device's compositor (#263) nobody would see it: this UI comes back first.
         #[cfg(unix)]
         if self.app_in_front() {
@@ -139,7 +142,11 @@ impl App {
     }
 
     /// Home from the bar: in an app's window, Home is the window beside it, brought forward, and the app window stays.
+    /// Not in embedded mode: there is no Home.
     pub(super) fn bar_home(&mut self) {
+        if self.embedded {
+            return;
+        }
         if self.id == 0 || !crate::windows::front_home() {
             self.go(Screen::Home);
         }

@@ -138,8 +138,8 @@ out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1)
 check "or from the profile's file" "echo \"\$out\" | grep -q 'setsid env OSCAIRN_AUDIO_THREAD_CORES=2,3 oscairn-engine-run'"
 out=$(OSCAIRN_AUDIO_THREAD_CORES=1-3 "$bundle/oscairn-fantom-start" --dry-run 2>&1)
 check "the environment's first" "echo \"\$out\" | grep -q 'setsid env OSCAIRN_AUDIO_THREAD_CORES=1-3 oscairn-engine-run'"
-out=$(OSCAIRN_WORKER_BUDGET_US=2000 OSCAIRN_WORKER_EXTRA_BLOCK=org.oscairn.analog,org.oscairn.sampler "$bundle/oscairn-fantom-start" --dry-run 2>&1)
-check "the worker budget and extra block from the environment, handed to the engine" "echo \"\$out\" | grep -q 'setsid env OSCAIRN_AUDIO_THREAD_CORES=2,3 OSCAIRN_WORKER_BUDGET_US=2000 OSCAIRN_WORKER_EXTRA_BLOCK=org.oscairn.analog,org.oscairn.sampler oscairn-engine-run'"
+out=$(OSCAIRN_WORKER_BUDGET_US=2000 OSCAIRN_WORKER_EXTRA_BLOCK=org.oscairn.va,org.oscairn.sampler "$bundle/oscairn-fantom-start" --dry-run 2>&1)
+check "the worker budget and extra block from the environment, handed to the engine" "echo \"\$out\" | grep -q 'setsid env OSCAIRN_AUDIO_THREAD_CORES=2,3 OSCAIRN_WORKER_BUDGET_US=2000 OSCAIRN_WORKER_EXTRA_BLOCK=org.oscairn.va,org.oscairn.sampler oscairn-engine-run'"
 printf "OSCAIRN_WORKER_BUDGET_US='2400'\nOSCAIRN_WORKER_EXTRA_BLOCK='org.oscairn.fm'\n" >> "$bundle/etc/default/oscairn-engine"
 out=$("$bundle/oscairn-fantom-start" --dry-run 2>&1)
 check "or from the profile's file" "echo \"\$out\" | grep -q 'OSCAIRN_WORKER_BUDGET_US=2400 OSCAIRN_WORKER_EXTRA_BLOCK=org.oscairn.fm oscairn-engine-run'"
@@ -163,8 +163,8 @@ check "OSCAIRN_SHARING handed to the engine" "echo \"\$out\" | grep -q 'OSCAIRN_
 echo "OSCAIRN_PLUGIN_HOSTS='3'" >> "$bundle/etc/default/oscairn-engine"
 out=$("$bundle/oscairn-fantom-start" --dry-run --engine-only 2>&1)
 check "OSCAIRN_PLUGIN_HOSTS from the profile's file" "echo \"\$out\" | grep -q 'OSCAIRN_WORKER_SPIN_US=200 OSCAIRN_PLUGIN_HOSTS=3 oscairn-engine-run'"
-out=$(OSCAIRN_PLUGIN_HOSTS=0 OSCAIRN_OWN_HOST=org.oscairn.analog "$bundle/oscairn-fantom-start" --dry-run --engine-only 2>&1)
-check "or 0 from the environment, a worker per instance to compare; OSCAIRN_OWN_HOST after it" "echo \"\$out\" | grep -q 'OSCAIRN_WORKER_SPIN_US=200 OSCAIRN_PLUGIN_HOSTS=0 OSCAIRN_OWN_HOST=org.oscairn.analog oscairn-engine-run'"
+out=$(OSCAIRN_PLUGIN_HOSTS=0 OSCAIRN_OWN_HOST=org.oscairn.va "$bundle/oscairn-fantom-start" --dry-run --engine-only 2>&1)
+check "or 0 from the environment, a worker per instance to compare; OSCAIRN_OWN_HOST after it" "echo \"\$out\" | grep -q 'OSCAIRN_WORKER_SPIN_US=200 OSCAIRN_PLUGIN_HOSTS=0 OSCAIRN_OWN_HOST=org.oscairn.va oscairn-engine-run'"
 echo "OSCAIRN_WORKER_REST='0'" >> "$bundle/etc/default/oscairn-engine"
 out=$("$bundle/oscairn-fantom-start" --dry-run --engine-only 2>&1)
 check "OSCAIRN_WORKER_REST from the profile's file, last" "echo \"\$out\" | grep -q 'OSCAIRN_PLUGIN_HOSTS=3 OSCAIRN_WORKER_REST=0 oscairn-engine-run'"

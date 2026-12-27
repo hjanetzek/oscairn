@@ -76,6 +76,16 @@ struct Fix {
     nodes: Vec<u64>,
 }
 
+/// A plugin the open Performance plays at two or more versions (RFC 0043 step 3).
+#[derive(Clone, Debug, PartialEq)]
+struct Mixed {
+    plugin: Value,
+    name: String,
+    versions: Vec<String>,
+    claimed: bool,
+    sound_changes: String,
+}
+
 /// How a plugin of a chain is drawn: by its role, as the JUCE chip's colors say it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Role {
@@ -159,6 +169,8 @@ enum Tool {
     AddBus,
     /// The newer version played in place of the one that is not here (`Screen::fix`).
     Use,
+    /// Use the newest version for all parts of a mixed-versions plugin (RFC 0043 step 3).
+    UseAll,
 }
 
 /// The ones always there (`Screen::tools`).
@@ -392,6 +404,8 @@ pub struct Screen {
     failures: Vec<(u64, String, String)>,
     /// What could play the missing ones, as the engine last said.
     fixes: Vec<Fix>,
+    /// Plugins the open Performance plays at two or more versions (RFC 0043 step 3).
+    mixed: Vec<Mixed>,
     /// What the shared budget took from each part: notes stolen, notes cut.
     given: HashMap<u32, (u64, u64)>,
     stop: Option<Stop>,
@@ -403,6 +417,8 @@ pub struct Screen {
     off: f32,
     /// The refusal of the last edit, or what a button that goes nowhere yet says.
     said: String,
+    /// Which question is open: false for the missing-plugin question, true for the mixed-versions question.
+    asking_mixed: bool,
     /// The slider a finger is on: the part and the cell. The engine's own values for it wait.
     held: Option<(u32, usize)>,
     rows: Rc<VecModel<PartRowData>>,
@@ -425,6 +441,8 @@ impl Screen {
             inputs: vec![],
             failures: vec![],
             fixes: vec![],
+            mixed: vec![],
+            asking_mixed: false,
             given: HashMap::new(),
             stop: None,
             editing: false,
@@ -525,6 +543,31 @@ impl Screen {
                     self.out.push((Request::Fixes, "plugins.compatibilityReport", json!({"open": true})));
                 }
                 // The cursor on a button that went is on the last one left.
+                if let Some(Stop::Tool(t)) = self.stop {
+                    self.stop = Some(Stop::Tool(t.min(self.tools().len() - 1)));
+                }
+                changed = true;
+            }
+        }
+        if let Some(list) = status["mixedVersions"].as_array() {
+            let mixed: Vec<Mixed> = list
+                .iter()
+                .filter_map(|m| {
+                    let format = m["format"].as_str()?.to_string();
+                    let id = m["id"].as_str()?.to_string();
+                    let name = m["name"].as_str().unwrap_or_default().to_string();
+                    let versions: Vec<String> = m["versions"].as_array()?.iter().filter_map(Value::as_str).map(String::from).collect();
+                    (versions.len() > 1).then(|| Mixed {
+                        plugin: json!({"format": format, "id": id, "version": versions[0]}),
+                        name: if name.is_empty() { id.clone() } else { name },
+                        versions,
+                        claimed: m["claimed"] == true,
+                        sound_changes: m["soundChanges"].as_str().unwrap_or_default().into(),
+                    })
+                })
+                .collect();
+            if mixed != self.mixed {
+                self.mixed = mixed;
                 if let Some(Stop::Tool(t)) = self.stop {
                     self.stop = Some(Stop::Tool(t.min(self.tools().len() - 1)));
                 }
@@ -634,6 +677,9 @@ impl Screen {
             tools.extend(self.fix().map(|_| Tool::Use));
             tools.push(Tool::Page(Page::Missing));
         }
+        if self.mixed.iter().any(|m| m.claimed) {
+            tools.push(Tool::UseAll);
+        }
         tools
     }
 
@@ -658,8 +704,36 @@ impl Screen {
         Outcome::Ask(format!("Use {} {}?", f.name, f.to), message, vec![format!("Use {}", f.to), self.missing_label(), "Not now".into()])
     }
 
-    /// The answer to `ask_use`.
+    /// The question before a claimed mixed-versions plugin is aligned to its newest version.
+    fn ask_use_all(&mut self) -> Outcome {
+        let Some(m) = self.mixed.iter().find(|m| m.claimed) else { return Outcome::Stay };
+        let newest = m.versions.last().cloned().unwrap_or_default();
+        let how = if m.sound_changes.is_empty() {
+            "Its publisher says it sounds the same.".to_string()
+        } else {
+            format!("Its publisher says it may sound different: {}", m.sound_changes)
+        };
+        let versions = m.versions.iter().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let message = format!("{} {} are both loaded. {how}", m.name, versions);
+        self.asking_mixed = true;
+        Outcome::Ask(format!("Use {} {} for all?", m.name, newest), message, vec![format!("Use {newest}"), "Not now".into()])
+    }
+
+    /// The answer to `ask_use` or `ask_use_all`.
     pub fn noticed(&mut self, choice: Option<usize>) -> Outcome {
+        if self.asking_mixed {
+            self.asking_mixed = false;
+            if let Some(m) = self.mixed.iter().find(|m| m.claimed) {
+                if choice == Some(0) {
+                    let newest = m.versions.last().cloned().unwrap_or_default();
+                    let params = json!({"plugin": m.plugin, "to": newest});
+                    self.said = format!("Loading {newest}...");
+                    self.out.push((Request::Use(newest), "parts.useVersion", params));
+                    self.show();
+                }
+            }
+            return Outcome::Stay;
+        }
         match (choice, self.fix()) {
             (Some(0), Some(f)) => {
                 let (to, params) = (f.to.clone(), json!({"plugin": f.plugin, "to": f.to}));
@@ -673,10 +747,14 @@ impl Screen {
         Outcome::Stay
     }
 
-    /// The failure that is shown, as the JUCE view's message line says it.
+    /// The failure or the mixed-versions line, as the JUCE view's message line says it.
     fn message(&self) -> String {
         if !self.said.is_empty() {
             return self.said.clone();
+        }
+        if let Some(m) = self.mixed.first() {
+            let versions = m.versions.iter().map(String::as_str).collect::<Vec<_>>().join(" and ");
+            return format!("{} {} are both loaded", m.name, versions);
         }
         let Some((node, name, reason)) = self.failures.first() else { return String::new() };
         match self.fixes.iter().find(|f| f.nodes.contains(node)) {
@@ -832,6 +910,7 @@ impl Screen {
                         Tool::Page(Page::Missing) => self.missing_label().into(),
                         Tool::Page(p) => p.name().into(),
                         Tool::Use => format!("Use {}", self.fix().map_or("", |f| f.to.as_str())).into(),
+                        Tool::UseAll => self.mixed.iter().find(|m| m.claimed).map_or(SharedString::new(), |m| format!("Use {} for all", m.versions.last().map_or("", String::as_str)).into()),
                         Tool::AddPart => "+ Part".into(),
                         Tool::AddBus => "+ Bus".into(),
                     },
@@ -969,6 +1048,7 @@ impl Screen {
             Some(Tool::AddBus) => self.add(true),
             Some(Tool::Page(p)) => return Outcome::Page(*p),
             Some(Tool::Use) => return self.ask_use(),
+            Some(Tool::UseAll) => return self.ask_use_all(),
             _ => {}
         }
         Outcome::Stay

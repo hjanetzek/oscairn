@@ -43,6 +43,8 @@ pub enum Sure {
     DeleteBank,
     /// A copy onto a taken slot (the editor bar's Copy).
     ReplaceSlot(usize, usize),
+    /// The version plan dialog: Move or Cancel (RFC 0043 step 7).
+    VersionPlan,
 }
 
 /// The most banks a setlist holds (docs/setlist-format.md).
@@ -192,6 +194,20 @@ impl Screen {
     /// The answer to a question: the first choice is the one asked about.
     pub fn noticed(&mut self, choice: Option<usize>) {
         let what = self.notice_for.take();
+        // The version plan dialog: Move (0) starts the move; anything else cancels.
+        if matches!(what, Some(Sure::VersionPlan)) {
+            if choice == Some(0) {
+                if let Some(plan) = self.plan.as_mut() {
+                    let params = crate::library::version_plan::move_params_from_ctx(plan);
+                    plan.phase = crate::library::version_plan::Phase::Moving;
+                    self.out.push((Request::VersionStart, "versions.move", params));
+                    self.say("Moving...");
+                }
+            } else {
+                self.plan = None;
+            }
+            return;
+        }
         if choice != Some(0) {
             return;
         }

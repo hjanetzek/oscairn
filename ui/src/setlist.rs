@@ -167,6 +167,12 @@ pub enum Request {
     Prepare(Vec<String>),
     /// Which of these folders the engine holds ready.
     Warmth(Vec<String>),
+    /// plugins.compatibilityReport: which library items can move to a newer version (RFC 0043 step 7).
+    Compat,
+    /// versions.plan or versions.move started: returns {job}.
+    VersionStart,
+    /// versions.job: polling a plan or move in progress.
+    VersionPoll(u64),
 }
 
 /// A request to send: what it is for, its method and parameters.
@@ -262,6 +268,10 @@ pub struct Screen {
     rows: Rc<VecModel<SlotData>>,
     state_file: Option<PathBuf>,
     restore: Option<(String, Option<usize>)>,
+    /// Which library items can move to a newer plugin version (RFC 0043 step 7).
+    upgrades: Vec<crate::library::version_plan::UpgradeInfo>,
+    /// A version plan or move in progress.
+    plan: Option<crate::library::version_plan::PlanCtx>,
     /// Requests for the shell to send.
     pub out: Vec<Out>,
     /// What it has to say (why a slot did not open, a refusal), for the shell to show.
@@ -384,6 +394,8 @@ impl Screen {
             rows,
             state_file,
             restore,
+            upgrades: vec![],
+            plan: None,
             out: vec![],
             said: None,
             import: false,
@@ -403,6 +415,7 @@ impl Screen {
         self.reread_wanted = false;
         self.ahead_connected();
         self.reread();
+        self.out.push((Request::Compat, "plugins.compatibilityReport", json!({"open": false})));
     }
 
     fn ask_performances(&mut self) {
@@ -523,6 +536,11 @@ impl Screen {
                     }
                     Request::Warmth(_) => {} // the marks stay as they were
                     Request::Setlists | Request::Performances if e.code == crate::client::BUSY => self.reread_wanted = true,
+                    Request::VersionStart | Request::VersionPoll(_) => {
+                        self.plan = None;
+                        self.say(crate::client::refusal(&e));
+                    }
+                    Request::Compat => {} // the upgrades stay as they were
                     _ => {
                         self.pending = None;
                         self.focus = None;
@@ -609,6 +627,18 @@ impl Screen {
             }
             Request::Warmth(folders) => self.warmth(&folders, &r),
             Request::Prepare(_) => {} // taken above
+            Request::Compat => {
+                self.upgrades = crate::library::version_plan::parse_compat(&r);
+            }
+            Request::VersionStart => {
+                if let Some(job) = r["job"].as_u64() {
+                    if let Some(plan) = self.plan.as_mut() {
+                        plan.job = job;
+                    }
+                    self.out.push((Request::VersionPoll(job), "versions.job", json!({"job": job})));
+                }
+            }
+            Request::VersionPoll(_) => self.version_polled(&r),
         }
     }
 
@@ -1088,11 +1118,15 @@ impl Screen {
         self.step(by);
     }
 
-    /// The screen's own actions the top bar carries: Play, which opens Play, and Edit.
+    /// The screen's own actions the top bar carries: Play, which opens Play, Edit, and Update (when upgrades are available).
     pub fn bar_tools(&self) -> Vec<crate::topbar::Tool> {
         let mut edit = crate::topbar::Tool::new("Edit");
         edit.on = self.editing;
-        vec![crate::topbar::Tool::new("Play"), edit]
+        let mut tools = vec![crate::topbar::Tool::new("Play"), edit];
+        if !self.upgrades.is_empty() && self.setlist.is_some() {
+            tools.push(crate::topbar::Tool::new("Update"));
+        }
+        tools
     }
 
     /// The Performance's library ID in the slot playing, as the JUCE Setlist sends it to Play.
@@ -1129,6 +1163,57 @@ impl Screen {
     /// Requests for the engine still to answer that the musician waits on: a slot opening.
     pub fn waits(request: &Request) -> bool {
         matches!(request, Request::Load(_) | Request::Get(_))
+    }
+
+    // ---- version plan (RFC 0043 step 7) ----
+
+    /// The Update tool pressed: start a plan for the first upgradeable plugin, scoped to this setlist.
+    pub fn update_tool(&mut self) {
+        let Some(setlist) = self.setlist.as_ref() else { return };
+        let Some(upgrade) = self.upgrades.first() else { return };
+        let id = setlist.id.clone();
+        use crate::library::version_plan;
+        let params = version_plan::plan_params(upgrade, serde_json::json!({"setlist": id}));
+        self.plan = Some(version_plan::PlanCtx {
+            plugin: serde_json::json!({"format": &upgrade.format, "id": &upgrade.id, "version": &upgrade.version}),
+            to: upgrade.to.clone(),
+            name: upgrade.name.clone(),
+            job: 0,
+            phase: version_plan::Phase::Planning,
+            movable: vec![],
+            summary: version_plan::PlanSummary { sound_changes: upgrade.sound_changes.clone(), ..Default::default() },
+        });
+        self.out.push((Request::VersionStart, "versions.plan", params));
+        self.say(format!("Checking {}...", upgrade.name));
+        self.show();
+    }
+
+    fn version_polled(&mut self, result: &serde_json::Value) {
+        use crate::library::version_plan;
+        let Some(plan) = self.plan.as_mut() else { return };
+        let action = match plan.phase {
+            version_plan::Phase::Planning => version_plan::plan_reply(plan, result),
+            version_plan::Phase::Moving => version_plan::move_reply(plan, result),
+            _ => return,
+        };
+        match action {
+            version_plan::PlanAction::Poll(job) => {
+                self.out.push((Request::VersionPoll(job), "versions.job", serde_json::json!({"job": job})));
+            }
+            version_plan::PlanAction::ShowPlan(title, message, choices) => {
+                self.notice = Some((title, message, choices));
+                self.notice_for = Some(manage::Sure::VersionPlan);
+            }
+            version_plan::PlanAction::Done(msg) => {
+                self.say(msg);
+                self.plan = None;
+            }
+            version_plan::PlanAction::Failed(msg) => {
+                self.say(msg);
+                self.plan = None;
+            }
+        }
+        self.show();
     }
 }
 

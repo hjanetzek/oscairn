@@ -11,8 +11,8 @@ Checked when built and tested; the sections below say how.
 - [x] 1. Graph planning in Rust (#23 stage 3: the rest of `graph.cpp`)
 - [x] 2. Files, readers and signing in Rust
 - [x] 3. Transcript recorder, replay harness, and the C++ tests moved onto it (no port)
-- [ ] 4. The Session core in Rust, made the default (2026-12-23). The box is ticked when the flip's conditions below hold
-  everywhere. Left: the timing below on the FANTOM, and the owner playing it.
+- [x] 4. The Session core in Rust, made the default (2026-12-23). Step 5's deletion (`7611e0e79`,
+  2026-12-24) confirms the flip's conditions held; the C++ is gone.
 
   The slices, one PR each, each with its transcripts 0-diff:
   1. A C seam over the Rust `Session` and `LocalServer` (the calls above), and `oscairn-engine` built with

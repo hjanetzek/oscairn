@@ -440,12 +440,12 @@ fn the_view_toggle_switches_to_the_generated_editor() {
     let mut p = open(&mut s, vec![detailed()]);
     assert_eq!(pages(ui), ["Operators"]);
     let tools = p.bar_tools();
-    assert_eq!((tools.len(), tools[0].label.as_str(), tools[0].on), (1, "Generated editor", false));
-    p.tool(0);
+    assert_eq!((tools.len(), tools[1].label.as_str(), tools[1].on), (2, "Generated editor", false));
+    p.tool(1);
     assert_eq!(pages(ui), ["Master", "Out", "Filter", "OP1", "OP2"]);
-    assert!(p.bar_tools()[0].on);
+    assert!(p.bar_tools()[1].on);
     assert_eq!(ui.global::<crate::GridState>().get_message(), "", "chosen, not a fault: no line");
-    p.tool(0);
+    p.tool(1);
     assert_eq!(pages(ui), ["Operators"]);
 }
 
@@ -458,9 +458,9 @@ fn the_bar_takes_the_plugins_panel_mapping_up() {
     let mut p = open(&mut s, vec![detailed()]);
     let message = || ui.global::<crate::GridState>().get_message().to_string();
     p.set_part(10);
-    assert_eq!(p.bar_tools().iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), ["+ Morph", "Generated editor", "Take up", "Assign"]);
+    assert_eq!(p.bar_tools().iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Default", "+ Morph", "Generated editor", "Take up", "Assign"]);
     p.out.clear();
-    p.tool(2);
+    p.tool(3);
     assert_eq!(std::mem::take(&mut p.out), vec![(Request::TakeUp(2), "assignments.takeUp", json!({"part": 10, "node": 2}))]);
     assert_eq!(pages(ui), ["Operators"], "the view is not toggled");
     p.reply(Request::TakeUp(2), Ok(json!({"added": 9})));
@@ -471,8 +471,8 @@ fn the_bar_takes_the_plugins_panel_mapping_up() {
     p.reply(Request::TakeUp(2), Err(refused));
     assert!(message().contains("not in this part"), "{}", message());
     // The other actions keep their places.
-    p.tool(1);
-    assert!(p.bar_tools()[1].on);
+    p.tool(2);
+    assert!(p.bar_tools()[2].on);
     p.open_local("PART", &detailed());
     p.set_part(10);
     assert!(p.bar_tools().iter().all(|t| t.label != "Take up" && t.label != "Assign"));
@@ -487,13 +487,13 @@ fn the_bar_assigns_the_cursors_parameter_to_a_control() {
     let message = || ui.global::<crate::GridState>().get_message().to_string();
     p.set_part(10);
     p.out.clear();
-    p.tool(3);
+    p.tool(4);
     assert_eq!((p.out.len(), message().as_str()), (0, "Move the cursor to the value to assign"));
     for _ in 0..4 {
         p.act(crate::nav::Action::Move { pane: None, by: 1 }); // past the tabs, onto a tile
     }
     p.out.clear();
-    p.tool(3);
+    p.tool(4);
     let (request, method, params) = std::mem::take(&mut p.out).pop().expect("the controls are asked for");
     let Request::Assignable(2, param) = request else { panic!("{request:?}") };
     assert_eq!((method, params), ("assignments.controls", json!({"part": 10})));
@@ -528,7 +528,7 @@ fn the_bar_has_the_parts_two_versions_and_the_place_between_them() {
         let mut s = Screen::new();
         let ui = &s.ui.clone_strong();
         let mut p = open(&mut s, layouts);
-        let label = |p: &crate::params::Screen| p.bar_tools()[0].label.clone();
+        let label = |p: &crate::params::Screen| p.bar_tools()[1].label.clone();
         let place = |p: &crate::params::Screen| p.morph_place().unwrap_or_default();
         p.graph(&morph_graph(0.5, 1));
         assert!(p.morph_place().is_none() && p.bar_tools().iter().all(|t| !t.label.contains("Morph")), "a page that knows no part has none");
@@ -536,7 +536,7 @@ fn the_bar_has_the_parts_two_versions_and_the_place_between_them() {
         p.graph(&json!({"nodes": [], "controls": []}));
         p.out.clear();
         assert_eq!(label(&p), "+ Morph");
-        p.tool(0);
+        p.tool(1);
         assert_eq!(std::mem::take(&mut p.out), vec![(Request::Morph(2), "controls.addMorph", json!({"part": 10}))]);
         assert!(p.take_menu().is_none());
         assert!(p.reply(Request::Morph(2), Ok(json!({"control": 3}))), "the graph is read again");
@@ -550,13 +550,13 @@ fn the_bar_has_the_parts_two_versions_and_the_place_between_them() {
         }
 
         // The same versions: nothing to copy. B is ticked, as is its place.
-        p.tool(0);
+        p.tool(1);
         let (title, items) = p.take_menu().unwrap();
         assert_eq!(title, "Morph: A and B are the same");
         let rows: Vec<_> = items.iter().map(|i| (i.label.as_str(), i.enabled, i.tick)).collect();
         assert_eq!(rows, [("Edit A", true, Some(false)), ("Edit B", true, Some(true)), ("Position", true, None), ("Copy A to B", false, None), ("Copy B to A", false, None), ("Remove, keep what plays", true, None)]);
         p.graph(&morph_graph(0.3, 2));
-        p.tool(0);
+        p.tool(1);
         let (title, items) = p.take_menu().unwrap();
         assert_eq!(title, "Morph: 2 parameters differ");
         assert!(items.iter().all(|i| i.enabled));
