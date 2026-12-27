@@ -22,7 +22,7 @@ fn info(ui: &Shell) -> Vec<(bool, String)> {
 fn graph() -> serde_json::Value {
     json!({
         "nodes": [
-            {"id": 1, "name": "Rhodes", "plugin": {"name": "Surge XT"}, "audioInputs": [], "audioOutputs": [{"channels": 2}], "noteInputs": 1, "noteOutputs": 0, "enabled": true},
+            {"id": 1, "name": "Rhodes", "plugin": {"name": "Synth"}, "audioInputs": [], "audioOutputs": [{"channels": 2}], "noteInputs": 1, "noteOutputs": 0, "enabled": true},
             {"id": 2, "name": "Chorus", "plugin": {"name": "Chorus"}, "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}], "noteInputs": 0, "noteOutputs": 0, "enabled": false},
         ],
         "parts": [{"id": 10, "name": "Keys", "level": 0.5, "pan": 0.0, "mute": false, "solo": false, "chain": [2, 1], "bus": 0, "sends": [], "from": {"sound": "s1", "name": "Warm Rhodes", "modified": false},
