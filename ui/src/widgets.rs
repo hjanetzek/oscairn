@@ -50,7 +50,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
 /// The contract's inputs (API 1): what the host sets on a widget that declares them, in this order the models of
 /// `Contract`, then `focused` and `selected`. The widgets guide's tables (docs/layout-widgets.md) are checked against these.
-pub const INPUTS: [&str; 7] = ["values", "texts", "steps", "waiting", "data", "focused", "selected"];
+pub const INPUTS: [&str; 8] = ["values", "texts", "steps", "waiting", "data", "names", "focused", "selected"];
 /// The callbacks a widget calls, which the host acts on.
 pub const OUTPUTS: [&str; 5] = ["set", "begin", "end", "select", "choose"];
 /// The callbacks the host calls on a widget that declares them: a knob on an `adjust` stop, a press on a stop.
@@ -1039,6 +1039,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     if instance_items(&alone).is_some_and(foreign_item) {
         return Err("an element the widget API does not allow".into());
     }
+    alone.contract.set_names(&(0..job.params).map(|i| format!("Parameter {}", i + 1)).collect::<Vec<_>>());
     alone.checked_frame()?;
     let texts = vec![TRIAL_TEXT.to_string(); job.params];
     let steps = vec![128; job.params];
@@ -1070,6 +1071,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
 /// time; more of it when a layout of many slow widgets matters.
 fn repaints_whole(definition: &ComponentDefinition, job: &Job, left: &mut Duration) -> Result<Option<usize>, String> {
     let mut alone = Alone::new(definition, job.params, job.feeds, job.size, job.scale)?;
+    alone.contract.set_names(&(0..job.params).map(|i| format!("Parameter {}", i + 1)).collect::<Vec<_>>());
     let texts = vec![TRIAL_TEXT.to_string(); job.params];
     let (steps, waiting) = (vec![0; job.params], vec![-1.; job.params]);
     let mut values = vec![0.3; job.params];
@@ -1355,6 +1357,7 @@ struct Contract {
     steps: Rc<RowTrackedModel>,
     waiting: Rc<RowTrackedModel>,
     data: Rc<RowTrackedModel>,
+    names: Rc<RowTrackedModel>,
     /// The feeds in `data`, each a model of its own: new numbers redraw only what reads them.
     feeds: Vec<Rc<RowTrackedModel>>,
 }
@@ -1376,6 +1379,7 @@ impl Contract {
             steps: RowTrackedModel::filled(Value::Number(0.), params),
             waiting: RowTrackedModel::filled(Value::Number(-1.), params),
             data,
+            names: RowTrackedModel::filled(Value::String("".into()), params),
             feeds,
         }
     }
@@ -1384,14 +1388,18 @@ impl Contract {
         self.declared.iter().any(|d| d == name)
     }
 
+    fn set_names(&self, to: &[String]) {
+        self.names.put_strings(to);
+    }
+
     /// The inputs bound to a new instance, its `Theme` the host's (the library's own without a window).
     fn bind(&self, instance: &ComponentInstance, ui: Option<(&Shell, &[(String, String)])>) {
-        for (name, m) in INPUTS.into_iter().zip([&self.values, &self.texts, &self.steps, &self.waiting, &self.data]) {
+        for (name, m) in INPUTS.into_iter().zip([&self.values, &self.texts, &self.steps, &self.waiting, &self.data, &self.names]) {
             if self.has(name) {
                 let _ = instance.set_property(name, model(m));
             }
         }
-        for name in &INPUTS[5..] {
+        for name in &INPUTS[6..] {
             if self.has(name) {
                 let _ = instance.set_property(name, Value::Number(-1.));
             }
@@ -1579,9 +1587,10 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize, feeds: usize, palette: Vec<(String, String)>) -> Live {
+    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize, feeds: usize, palette: Vec<(String, String)>, names: Vec<String>) -> Live {
         let key = ready.key.clone();
         let contract = Contract::new(&ready.definition, params, feeds);
+        contract.set_names(&names);
         let stops = RefCell::new(ready.stops.clone());
         let inner = Rc::new(Inner {
             ready,
@@ -2322,6 +2331,9 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         }
     }
     let mut left = Duration::from_secs(1);
+    type CheckKey = (String, String, usize, (u32, u32), usize, usize);
+    type CheckResult = Result<(Vec<Stop>, Option<usize>, Vec<(String, String)>), String>;
+    let mut checked: HashMap<CheckKey, CheckResult> = HashMap::new();
     for (path, w) in found {
         let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
         let (source, component) = (text("source"), text("component"));
@@ -2341,16 +2353,20 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
             continue;
         }
         let size = check_size(&doc, w);
-        let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
-        let job = Job { page: None, key, folder: folder.clone(), size, scale: 1., params, feeds: feeds_of(w), choices: choices_of(&doc, w) };
-        let outcome = compile_widget_for(&folder, file, component, params).and_then(|(d, served)| {
-            // What a trial refuses is said at the component's line, its stops' at theirs.
-            let root = d.root_component().root_element.clone();
-            let listed = root.borrow().binding("stops").and_then(|b| place(&*b, &served));
-            let own = element_place(&root, &served).unwrap_or_default();
-            let stops = guard("trial", || trial(&d, &job)).map_err(|why| format!("{}{why}", listed.filter(|_| why.starts_with("stop ")).unwrap_or(own)))?;
-            let whole = guard("trial", || repaints_whole(&d, &job, &mut left))?;
-            Ok((stops, whole, fixed_colors(&served)))
+        let feeds = feeds_of(w);
+        let choices = choices_of(&doc, w);
+        let ck = (file.to_string(), component.to_string(), params, size, feeds, choices);
+        let outcome = checked.entry(ck).or_insert_with(|| {
+            let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
+            let job = Job { page: None, key, folder: folder.clone(), size, scale: 1., params, feeds, choices };
+            compile_widget_for(&folder, file, component, params).and_then(|(d, served)| {
+                let root = d.root_component().root_element.clone();
+                let listed = root.borrow().binding("stops").and_then(|b| place(&*b, &served));
+                let own = element_place(&root, &served).unwrap_or_default();
+                let stops = guard("trial", || trial(&d, &job)).map_err(|why| format!("{}{why}", listed.filter(|_| why.starts_with("stop ")).unwrap_or(own)))?;
+                let whole = guard("trial", || repaints_whole(&d, &job, &mut left))?;
+                Ok((stops, whole, fixed_colors(&served)))
+            })
         });
         match outcome {
             Err(why) => lines.push(format!("FAIL: {at}: {why}")),

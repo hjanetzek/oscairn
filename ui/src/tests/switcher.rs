@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The app switcher on the shell (#274, switcher.rs): opened from the bar's icon by touch or the dial and by a panel button
 //! mapped to `apps`, on every screen; the apps the engine reports, the last used first; and each thing done in it, without
-//! touch: an app opened where it was left, locked, closed (a busy one asked about first), and Clear all.
+//! touch: an app opened where it was left, locked, closed (a busy one asked about first), and Clear all from the header.
 
 use super::*;
 use crate::shell::Screen as S;
@@ -81,7 +81,7 @@ fn opened(name: &str, screen: S, state: &Value) -> Fixture {
     f
 }
 
-// The list: the engine's order, what each app is doing in words and marks, and Clear all last.
+// The list: the engine's order, what each app is doing in words and marks.
 #[test]
 fn the_switcher_lists_the_apps_the_engine_reports() {
     let mut f = opened("switch-list", S::Library, &full());
@@ -95,7 +95,6 @@ fn the_switcher_lists_the_apps_the_engine_reports() {
             row("com.example.tuner", "Locked: stays in memory", "", true, false, true, false),
             row("com.example.notes", "Closed to free memory", "", false, true, false, true),
             row("Performance", "In memory", "", false, false, false, true),
-            row("Clear all", "Locked and busy apps stay", "", false, false, false, false),
         ]
     );
     // It starts on the app used before the one shown.
@@ -233,13 +232,55 @@ fn closing_a_busy_app_asks_first() {
     }
 }
 
-// Clear all closes every app neither locked nor busy, the one shown among them: Home is left.
+// #948: opening the switcher on Play unsubscribes from params.changed, and closing it re-subscribes.
+#[test]
+fn the_switcher_stops_play_params_while_it_covers_the_screen() {
+    let assignments = json!([{"control": "fader:1", "part": 0, "kind": "parameter", "node": 1, "param": 1}]);
+    let mut f = on("switch-params", S::Home);
+    let state = full();
+    let drain_all = |f: &mut Fixture| -> Vec<String> {
+        let mut methods = vec![];
+        f.drain();
+        while let Some(r) = f.engine.try_request(std::time::Duration::from_millis(60)) {
+            let method = r["method"].as_str().unwrap_or_default().to_string();
+            let result = match method.as_str() {
+                "memory.state" => state.clone(),
+                "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
+                "graph.get" => play_graph(),
+                "assignments.get" => json!({"assignments": assignments}),
+                "params.list" => json!({"parameters": [{"id": 1, "name": "P1", "module": "", "minimum": 0.0, "maximum": 1.0, "defaultValue": 0.5, "stepped": false, "flags": 0}]}),
+                "params.get" => json!({"values": r["params"]["values"].as_array().map_or(vec![], |vs| vs.iter().map(|v| json!({"node": v["node"], "param": v["param"], "value": 0.5})).collect())}),
+                "play.get" => json!({"view": "controls", "labels": {}}),
+                _ => json!({}),
+            };
+            methods.push(method);
+            f.reply(&r, json!({"result": result}));
+            f.drain();
+        }
+        methods
+    };
+    drain_all(&mut f);
+    shell::goto(S::Play);
+    drain_all(&mut f);
+    f.screen.frame();
+    drain_all(&mut f);
+    let subscribed = |methods: &[String]| methods.iter().filter(|m| m.as_str() == "subscribe").count();
+    let unsubscribed = |methods: &[String]| methods.iter().filter(|m| m.as_str() == "unsubscribe").count();
+    // Open the switcher: params.changed is unsubscribed.
+    f.screen.ui.global::<Bar>().invoke_apps_tapped();
+    let methods = drain_all(&mut f);
+    assert!(unsubscribed(&methods) > 0, "opening the switcher unsubscribes params.changed: {methods:?}");
+    // Close it: re-subscribed.
+    shell::act(Action::Cancel(None));
+    let methods = drain_all(&mut f);
+    assert!(subscribed(&methods) > 0, "closing the switcher re-subscribes params.changed: {methods:?}");
+}
+
+// Clear all from the header button closes every app neither locked nor busy, the one shown among them: Home is left.
 #[test]
 fn clear_all_leaves_the_locked_and_busy_apps() {
     let mut f = opened("switch-clear", S::Library, &full());
-    shell::act(Action::End(1));
-    assert_eq!(cursor(&f), Some(("Clear all".into(), 0)));
-    press();
+    f.screen.ui.global::<SwitcherState>().invoke_clear();
     let closed: Vec<_> = serve(&mut f, &json!({"recent": []})).into_iter().map(|(m, p)| (m, p["app"].as_str().unwrap_or_default().to_string(), p["force"].is_null())).collect();
     assert_eq!(closed, ["oscairn.library", "com.example.notes", "oscairn.performance"].map(|a| ("memory.letGo".to_string(), a.to_string(), true)));
     assert_eq!(f.screen.ui.get_screen(), S::Home as i32);
@@ -261,10 +302,10 @@ fn a_finger_reaches_the_rows_and_their_buttons() {
         f.screen.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
     };
     // The panel is in the middle of the window's 1280 by 720 (target/screens/switcher.png).
-    tap(&mut f, 925., 431.); // the let-go app's Close
+    tap(&mut f, 948., 437.); // the let-go app's x icon
     assert_eq!(serve(&mut f, &full()), [("memory.letGo".to_string(), json!({"app": "com.example.notes"}))]);
     assert!(open(&f), "the app was not opened too");
-    tap(&mut f, 500., 490.); // the Performance app's row
+    tap(&mut f, 500., 496.); // the Performance app's row
     assert!(!open(&f));
     assert_eq!(f.screen.ui.get_screen(), S::Play as i32);
     serve(&mut f, &full());
@@ -300,18 +341,18 @@ fn nothing_open_and_a_refusal() {
     assert_eq!(f.screen.ui.global::<Bar>().get_notice().as_str(), "The engine refused: no such app");
 }
 
-// More apps than fit: the view follows the cursor to Clear all, and a touch's scroll leaves the cursor.
+// More apps than fit: the view follows the cursor to the end, and a touch's scroll leaves the cursor.
 #[test]
 fn a_long_list_scrolls_to_its_end() {
     let recent: Vec<Value> = (0..32).map(|i| json!({"app": format!("com.example.app{i}"), "letGo": i % 2 == 1})).collect();
     let mut f = opened("switch-long", S::Home, &json!({"recent": recent}));
     let state = f.screen.ui.clone_strong();
     let state = state.global::<SwitcherState>();
-    assert_eq!(state.get_total(), 33);
-    assert!(rows(&f).len() < 33, "only the rows near the view are made: {}", rows(&f).len());
+    assert_eq!(state.get_total(), 32);
+    assert!(rows(&f).len() < 32, "only the rows near the view are made: {}", rows(&f).len());
     shell::act(Action::End(1));
-    assert_eq!(cursor(&f), Some(("Clear all".into(), 0)));
-    assert_eq!(state.get_first() * 1000 + state.get_shift() + state.get_rows_view(), 33_000, "its foot at the view's");
+    assert_eq!(cursor(&f), Some(("com.example.app31".into(), 0)));
+    assert_eq!(state.get_first() * 1000 + state.get_shift() + state.get_rows_view(), 32_000, "its foot at the view's");
     state.invoke_scrolled(1500);
     assert_eq!((state.get_first(), state.get_shift(), cursor(&f)), (1, 500, None), "the cursor is out of view, where it was");
     state.invoke_tapped(0, 0);
@@ -342,7 +383,7 @@ fn a_finger_scrolls_the_open_apps_from_anywhere() {
         s.get_rows().row_count()
     };
     assert!(made(950) > made(0), "a row more in a view of {}", s.get_rows_view());
-    let (end, x) = (33_000 - s.get_rows_view(), 500.);
+    let (end, x) = (32_000 - s.get_rows_view(), 500.);
     let foot = ui.get_content_bottom() - t.get_margin() - 2. * t.get_pad_tight() - 3.;
     let pitch = t.get_tall_row() + t.get_gap();
     let mut stuck = vec![];

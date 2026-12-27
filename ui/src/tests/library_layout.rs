@@ -380,8 +380,8 @@ fn the_whole_library_screen_by_panel_moves() {
     assert!(s.e.calls.is_empty());
 }
 
-// #933: the status line under the Library's list was a touch target tall and always there. It is now about half that (the
-// small type and two tight paddings) and only while there is something to say; at rest the list takes its room.
+// #933, #950: the status line under every Library view (the list and the Catalog) is the small type and one tight
+// padding, tight around the text, and only while there is something to say; at rest the list takes its room.
 #[test]
 fn the_status_line_is_slim_and_folds_away_at_rest() {
     use crate::Theme;
@@ -400,8 +400,32 @@ fn the_status_line_is_slim_and_folds_away_at_rest() {
         s.f.screen.frame();
         assert!(!footer(&ui).0.is_empty(), "{mode}: the opening is said");
         let h = ui.get_count_h();
-        assert!(h >= t.get_small() && h <= 0.6 * t.get_touch(), "{mode}: the status line is {h} px, not about half the {} px touch target", t.get_touch());
+        assert!(h >= t.get_small() && h <= 0.5 * t.get_touch(), "{mode}: the status line is {h} px, not about half the {} px touch target", t.get_touch());
         assert!(rest_y >= ui.get_count_y() + h, "{mode}: at rest the list keeps the line's room ({rest_y} vs {})", ui.get_count_y());
         lib_png(&s, &format!("f933-status-{}", mode.to_lowercase()));
     }
+}
+
+// #950: the Catalog (list-only false on the Library screen) uses the same slim status line as the Library's list,
+// not the full touch-target footer the other screens have.
+#[test]
+fn the_catalog_uses_the_slim_status_line_too() {
+    use crate::{LibraryState, Theme};
+    let mut s = band_rig("f950-catalog-status", 1280, 720, 1.55, false);
+    let ui = s.ui();
+    let t = ui.global::<Theme>();
+    // Open a row to get a message in the status line.
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Confirm(None));
+    s.serve();
+    s.f.screen.frame();
+    assert!(!footer(&ui).0.is_empty(), "the opening is said");
+    let h_list = ui.get_count_h();
+    assert!(h_list > 0.0 && h_list < 0.5 * t.get_touch(), "list-only: the status line is {h_list} px, slim");
+    // Simulate the Catalog: list-only off, still on the Library screen (slim-footer stays).
+    ui.global::<LibraryState>().set_list_only(false);
+    s.f.screen.frame();
+    let h_cat = ui.get_count_h();
+    assert!(h_cat > 0.0 && h_cat < 0.5 * t.get_touch(), "Catalog: the status line is {h_cat} px, not the {} px touch target", t.get_touch());
+    assert!((h_cat - h_list).abs() < 1.0, "both use the same slim height: {h_list} vs {h_cat}");
 }
