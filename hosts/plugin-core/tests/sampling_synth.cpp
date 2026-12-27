@@ -19,6 +19,13 @@
 #include <mutex>
 #include <string>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -26,6 +33,16 @@
 
 namespace
 {
+    const char* env(const char* name)
+    {
+#ifdef _WIN32
+        thread_local char buf[4096];
+        const DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+        return n > 0 && n < sizeof buf ? buf : nullptr;
+#else
+        return std::getenv(name);
+#endif
+    }
     clap_plugin_descriptor_t samplingDescriptor = descriptor;
 
     struct Sampling
@@ -65,7 +82,7 @@ namespace
             std::ifstream in(path, std::ios::binary);
             self.sample = std::make_shared<const std::string>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             cache = self.sample;
-            if(const char* report = std::getenv("OSCAIRN_SAMPLING_REPORT"))
+            if(const char* report = env("OSCAIRN_SAMPLING_REPORT"))
 #ifdef _WIN32
                 std::ofstream(report, std::ios::app) << _getpid() << "\n";
 #else
@@ -101,7 +118,12 @@ namespace
         plugin->on_main_thread = [](const clap_plugin_t* p) { onMainThread(p); if(!of(p).ready) load(p); };
         plugin->process = [](const clap_plugin_t* p, const clap_process_t* block) -> clap_process_status {
             for(uint32_t i = 0; i < block->in_events->size(block->in_events); ++i)
-                if(const auto* e = block->in_events->get(block->in_events, i); e->type == CLAP_EVENT_NOTE_ON && reinterpret_cast<const clap_event_note_t*>(e)->key == 127) std::raise(SIGSEGV);
+                if(const auto* e = block->in_events->get(block->in_events, i); e->type == CLAP_EVENT_NOTE_ON && reinterpret_cast<const clap_event_note_t*>(e)->key == 127)
+#ifdef _WIN32
+                    RaiseException(0xC0000005u, 0, 0, nullptr);
+#else
+                    std::raise(SIGSEGV);
+#endif
             process(p, block);
             auto& self = of(p);
             if(!self.asked.exchange(true)) self.host->request_callback(self.host);
