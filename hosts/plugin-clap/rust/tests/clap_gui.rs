@@ -578,6 +578,8 @@ fn main() {
     std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
     std::env::set_var("OSCAIRN_CONFIG_HOME", home.join("config"));
     std::env::set_var("TMPDIR", &home);
+    std::env::set_var("TEMP", &home);
+    std::env::set_var("TMP", &home);
     std::env::set_var("OSCAIRN_BUNDLED_PLUGINS", &bundle);
     std::env::remove_var("OSCAIRN_CLAP_PERFORMANCE");
     std::env::remove_var("OSCAIRN_PLUGIN_WORKER");
@@ -646,7 +648,7 @@ fn main() {
     assert!(!w.embeds(), "the view goes with its plugin");
     let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("oscairn-plugin-")).collect();
     assert!(left.is_empty(), "no work folder is left: {left:?}");
-    std::fs::remove_dir_all(&home).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
     println!("Oscairn.clap's editor opens in a host's window, picks a Performance and closes");
 }
 

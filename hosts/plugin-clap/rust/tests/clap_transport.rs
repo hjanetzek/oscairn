@@ -250,7 +250,7 @@ fn lv2(clap: &str, bundle: &str) {
         assert_eq!(x, if (700..3000).contains(&at) { 0.125 } else { 0.0 }, "at frame {at}");
     }
     p.destroy();
-    std::fs::remove_dir_all(&home).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
     println!("Oscairn.clap plays LV2 plugins");
 }
 
@@ -401,7 +401,7 @@ fn main() {
     }
     assert!(children(), "in a worker process");
     p.destroy();
-    std::fs::remove_dir_all(&home).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
     println!("Oscairn.clap follows the DAW's transport, ends its notes, resets, plays its outs and names its slots");
 }
 
