@@ -135,8 +135,19 @@ fn says_missing(i: &Instance) -> bool {
 }
 /// The worker processes this test started.
 fn workers() -> usize {
-    let out = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap();
-    out.stdout.iter().filter(|&&b| b == b'\n').count()
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string(), "oscairn-plugin"]).output().unwrap();
+        out.stdout.iter().filter(|&&b| b == b'\n').count()
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq oscairn-plugin-worker.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains("oscairn-plugin-worker.exe")).count()
+    }
 }
 
 struct Library {

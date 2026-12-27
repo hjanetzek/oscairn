@@ -444,11 +444,20 @@ mod window {
             // On Windows, keys that the editor does not handle come back as WM_KEYDOWN on the parent; not tracked here.
             None
         }
-        pub fn plugins_window(&self, _title: &str) -> Option<bool> {
-            // shortcut: plugin windows on Windows not tracked here, return None to skip that part of the test
-            None
+        pub fn plugins_window(&self, title: &str) -> Option<bool> {
+            let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: NUL-terminated UTF-16 title.
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+            Some(!hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0)
         }
-        pub fn close_plugins_window(&self, _title: &str) {}
+        pub fn close_plugins_window(&self, title: &str) {
+            let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: NUL-terminated UTF-16 title; WM_CLOSE asks the window to close.
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+            if !hwnd.is_null() {
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            }
+        }
     }
 }
 
