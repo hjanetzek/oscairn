@@ -412,6 +412,10 @@ mod window {
             Picture { width: w as usize, height: h as usize, pixels }
         }
         pub fn key(&self, key: Key) {
+            const VK_RETURN: u32 = 0x0D;
+            const VK_ESCAPE: u32 = 0x1B;
+            const VK_SPACE: u32 = 0x20;
+            const VK_DOWN: u32 = 0x28;
             let vk = match key {
                 Key::Down => VK_DOWN,
                 Key::Return => VK_RETURN,
