@@ -357,7 +357,7 @@ mod window {
         pub fn new() -> Option<Window> {
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             // SAFETY: a window of this thread, its messages run here.
-            let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 1400, 900, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+            let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 1400, 900, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
             if hwnd.is_null() {
                 return None;
             }

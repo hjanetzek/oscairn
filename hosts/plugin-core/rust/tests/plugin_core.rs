@@ -930,6 +930,7 @@ fn sampled(home: &Path, sampling: &str) -> String {
     s.insert_into_part(part, 0, node, ChainPlace::default()).unwrap();
     s.commit().unwrap();
     let id = s.save_performance_to_library("DAW Samples", true).unwrap();
+    drop(s);
     std::fs::remove_file(build).unwrap();
     id
 }
