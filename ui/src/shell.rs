@@ -2863,7 +2863,8 @@ impl App {
         match self.screen {
             Screen::Home => self.home_tool(i),
             Screen::Setlist if i == 0 => self.go(Screen::Play),
-            Screen::Setlist => self.on_setlist(setlist::Screen::toggle_editor),
+            Screen::Setlist if i == 1 => self.on_setlist(setlist::Screen::toggle_editor),
+            Screen::Setlist => self.on_setlist(setlist::Screen::update_tool),
             Screen::Routing => self.on_routing(|r| r.tap_tool(i as i32)),
             Screen::Mixer => self.on_mixer(|m| m.bar_tool(i)),
             Screen::Panel => self.on_panel(|p| p.bar_tool(i)),

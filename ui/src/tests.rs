@@ -449,7 +449,7 @@ impl Fixture {
         let mut request = self.engine.request();
         // What the shell tells the engine of what the screen shows (lists, the knob row's part and page) is not what a test waits for.
         // (and the plugin packages installed, which Home's Library line counts, and what is auditioned)
-        while ["controllers.view", "packages.installed", "audition.get"].contains(&request["method"].as_str().unwrap_or_default()) && request["method"] != method {
+        while ["controllers.view", "packages.installed", "audition.get", "plugins.compatibilityReport"].contains(&request["method"].as_str().unwrap_or_default()) && request["method"] != method {
             self.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": request["id"], "result": {"accepted": true}})));
             self.pump();
             request = self.engine.request();
@@ -1081,8 +1081,8 @@ fn setlist_by_panes_pages_and_the_last_one_chosen() {
     f.engine.answer(); // session.hello
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(2); // Setlist
-    // Everything asked on connecting answered: the shell's eight, the Setlist's two, then the setlist.
-    f.serve(12, &content);
+    // Everything asked on connecting answered: the shell's eight, the Setlist's three, then the setlist.
+    f.serve(13, &content);
     f.screen.frame(); // the view settles: the line under a long bank takes its room
     let rows = |f: &Fixture| f.screen.ui.global::<SetlistState>().get_slots().iter().collect::<Vec<_>>();
     let per_view = f.screen.ui.global::<SetlistState>().get_slots_per_view() as usize;
@@ -1161,7 +1161,7 @@ fn setlist_at_rest_costs_no_request_and_no_frame() {
     f.engine.answer(); // session.hello
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(2); // Setlist
-    f.serve(12, &content);
+    f.serve(13, &content);
     assert_eq!(f.screen.ui.get_screen(), 1, "the Setlist opened");
     let status = json!({"cpuLoad": 0.42, "audioDevice": "null", "sampleRate": 48000});
     f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "status", "params": status}))); // the first: the takes and the meters follow
