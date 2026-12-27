@@ -1,17 +1,4 @@
 # First-party CLAP plugins. Each builds as a loadable .clap module.
-function(oscairn_add_plugin target output source)
-    add_library(${target} MODULE ${source})
-    target_link_libraries(${target} PRIVATE oscairn_clap_headers)
-    target_compile_options(${target} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-    set_target_properties(${target} PROPERTIES
-        PREFIX ""
-        SUFFIX ".clap"
-        OUTPUT_NAME ${output}
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON)
-    # lib/clap is where CLAP hosts look on Linux (/usr/lib/clap).
-    install(TARGETS ${target} LIBRARY DESTINATION lib/clap)
-endfunction()
 
 # Shared cargo environment for the built-in plugins ported from C++ (#452), following the pattern
 # the motion sequencer (motion-sequencer/CMakeLists.txt) and envelope follower established.
@@ -68,11 +55,31 @@ set_target_properties(oscairn_step_sequencer PROPERTIES IMPORTED_LOCATION "${ste
 add_dependencies(oscairn_step_sequencer oscairn_step_sequencer_build)
 install(PROGRAMS "${step_sequencer_file}" DESTINATION lib/clap)
 
-# Basic Synth stays on C++ until the Rust SDK supports oscairn.sound-contexts, sound-snapshots and preset-discovery (#452).
-oscairn_add_plugin(oscairn_basic_synth oscairn-basic-synth basic-synth/basic_synth.cpp)
-# Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md), so the plugins sharing the folder
-# do not read it, and is installed the same way.
-add_custom_command(TARGET oscairn_basic_synth POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "$<TARGET_FILE_DIR:oscairn_basic_synth>/Layouts")
+# The Basic Synth: a small polyphonic instrument for tests and demos, in Rust (basic-synth/rust, #452).
+set(basic_synth_dir "${CMAKE_BINARY_DIR}/basic-synth-cargo")
+set(basic_synth_cmds)
+set(basic_synth_libs)
+foreach(triple IN LISTS _sp_triples)
+    list(APPEND basic_synth_cmds COMMAND ${builtin_cargo} build --release --locked --offline
+        --target ${triple} --target-dir "${basic_synth_dir}")
+    list(APPEND basic_synth_libs "${basic_synth_dir}/${triple}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_basic_synth${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
+set(basic_synth_clap "${CMAKE_CURRENT_BINARY_DIR}/oscairn-basic-synth.clap")
+list(LENGTH basic_synth_libs basic_synth_architectures)
+if(basic_synth_architectures GREATER 1)
+    list(APPEND basic_synth_cmds COMMAND lipo -create ${basic_synth_libs} -output "${basic_synth_clap}")
+else()
+    list(APPEND basic_synth_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different ${basic_synth_libs} "${basic_synth_clap}")
+endif()
+# Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md).
+list(APPEND basic_synth_cmds COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "${CMAKE_CURRENT_BINARY_DIR}/Layouts")
+add_custom_target(oscairn_basic_synth_build ALL ${basic_synth_cmds} BYPRODUCTS "${basic_synth_clap}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/rust" COMMENT "cargo build the basic synth (${_sp_triples})" VERBATIM)
+add_library(oscairn_basic_synth MODULE IMPORTED GLOBAL)
+set_target_properties(oscairn_basic_synth PROPERTIES IMPORTED_LOCATION "${basic_synth_clap}")
+add_dependencies(oscairn_basic_synth oscairn_basic_synth_build)
+install(PROGRAMS "${basic_synth_clap}" DESTINATION lib/clap)
 install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
 if(NOT CMAKE_CROSSCOMPILING)
     list(GET _sp_triples 0 basic_synth_triple)

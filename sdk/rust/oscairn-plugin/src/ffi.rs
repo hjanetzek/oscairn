@@ -193,6 +193,7 @@ struct Instance<P: Plugin> {
     reset_pending: AtomicBool, // a reset came while Inner was held: done at the next block
     beside: OnceLock<Beside>,
     active: [AtomicU64; 2],        // the input and output ports the host activated, a bit each
+    routed: AtomicU64,             // the output ports the host has set active and not since inactive
     ring_out: AtomicPtr<*mut f32>, // the next process call's ring-out channels, or null
     inner: UnsafeCell<Inner<P>>,
 }
@@ -294,6 +295,7 @@ unsafe fn create_with<P: Plugin>(host: *const clap_host, desc: *const clap_plugi
         reset_pending: AtomicBool::new(false),
         beside: OnceLock::new(),
         active: [const { AtomicU64::new(!0) }; 2],
+        routed: AtomicU64::new(0),
         ring_out: AtomicPtr::new(null_mut()),
         inner: UnsafeCell::new(Inner { plugin, rate: 48000.0, max_frames: 0 }),
     }));
@@ -674,6 +676,7 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
             target_space: s.beside.get().and_then(|b| b.target),
             ring_out,
             active: [s.active[0].load(Relaxed), s.active[1].load(Relaxed)],
+            routed: s.routed.load(Relaxed),
         };
         plugin.begin_block(&mut block);
         if P::EVENTS_BEFORE_RENDER {
@@ -956,7 +959,12 @@ unsafe extern "C" fn params_flush<P: Plugin>(p: *const clap_plugin, input: *cons
             target_space: s.beside.get().and_then(|b| b.target),
             ring_out: None,
             active: [!0; 2],
+            routed: 0,
         };
+        // A flush is a boundary between blocks too: the selections queued since the last block take effect first.
+        if let (true, Some(plugin)) = (P::SOUND_CONTEXTS, g.as_mut().and_then(|g| g.plugin.as_mut())) {
+            plugin.begin_block(&mut block);
+        }
         for i in 0..events.1 {
             let Some(h) = events.get(i) else { continue };
             match g.as_mut().and_then(|g| g.plugin.as_mut()) {
@@ -1246,11 +1254,13 @@ unsafe extern "C" fn ports_set_active<P: Plugin>(p: *const clap_plugin, input: b
         return false;
     }
     // SAFETY: as init.
-    let mask = &unsafe { Instance::<P>::of(p) }.active[usize::from(!input)];
-    if active {
-        mask.fetch_or(1 << index, Relaxed);
-    } else {
-        mask.fetch_and(!(1 << index), Relaxed);
+    let s = unsafe { Instance::<P>::of(p) };
+    for mask in std::iter::once(&s.active[usize::from(!input)]).chain((!input).then_some(&s.routed)) {
+        if active {
+            mask.fetch_or(1 << index, Relaxed);
+        } else {
+            mask.fetch_and(!(1 << index), Relaxed);
+        }
     }
     true
 }

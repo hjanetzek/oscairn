@@ -7,7 +7,7 @@
 // than it declares, a plugin the worker's limit must still stop.
 // OSCAIRN_GROWING_SYNTH_MB, when it is built, is another size than 16 (os/scripts/memory-floor-qemu.py).
 #define clap_entry basic_synth_entry
-#include "../../../plugins/basic-synth/basic_synth.cpp"
+#include "../../engine/tests/basic_synth_fixture.cpp"
 #undef clap_entry
 #include <oscairn-clap/memory.h>
 #include <map>

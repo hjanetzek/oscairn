@@ -93,7 +93,8 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   last one). `block.transport()` follows a transport event inside the block. Out go notes, expressions, MIDI and
   parameter changes (`block.send`), sysex (`send_sysex`), gestures (`gesture`), and the output lanes of `LANES`
   (`param_target`). With `PORT_ACTIVATION`, `block.input_active` and `block.output_active` say which ports the host
-  uses.
+  uses, and `block.output_routed` which outputs it has named active (a port it never named is not, so a plugin
+  plays what it would route there into main).
 - **No allocation or lock on the audio thread:** events are read where the host keeps them, parameters are
   atomics and the audio is the host's buffers; `tests/sdk.rs` counts the allocations of a block of 64 events (none).
   Your `render` and `event` must keep it so.
@@ -126,8 +127,9 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
     `SOUND_SNAPSHOTS` `oscairn.sound-snapshots` (`RING_OUT` and `SAVES_SOUNDS` for its optional parts). The
     `contexts` module has the slots, the queue of selections and the pins that keep a sound while a voice of it
     sounds: `Contexts::new` gives a half for each thread, and the plugin implements `Sounds` (how a sound is built and
-    read) and returns it from `sound_contexts()`. The voices stay the plugin's own. `tests/contexts.rs` has a small
-    instrument that does all of it.
+    read) and returns it from `sound_contexts()`. The voices stay the plugin's own. A parameter flush calls
+    `begin_block` too, so selections queued while no block runs take effect. `tests/contexts.rs` has a small
+    instrument that does all of it, and the Basic Synth (`plugins/basic-synth/rust`) a whole one.
 - **Presets:** `entry!(Synth; presets = Factory)` exports a preset provider (`Presets`: what it declares, and the
   presets at a location), and `PRESET_LOAD` offers `clap.preset-load` through `load_preset`; a refused preset leaves
   the parameters as they were.
