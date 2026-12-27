@@ -189,7 +189,8 @@ fn library(home: &Path, [synth, delay, asset_synth, sequencer, transpose, edited
         document.push("performance.json");
     }
     let mut text = std::fs::read_to_string(&document).unwrap();
-    for (before, now) in [("\"plugin\":{\"format\":\"clap\",\"id\":\"", NOT_INSTALLED), ("\"pathHint\":\"", &home.join("gone.clap").to_string_lossy())] {
+    let gone = home.join("gone.clap").to_string_lossy().replace('\\', "/");
+    for (before, now) in [("\"plugin\":{\"format\":\"clap\",\"id\":\"", NOT_INSTALLED), ("\"pathHint\":\"", gone.as_str())] {
         let from = text.find(before).expect("the saved document names its plugin") + before.len();
         let to = from + text[from..].find('"').unwrap();
         text.replace_range(from..to, now);
@@ -218,6 +219,8 @@ fn main() {
     std::fs::create_dir_all(home.join("assets")).unwrap();
     std::env::set_var("OSCAIRN_DATA_HOME", &home); // the library the test builds, not the user's
     std::env::set_var("TMPDIR", &home); // and its instances' work folders, no other test's
+    std::env::set_var("TEMP", &home);
+    std::env::set_var("TMP", &home);
     // The plugins bundled, copied: a Performance's plugin loads from there, the store or a build this process added (#646).
     // Beside the data folder, as installed: nothing in there but the store is ever code.
     let bundle = home.with_extension("bundled");
@@ -304,8 +307,8 @@ fn main() {
     drop(i);
     drop(Instance::new(Config::default()).unwrap());
     assert!(scratch().is_empty(), "no work folder is left: {:?}", scratch());
-    std::fs::remove_dir_all(&home).unwrap();
-    std::fs::remove_dir_all(&bundle).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&bundle);
     println!("plugin core (Rust): all checks passed");
 }
 
