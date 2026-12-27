@@ -92,10 +92,8 @@ if(UNIX AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(desktop-installers PROPERTIES TIMEOUT 120)
 endif()
 
-if(UNIX)
-    add_subdirectory(plugin-core)
-    add_subdirectory(plugin-clap)
-endif()
+add_subdirectory(plugin-core)
+add_subdirectory(plugin-clap)
 
 if(OSCAIRN_STANDALONE OR OSCAIRN_ENGINE)
     # HTTPS on Linux is libcurl (RFC 0039); say what is missing here rather than failing later at curl/curl.h.

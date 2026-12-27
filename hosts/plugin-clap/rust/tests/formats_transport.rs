@@ -14,9 +14,36 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+#[cfg(unix)]
+unsafe fn open_library(path: &CStr) -> *mut c_void {
+    // SAFETY: the caller's NUL-ended path.
+    unsafe { dlopen(path.as_ptr(), 2) }
+}
+#[cfg(unix)]
+fn get_symbol(library: *mut c_void, name: &CStr) -> *mut c_void {
+    // SAFETY: a library `open_library` loaded, and a NUL-ended name.
+    unsafe { dlsym(library, name.as_ptr()) }
+}
+#[cfg(windows)]
+unsafe fn open_library(path: &CStr) -> *mut c_void {
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    }
+    // SAFETY: the caller's NUL-ended path.
+    unsafe { LoadLibraryA(path.as_ptr().cast()) }
+}
+#[cfg(windows)]
+fn get_symbol(library: *mut c_void, name: &CStr) -> *mut c_void {
+    unsafe extern "system" {
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    // SAFETY: a library `open_library` loaded, and a NUL-ended name.
+    unsafe { GetProcAddress(library, name.as_ptr().cast()) }
 }
 
 const BLOCK: usize = 512;
@@ -56,8 +83,7 @@ trait Plugin {
 }
 
 fn symbol(library: *mut c_void, name: &CStr) -> *mut c_void {
-    // SAFETY: a library `open` loaded, and a NUL-ended name.
-    let found = unsafe { dlsym(library, name.as_ptr()) };
+    let found = get_symbol(library, name);
     assert!(!found.is_null(), "the module exports {name:?}");
     found
 }
@@ -420,7 +446,7 @@ fn main() {
 
     let path = CString::new(module.as_str()).unwrap();
     // SAFETY: a NUL-ended path of the plugin's binary, never closed.
-    let library = unsafe { dlopen(path.as_ptr(), 2) }; // RTLD_NOW
+    let library = unsafe { open_library(&path) };
     assert!(!library.is_null(), "{module} loads");
     #[cfg(target_os = "macos")]
     if module.contains(".component/") {

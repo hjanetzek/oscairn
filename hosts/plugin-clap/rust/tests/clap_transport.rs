@@ -22,9 +22,32 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+#[cfg(unix)]
+unsafe fn load_clap_entry(path: &CStr) -> &'static clap_plugin_entry {
+    // SAFETY: the caller's NUL-ended path, and the entry it names.
+    unsafe {
+        let library = dlopen(path.as_ptr(), 2);
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap()
+    }
+}
+#[cfg(windows)]
+unsafe fn load_clap_entry(path: &CStr) -> &'static clap_plugin_entry {
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
+    }
+    // SAFETY: the caller's NUL-ended path, and the entry it names.
+    unsafe {
+        let library = LoadLibraryA(path.as_ptr().cast());
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        std::mem::transmute::<_, &'static clap_plugin_entry>(GetProcAddress(library, c"clap_entry".as_ptr().cast()).unwrap())
+    }
 }
 
 const FRAMES: usize = 4096;
@@ -373,9 +396,7 @@ fn opened(clap: &Path) -> *const clap_plugin_factory {
     let path = CString::new(clap.to_str().unwrap()).unwrap();
     // SAFETY: the plugin's own entry and factory.
     unsafe {
-        let library = dlopen(path.as_ptr(), 2); // RTLD_NOW
-        assert!(!library.is_null(), "{} loads", clap.display());
-        let entry = dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap();
+        let entry = load_clap_entry(&path);
         assert!(entry.init.unwrap()(path.as_ptr()));
         entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>()
     }

@@ -6,16 +6,23 @@ endif()
 find_package(Threads REQUIRED)
 file(CONFIGURE OUTPUT module.c CONTENT "typedef int oscairn_module; /* the shell is all Rust */\n")
 file(CONFIGURE OUTPUT clap-exports.ver CONTENT "{ global: clap_entry; local: *; };\n")
+file(CONFIGURE OUTPUT clap-exports.def CONTENT "EXPORTS\n    clap_entry\n")
 function(oscairn_shell_module target) # a static library, its clap_entry asked for by name
     add_library(${target} MODULE "${CMAKE_CURRENT_BINARY_DIR}/module.c")
     target_link_libraries(${target} PRIVATE oscairn_plugin_rust Threads::Threads ${CMAKE_DL_LIBS})
-    target_link_options(${target} PRIVATE $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-u$<COMMA>_clap_entry,-Wl$<COMMA>-u$<COMMA>clap_entry>
-        $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
+    if(MSVC)
+        target_link_options(${target} PRIVATE /INCLUDE:clap_entry /OPT:REF /DEF:${CMAKE_CURRENT_BINARY_DIR}/clap-exports.def)
+    else()
+        target_link_options(${target} PRIVATE $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-u$<COMMA>_clap_entry,-Wl$<COMMA>-u$<COMMA>clap_entry>
+            $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
+    endif()
     set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX) # libm and the unwinder come with the C++ runtime
     add_dependencies(${target} oscairn-plugin-worker) # ships with it (tools/release-daw-plugins.sh)
 endfunction()
 oscairn_shell_module(oscairn_clap)
-target_compile_options(oscairn_clap PRIVATE -Wall -Wextra)
+if(NOT MSVC)
+    target_compile_options(oscairn_clap PRIVATE -Wall -Wextra)
+endif()
 set_target_properties(oscairn_clap PROPERTIES
     PREFIX "" SUFFIX ".clap" OUTPUT_NAME Oscairn
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
@@ -25,7 +32,7 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in
         MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION} MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
     target_link_options(oscairn_clap PRIVATE -Wl,-exported_symbol,_clap_entry)
-else()
+elseif(NOT MSVC)
     target_link_options(oscairn_clap PRIVATE -Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/clap-exports.ver)
 endif()
 # The editor's widget checker beside the binary, where the editor looks for it (ui/src/embed.rs) and the release has it.

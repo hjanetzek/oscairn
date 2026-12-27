@@ -3425,6 +3425,7 @@ dependencies = [
  "oscairn-engine-core",
  "oscairn-plugin-core",
  "oscairn-ui",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
