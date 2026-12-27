@@ -1015,8 +1015,8 @@ pub trait Plugin: Sized + Send + 'static {
     /// `render`.
     fn new(host: Host) -> Self;
     /// [main-thread] Whether this plugin accepts activation at `rate`.
-    fn accepts_rate(_rate: f64) -> bool {
-        true
+    fn accepts_rate(rate: f64) -> bool {
+        rate.is_finite() && rate > 0.0
     }
     /// [main-thread] Size rate-dependent buffers and clear voices and tails: a host activates again at a new rate,
     /// and an instance that has played must sound as a fresh one.
