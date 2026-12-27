@@ -2,7 +2,7 @@
 //! RFC 0047 step 1: the core every DAW plugin format wraps, one Performance per plugin instance, on the Rust Session
 //! (hosts/plugin-core/plugin_core.cpp is the C++ one it replaces at RFC 0049's flip). No format's types here: each format
 //! is a thin shell over `Instance`.
-#![cfg(unix)] // as the C++ (hosts/CMakeLists.txt): RFC 0041
+#![cfg(any(unix, windows))]
 
 mod state;
 

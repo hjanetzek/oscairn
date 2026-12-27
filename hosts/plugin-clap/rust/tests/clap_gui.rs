@@ -19,9 +19,30 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use window::Window;
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+#[cfg(unix)]
+unsafe fn load_entry(path: &CStr) -> &'static clap_plugin_entry {
+    // SAFETY: the caller's path, and the entry it names.
+    unsafe {
+        let library = dlopen(path.as_ptr(), 2); // RTLD_NOW
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap()
+    }
+}
+#[cfg(windows)]
+unsafe fn load_entry(path: &CStr) -> &'static clap_plugin_entry {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    // SAFETY: the caller's path, and the entry it names.
+    unsafe {
+        let library = LoadLibraryA(path.as_ptr().cast());
+        assert!(library != std::ptr::null_mut(), "{} loads", path.to_string_lossy());
+        let entry = GetProcAddress(library, c"clap_entry".as_ptr().cast());
+        std::mem::transmute::<_, &'static clap_plugin_entry>(entry.unwrap())
+    }
 }
 
 /// A key the test presses.
@@ -195,7 +216,7 @@ mod window {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod window {
     use super::*;
     use std::io::{BufRead, BufReader};
@@ -312,6 +333,118 @@ mod window {
             let ask = ClientMessageEvent::new(32, window, atom(b"WM_PROTOCOLS"), [atom(b"WM_DELETE_WINDOW"), 0, 0, 0, 0]);
             self.x.send_event(false, window, EventMask::NO_EVENT, ask).unwrap().check().unwrap();
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod window {
+    use super::*;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    pub const API: &CStr = CLAP_WINDOW_API_WIN32;
+    pub struct Window {
+        hwnd: HWND,
+    }
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: our window.
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+    impl Window {
+        pub fn new() -> Option<Window> {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: a window of this thread, its messages run here.
+            let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 1400, 900, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+            if hwnd.is_null() {
+                return None;
+            }
+            Some(Window { hwnd })
+        }
+        pub fn parent(&self) -> clap_window {
+            clap_window { api: API.as_ptr(), specific: clap_window_handle { win32: self.hwnd.cast() } }
+        }
+        fn child(&self) -> Option<HWND> {
+            // SAFETY: our window.
+            let child = unsafe { GetWindow(self.hwnd, GW_CHILD) };
+            if child.is_null() { None } else { Some(child) }
+        }
+        pub fn embeds(&self) -> bool {
+            self.child().is_some()
+        }
+        pub fn shown(&self) -> bool {
+            self.child().is_some_and(|c| unsafe { IsWindowVisible(c) } != 0)
+        }
+        pub fn size(&self) -> (u32, u32) {
+            let mut r = unsafe { std::mem::zeroed() };
+            if let Some(c) = self.child() {
+                // SAFETY: our child window, our rect.
+                unsafe { GetClientRect(c, &mut r) };
+            }
+            ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+        }
+        pub fn pump(&self) {
+            // SAFETY: messages of this thread.
+            unsafe {
+                let mut m = std::mem::zeroed();
+                while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pub fn picture(&self) -> Picture {
+            let (w, h) = self.size();
+            let child = self.child().unwrap();
+            // SAFETY: the child's device context, its pixels.
+            let dc = unsafe { GetDC(child) };
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let c = unsafe { GetPixel(dc, x as i32, y as i32) };
+                    pixels.push(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)); // BGR→RGB
+                }
+            }
+            unsafe { ReleaseDC(child, dc) };
+            Picture { width: w as usize, height: h as usize, pixels }
+        }
+        pub fn key(&self, key: Key) {
+            let vk = match key {
+                Key::Down => VK_DOWN,
+                Key::Return => VK_RETURN,
+                Key::Escape => VK_ESCAPE,
+                Key::Space => VK_SPACE,
+            };
+            if let Some(child) = self.child() {
+                // SAFETY: messages to our child.
+                unsafe {
+                    PostMessageW(child, WM_KEYDOWN, vk as usize, 0);
+                    PostMessageW(child, WM_KEYUP, vk as usize, 0);
+                }
+            }
+        }
+        pub fn click(&self, x: i16, y: i16) {
+            if let Some(child) = self.child() {
+                let lparam = (x as u16 as isize) | ((y as u16 as isize) << 16);
+                // SAFETY: messages to our child.
+                unsafe {
+                    PostMessageW(child, WM_LBUTTONDOWN, 1, lparam);
+                    PostMessageW(child, WM_LBUTTONUP, 0, lparam);
+                }
+            }
+        }
+        pub fn key_came_back(&self) -> Option<bool> {
+            // On Windows, keys that the editor does not handle come back as WM_KEYDOWN on the parent; not tracked here.
+            None
+        }
+        pub fn plugins_window(&self, _title: &str) -> Option<bool> {
+            // shortcut: plugin windows on Windows not tracked here, return None to skip that part of the test
+            None
+        }
+        pub fn close_plugins_window(&self, _title: &str) {}
     }
 }
 
@@ -474,9 +607,7 @@ fn main() {
     let path = CString::new(clap.as_str()).unwrap();
     // SAFETY: the plugin's own entry and factory.
     let factory = unsafe {
-        let library = dlopen(path.as_ptr(), 2); // RTLD_NOW
-        assert!(!library.is_null(), "{clap} loads");
-        let entry = dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().unwrap();
+        let entry = load_entry(&path);
         assert!(entry.init.unwrap()(path.as_ptr()));
         entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>()
     };
@@ -552,7 +683,14 @@ fn editor(p: &Plugin, w: &Window, loudest: &AtomicU32) {
     // SAFETY: the plugin's NUL-ended name.
     assert_eq!(unsafe { CStr::from_ptr(api) }, window::API);
     assert!(gui!(p, is_api_supported, api, false) && !gui!(p, is_api_supported, api, true) && !gui!(p, is_api_supported, CLAP_WINDOW_API_WAYLAND.as_ptr(), false));
-    assert!(!gui!(p, create, api, true) && !gui!(p, create, CLAP_WINDOW_API_WIN32.as_ptr(), false) && !gui!(p, create, null(), false));
+    assert!(!gui!(p, create, api, true) && !gui!(p, create, null(), false), "floating and null are refused");
+    // An API the platform does not support is refused.
+    if cfg!(not(target_os = "windows")) {
+        assert!(!gui!(p, create, CLAP_WINDOW_API_WIN32.as_ptr(), false), "Win32 is refused on this platform");
+    }
+    if cfg!(target_os = "windows") {
+        assert!(!gui!(p, create, CLAP_WINDOW_API_X11.as_ptr(), false), "X11 is refused on Windows");
+    }
     assert!(!gui!(p, set_parent, &w.parent()) && !gui!(p, show) && !gui!(p, hide), "nothing without an editor");
     p.close(w);
 
