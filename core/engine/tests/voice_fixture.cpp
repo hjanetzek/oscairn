@@ -199,7 +199,13 @@ struct Plugin {
             std::fill_n(left,b->frames_count,0.f);std::fill_n(right,b->frames_count,0.f);
             uint32_t sounding=0,costly=0;for(const auto& v:s.voices){sounding+=v.active && v.channel!=s.costlyChannel;costly+=v.active && v.channel==s.costlyChannel;}
             const auto began=std::chrono::steady_clock::now();
-            auto cpuNow=[]{timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return std::chrono::seconds(t.tv_sec)+std::chrono::nanoseconds(t.tv_nsec);};
+            auto cpuNow=[]{
+#ifdef _WIN32
+                return std::chrono::steady_clock::now().time_since_epoch();
+#else
+                timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return std::chrono::seconds(t.tv_sec)+std::chrono::nanoseconds(t.tv_nsec);
+#endif
+            };
             const auto cpuBegan=cpuNow();
             const auto* in=b->in_events;uint32_t done=0;
             for(uint32_t e=0;e<in->size(in);++e){
