@@ -491,6 +491,28 @@ fn a_continuous_row_within_half_a_display_step_of_its_default_is_not_marked() {
     }
 }
 
+// The top bar's Default action resets the cursor's tile to its default, the same as Backspace (#511). It is reachable
+// by the panel's knobs and confirm button, so a device without a keyboard can reset a parameter.
+#[test]
+fn the_bars_default_action_resets_the_cursor_to_its_default() {
+    for (size, scale) in SIZES {
+        let (mut s, mut p) = open(&grouped(), scale);
+        assert!(!p.bar_tools()[0].enabled, "{size}: Default is disabled when nothing differs");
+        // Move to Detune, edit it away from its default.
+        act(&mut s, &mut p, Action::Move { pane: None, by: 1 });
+        act(&mut s, &mut p, Action::Move { pane: None, by: 2 });
+        act(&mut s, &mut p, Action::Move { pane: Some(1), by: 3 });
+        assert!(rows(&s).iter().any(|t| t.default), "{size}: a marker appeared");
+        assert!(p.bar_tools()[0].enabled, "{size}: Default is enabled after an edit away");
+        sets(&mut p);
+        p.tool(0);
+        s.frame();
+        assert_eq!(sets(&mut p), [(3, 0.)], "{size}: the Default action sent the default value");
+        assert!(rows(&s).iter().all(|t| !t.default), "{size}: the marker cleared");
+        assert!(!p.bar_tools()[0].enabled, "{size}: Default is disabled again at the default");
+    }
+}
+
 /// The Synth (node 2) with an LFO's lane on a control over Cutoff, and aftertouch assigned to Resonance.
 fn modulated(p: &mut crate::params::Screen) {
     p.graph(&json!({
