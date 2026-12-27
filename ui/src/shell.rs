@@ -590,6 +590,8 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_more_changed(move || with_app(id, |a| a.show_bar()));
     ui.global::<Bar>().on_pill_tapped(move || with_app(id, |a| if !a.touch_locked() { a.bar_pill() }));
     ui.global::<Bar>().on_back_tapped(move || with_app(id, |a| a.bar_back()));
+    // Panic works through the touch lock, as Back does: a stuck note is never kept by it.
+    ui.global::<Bar>().on_panic(move || with_app(id, |a| a.panic()));
     ui.global::<Bar>().on_apps_tapped(move || with_app(id, |a| if !a.touch_locked() { a.switch_apps() }));
     ui.on_key(move |text| key_in(id, &text));
     ui.on_shortcut(move |text, shift| {
@@ -2539,10 +2541,15 @@ impl App {
     }
 
     /// The stops the top bar's cursor visits: Back, Home, the open apps, the shortcuts, the Performance's name (Save As New) when it is the
-    /// title, then each action, or "More" alone when the bar folds them into it, then the tempo (its
+    /// title, then each action, or "More" alone when the bar folds them into it, then Panic, then the tempo (its
     /// popup), and last the status marks (quick settings).
     fn bar_stops(&self) -> usize {
-        1 + self.bar_lead() + if self.bar_more { 1.min(self.bar_list.len()) } else { self.bar_visible() + usize::from(self.bar_extra()) } + usize::from(self.tempo_shown())
+        2 + self.bar_lead() + if self.bar_more { 1.min(self.bar_list.len()) } else { self.bar_visible() + usize::from(self.bar_extra()) } + usize::from(self.tempo_shown())
+    }
+
+    /// Panic's stop (#960), the one before the tempo.
+    fn panic_stop(&self) -> usize {
+        self.bar_stops() - 2 - usize::from(self.tempo_shown())
     }
 
     /// The bar shows a tempo, a stop of its cursor: it opens the tempo popup.
@@ -2719,6 +2726,7 @@ impl App {
             bar.set_extra(extra);
         }
         bar.set_quick_cursor(self.bar_at == Some(self.bar_stops() - 1));
+        bar.set_panic_cursor(self.bar_at == Some(self.panic_stop()));
         bar.set_more_cursor(self.bar_at == Some(lead + if more { 0 } else { self.bar_visible() }) && (more || extra));
         let on_back = back && self.bar_at == Some(0);
         if bar.get_back_cursor() != on_back {
@@ -2793,6 +2801,9 @@ impl App {
         }
         if Some(stop) == self.tempo_stop() {
             return self.open_tempo();
+        }
+        if stop == self.panic_stop() {
+            return self.panic();
         }
         let lead = self.bar_lead();
         // "More" is the one stop when the bar is folded (a menu of the actions, those that cannot be done now dimmed), else the
@@ -2993,8 +3004,8 @@ impl App {
             Action::Move { pane: None | Some(0), by } if by < 0 && self.at_top() => false,
             _ => return false,
         };
-        // Up out of a screen is onto its last action; the tempo and quick settings are further.
-        self.bar_at = Some(if first { 0 } else { self.tempo_stop().unwrap_or(self.bar_stops() - 1) - 1 });
+        // Up out of a screen is onto its last action; Panic, the tempo and quick settings are further.
+        self.bar_at = Some(if first { 0 } else { self.panic_stop() - 1 });
         self.show_bar();
         true
     }

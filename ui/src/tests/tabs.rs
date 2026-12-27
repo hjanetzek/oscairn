@@ -622,7 +622,8 @@ fn the_placements_on_the_keyboards_screen_leave_the_tiles_their_room() {
 }
 
 // A rail is from just under the top bar to the bottom of the window, as one continuous track (read in the pixels: the
-// track's color at the rail's left edge on every row from the bar to the window's end), its tabs share that height
+// track's color at the rail's left edge on every row from the bar to the window's end; a folder's tabs are flush with
+// that edge, #958, so there it is anything but the screen's background showing through), its tabs share that height
 // equally (the selected tab's fill, tab by tab, is the same height, and the boxes follow each other), and a rail with a
 // heading gives the heading's height first. Both styles, in the dark theme and the odd ones.
 #[test]
@@ -633,6 +634,8 @@ fn a_rail_is_the_height_of_the_screen_under_the_bar_and_its_tabs_share_it_equall
                 let (mut s, mut p) = placed(&five_pages(), size, scale, t, style, Side);
                 let th = s.ui.global::<Theme>();
                 let (on, track) = (th.get_tab_on(), if style == TabStyle::Segmented { th.get_tab_off() } else { th.get_surface() });
+                let (rgb, folder) = (|c: slint::Color| (c.red(), c.green(), c.blue()), style != TabStyle::Segmented);
+                let hole = |p: (u8, u8, u8)| if folder { p == rgb(th.get_background()) } else { p != rgb(track) };
                 let (pages, tabs) = rails(&s, scale);
                 // One continuous track: its color at the rail's left edge (x = 1) on every row under the bar, past the
                 // arrow box a rail that goes on has at a cut end (the eight operators' tabs, with the theme's gap
@@ -640,7 +643,7 @@ fn a_rail_is_the_height_of_the_screen_under_the_bar_and_its_tabs_share_it_equall
                 let drop = (th.get_touch() * 0.6 * scale).round() as usize;
                 for (what, r) in [("pages", pages), ("tabs", tabs)] {
                     let x = r.0 + 1;
-                    let rows: Vec<usize> = (r.1..s.h - drop.min(s.h.saturating_sub(r.1))).filter(|&y| (s.pixels[y * s.w + x].r, s.pixels[y * s.w + x].g, s.pixels[y * s.w + x].b) != (track.red(), track.green(), track.blue())).collect();
+                    let rows: Vec<usize> = (r.1..s.h - drop.min(s.h.saturating_sub(r.1))).filter(|&y| hole((s.pixels[y * s.w + x].r, s.pixels[y * s.w + x].g, s.pixels[y * s.w + x].b))).collect();
                     let missing = rows.len();
                     assert_eq!(missing, 0, "{label} {what} {size:?}@{scale}: rows {:?}..{:?} x {x} {:?} want {:?} rail {} gap {} ", rows.first(), rows.last(), s.pixels[rows.first().copied().unwrap_or(0) * s.w + x], track, s.ui.global::<GridState>().get_rail(), s.ui.global::<Theme>().get_gap());
                     assert_eq!(missing, 0,"{} {label} {what} {size:?}@{scale}: {missing} rows without the rail's track", t.id);

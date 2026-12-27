@@ -490,7 +490,7 @@ fn a_long_name_is_cut_and_moves_nothing() {
     assert!(chip > 0. && chip <= pill / 2. + 0.5, "the chip {chip} of the title's {pill}");
     shots(&mut f, "loading-long-name", (100, 0, 600, 56));
     // And with the keyboard's narrowest bar's neighbors: a short name takes only its own width.
-    bar.set_loading("Loading Dusk".into());
+    bar.set_loading("Loading A".into()); // short enough beside Panic's icon too (#960)
     f.screen.frame();
     assert!(ui.get_loading_width() < chip);
     assert_eq!(place(&ui), before);

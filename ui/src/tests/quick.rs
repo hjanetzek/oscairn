@@ -254,3 +254,51 @@ fn every_app_is_as_it_was_when_it_is_come_back_to() {
     settle(&mut f);
     assert_eq!(bank(&f), left);
 }
+
+/// What `settle` saw asked of the engine: whether `notes.panic` was, with nothing in it.
+fn panicked(f: &mut Fixture) -> bool {
+    settle(f).iter().any(|(m, p)| m == "notes.panic" && *p == json!({}))
+}
+
+// Panic (#960): on every screen's bar, one stop of the dial (the one before the tempo, after the actions) and one tap of
+// its icon, which works through the touch lock as Back does, and either lets every note go.
+#[test]
+fn panic_is_a_stop_and_a_tap_on_every_screen_and_through_the_touch_lock() {
+    let mut f = on("panic", Some("fantom-07"));
+    shell::set_text_on_screen(false);
+    status(&mut f, json!({}));
+    settle(&mut f);
+    let ui = f.screen.ui.clone_strong();
+    let bar = ui.global::<Bar>();
+    for screen in [S::Home, S::Play, S::Library, S::Setlist, S::Settings] {
+        shell::goto(screen);
+        settle(&mut f);
+        f.screen.frame();
+        // The dial: onto the bar, its last stop (quick settings), then back past the tempo to Panic.
+        shell::act(Action::Move { pane: Some(2), by: 1 });
+        shell::act(Action::End(1));
+        shell::act(Action::Move { pane: None, by: -1 });
+        if bar.get_tempo_cursor() {
+            shell::act(Action::Move { pane: None, by: -1 });
+        }
+        assert!(bar.get_panic_cursor() && !bar.get_actions().iter().any(|a| a.cursor) && !bar.get_more_cursor(), "{screen:?}: the stop before the tempo is Panic");
+        shell::act(Action::Confirm(None));
+        assert!(panicked(&mut f), "{screen:?}: a press lets every note go");
+        assert_eq!(ui.get_screen(), screen as i32, "{screen:?}: and stays");
+        shell::act(Action::Move { pane: None, by: 10 }); // off the bar
+        // A finger on its icon.
+        f.screen.frame();
+        let at = (ui.get_panic_x() + 16., 24.);
+        super::owner::finger_on(&ui, at, at, 1);
+        assert!(panicked(&mut f), "{screen:?}: a tap on its icon");
+    }
+    open(&mut f);
+    choose(&mut f, "Touch lock");
+    f.screen.frame();
+    assert!(bar.get_locked());
+    bar.invoke_panic();
+    assert!(panicked(&mut f), "the touch lock never keeps a stuck note");
+    bar.invoke_quick_tapped();
+    f.screen.frame();
+    choose(&mut f, "Touch lock");
+}

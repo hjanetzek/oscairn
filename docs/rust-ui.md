@@ -177,13 +177,17 @@ for its content.
 ## The top bar
 
 From the left: Back, Home, the open apps' icon and the shortcuts, on every screen and never moving (#941, #947), evenly
-spaced at the bar's gap: Back where there is nowhere to go back to and Home on Home are dimmed, not left out. The
+spaced at the bar's gap, or wider where the device profile's `screens[].topBar.iconSpacing` asks (design units, 0 to 64;
+the FANTOM-07's is 16, so a finger hits the icon it means, #961): Back where there is nowhere to go back to and Home on Home are dimmed, not left out. The
 shortcuts (#942): an icon for each app the person chose in Settings' Top bar page, Performance (a musical note) and
 Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of app ids in order; an empty list, none),
 each opening its app as the switcher does, the Performance app where it was left, and drawn in the accent color while
 its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and Redo when folded) is drawn bare, with
 no button around it. Then where the musician is, the open Performance and its
-scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), the tempo
+scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), Panic (#960: an octagon with a cross,
+`octagon-x.svg`, after the actions and the recording mark, on every screen and never folded into More; a tap or a press
+where the bar's cursor has it asks `notes.panic`, as quick settings' All notes off does, and the touch lock does not stop
+it), the tempo
 (`transport.get`; a tap on it, or a press where the bar's cursor has the stop before its last, opens [the tempo popup](#the-tempo-popup))
 and the resource section. Everything right of the Performance has a fixed
 width, so a changing figure never moves anything.

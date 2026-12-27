@@ -704,7 +704,13 @@
             "type": "object",
             "properties": {
               "cpu": { "enum": ["both", "bar", "percent", "none"] },
-              "ram": { "enum": ["both", "bar", "percent", "none"] }
+              "ram": { "enum": ["both", "bar", "percent", "none"] },
+              "iconSpacing": {
+                "description": "The space between the top bar's icons, in design units (#961): a small touchscreen spaces them wider so a finger hits the one it means. Absent or less than the bar's own gap: the bar's gap",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64
+              }
             },
             "additionalProperties": false
           }

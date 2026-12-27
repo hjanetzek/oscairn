@@ -347,6 +347,12 @@ export global Bar {
     in property <bool> ram-bar: true;
     in property <bool> ram-percent: true;
     callback home();
+    // Panic (#960): every note let go, on every screen, never folded into More; the cursor on it.
+    in property <bool> panic-cursor;
+    callback panic();
+    // The space between the bar's icons, from the device profile's `screens[].topBar.iconSpacing` (#961): a small
+    // touchscreen spaces them wider so a finger hits the one it means. Never less than the bar's gap.
+    in property <length> icon-spacing;
 }
 
 export component TopBar inherits Rectangle {
@@ -354,6 +360,7 @@ export component TopBar inherits Rectangle {
     out property <length> resources-x: tail.x + resources.x;
     out property <length> resources-width: resources.width;
     out property <length> tempo-x: tempo.x;
+    out property <length> panic-x: panic.x;
     out property <length> tempo-w: tempo.width;
     // Where the folded actions' "More" is (the bar's last item but the meters), and the chip's whole width unelided.
     out property <length> more-x: tail.x;
@@ -386,6 +393,7 @@ export component TopBar inherits Rectangle {
     property <int> n-actions: Bar.actions.length + (Bar.extra ? 1 : 0);
     // The items' spacing: a bar narrow for the type (a roomy theme on a small screen) spaces them by the least.
     property <length> gap: root.width < 48 * Theme.small ? Theme.pad-tight : Theme.pad-narrow;
+    property <length> icon-gap: max(root.gap, Bar.icon-spacing);
     property <length> label-w: meters-mode == 0 ? Columns.label : 0px;
     property <length> bar-w: meters-mode == 2 ? Columns.bar / 2 : Columns.bar;
     property <length> percent-at: label-w + (bars-shown ? bar-w + gap : 0px);
@@ -402,12 +410,12 @@ export component TopBar inherits Rectangle {
     property <bool> quick-on-tempo: res-now <= 0px && !clock-shown;
     out property <bool> clock-shown: Bar.clock != "" && actions-mode == 0 && room-for(w-full, res-full, rec-full) - clock-w - gap >= title-comfort;
     property <length> tempo-width: round(Theme.small * 5.8 / 1px) * 1px;
-    // The items of the line: the left icons, the title (the rest), the actions, the recording mark, the tempo, the meters.
+    // The items of the line: the left icons, the title (the rest), the actions, the recording mark, Panic, the tempo, the meters.
     property <int> left-icons: 3 + Bar.shortcuts.length;
-    property <int> items: 1 + 1 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + (any ? 1 : 0);
+    property <int> items: 1 + 1 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + 1 + (any ? 1 : 0);
     // What the name has of the line when the actions take `actions` and the meters `meters`.
     pure function room-for(actions: length, meters: length, rec: length) -> length {
-        return root.width - Theme.margin - Theme.pad - left-icons * Columns.apps - (left-icons - 1) * gap - actions - rec - tempo-width - meters - (items - 1) * gap;
+        return root.width - Theme.margin - Theme.pad - left-icons * Columns.apps - (left-icons - 1) * icon-gap - actions - rec - Columns.apps - tempo-width - meters - (items - 1) * gap;
     }
     // The wait's chip: as wide as its words, never more than half the title's room; the title gives it that room.
     property <length> chip-width: Bar.loading == "" ? 0px : min(chip-measure.preferred-width + 2 * Theme.pad-wide, pill.width * 0.5);
@@ -484,7 +492,7 @@ export component TopBar inherits Rectangle {
         spacing: root.gap;
         // Back, Home, the open apps and the shortcuts, as a phone's: each on every screen, in its place, evenly spaced.
         HorizontalLayout {
-            spacing: root.gap;
+            spacing: root.icon-gap;
             BarIcon {
                 icon: @image-url("../../hosts/standalone/icons/arrow-left.svg");
                 label: "Back";
@@ -573,6 +581,12 @@ export component TopBar inherits Rectangle {
         }
         if Bar.recording: RecordingMark {
             short: root.rec-short;
+        }
+        panic := BarIcon {
+            icon: @image-url("../../hosts/standalone/icons/octagon-x.svg");
+            label: "Panic";
+            cursor: Bar.panic-cursor;
+            clicked => { Bar.panic(); }
         }
         tempo := Text {
             width: root.tempo-width;

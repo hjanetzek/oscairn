@@ -70,8 +70,9 @@ fn more_is_an_icon_left_of_the_meters() {
     assert!((ui.get_resources_x() - (mx + mw)).abs() < 12., "directly left of the meters: {} {}", mx + mw, ui.get_resources_x());
     assert!(chip <= ui.get_pill_width() / 2. + 0.5);
     // Half of the title area, which is wider by what More gave up (a word and its padding, 62, for an icon, 36) and
-    // narrower by the open apps' icon (#274) and the shortcuts (#942, less the Back word and Home's touch width given up).
-    assert!(chip > 155., "the chip: {chip}");
+    // narrower by the open apps' icon (#274), the shortcuts (#942, less the Back word and Home's touch width given up) and
+    // Panic's icon (#960).
+    assert!(chip > 140., "the chip: {chip}");
 }
 
 /// The same scene with the last character of the long name changed: whether the row is drawn differently, that is,

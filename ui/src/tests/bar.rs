@@ -53,7 +53,7 @@ pub fn request(f: &mut Fixture, want: &str, history: &serde_json::Value) -> serd
 /// The cursor is on one of the top bar's stops.
 pub fn on_the_bar(ui: &crate::Shell) -> bool {
     let bar = ui.global::<Bar>();
-    bar.get_back_cursor() || bar.get_apps_cursor() || bar.get_pill_cursor() || bar.get_more_cursor() || bar.get_tempo_cursor() || bar.get_quick_cursor() || bar.get_actions().iter().any(|a| a.cursor)
+    bar.get_back_cursor() || bar.get_apps_cursor() || bar.get_pill_cursor() || bar.get_more_cursor() || bar.get_panic_cursor() || bar.get_tempo_cursor() || bar.get_quick_cursor() || bar.get_actions().iter().any(|a| a.cursor)
 }
 
 // A Performance with no controls: the dial moving up still reaches the top bar from their screen.
@@ -126,6 +126,8 @@ fn undo_redo_and_save_on_the_top_bar() {
     shell::act(Action::Move { pane: None, by: 1 }); // Capture
     shell::act(Action::Move { pane: None, by: 1 }); // More
     assert!(ui.global::<Bar>().get_more_cursor());
+    shell::act(Action::Move { pane: None, by: 1 }); // Panic (#960)
+    assert!(ui.global::<Bar>().get_panic_cursor() && !ui.global::<Bar>().get_more_cursor());
     shell::act(Action::Move { pane: None, by: 1 }); // the status marks: quick settings (#68)
     assert!(ui.global::<Bar>().get_quick_cursor() && !ui.global::<Bar>().get_more_cursor());
     shell::act(Action::Move { pane: None, by: 1 });
@@ -925,4 +927,47 @@ fn command_z_undoes_and_shift_command_z_redoes() {
     let r = request(&mut f, "edit.redo", &none);
     assert_eq!(r["method"], "edit.redo", "a disabled Undo sent nothing; Shift-Command-Z redoes");
     assert_eq!(r["params"], json!({}), "nothing else is sent with it");
+}
+
+// The top bar's icons (#961) are the bar's gap apart unless the device profile asks for more (`topBar.iconSpacing`, the
+// FANTOM's 16): then each icon's box is that far from the next, measured from where Back, Home and the open apps are drawn.
+#[test]
+fn the_profiles_icon_spacing_spaces_the_bars_icons() {
+    let fantom = crate::profile::Profile::load(Some("fantom-07")).unwrap();
+    let desktop = crate::profile::Profile::load(None).unwrap();
+    assert_eq!((fantom.bar_spacing, desktop.bar_spacing), (16., 0.), "the FANTOM's, and none on a computer");
+    let mut s = Screen::sized(1280, 720);
+    s.frame();
+    let step = |s: &mut Screen, spacing: f32| {
+        s.ui.global::<Bar>().set_icon_spacing(spacing);
+        s.frame();
+        let found = labeled_at(&s.ui);
+        let x = |label: &str| found.iter().find(|(l, _)| l == label).unwrap_or_else(|| panic!("no {label} in {found:?}")).1;
+        (x("Home") - x("Back"), x("Open apps") - x("Home"))
+    };
+    let theme = s.ui.global::<crate::Theme>();
+    let (apps, gap) = (theme.get_icon() + 2. * theme.get_pad_tight(), theme.get_pad_narrow());
+    assert_eq!(step(&mut s, 0.), (apps + gap, apps + gap), "none asked: the bar's gap");
+    assert_eq!(step(&mut s, fantom.bar_spacing), (apps + 16., apps + 16.), "the FANTOM's");
+}
+
+/// Every accessible item's label and where its left edge is in the window.
+fn labeled_at(ui: &crate::Shell) -> Vec<(String, f32)> {
+    use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, WindowInner};
+    fn walk(item: ItemRc, out: &mut Vec<(String, f32)>) {
+        if item.is_accessible() {
+            if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) {
+                out.push((label.to_string(), item.map_to_window(item.geometry().origin).x));
+            }
+        }
+        let mut child = item.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            walk(c, out);
+            child = next;
+        }
+    }
+    let mut out = Vec::new();
+    walk(ItemRc::new_root(WindowInner::from_pub(ui.window()).try_component().expect("the window's component")), &mut out);
+    out
 }

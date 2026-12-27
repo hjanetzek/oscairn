@@ -299,11 +299,11 @@ fn the_bars_tempo_opens_it_by_touch_and_by_the_cursor() {
         shell::act(Action::Move { pane: None, by: back + 2 }); // past the last leaves the bar
         on
     };
-    let last = stop(&ui, 0);
-    assert!(!last.0 && (last.1 || last.2.is_some()), "no tempo is known: that stop is an action's");
+    let last = stop(&ui, 1);
+    assert!(!last.0 && (last.1 || last.2.is_some()), "no tempo is known: the stop before Panic (#960) is an action's");
     transport(&mut f, 120.0, "internal");
     assert_eq!(stop(&ui, 0), (true, false, None), "the tempo's");
-    assert_eq!(stop(&ui, 1), last, "the actions keep theirs");
+    assert_eq!(stop(&ui, 2), last, "the actions keep theirs");
     assert!(!bar.get_tempo_cursor());
     shell::act(Action::Move { pane: Some(2), by: 1 });
     shell::act(Action::End(1));

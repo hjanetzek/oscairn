@@ -516,8 +516,8 @@ export struct TabLabel {
 
 // A tab's box by the theme's `tabs` style, over the whole of its parent: segmented, the selected one a piece lifted
 // out of the track; folder, every tab a piece, rounded at the side away from the page (the top of a row's tabs, the
-// left of a column's, rail's included). A row's tabs are all the row's height, told apart by fill and ink only; in a
-// column the selected one reaches the rule and the page past it, the others stopping short of it and sitting back. The cursor is a ring round the whole box.
+// left of a column's, rail's included). A row's tabs are all the row's height and a column's all its width, flush with the
+// outer edge and stopping at the rule (#958), told apart by fill and ink only. The cursor is a ring round the whole box.
 component TabShape inherits Rectangle {
     in property <bool> selected;
     in property <bool> cursor;
@@ -525,17 +525,14 @@ component TabShape inherits Rectangle {
     // A cell of a bar docked flush to a pane's edge (HTabs' `fill`): joined and segmented whatever the theme's tab
     // style, each cell the bar's whole height, a line between neighbors, the selected one filled.
     in property <bool> docked;
-    // How far the box goes past the edge the tab's own part ends at: a vertical folder's selected piece reaches over it,
-    // to the page it opens, and the ring stays round the tab's own part.
+    // How far the box goes past the edge the tab's own part ends at (a rail's room for it); the tab and its ring stay
+    // inside the tab's own part.
     in property <length> reach;
     // A rail at the right of the page (RFC 0051 step 3): the box reaches past its left edge instead.
     in property <bool> mirror;
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
     property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <length> inset: Theme.tab-pad;
-    // A folder's unselected tab sits back from the edge the selected one reaches; joined, the column is one piece (the
-    // decided look, shots/part-edit tabs-vertical-v4.png).
-    property <length> back: root.joined ? 0px : 4px;
     if root.docked: Rectangle {
         background: root.selected ? Theme.tab-on : Theme.tab-off;
     }
@@ -582,12 +579,12 @@ component TabShape inherits Rectangle {
         height: parent.height;
         background: Theme.rule;
     }
-    // A column's folder tab is the whole box, selected or not (the column's gap is between them, VTabs, Rail): the
-    // selected one reaches the rule and the page past it, the others stopping short of it at the rule's side.
+    // A column's folder tab is the whole box, selected or not (the column's gap is between them, VTabs, Rail): every one
+    // the same width, flush with the outer edge and stopping at the rule (#958).
     if !root.segmented && root.vertical: Rectangle {
-        x: root.mirror ? (root.selected ? 0px : root.reach + Theme.hair) : root.selected ? root.inset : root.inset + root.back;
+        x: root.mirror ? root.reach + Theme.hair : 0px;
         y: 0px;
-        width: (root.mirror ? parent.width - root.inset - (root.selected ? 0px : root.back) : root.selected ? parent.width : parent.width - root.reach - Theme.hair) - self.x;
+        width: (root.mirror ? parent.width : parent.width - root.reach - Theme.hair) - self.x;
         height: parent.height;
         border-top-left-radius: root.mirror ? 0px : Theme.inner(root.inset);
         border-bottom-left-radius: root.mirror ? 0px : Theme.inner(root.inset);
@@ -598,9 +595,9 @@ component TabShape inherits Rectangle {
         border-color: Theme.rule;
     }
     if root.joined && !root.segmented && root.vertical && !root.selected: Rectangle {
-        x: root.mirror ? root.reach + Theme.hair : root.inset + root.back;
+        x: root.mirror ? root.reach + Theme.hair : 0px;
         y: 0px;
-        width: (root.mirror ? parent.width - root.inset - root.back : parent.width - root.reach - Theme.hair) - self.x;
+        width: (root.mirror ? parent.width : parent.width - root.reach - Theme.hair) - self.x;
         height: Theme.hair;
         background: Theme.rule;
     }
@@ -945,7 +942,7 @@ component RailItem inherits Rectangle {
     in property <float> fit: 1.0;
     // The room for the text across, and for it on one line.
     in property <length> inner;
-    // How far a folder's selected piece reaches past the rail's edge (this box is that much wider), at its left when `mirror`.
+    // The room past the rail's edge (this box is that much wider), at its left when `mirror`; no tab draws in it (#958).
     in property <length> reach;
     in property <bool> mirror;
     callback clicked();
@@ -1016,8 +1013,8 @@ component Rail inherits Rectangle {
     in property <string> heading;
     in property <int> current;
     in property <int> cursor;
-    // A folder's selected tab reaches this far past the rail's right edge, to the page it opens (its left edge: `mirror`, a
-    // rail at the right of the page).
+    // The room past the rail's right edge, to the page (its left edge: `mirror`, a rail at the right of the page); every
+    // tab stops at the rail's rule (#958).
     in property <length> reach;
     in property <bool> mirror;
     callback picked(int);
@@ -1138,7 +1135,7 @@ export component TabBar inherits Rectangle {
     in property <length> item: Theme.touch;
     in property <string> empty-name: "General";
     in property <bool> fill;
-    // A rail at the right of the page: its selected tab reaches left, to the page.
+    // A rail at the right of the page: its room past the edge is at its left, to the page.
     in property <bool> mirror;
     callback picked(int);
     // A rail says how much of the small type its labels got (1, or down to 0.7).
@@ -1338,7 +1335,7 @@ export component TabPages inherits Rectangle {
     pure function box-h(side: int, level: int) -> length {
         return side == 0 ? Theme.touch : side == 2 ? root.strip-h : root.height - root.box-y(side, level) - (root.before(level, 2) > 0px ? root.before(level, 2) + Theme.margin : 0px);
     }
-    // A rail's selected tab reaches the next rail on its side, or the content's margin.
+    // A rail's room past its edge: up to the next rail on its side, or the content's margin.
     pure function reach(side: int, level: int) -> length {
         return (level < 1 && root.has-tabs && root.tab-side == side) || (level < 2 && root.has-subs && root.sub-side == side) ? Theme.gap : Theme.margin;
     }
