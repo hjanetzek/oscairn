@@ -17,6 +17,7 @@ use oscairn_engine_core::graph::Port;
 use oscairn_plugin_core::{Config, HostTransport, Instance, Load, Learned, MidiEvent, OUTPUTS};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -262,7 +263,9 @@ fn main() {
 
     let i = new();
     let mine = scratch();
-    assert!(mine.len() == 1 && mine[0].metadata().unwrap().permissions().mode() & 0o077 == 0, "one folder, this user's alone: {mine:?}");
+    assert_eq!(mine.len(), 1, "one folder: {mine:?}");
+    #[cfg(unix)]
+    assert!(mine[0].metadata().unwrap().permissions().mode() & 0o077 == 0, "this user's alone: {mine:?}");
     i.pick(&lib.missing);
     ready(&i, "a Performance naming a plugin that is not here opens");
     assert!(says_missing(&i), "and says the plugin is missing");
