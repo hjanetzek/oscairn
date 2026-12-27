@@ -725,7 +725,8 @@ impl Screen {
                     Look::Ready(ready) => {
                         let palette = self.picked.map_or(&[][..], |k| &self.layouts[k].palette);
                         if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key || !l.has_palette(palette)) {
-                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len(), widget.data.len(), palette.to_vec()));
+                            let names: Vec<String> = widget.params.iter().map(|&i| self.params[i].name.clone()).collect();
+                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len(), widget.data.len(), palette.to_vec(), names));
                         }
                         self.stops[w] = self.lives[w].as_ref().map(Live::stops);
                     }

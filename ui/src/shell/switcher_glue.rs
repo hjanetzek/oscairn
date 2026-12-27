@@ -2,7 +2,7 @@
 //! The shell's glue for the app switcher (switcher.rs, #274): opened from the top bar and by a panel button mapped to
 //! `apps`, its list read from memory.state as it opens and after each thing done in it, and what is chosen done: an app
 //! opened where it was left, locked or unlocked (memory.lock, memory.unlock), closed (memory.letGo, asked first when it
-//! is busy), or every app that may be closed.
+//! is busy), or every app that may be closed (the header's Clear all button).
 
 use super::*;
 use crate::switcher::{Entry, Outcome, Switcher};
@@ -29,6 +29,7 @@ impl App {
         self.bar_at = None;
         self.show_bar();
         self.switcher = Some(Switcher::open(&ui, crate::windows::app_of(self.screen)));
+        self.follow_play_params();
         self.send(Request::Memory, "memory.state", json!({}));
     }
 
@@ -59,6 +60,7 @@ impl App {
             s.close();
         }
         self.closing = None;
+        self.follow_play_params();
     }
 
     /// memory.state answered: the list again.
@@ -76,6 +78,11 @@ impl App {
 
     pub(super) fn switcher_tap(&mut self, row: i32, stop: i32) {
         let outcome = self.switcher.as_mut().map(|s| s.tap(row, stop));
+        self.switcher_outcome(outcome);
+    }
+
+    pub(super) fn switcher_clear(&mut self) {
+        let outcome = self.switcher.as_ref().map(|s| s.clear());
         self.switcher_outcome(outcome);
     }
 

@@ -306,6 +306,7 @@ import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
 | `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits, or -1 (the hollow handle, [layout-file.md](../layout-file.md#a-physical-control-waiting-to-take-over)) |
 | `data` | `[[float]]` | each `data` feed's latest numbers ([below](#data-from-the-plugin)) |
+| `names` | `[string]` | each bound parameter's name, in `parameters` order (optional: a widget without it keeps working; #951) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
 | `selected` | `int` | the entry chosen of the selection the widget shares, from 0, or -1 (#716) |
 | `width`, `height` | `length` | the rectangle the host gives it; a widget is responsive within it |

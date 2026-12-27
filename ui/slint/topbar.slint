@@ -400,11 +400,12 @@ export component TopBar inherits Rectangle {
     property <bool> quick-on-tempo: res-now <= 0px && !clock-shown;
     out property <bool> clock-shown: Bar.clock != "" && actions-mode == 0 && room-for(w-full, res-full, rec-full) - clock-w - gap >= title-comfort;
     property <length> tempo-width: round(Theme.small * 5.8 / 1px) * 1px;
-    // The items of the line: Back, Home and the open apps, the shortcuts, the title (the rest), the actions, the recording mark, the tempo, the meters.
-    property <int> items: 1 + (Bar.shortcuts.length > 0 ? 1 : 0) + 1 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + (any ? 1 : 0);
+    // The items of the line: the left icons, the title (the rest), the actions, the recording mark, the tempo, the meters.
+    property <int> left-icons: 3 + Bar.shortcuts.length;
+    property <int> items: 1 + 1 + (n-actions > 0 ? 1 : 0) + (Bar.recording ? 1 : 0) + 1 + (any ? 1 : 0);
     // What the name has of the line when the actions take `actions` and the meters `meters`.
     pure function room-for(actions: length, meters: length, rec: length) -> length {
-        return root.width - Theme.margin - Theme.pad - (3 + Bar.shortcuts.length) * Columns.apps - actions - rec - tempo-width - meters - (items - 1) * gap;
+        return root.width - Theme.margin - Theme.pad - left-icons * Columns.apps - (left-icons - 1) * gap - actions - rec - tempo-width - meters - (items - 1) * gap;
     }
     // The wait's chip: as wide as its words, never more than half the title's room; the title gives it that room.
     property <length> chip-width: Bar.loading == "" ? 0px : min(chip-measure.preferred-width + 2 * Theme.pad-wide, pill.width * 0.5);
@@ -436,7 +437,7 @@ export component TopBar inherits Rectangle {
     }
     // As home.rs's APPS, which `BarShortcut.icon` counts in.
     property <[image]> app-icons: [
-        @image-url("../../hosts/standalone/icons/piano.svg"),
+        @image-url("../../hosts/standalone/icons/music.svg"),
         @image-url("../../hosts/standalone/icons/library-big.svg"),
         @image-url("../../hosts/standalone/icons/list-music.svg"),
         @image-url("../../hosts/standalone/icons/audio-lines.svg"),
@@ -479,8 +480,9 @@ export component TopBar inherits Rectangle {
         padding-left: Theme.margin;
         padding-right: Theme.pad;
         spacing: root.gap;
-        // Back, Home and the open apps, as a phone's: each on every screen, in its place.
+        // Back, Home, the open apps and the shortcuts, as a phone's: each on every screen, in its place, evenly spaced.
         HorizontalLayout {
+            spacing: root.gap;
             BarIcon {
                 icon: @image-url("../../hosts/standalone/icons/arrow-left.svg");
                 label: "Back";
@@ -501,8 +503,6 @@ export component TopBar inherits Rectangle {
                 cursor: Bar.apps-cursor;
                 clicked => { Bar.apps-tapped(); }
             }
-        }
-        if Bar.shortcuts.length > 0: HorizontalLayout {
             for s[i] in Bar.shortcuts: BarIcon {
                 icon: root.app-icons[s.icon];
                 label: s.label;
