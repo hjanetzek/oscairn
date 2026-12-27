@@ -113,10 +113,14 @@ impl App {
                 self.on_chain(|c| c.source(&name, &path));
             }
             library::Outcome::Reload => {
-                self.go(self.library_from.unwrap_or(Screen::Home));
+                let fallback = if self.embedded { Screen::Play } else { Screen::Home };
+                self.go(self.library_from.unwrap_or(fallback));
                 self.send(super::Request::ReloadCheck, "performance.info", serde_json::json!({}));
             }
-            library::Outcome::Back => self.go(self.library_from.unwrap_or(Screen::Home)),
+            library::Outcome::Back => {
+                let fallback = if self.embedded { Screen::Play } else { Screen::Home };
+                self.go(self.library_from.unwrap_or(fallback));
+            }
             library::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Library, &title, &text),
             library::Outcome::Stay => {}
         }

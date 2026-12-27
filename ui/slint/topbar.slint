@@ -313,6 +313,8 @@ export global Bar {
     in property <bool> back;
     in property <bool> back-cursor;
     callback back-tapped();
+    // A DAW plugin's editor: no Home or Apps icon.
+    in property <bool> embedded;
     // The app switcher (switcher.slint): its icon, on every screen, and the cursor on it.
     in property <bool> apps-cursor;
     callback apps-tapped();
@@ -490,14 +492,14 @@ export component TopBar inherits Rectangle {
                 cursor: Bar.back-cursor;
                 clicked => { Bar.back-tapped(); }
             }
-            BarIcon {
+            if !Bar.embedded: BarIcon {
                 icon: @image-url("../../hosts/standalone/icons/house.svg");
                 label: "Home";
                 active: Bar.home-button;
                 cursor: Bar.home-cursor;
                 clicked => { Bar.home(); }
             }
-            BarIcon {
+            if !Bar.embedded: BarIcon {
                 icon: @image-url("../../hosts/standalone/icons/layers.svg");
                 label: "Open apps";
                 cursor: Bar.apps-cursor;
