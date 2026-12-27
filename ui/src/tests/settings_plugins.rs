@@ -388,7 +388,7 @@ fn a_silent_part_offers_both_ways_out_by_the_dial() {
     shell::goto(shell::Screen::Parts);
     s.serve();
     status(&mut s, json!([{"node": 4, "name": "Lead", "reason": absent("org.example.va")}]));
-    assert_eq!(s.e.called("plugins.compatibilityReport"), [json!({"open": true})]);
+    assert_eq!(s.e.called("plugins.compatibilityReport"), [json!({"open": false}), json!({"open": true})]);
     assert_eq!(tools(&ui)[6..], ["Use 2.0.0", "Install 1.0.0"], "both ways out, in place");
     let said = ui.global::<PartsState>().get_message().to_string();
     assert!(said.contains("Example VA 1.0.0 is not installed") && said.contains("may sound different: Brighter filter."), "{said}");

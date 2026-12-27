@@ -587,6 +587,8 @@ impl Screen {
                 self.say(said);
                 self.refresh_after_job(); // its items, listed again
                 self.missing_next(true);
+                self.catalog_just_installed = Some(ctx.id.clone());
+                self.push(Request::Compat, "plugins.compatibilityReport", json!({"open": false}));
             }
         }
         false
