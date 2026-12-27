@@ -1024,7 +1024,10 @@ fn shared(home: &Path, new: &dyn Fn() -> Instance, samples: &str, worker: &str) 
     let pid = loaded().trim().to_owned();
     assert!(pid != std::process::id().to_string() && workers() == 1, "in one worker for both");
     assert!(a.status().crashed.is_empty() && b.status().crashed.is_empty());
+    #[cfg(unix)]
     assert!(std::process::Command::new("kill").args(["-9", &pid]).status().unwrap().success());
+    #[cfg(windows)]
+    assert!(std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).status().unwrap().success());
     let until = Instant::now() + Duration::from_secs(30);
     while a.status().crashed.is_empty() || b.status().crashed.is_empty() {
         assert!(Instant::now() < until, "the DAW plays on, and is told");
@@ -1034,7 +1037,8 @@ fn shared(home: &Path, new: &dyn Fn() -> Instance, samples: &str, worker: &str) 
     }
     for i in [&a, &b] {
         let s = i.status();
-        assert!(s.load == Load::Ready && s.crashed.len() == 1 && s.crashed[0].starts_with("Kick: Plugin worker crashed (signal 9)"), "{s:?}");
+        let expected = if cfg!(windows) { "Kick: Plugin worker " } else { "Kick: Plugin worker crashed (signal 9)" };
+        assert!(s.load == Load::Ready && s.crashed.len() == 1 && s.crashed[0].starts_with(expected), "{s:?}");
     }
     heard(&[&a, &b], "started again");
     // One that comes to the same worker later was not there when it failed.

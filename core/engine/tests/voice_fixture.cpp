@@ -41,8 +41,26 @@
 #include <cstring>
 #include <ctime>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
+const char* env(const char* name) {
+#ifdef _WIN32
+    thread_local char buf[256];
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    return n > 0 && n < sizeof(buf) ? buf : nullptr;
+#else
+    return std::getenv(name);
+#endif
+}
 const char* features[]{CLAP_PLUGIN_FEATURE_INSTRUMENT,nullptr};
 const clap_plugin_descriptor_t descriptor{CLAP_VERSION,"org.oscairn.test.voices","Costly voices","Oscairn","","","","1","",features};
 struct Voice { bool active=false,held=false,sustained=false; int32_t id=-1; int16_t channel=0,key=0; double velocity=0,volume=1,phase=0,level=1,layer=1; uint32_t chokeLeft=0; bool choking=false; uint64_t started=0,startedAt=0; };
@@ -163,22 +181,22 @@ struct Plugin {
         }
     }
     explicit Plugin(const clap_host_t* h):host(h){
-        if(const char* us=std::getenv("OSCAIRN_FIXTURE_VOICE_US"))microseconds=std::atof(us);
-        if(const char* us=std::getenv("OSCAIRN_FIXTURE_BLOCK_US"))blockMicroseconds=std::atof(us);
-        cpuClock=std::getenv("OSCAIRN_FIXTURE_CPU_CLOCK")!=nullptr;
-        asleep=std::getenv("OSCAIRN_FIXTURE_ASLEEP")!=nullptr;
-        noEnd=std::getenv("OSCAIRN_FIXTURE_NO_END")!=nullptr;
-        takesSustain=std::getenv("OSCAIRN_FIXTURE_SUSTAIN")!=nullptr;
-        reportZero=std::getenv("OSCAIRN_FIXTURE_REPORT_ZERO")!=nullptr;
-        if(const char* us=std::getenv("OSCAIRN_FIXTURE_REPORT_US"))reportedMicroseconds=std::atof(us);
-        ignoreLimit=reportZero || std::getenv("OSCAIRN_FIXTURE_IGNORE_LIMIT")!=nullptr;
-        if(const char* l=std::getenv("OSCAIRN_FIXTURE_LAYERS"))layers=std::clamp(std::atoi(l),1,16);
-        draft1=std::getenv("OSCAIRN_FIXTURE_DRAFT_1")!=nullptr;
-        if(const char* d=std::getenv("OSCAIRN_FIXTURE_DECAY_S"))decay=std::atof(d);
-        if(const char* l=std::getenv("OSCAIRN_FIXTURE_LEVEL"))outputLevel=std::atof(l);
-        if(const char* c=std::getenv("OSCAIRN_FIXTURE_CHANNEL_US"))std::sscanf(c,"%d:%lf",&costlyChannel,&channelMicroseconds);
-        if(const char* v=std::getenv("OSCAIRN_FIXTURE_SPIKE"))std::sscanf(v,"%ld:%ld:%lf",&spikeAt,&spikeCalls,&spikeUs);
-        for(const char* v=std::getenv("OSCAIRN_FIXTURE_OUTPUT");v && *v && badCount<bad.size();){
+        if(const char* us=env("OSCAIRN_FIXTURE_VOICE_US"))microseconds=std::atof(us);
+        if(const char* us=env("OSCAIRN_FIXTURE_BLOCK_US"))blockMicroseconds=std::atof(us);
+        cpuClock=env("OSCAIRN_FIXTURE_CPU_CLOCK")!=nullptr;
+        asleep=env("OSCAIRN_FIXTURE_ASLEEP")!=nullptr;
+        noEnd=env("OSCAIRN_FIXTURE_NO_END")!=nullptr;
+        takesSustain=env("OSCAIRN_FIXTURE_SUSTAIN")!=nullptr;
+        reportZero=env("OSCAIRN_FIXTURE_REPORT_ZERO")!=nullptr;
+        if(const char* us=env("OSCAIRN_FIXTURE_REPORT_US"))reportedMicroseconds=std::atof(us);
+        ignoreLimit=reportZero || env("OSCAIRN_FIXTURE_IGNORE_LIMIT")!=nullptr;
+        if(const char* l=env("OSCAIRN_FIXTURE_LAYERS"))layers=std::clamp(std::atoi(l),1,16);
+        draft1=env("OSCAIRN_FIXTURE_DRAFT_1")!=nullptr;
+        if(const char* d=env("OSCAIRN_FIXTURE_DECAY_S"))decay=std::atof(d);
+        if(const char* l=env("OSCAIRN_FIXTURE_LEVEL"))outputLevel=std::atof(l);
+        if(const char* c=env("OSCAIRN_FIXTURE_CHANNEL_US"))std::sscanf(c,"%d:%lf",&costlyChannel,&channelMicroseconds);
+        if(const char* v=env("OSCAIRN_FIXTURE_SPIKE"))std::sscanf(v,"%ld:%ld:%lf",&spikeAt,&spikeCalls,&spikeUs);
+        for(const char* v=env("OSCAIRN_FIXTURE_OUTPUT");v && *v && badCount<bad.size();){
             char word[32]{};long at=0,calls=1;
             if(std::sscanf(v,"%ld:%31[^:,]:%ld",&at,word,&calls)<2)break;
             bad[badCount++]={at,calls,std::strtof(word,nullptr)};
@@ -233,9 +251,9 @@ struct Plugin {
                 [](const clap_plugin_t*,bool input)->uint32_t{return input?1:0;},
                 [](const clap_plugin_t*,uint32_t i,bool input,clap_note_port_info_t* p){
                     if(!input || i)return false;
-                    const auto dialect=std::getenv("OSCAIRN_FIXTURE_MIDI")?CLAP_NOTE_DIALECT_MIDI:CLAP_NOTE_DIALECT_CLAP;
+                    const auto dialect=env("OSCAIRN_FIXTURE_MIDI")?CLAP_NOTE_DIALECT_MIDI:CLAP_NOTE_DIALECT_CLAP;
                     // Taking the sustain pedal, it takes MIDI too: a host sends a controller only to a port that does.
-                    const auto sustain=std::getenv("OSCAIRN_FIXTURE_SUSTAIN")?CLAP_NOTE_DIALECT_MIDI:0u;
+                    const auto sustain=env("OSCAIRN_FIXTURE_SUSTAIN")?CLAP_NOTE_DIALECT_MIDI:0u;
                     *p={};p->id=0;p->supported_dialects=dialect|sustain;p->preferred_dialect=dialect;std::strcpy(p->name,"Notes");return true;}};
             if(!std::strcmp(id,CLAP_EXT_AUDIO_PORTS))return &audio;
             static const oscairn_plugin_voice_budget_t budget{
@@ -254,10 +272,10 @@ struct Plugin {
                     return s.importance.write(out,capacity);}};
             if(!std::strcmp(id,CLAP_EXT_NOTE_PORTS))return &notes;
             static const oscairn_plugin_voice_budget_t fourEntries{budget.honors_volume,budget.set_limits,budget.active_voices,budget.notes};
-            if(!std::getenv("OSCAIRN_FIXTURE_VOICE_BUDGET"))return nullptr;
-            if(std::getenv("OSCAIRN_FIXTURE_NULL_IMPORTANCE") && (!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET) || !std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET_DRAFT_2)))return &fourEntries;
-            if(!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET))return std::getenv("OSCAIRN_FIXTURE_DRAFT_1")?&fourEntries:&budget;
-            if(!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET_DRAFT_2) && !std::getenv("OSCAIRN_FIXTURE_DRAFT_1"))return &budget;
+            if(!env("OSCAIRN_FIXTURE_VOICE_BUDGET"))return nullptr;
+            if(env("OSCAIRN_FIXTURE_NULL_IMPORTANCE") && (!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET) || !std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET_DRAFT_2)))return &fourEntries;
+            if(!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET))return env("OSCAIRN_FIXTURE_DRAFT_1")?&fourEntries:&budget;
+            if(!std::strcmp(id,OSCAIRN_EXT_VOICE_BUDGET_DRAFT_2) && !env("OSCAIRN_FIXTURE_DRAFT_1"))return &budget;
             return nullptr;
         };
     }
@@ -271,8 +289,8 @@ struct Effect {
     clap_plugin_t api{};double microseconds=0,level=0;
     static Effect& self(const clap_plugin_t* p){return *static_cast<Effect*>(p->plugin_data);}
     Effect(){
-        if(const char* us=std::getenv("OSCAIRN_FIXTURE_EFFECT_US"))microseconds=std::atof(us);
-        if(const char* l=std::getenv("OSCAIRN_FIXTURE_EFFECT_LEVEL"))level=std::atof(l);
+        if(const char* us=env("OSCAIRN_FIXTURE_EFFECT_US"))microseconds=std::atof(us);
+        if(const char* l=env("OSCAIRN_FIXTURE_EFFECT_LEVEL"))level=std::atof(l);
         api.desc=&effectDescriptor;api.plugin_data=this;
         api.init=[](const clap_plugin_t*){return true;};api.destroy=[](const clap_plugin_t* p){delete &self(p);};
         api.activate=[](const clap_plugin_t*,double,uint32_t,uint32_t){return true;};api.deactivate=[](const clap_plugin_t*){};

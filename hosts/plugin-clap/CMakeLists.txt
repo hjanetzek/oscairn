@@ -70,6 +70,9 @@ set_tests_properties(plugin-clap-shell-rust PROPERTIES TIMEOUT 180)
 add_test(NAME plugin-clap-gui COMMAND "${plugin_clap_gui_test}" $<TARGET_FILE:oscairn_clap> $<TARGET_FILE:oscairn_basic_synth>
     $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(plugin-clap-gui PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+if(WIN32)
+    set_tests_properties(plugin-clap-gui PROPERTIES ENVIRONMENT "KICK_FIXTURE_GUI_EMBEDDED=1")
+endif()
 if(OSCAIRN_LV2) # a Performance's LV2 plugins, the LV2 host's test bundle
     add_test(NAME plugin-clap-lv2 COMMAND "${plugin_clap_transport_test}" $<TARGET_FILE:oscairn_clap>
         "${PROJECT_BINARY_DIR}/core/lv2-host/tests/test fixture.lv2")
