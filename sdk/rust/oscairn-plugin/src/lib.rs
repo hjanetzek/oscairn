@@ -430,6 +430,7 @@ pub struct Block<'a> {
     target_space: Option<u16>,        // oscairn.param-target's, when the host has it
     ring_out: Option<&'a [*mut f32]>, // four channels of the whole block
     active: [u64; 2],                 // the input and output ports the host activated, a bit each
+    routed: u64,                      // the output ports the host has named active
 }
 
 impl<'a> Block<'a> {
@@ -475,6 +476,12 @@ impl<'a> Block<'a> {
     /// As [`Block::input_active`], for output `port`: nothing need be rendered to one that is not active.
     pub fn output_active(&self, port: usize) -> bool {
         port >= 64 || self.active[1] >> port & 1 != 0
+    }
+    /// Whether the host has set output `port` active and not inactive since: unlike [`Block::output_active`], a port
+    /// it never named is not, so a plugin routing sound to a port the host may not take plays it into main instead
+    /// (docs/plugin-porting.md). Always false without [`Plugin::PORT_ACTIVATION`].
+    pub fn output_routed(&self, port: usize) -> bool {
+        port < 64 && self.routed >> port & 1 != 0
     }
     /// This run of the stereo pair the retiring sounds' main output is added into instead of the main port, when the
     /// host gave one ([`Plugin::RING_OUT`]): the sounds no channel plays, or, `fading`, those that
@@ -1030,7 +1037,8 @@ pub trait Plugin: Sized + Send + 'static {
     /// [audio-thread] A whole System Exclusive message on a note port, at its own sample time; `data` lives for the call.
     fn sysex(&mut self, _port: u16, _data: &[u8], _block: &mut Block) {}
     /// [audio-thread] A block begins, before its first event: apply what the main thread queued
-    /// ([`contexts::Playing::next_change`]) and give up the voices past a limit.
+    /// ([`contexts::Playing::next_change`]) and give up the voices past a limit. With [`Plugin::SOUND_CONTEXTS`] a
+    /// parameter flush calls it too, before its events, with a block of no ports or frames.
     fn begin_block(&mut self, _block: &mut Block) {}
     /// [audio-thread] Renders one run of samples between two events. The crate calls it once at the end of every
     /// block for the remaining run, possibly with zero frames; events outside the core event space are ignored.
