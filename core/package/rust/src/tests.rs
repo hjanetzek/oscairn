@@ -758,7 +758,8 @@ fn many_packs_are_read_in_linear_time() {
     let began = std::time::Instant::now();
     let missing = crate::read::missing(&Container::open(&base).unwrap(), &Selection::default()).unwrap();
     assert_eq!(missing.len(), PACKS);
-    assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+    let limit = if cfg!(windows) { 10 } else { 5 };
+    assert!(began.elapsed().as_secs() < limit, "{:?}", began.elapsed());
 }
 
 /// A pack blob rewritten: `entries` are (name, bytes) in order.

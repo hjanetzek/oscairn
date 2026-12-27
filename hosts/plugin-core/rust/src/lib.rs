@@ -391,7 +391,7 @@ impl Control {
     /// to be saved.
     fn serve(&mut self) {
         // The windows of plugins in this process; a worker runs its own.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         oscairn_engine_core::run_window_events(-1, 0);
         let now = self.began.elapsed().as_nanos() as u64;
         // Around the poll alone: the DAW's automation, played at the tick, is an edit to the Session too. A Performance
