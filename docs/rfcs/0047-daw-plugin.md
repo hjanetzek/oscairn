@@ -13,12 +13,18 @@ of u-he and Bitwig. Oscairn is not affiliated with or endorsed by any of them.
 Checked when built and tested; the sections below say how.
 
 - [x] 1. Wrapper core around one Performance (#293)
-- [ ] 2. CLAP format (#294): built and tested in the build tree (Oscairn.clap: notes and MIDI, main stereo out, state, the universal controls as automatable parameters); clap-validator 0.4.1 passes (Linux); REAPER 7.86 for Linux plays it with its automation and restores its state (`tools/reaper-check`); learn waits for step 6, the Linux and macOS installs for step 14
-- [ ] 3. VST3 format (#295): Oscairn.vst3 through clap-wrapper (`OSCAIRN_DAW_FORMATS`) on macOS and Linux, around the Rust CLAP shell (and the C++ one before it was deleted), passing the VST 3 SDK's validator and a test host that plays a Performance, automates it and restores its state; REAPER 7.86 for Linux plays it with its automation and restores its state (`tools/reaper-check`); Windows waits for the core's port (RFC 0041)
+- [x] 2. CLAP format (#294): the shell (`5953bc1f5`), universal controls as parameters (`6c234696d`),
+  clap-validator (`f69799bba`), REAPER for Linux in Docker (`69b1e59fa`); learn built in step 6
+  (#298); the Linux and macOS installs wait for step 14
+- [x] 3. VST3 format (#295): Oscairn.vst3 through clap-wrapper on macOS and Linux (`c6692d533`),
+  the VST 3 SDK's validator and a test host (`052836adb`), REAPER for Linux (`69b1e59fa`);
+  Windows waits for the core's port (RFC 0041)
 - [ ] 4. AU format (#296): Oscairn.component (AU v2) through clap-wrapper on macOS, around either shell, checked by auval in CI and by the same test host; a run in Logic Pro is left
 - [ ] 5. AAX format, after the first public release if need be (#297)
-- [ ] 6. Parameter slots and learn (#298): built and tested in the Rust core and CLAP shell; turning learn on waits for the editor (step 12)
-- [ ] 7. Performance switching with slot handling (#299): built and tested in the Rust core; the editor shows the warning (step 12)
+- [x] 6. Parameter slots and learn (#298): built and tested in the Rust core and CLAP shell
+  (`ab915e23b`); turning learn on waits for the editor (step 12)
+- [x] 7. Performance switching with slot handling (#299): built and tested in the Rust core
+  (`ab915e23b`); the editor shows the warning (step 12)
 - [ ] 8. Project state save and collect (#300): built and tested in the Rust core; the editor shows what is missing and offers to collect (step 12), a run in a real host is left
 - [ ] 9. Offline render without shedding (#301): built and tested in the Rust core and CLAP shell, and through VST3's and AU's own offline flags on macOS; a bounce in a real host is left
 - [ ] 10. Output buses and routing (#302): built and tested in the Rust core and CLAP shell; choosing a part's out waits for the editor (step 12), a run in a real host is left
