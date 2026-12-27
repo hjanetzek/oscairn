@@ -22,9 +22,30 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+#[cfg(unix)]
+unsafe fn load_clap(path: &CStr) -> &'static clap_plugin_entry {
+    unsafe {
+        let library = dlopen(path.as_ptr(), 2);
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().expect("clap_entry")
+    }
+}
+#[cfg(windows)]
+unsafe fn load_clap(path: &CStr) -> &'static clap_plugin_entry {
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
+    }
+    unsafe {
+        let library = LoadLibraryA(path.as_ptr().cast());
+        assert!(!library.is_null(), "{} loads", path.to_string_lossy());
+        std::mem::transmute::<_, &'static clap_plugin_entry>(GetProcAddress(library, c"clap_entry".as_ptr().cast()).unwrap())
+    }
 }
 
 /// Allocations and frees on this thread while a block is played (AllocationGuard.h's forbidAllocation).
@@ -310,9 +331,7 @@ fn main() {
     };
     let binary = CString::new(binary.to_str().unwrap()).unwrap();
     let (entry, factory) = unsafe {
-        let library = dlopen(binary.as_ptr(), 2); // RTLD_NOW
-        assert!(!library.is_null(), "{clap} loads");
-        let entry = dlsym(library, c"clap_entry".as_ptr()).cast::<clap_plugin_entry>().as_ref().expect("clap_entry");
+        let entry = load_clap(&binary);
         assert!(clap_version_is_compatible(entry.clap_version) && entry.init.unwrap()(path.as_ptr()));
         (entry, entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>())
     };

@@ -379,6 +379,9 @@ fn crash_status(signal: c_int) -> u32 {
 }
 /// The signal an exception's status stands for (Worker.cpp's crashSignal, as the engine reads it); 0 for an exit code.
 pub(crate) fn crash_signal(status: u32) -> c_int {
+    if status == 3 {
+        return SIGABRT; // MSVC UCRT abort() exits with status 3
+    }
     if status & 0x8000_0000 == 0 {
         return 0;
     }

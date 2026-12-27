@@ -27,8 +27,10 @@ oscairn-control = { path = "../../../core/control/rust" } # the Performance the 
 oscairn-engine-core = { path = "../../../core/engine/rust" }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = "0.5" # clap_gui's window
-[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+[target.'cfg(all(unix, not(target_os = "macos")))'.dev-dependencies]
 x11rb = "0.13.2"
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation"] }
 
 # The widget checker the editor's install check runs, beside the plugin's binary (src/bin/widget_check.rs).
 [[bin]]

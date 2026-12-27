@@ -25,7 +25,7 @@
 //!    the state dirty; a state save, and an activate, wait for a load begun there.
 //!  - For the test hosts: OSCAIRN_CLAP_PERFORMANCE (a library ID) names the Performance picked at init, and a state loaded
 //!    after that replaces it. OSCAIRN_BUNDLED_PLUGINS is the plugin folder (Config::bundled_plugins).
-#![cfg(unix)] // as the core
+#![cfg(any(unix, windows))]
 
 mod gui;
 
@@ -282,9 +282,29 @@ fn worker_beside() -> String {
     let beside = std::fs::canonicalize(file).ok().and_then(|f| Some(f.parent()?.join("oscairn-plugin-worker")));
     beside.filter(|w| w.is_file()).and_then(|w| w.to_str().map(str::to_owned)).unwrap_or_default()
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn worker_beside() -> String {
-    String::new() // the plugin is not built there yet (RFC 0041)
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut Handle) -> i32;
+        fn GetModuleFileNameW(module: Handle, buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut module: Handle = null_mut();
+    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    // SAFETY: an address in this module; the handle is not kept.
+    if unsafe { GetModuleHandleExW(0x4 | 0x2, std::ptr::from_ref(&DESCRIPTOR).cast(), &mut module) } == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 1024];
+    // SAFETY: our module handle, our buffer.
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize >= buf.len() {
+        return String::new();
+    }
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+    let beside = path.parent().map(|d| d.join("oscairn-plugin-worker.exe"));
+    beside.filter(|w| w.is_file()).and_then(|w| w.to_str().map(str::to_owned)).unwrap_or_default()
 }
 
 unsafe extern "C" fn init(p: *const clap_plugin) -> bool {

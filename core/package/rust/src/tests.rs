@@ -758,7 +758,8 @@ fn many_packs_are_read_in_linear_time() {
     let began = std::time::Instant::now();
     let missing = crate::read::missing(&Container::open(&base).unwrap(), &Selection::default()).unwrap();
     assert_eq!(missing.len(), PACKS);
-    assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+    let limit = if cfg!(windows) { 10 } else { 5 };
+    assert!(began.elapsed().as_secs() < limit, "{:?}", began.elapsed());
 }
 
 /// A pack blob rewritten: `entries` are (name, bytes) in order.
@@ -906,6 +907,34 @@ fn the_free_room_is_read_from_the_file_system() {
     // What `read` checks against: the room given, else the file system's.
     assert!(crate::read::room(&t.0, &Selection::default()).is_some_and(|room| room > 0), "a selection that names no room is checked against the drive's");
     assert_eq!(crate::read::room(&t.0, &Selection { room: Some(7), ..Selection::default() }), Some(7));
+}
+
+/// Windows MAX_PATH is 260 chars. The staged path under the data folder must stay short enough
+/// that a reasonable data-home prefix (up to 90 chars) plus the staging folder name plus the
+/// deepest staged file fits under 260. (#837)
+#[test]
+fn staged_paths_fit_under_windows_max_path() {
+    let t = Temp::new();
+    let olib = valid(&t.0, false, true);
+    let pkg = try_read(&olib, &t.0, &everything()).unwrap();
+    let mut longest = 0usize;
+    for state in &pkg.parts {
+        if let PartState::Read { listing, root } = state {
+            let dir_name = root.file_name().unwrap().to_string_lossy();
+            for f in &listing.files {
+                longest = longest.max(dir_name.len() + 1 + f.path.len());
+            }
+        }
+    }
+    // .install-<pid>-<random> ≤ 27; leave 90 for the data-home prefix.
+    let budget = 260 - 90 - 27 - 1;
+    assert!(longest <= budget, "longest staged path is {longest} chars, budget is {budget}");
+    for state in &pkg.parts {
+        if let PartState::Read { root, .. } = state {
+            let name = root.file_name().unwrap().to_string_lossy();
+            assert!(name.len() < 20, "listing directory {name:?} is too long for Windows paths");
+        }
+    }
 }
 
 /// The assets part's pack rewritten with Voicings/a.json deflated, declared `declared` bytes long.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The editor as CLAP's GUI extension (RFC 0047 step 12, #304), all on the host's main thread: Oscairn's UI (oscairn_ui's
-//! embed.rs) in a window the host gives, one for each instance. Cocoa on macOS and X11 on Linux, a Wayland desktop's through
-//! its Xwayland; never floating.
+//! embed.rs) in a window the host gives, one for each instance. Cocoa on macOS, Win32 on Windows and X11 on Linux, a Wayland
+//! desktop's through its Xwayland; never floating.
 
 use crate::{done, instance, shell};
 use clap_sys::ext::gui::*;
@@ -9,7 +9,13 @@ use clap_sys::plugin::clap_plugin;
 use oscairn_ui::embed::Editor;
 use std::ffi::{c_char, CStr};
 
-const API: &CStr = if cfg!(target_os = "macos") { CLAP_WINDOW_API_COCOA } else { CLAP_WINDOW_API_X11 };
+const API: &CStr = if cfg!(target_os = "macos") {
+    CLAP_WINDOW_API_COCOA
+} else if cfg!(target_os = "windows") {
+    CLAP_WINDOW_API_WIN32
+} else {
+    CLAP_WINDOW_API_X11
+};
 
 /// # Safety
 /// `p` is the host's plugin, on its main thread, which alone reaches the editor, one call at a time.
