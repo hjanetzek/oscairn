@@ -14,7 +14,7 @@ with the same behavior), `core/plugin-host/` and `core/control/` unless it says 
 
 ## Start here
 
-Planned: an SDK, plugin UIs that show on every device and export to VST3, AU and standalone are proposed in [RFC 0048](rfcs/0048-plugin-sdk.md). Its Rust crate exists: [The Rust SDK](#the-rust-sdk).
+Planned: an SDK, plugin UIs that show on every device and export to VST3, AU and standalone are proposed in [RFC 0048](rfcs/0048-plugin-sdk.md). Its Rust crate exists: [The Rust SDK](#the-rust-sdk), a header-only C++ library: [The C++ SDK](#the-c-sdk), and its plugins build as VST3 and AU: [VST3 and AU](#vst3-and-au).
 
 1. **Build for each platform you support:** `macos-arm64` for the desktop app on a current
    Mac, `linux-arm64` for the device. Keep the plugin ID and version the same on every
@@ -110,11 +110,13 @@ are `build`, `assets`, `library`, `licenses` and `app`; a plugin package uses th
 | --- | --- | --- | --- |
 | The plugin, one bundle per platform | `build`, required | `--build <platform>=<bundle>` | `builds` |
 | Its `Layouts/` | inside each `build` part, beside the bundle | `--layouts <folder>` | `layouts` (`layouts.zip`) |
+| Its own UI's module, `ui/<platform>/` | inside that platform's `build` part, beside the bundle | `--ui <id> <file>` | |
 | The item types it declares, `Types/<package id>/*.json` | `library`, **required** | `--library <id> <version> <name> <folder>` | `examples`, or the `init` library |
 | Its init library: [the Sound a new block starts from](#the-init-sound) | `library`, required | `--library ...` | `init` |
 | Example Sounds and Performances | `library`, optional: the user may leave it out | `--library ... --optional` | `examples` |
 | Files the plugin reads that are not items | `assets`, required | `--assets <id> <version> <name> <folder>` | `assets` |
 | License texts and notices | `licenses` | `--license-file <file>` | `licenseFiles` |
+| The Oscairn versions it installs on (#976): older than `min` or newer than `max` is refused at install | the manifest's `requiresOscairn` | `--requires-oscairn <min>[..<max>]` | not yet |
 
 The last column is for Oscairn's own plugins: a GitHub release carries `oscairn-release.json`
 ([its schemas](https://github.com/oscairn/packages/tree/main/schemas)), and
@@ -329,19 +331,66 @@ version; [Packages and signing](#packages-and-signing) has the promise word by w
   ```
 
   - `modules`: at most 8, each with its `platforms` (one module per platform), its executable's `path` within the
-    package (`{platform}` stands for the platform; no `..`, no leading `/`) and its `memory` in bytes (at most 4 GiB).
+    package's `ui/` folder (`{platform}` stands for the platform; no `..`, no leading `/`) and its `memory` in bytes (at
+    most 4 GiB). A module is only for a platform the package has a build of.
   - `modes`: at most 8, each an `id` (unique), a `min` and an optional `preferred` size (width and height, 1 to 16,384,
     in the units of a layout file's `min`; `preferred` not below `min`), `responsive` and `focusMap` (both false when
     absent). Modes need a module and a module needs modes.
   - `prefer`: `custom` opens your UI first; `generated` (the default) opens the generated editor first. `elements`:
     `oscairn`, `mixed` or `custom`. `inputs`: any of `notes`, `pedals`, `wheels`, `controls` and `transport`.
+    These are what your UI is given, read-only, of what its part is played (`ui.performance` in the
+    [control protocol](control-protocol.md)): notes with velocity and the keys held, the pedals, the wheels, the part's
+    controls and the transport. It has no way back; your UI changes the plugin only through parameters.
   - Any other field or value refuses the whole package at install.
   - **The host's pick:** where your UI has a module for the platform and you prefer it, the first mode in your list
     whose `min` fits the surface (the screen below the top bar, or the desktop window) opens; list the larger mode
     first. Where none fits, the generated editor opens with one line in its header, "This plugin's own screen needs a
     larger display." It is never scaled or cropped. The view toggle turns your preference around, per device.
-  - Built so far: the manifest's rules and the pick (`oscairn_package::ui`). Starting UI modules and the shell's view
-    toggle for them come with RFC 0048's later steps (#397, #399).
+  - **Works without touch** (`focusMap: true`, [RFC 0048](rfcs/0048-plugin-sdk.md#3-input-on-devices)): your UI sends
+    its focus map as one message on its UI channel, and again whenever its targets change:
+
+    ```json
+    { "targets": [
+      { "id": "cutoff", "kind": "value", "param": 3, "step": 10, "at": [120, 40], "section": "filter" },
+      { "id": "slope", "kind": "choice", "at": [240, 40], "section": "filter" },
+      { "id": "randomize", "kind": "button", "at": [360, 40] }
+    ] }
+    ```
+
+    Targets are in reading order (the dial and up and down go through them in it). `kind` is `value` (with its CLAP
+    `param` id and a `step` above 0), `choice`, `button` or `region`; `at` is the target's center in your mode's
+    units (0 to 16,384 each); `section` (optional) groups targets for page-prev and page-next. Ids and sections are
+    plain ids of at most 64 bytes, unique; at most 256 targets, the message at most 64 KiB. Any other field or value
+    refuses the map, and the last good one stays. The shell keeps the cursor and sends you `{"call": "focus",
+    "target": id}`, `{"call": "activate", "target": id}` (OK), `{"call": "adjust", "target": id, "delta": n}` (an
+    encoder or INC/DEC, at most 64 steps either way, for values and choices) and `{"call": "blur"}`: draw the ring
+    and do what each asks. Back drops the cursor, then leaves; **Back held (or the view toggle) always opens the
+    generated editor**, whatever your UI does. Without a map your UI is touch-only and gets no navigation keys. The
+    shell's side is `oscairn_ui::focus` (`FocusMap::parse`, `Focus::input`).
+  - **How your module runs on a device** (#397): the shell starts it for one plugin instance, as a Wayland client whose
+    window the device's compositor shows below the top bar (Cancel, or Super on a keyboard, always goes back to the
+    shell). It gets its connection to the engine as descriptor 3 (`OSCAIRN_CONTROL_FD`) and its plugin's node number in
+    `OSCAIRN_PLUGIN_NODE`; that connection reaches only that node's parameters and UI channels
+    ([control protocol](control-protocol.md#apps)), and must answer `apps.ping` (the client library does) or the module
+    is stopped after 10 s. It has no data folder: keep every state in the plugin. On Linux it can write nothing on disk
+    but shared memory (`/dev/shm`), runs at a lower priority with at most half a core, and is stopped when it stays over
+    its declared `memory` (512 MB when it declares none) for 3 s. When it crashes, hangs or is stopped, the shell's
+    generated editor is what shows, with a line in the bar; it is started again when next opened, at most 3 times a
+    minute.
+  - **Packing it** (**checked**): `oscairn-sign package` and `plugin-package` take `--ui <plugin id> <file>`, the
+    file holding the `ui` block above. Each module's path is found from that file's folder, and for each `--build`
+    whose platform has a module, the module's folder (`ui/<platform>/`, with whatever files it needs) goes into that
+    build's part, beside the bundle, without changing the bundle's digest. Refused: a module that is missing, a link,
+    or not an executable program (an ELF or Mach-O executable, or a Windows PE: a library or a script is not one); a
+    module for a platform with no `--build`; and, unless `--allow-outside-libraries`, a module or a file beside it
+    loading a library from outside the system and its folder (the bundle's rules,
+    [Packages and signing](#packages-and-signing)). A device refuses a package whose build part lacks a module its
+    manifest names for that platform. `oscairn-plugin-check --install` checks this platform's module the same way
+    before it installs. The UI module is covered by its part's listing and the package's signature; a build
+    signature (`oscairn-sign build`) is over the bundle alone so far.
+  - Built so far: the manifest's rules and the pick (`oscairn_package::ui`), `window.info` reporting + the top bar's
+    "Plugin's screen" toggle (#393), focus-map handling (`oscairn_ui::focus`, #396), starting/supervising a sandboxed
+    module (`ui/src/apps/plugin_ui.rs`, #397), and packing/checking UI modules (#399).
 - **Choose models with an `item-picker`** ([its fields](layout-file.md#item-pickers)):
 
   ```json
@@ -1349,6 +1398,17 @@ in a worker process sees none, so the CPU path is the one that plays today; Osca
 contract with a simulated accelerator. The header is in oscairn-clap (and Oscairn's copy of it)
 and changes without notice.
 
+### The Oscairn elements
+
+A UI built from [the Oscairn elements](elements.md) looks like the rest of Oscairn and follows the person's theme. The
+spec defines the knob, fader, button, toggle, selector, meter, tab bar, section and label, the theme tokens they read,
+and their focus and accessibility rules. It is independent of any toolkit and MIT. `sdk/elements` implements it in Slint
+and includes a runner, so a UI module is a program of its own on the desktop
+(`my-ui --socket <engine.sock> --node <id> --theme <theme.json>`). It edits the node's parameters with gestures, reads
+its UI channels, applies the theme file again whenever it changes, and exits when the engine does. A binary that links
+Slint is under Slint's terms (see `sdk/elements/README.md`); a closed-source UI can draw the elements from the spec in
+another toolkit.
+
 ## The plugin's window
 
 On the desktop, a plugin with CLAP's GUI extension gets **Open plugin window** on its
@@ -1908,6 +1968,13 @@ page:
   `HARMONY_EVENTS`), `oscairn.ui-channel` (`UI_CHANNELS`, [UI channels](#ui-channels)), and `oscairn.ui`'s tabs, icons,
   seconds and algorithms. A [layout file](layout-file.md) ships in
   `Layouts/` beside the build and binds the table's module paths, fields and indexes.
+- **Notes** for an instrument's own voice pool are the crate's `notes` module, the note side of the C++ Engine: pass
+  each event to `Notes::event` and call `Notes::advance` after each run. It picks the voice a note takes (a free one,
+  else the one fading furthest, else the oldest, with its NOTE_END), holds released keys while the channel's sustain
+  pedal is down, releases only the oldest held voice of a key on a MIDI note off (`Event::NoteOff`'s `midi`), fades
+  chokes and CC 120 over 3 ms, releases pedaled voices too on CC 123, and keeps each voice's pressure and volume
+  expressions and each channel's bend and mod wheel. The plugin's `Voice` starts and releases its sound, multiplies
+  by `Slot::gain` and calls `Notes::finish` when its release has died away.
 - **Sound contexts and snapshots** (`SOUND_CONTEXTS`, `SOUND_SNAPSHOTS`) are the crate's `contexts` module: the slots,
   the queued selections, and the pins that keep a sound while a voice of it sounds. The plugin says how a sound is
   built and read (`Sounds`) and keeps its own voices, calling `voice_started` and `voice_ended`.
@@ -1916,14 +1983,190 @@ page:
 - **What a host asks while a block runs** (the item choice, instance-dependent value texts, preparing a sound) goes to
   objects the plugin gives out once, `main_thread()` and `sound_contexts()`, never to `&mut self`: that would cost the
   block its audio. They share with the audio side by atomics or a queue.
+- **An editor in a DAW's window** (`clap.gui`): `const GUI` says whether the editor embeds, floats, or both
+  (`gui::Gui::ANY`), and `MainThread::editor(floating)` makes a `gui::Editor` for each `create`, the toolkit's side.
+  The crate answers the host:
+  - **Embedded first:** `get_preferred_api` names this system's API, `cocoa` on macOS, `win32` on Windows, `x11` on
+    Linux when `DISPLAY` is set (Xwayland's included). `set_parent` hands the editor the host's NSView, HWND or X11
+    window as a `gui::Parent`, once, and only a window of that API, not null; the editor shows only once it has one.
+  - **The floating fallback:** with no X server to embed into (a Linux desktop on Wayland alone), or a plugin that
+    sets `floating` alone, the preferred API is floating: `x11` with a `DISPLAY`, else `wayland` with a
+    `WAYLAND_DISPLAY`; `cocoa` and `win32` float too. A blank or missing API is the plugin's choice when floating.
+    An editor that cannot embed into the window it was given returns `Err` from `attach`: the crate logs the reason
+    and `set_parent` fails, so the host can destroy it and create a floating one. When the person closes a floating
+    window, the editor calls `Host::gui_closed`. `set_transient` is refused, and `suggest_title` (UTF-8 or not, cut
+    at 256 characters) reaches a floating editor only.
+  - **Sizes:** `get_size` is the editor's, kept within 1 to `gui::MAX_SIDE` (16384). An embedded editor with
+    `hints()` is resizable: `adjust_size` fits any size (zero or huge too) to its bounds, the axes it can resize and
+    its aspect, and `set_size` takes only a size `adjust_size` would keep; a fixed-size editor takes only its own size.
+    A floating one is not resized by the host (CLAP). `set_scale` passes only 0.25 to 16.
+  - **Hostile calls:** before `create` or after `destroy`, every call fails; a second `create` without a `destroy`,
+    null pointers and other systems' windows are refused; `destroy` may come twice. A panic in the editor drops it
+    (the instance keeps playing), and a call made from inside another (a host answering `gui_request_resize` at once)
+    fails rather than waits. An editor the host never destroys is dropped with the instance.
+  - **The editor's own work:** all its calls are on the host's main thread; on Linux it registers its display
+    connection or a timer with the host (`clap.posix-fd-support`, `clap.timer-support`) for its events, as
+    [the plugin's window](#the-plugins-window) says. Oscairn's own DAW plugin embeds its whole UI into the same
+    three APIs (`hosts/plugin-clap`, ctest's `plugin-clap-gui`), without the SDK; the SDK's toolkit runner that would make an `Editor` from a
+    plugin's UI module is RFC 0048's step 5 (#395), not built yet.
 - **Two examples** are built and checked with every build: `sdk/rust/examples/gain` (an effect with a layout file)
-  and `sdk/rust/examples/sine` (an instrument with chokes, the volume expression and the voice budget). ctest's
+  and `sdk/rust/examples/sine` (an instrument on `notes`, with the voice budget). ctest's
   `control-plugin-check-rust-effect` and `control-plugin-check-rust-instrument` run `oscairn-plugin-check` on them,
   and `rust-sdk-cargo` the crate's own tests, which load plugins through their `clap_entry` with the crate's test
   host (`oscairn_plugin::testing::Harness`).
 
-Not in the crate yet (issue 403): the parameter table as a derive macro, a template repository, and the C++ Engine's
-ready-made note handling. A host extension without a method is reached through `Host::as_ptr` and `oscairn_plugin::sys`.
+Not in the crate yet (issue 403): the parameter table as a derive macro and a template repository. A host extension without a method is reached through `Host::as_ptr` and `oscairn_plugin::sys`.
+
+## JUCE plugins
+
+A JUCE plugin becomes a CLAP through [clap-juce-extensions](https://github.com/free-audio/clap-juce-extensions). It keeps
+its own window on the desktop, and on a device it gets the generated editor: the wrapper turns the
+`AudioProcessorParameterGroup` tree into module paths (so groups become pages and tabs), and value texts come from the
+parameters' `getText`. `sdk/juce` ([RFC 0048](rfcs/0048-plugin-sdk.md#4-the-sdk), MIT) adds `oscairn.ui` hints from the
+same parameters, without a change to the plugin's code. In the plugin's CMakeLists.txt, after
+`clap_juce_extensions_plugin(TARGET MySynth ...)`:
+
+```cmake
+set(OSCAIRN_CLAP_INCLUDE_DIR path/to/oscairn-clap/include) # the folder with oscairn-clap/ui.h
+include(path/to/oscairn/sdk/juce/oscairn-juce.cmake)
+oscairn_juce_clap(MySynth)
+```
+
+What it fills in:
+
+- an `AudioParameterBool` is a switch;
+- an `AudioParameterChoice` is a list, where the CLAP range is the choices' indexes: build with
+  `CLAP_USE_JUCE_PARAMETER_RANGES DISCRETE` (or `ALL`). With the wrapper's default (`OFF`) a choice is 0 to 1 in CLAP, and
+  gets no list;
+- parameters in one module whose names carry one envelope stage word each (`Delay`, `Attack` or `Atk`, `Hold`, `Decay` or
+  `Dec`, `Sustain` or `Sus`, `Release` or `Rel`), the rest of their names the same (`Amp Attack`, `Amp Release`), are one
+  envelope view and one group, when there is an attack and a release and no stage twice;
+- when every time of such an envelope has a label of `s` or `ms` (`getLabel`), the view's stages are drawn by time,
+  through the parameter's `NormalisableRange`.
+
+Roles, priorities and value icons are left to the host's guesses from names and value texts, as for any plugin without
+hints. A plugin that wants more (its own pages, roles, an FM view) implements `oscairn.ui` itself. The adapter reads the
+JUCE parameters through each param info's cookie, the wrapper's `JUCEParameterVariant`, and takes the plugin's
+`get_extension`, `activate` (hints are read again at each activation) and `destroy`; `get_extension` takes no lock and
+allocates nothing. Its tests (ctest's `oscairn-juce`) run on stand-ins for JUCE's classes, so Oscairn's CI downloads no
+JUCE; a build against real JUCE is not yet tested.
+
+## The C++ SDK
+
+For C++ (a port of existing DSP code), `sdk/cpp` is a header-only library, `oscairn-sdk/plugin.hpp` (MIT; [its
+README](../sdk/cpp/README.md) has the whole API), on the CLAP headers and the extension headers in
+`core/clap-ext/include` alone. In CMake link `oscairn_sdk`; elsewhere put `sdk/cpp/include`, `core/clap-ext/include`
+and the CLAP headers on the include path. A plugin is a class with static tables, ended by `OSCAIRN_SDK_ENTRY(MyPlugin)`:
+
+- **Parameters** are one table (`static constexpr oscairn::sdk::Param params[]`): id, name, range and default, then
+  `.module()`, `.unit()`, `.stepped()` or `.labels()`, `.hidden()`, and the `oscairn.ui` hint (`.widget()`,
+  `.priority()`, `.group()`, `.role()`, `.rangeHigh()`, `.view(view, field, index)`) and `.tab()`. From it come
+  `clap.params` with value texts both ways, the hints (draft 6, also answered for drafts 3 to 5) and the pages and tabs
+  of `static constexpr oscairn_ui_tab_t tabs[]`, so the [generated editor](#the-generated-editor) needs nothing else.
+  A table with a repeated or zero id, a default outside its range, or labels that do not fill a stepped range does
+  not compile. Values are atomics, clamped (stepped ones rounded) and set by the host's events before the plugin sees
+  the frames after them; a value for one note, port, channel or key is not the parameter's value and is ignored.
+- **Processing** is split at every event: `event(header, block)` at its own sample for every event but a parameter
+  value, `render(block)` for each run of frames between two (`block.output(port, channel)` and `block.input()` already
+  start at the run's first frame). An instrument's outputs start silent, so it adds into them; an effect writes every
+  sample. `block.noteEnd()` sends NOTE_END. `status(inputSilent)` returning `CLAP_PROCESS_SLEEP` is
+  [asleep means not called](#behaving-well). Nothing the SDK does on the audio thread allocates or locks.
+- **State** is the Rust SDK's format, byte for byte: the parameter values by id and the plugin's own body
+  (`save(body)`), with its `stateVersion`. `load(version, body, size, params)` is told which version wrote the body; a
+  newer one than the build reads, a damaged state and one over 16 MiB are refused with every value left as it was;
+  `loadForeign` takes a state of another format, an earlier non-SDK build's, so a port keeps its users' sounds. A
+  state or preset load starts from every parameter's default.
+- **Presets**: `using Presets = ...` (as in `oscairn-clap/preset-discovery-plugin.hpp`) adds preset discovery to the
+  entry, and `loadPreset(kind, location, key, params)` adds `clap.preset-load`, telling the host when it loaded.
+- **Voice budget**: a member `oscairn::sdk::VoicePool<N> voices` adds `oscairn.voice-budget` draft 2 (and draft 1):
+  `voices.start(context)` gives a new note its slot by the budget's order (marking a voice past a limit `c.ending`,
+  which the plugin fades out), the SDK gives up voices past a lowered limit at each block's start, and the voices'
+  notes, count and importance list are reported from the pool. The plugin keeps each voice's `c.loudness`, `c.held`,
+  `c.pedaled` and `c.ageMs` current; [Voice budget](#voice-budget) says what they mean.
+- **Threads**: render and a load never run at once. The plugin object sits behind one flag that the audio thread only
+  tries: a block that comes while the main thread loads a state or a preset is silent rather than late.
+
+The example, `sdk/cpp/examples/sine` (sixteen voices with the pool, an envelope view, pages and tabs, two factory
+presets), is built with every desktop build; ctest's `sdk-cpp` runs the SDK's tests on it through its `clap_entry`, and
+`control-plugin-check-cpp-instrument` runs `oscairn-plugin-check` on it.
+
+Not in the SDK yet (issue 392): a template repository and `oscairn new`, a CI file for a plugin's own repository, sound
+contexts (use `sound-contexts-plugin.hpp`), the FM algorithm, stage seconds and value icons of `oscairn.ui`, and the
+other Oscairn extensions the Rust SDK has; `get_extension` of your own is the way to add one meanwhile.
+
+### VST3 and AU
+
+A plugin made with the SDK is a CLAP plugin; VST3 and, on macOS, AU v2 come from
+[clap-wrapper](https://github.com/free-audio/clap-wrapper) ([RFC 0048](rfcs/0048-plugin-sdk.md#5-export-beyond-oscairn),
+step 10), not from a converter of Oscairn's. `sdk/cmake/daw-formats.cmake` is the configuration, used when the build
+has `OSCAIRN_DAW_FORMATS=ON`: it fetches clap-wrapper 0.18.0, the VST 3 SDK 3.8.0 and, on macOS, Apple's AudioUnitSDK
+1.1.0 at pinned commits, runs the license check below, and gives two functions:
+
+- `oscairn_add_vst3(<module> OUTPUT_NAME <name> BUNDLE_IDENTIFIER <id> BUNDLE_VERSION <version> [PATH_VAR <var>])`
+  makes `<name>.vst3`.
+- `oscairn_add_auv2(<module> OUTPUT_NAME ... INSTRUMENT_TYPE aumu|aufx|aumf MANUFACTURER_NAME <name>
+  MANUFACTURER_CODE <4cc> SUBTYPE_CODE <4cc>)` makes `<name>.component` (macOS only; nothing elsewhere). Apple keeps
+  all-lowercase manufacturer codes for itself, so the function refuses one.
+
+`<module>` is a CMake `MODULE` library holding the plugin's `clap_entry`: the wrapper finds the plugin by looking the
+symbol up in its own module, so the functions export it beside the format's entry points. For a Rust plugin, build
+the crate once more as a static library (`cargo rustc --release -p <crate> --crate-type staticlib`), link that into
+the module and keep the symbol (`-Wl,-u,_clap_entry` on macOS, `-Wl,-u,clap_entry` elsewhere).
+`sdk/rust/CMakeLists.txt` does exactly this for the two examples (`oscairn-example-gain.vst3`, `.component` as
+`aufx Exgn Oscn`; `oscairn-example-sine` as `aumu Exsn Oscn`). For now the configuration is used from this
+repository's build; a template repository that carries it is still to come (issue 403).
+
+What carries over: the parameters (the wrapper maps CLAP's by id, so a project's automation finds them again; the
+list is fixed, as VST3 has no rescan of it, which is why `PARAMS` is one table) and the state (the CLAP state, kept
+whole). What does not: Oscairn's own extensions, which only Oscairn's host asks for. The wrappers keep their own
+copy of the values: after a state or preset load the SDK calls the host's `params.rescan` with
+`CLAP_PARAM_RESCAN_VALUES`, without which an AU shows, and saves into the next project, the values from before the
+load. A plugin written without the SDK must do the same. Steinberg's validator activates the plugin at rates up to
+1,234,567.8 Hz; `Plugin::accepts_rate` refuses past 768 kHz by default, so the examples widen it (they size nothing by
+the rate), and a plugin that does size buffers by it chooses its own bound.
+
+Checks, in ctest with the formats built: `sdk-vst3-<example>` runs Steinberg's validator on each VST3, and
+`sdk-vst3-host-<example>` and `sdk-auv2-host-<example>` load each format through its own API (the VST3 SDK's hosting
+classes, AudioToolbox) with `oscairn-daw-formats-test --plugin`, automate a parameter, save the state, load it into
+another instance and check the value came back, refuse torn and foreign states, and for an instrument check that a
+note sounds; no block may allocate. CI's `daw-formats` job runs them and `auval -strict` on each Audio Unit.
+
+**Licenses.** The configure stops unless the VST 3 SDK (and each of its parts the wrapper compiles: `base`, `cmake`,
+`pluginterfaces`, `public.sdk`) is MIT and 3.8 or later, clap-wrapper is MIT and the AudioUnitSDK is Apache-2.0
+(`sdk/cmake/daw-format-licenses.cmake`; ctest's `sdk-daw-licenses-*` show it refusing a GPL, an older and a
+mislicensed tree). Under those licenses a plugin of any license, closed source included, may ship VST3 and AU: keep
+their notices with the binaries. Before 3.8 the VST 3 SDK was GPLv3 or Steinberg's proprietary license, which the
+check refuses. The check does not cover the trademarks: Steinberg's `VST3_Usage_Guidelines.pdf` (in the SDK) asks
+that a product which names "VST" or shows the VST Compatible logo shows that logo next to the name (packaging, every
+web page, documentation, About box), never puts "VST" in a company name, and credits Steinberg where the logo does
+not fit; read it before you publish. Signing and notarization of each format are yours.
+
+### A standalone app of your own (permissive)
+
+[RFC 0048 step 11a](rfcs/0048-plugin-sdk.md#5-export-beyond-oscairn): `sdk/cmake/standalone.cmake` builds a plugin as
+[clap-wrapper](https://github.com/free-audio/clap-wrapper)'s standalone app (MIT): the plugin linked in, the
+platform's audio and MIDI (CoreAudio and CoreMIDI; WASAPI and WinMM; PipeWire or JACK and the ALSA sequencer), its
+Audio/MIDI settings, and a window that shows the plugin's CLAP GUI. No Oscairn code is in it beyond the MIT SDK and
+headers, so your license stands; for Sounds, the Library and import, the Oscairn-shell standalone (step 11, AGPL) is the
+other choice. Build the crate as a static library (`cargo rustc --release --crate-type staticlib`), import it as a CMake
+target, and:
+
+```cmake
+include(path/to/sdk/cmake/standalone.cmake) # fetches clap-wrapper 0.18.0
+oscairn_add_standalone(my_synth_app LIBRARY my_synth_code PLUGIN_ID com.example.synth OUTPUT_NAME "My Synth"
+    BUNDLE_IDENTIFIER com.example.synth.standalone BUNDLE_VERSION 1.0.0 CARGO_DIR ${CMAKE_SOURCE_DIR} PACKAGE my-synth)
+```
+
+Configuring runs the license check (`sdk/cmake/standalone-licenses.cmake`), and stops if anything the app carries is
+not permissive: the wrapper, the CLAP and Oscairn extension headers, RtAudio and RtMidi when the build takes them (each
+must be an MIT-style license, never the GPL), and every crate your package reaches in `cargo metadata` (MIT,
+Apache-2.0, BSD, ISC or Zlib). Linux needs the X11 headers, PipeWire's or JACK's for audio (without either the
+configure stops, unless `CLAP_WRAPPER_STANDALONE_RTAUDIO` and `RTAUDIO_SDK_ROOT` give RtAudio), and ALSA's for MIDI.
+The SDK's sine example is built so with `-DOSCAIRN_DAW_FORMATS=ON` (`oscairn_example_sine_standalone`; on Linux only
+with those audio headers). `sdk-standalone-smoke` plays it through the app's own host, with an audio device and a MIDI
+port of the test's own so nothing real is opened: the plugin opens by id, the MIDI input is opened by default, silence
+before a note, sound for a note-on and silence after its note-off. The `sdk-standalone-licenses-*` tests check the
+license check itself. The SDK has no CLAP GUI yet (step 9), so the window shows only the wrapper's own until it does.
 
 ## Testing
 
@@ -1984,6 +2227,19 @@ writing tests:
   ([how](../core/lv2-host/tests/production/README.md)). Its probe,
   `oscairn-lv2-production-probe`, is built only with `-DOSCAIRN_LV2=ON`, even for CLAP plugins.
 
+### Running a plugin standalone
+
+`oscairn-ui --standalone PLUGIN [--standalone-id ID]` (the desktop app's program, [RFC 0048](rfcs/0048-plugin-sdk.md)
+step 11) runs one plugin as an app of its own: the engine opens a new, unsaved Performance of one part, named after the
+plugin, playing a fresh instance of it (`--standalone-id` picks one plugin of a file holding several), started from its
+init Sound when its package ships one ([The init Sound](#the-init-sound)). It does not reopen the last Performance. The
+window is the DAW editor's thin shell: the Performance and the Library, with no Home, Setlist, Recorder or Settings.
+The part's Sound screen saves the plugin's state as a Sound (Save, Save as new), opens a library Sound into the part,
+and exports it to a one-Sound `.olib`; the Library imports one. The keys, MIDI devices and the audio device are the
+desktop engine's (its own options, such as `--output-device`, pass through). A file that is not a plugin, or an ID the
+file lacks, stops the engine with `the standalone's plugin ...: why`. `oscairn-engine --standalone` does the same
+without a window, for a script. The test is `engine-shell-standalone` (hosts/engine/tests/standalone.py).
+
 Set `OSCAIRN_PLUGIN_WORKER=build/core/oscairn-plugin-worker` to run either check with the
 plugin in a worker. On a running engine, `oscairn-engine-timing` prints each plugin in a worker
 (an instrument with sound contexts once, with the parts it plays for), its block round trips as the engine sees them (p50 to the maximum), taken apart into the worker's
@@ -2009,6 +2265,8 @@ The bundled plugins are working references ([plugins](../plugins/README.md)):
 - **Example Gain and Example Sine** (`sdk/rust/examples/`): the [Rust SDK](#the-rust-sdk)'s effect (a
   parameter smoothed per sample, asleep on silent input, a layout file) and instrument (sixteen voices, NOTE_END,
   3 ms chokes, the volume expression, the voice budget's draft 1).
+- **Example Sine (C++)** (`sdk/cpp/examples/sine/sine.cpp`): the [C++ SDK](#the-c-sdk)'s instrument: sixteen voices
+  in a `VoicePool`, NOTE_END, 3 ms chokes, an envelope view, a page with two tabs, and factory presets.
 - **LFO** (`plugins/lfo/lfo.cpp`): a modulator with no audio or note output, a MODULATE lane
   sent every 32 samples or closer at high rates (to 1,357 Hz), a log-scaled rate with value texts
   in Hz, transport sync, and `oscairn.ui` hints.

@@ -23,6 +23,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(OSCAIRN_STANDALONE "Build the desktop app's programs (the engine, with the Rust UI: OSCAIRN_UI)" OFF)
 option(OSCAIRN_ENGINE "Build the separate audio/MIDI engine helper" OFF)
 option(OSCAIRN_LV2 "Enable LV2 hosting (requires Lilv and LV2 development packages)" OFF)
+# VST3 and, on macOS, AU through clap-wrapper (sdk/cmake/daw-formats.cmake): the DAW plugin's and the Rust SDK examples'.
+option(OSCAIRN_DAW_FORMATS "Build the DAW plugin and the SDK's examples as VST3 and, on macOS, AU through clap-wrapper (downloads clap-wrapper and the SDKs)" OFF)
 # Optional hardware is compiled out of products without it: on for an image whose profile has a
 # panel of protocol roland-i2c-slave (the FANTOM-0), which the engine then reads; the reader is
 # built for its test either way, but linked into nothing else.
@@ -83,11 +85,15 @@ if(OSCAIRN_POSIX_HOST)
     add_subdirectory(devices/roland-fantom0)
 endif()
 add_subdirectory(plugins)
+add_subdirectory(sdk/juce) # the JUCE adapter's tests, without JUCE
 if(OSCAIRN_POSIX_HOST OR OSCAIRN_ENGINE OR OSCAIRN_STANDALONE) # the engine and the desktop app build on Windows (RFC 0041 step 6)
     add_subdirectory(hosts)
 endif()
 if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(sdk/rust) # the Rust plugin SDK's tests and examples, for this computer (its check needs core/control)
+endif()
+if(NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(sdk/cpp) # the C++ plugin SDK's tests and example, for this computer, on every desktop platform
 endif()
 # The UI in Rust (the options above, before core/, whose plugin check uses its widget checker).
 if(OSCAIRN_UI)

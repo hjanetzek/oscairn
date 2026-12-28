@@ -7,10 +7,10 @@ on the instrument ([the porting guide](../../docs/plugin-porting.md#the-rust-sdk
 
 ```text
 sdk/rust/
-  oscairn-plugin/     the crate (src/lib.rs: the API; src/contexts.rs, voices.rs, presets.rs: sound contexts, voice order,
-                      preset discovery; src/ffi.rs: the CLAP side; src/testing.rs: a test host)
+  oscairn-plugin/     the crate (src/lib.rs: the API; src/notes.rs, contexts.rs, voices.rs, presets.rs: note handling,
+                      sound contexts, voice order, preset discovery; src/ffi.rs: the CLAP side; src/testing.rs: a test host)
   examples/gain/      a stereo gain effect, with a layout file in Layouts/
-  examples/sine/      a sixteen-voice sine instrument with the voice budget
+  examples/sine/      a sixteen-voice sine instrument on `notes`, with the voice budget
 ```
 
 ## A plugin
@@ -83,8 +83,8 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   an event space the plugin did not ask for are ignored without splitting the render, and `render` is called once at the end of every
   block for the remaining run, possibly with zero frames. Each input port is copied into the output port of the same
   index first (and outputs without an input are zeroed), so an effect works in place on `block.outputs`. MIDI note
-  on and off arrive as `Event::NoteOn` and `Event::NoteOff` (note id -1), so a plugin handles notes once in both
-  dialects. A note's velocity is clamped to 0 to 1, and a parameter value, modulation amount, note expression or beat
+  on and off arrive as `Event::NoteOn` and `Event::NoteOff` (note id -1, and `midi` set on a note off), so a plugin
+  handles notes once in both dialects. A note's velocity is clamped to 0 to 1, and a parameter value, modulation amount, note expression or beat
   tempo that is not finite is dropped (a beat's tempo is also dropped at 0 or below, and held to 1 to 1000 BPM).
   `block.note_end` sends a CLAP_EVENT_NOTE_END at `start + at`, capped at the block's frames. `status` returns `Status::Sleep` when nothing sounds:
   Oscairn then stops calling the plugin until something comes for it. `CLAMP_BEFORE_ROUND` makes a parameter event clamp a stepped value before rounding it (`Params::set_clamped`), not after. `Plugin::accepts_rate` refuses an activation
@@ -137,9 +137,25 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
     read) and returns it from `sound_contexts()`. The voices stay the plugin's own. A parameter flush calls
     `begin_block` too, so selections queued while no block runs take effect. `tests/contexts.rs` has a small
     instrument that does all of it, and the Basic Synth (`plugins/basic-synth/rust`) a whole one.
+- **Notes:** the `notes` module is the note side of the C++ Engine (`sound-contexts-plugin.hpp`) for a pool of the
+  plugin's own voices, allocating nothing. `Notes::event` takes note on, note off, choke, the pressure and volume
+  expressions, and MIDI's pressure, pitch bend, CC 1, CC 64, CC 120 and CC 123 on port 0 (false for anything else,
+  which stays the plugin's); `Notes::advance` after each run ends the voices whose 3 ms choke fade finished, with a
+  NOTE_END each at the sample it reached silence. A note on takes a free slot, else the one fading furthest, else
+  the oldest (ended with a NOTE_END). A released key is held while its channel's sustain pedal is down; a MIDI note
+  off releases only the oldest held voice of its key and channel, a CLAP one every voice it names. The plugin's
+  `Voice` starts and releases its sound (`release` is called once per note), multiplies by `Slot::gain` (the volume
+  expression and the fade), and calls `Notes::finish` when its release has died away; `Notes::fade_out` gives up a
+  voice for the budget. The sine example and `tests/notes.rs` use it.
 - **Presets:** `entry!(Synth; presets = Factory)` exports a preset provider (`Presets`: what it declares, and the
   presets at a location), and `PRESET_LOAD` offers `clap.preset-load` through `load_preset`; a refused preset leaves
   the parameters as they were.
+- **An editor in a DAW's window** (`clap.gui`, RFC 0048 step 9): set `GUI` (`gui::Gui::ANY`, or embedded or floating
+  alone) and return a `gui::Editor` from `MainThread::editor(floating)`; it is the toolkit's side (size, resize hints,
+  `attach` to the host's `gui::Parent`, show, title) and its drop closes every window and process it opened. The crate
+  answers every `clap.gui` call and checks what the host sends, as [docs/plugin-porting.md](../../docs/plugin-porting.md#the-rust-sdk)
+  describes. `Host::gui_request_resize` and `Host::gui_closed` are the host's side. `tests/gui.rs` walks the whole life
+  with a hostile host's calls.
 - **Host:** besides the calls named here, `mark_dirty`, `request_flush` and `log`; `plugin_path()` is the binary's
   path; `Host::as_ptr` reaches an extension the crate has no method for.
 - **Layout files** (docs/layout-file.md) are data shipped beside the build in `Layouts/`; they bind parameters by
@@ -155,6 +171,15 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   outputs silence and returns CLAP_PROCESS_ERROR. With `panic = "abort"` it ends the process (in Oscairn, the
   plugin's worker, which is restarted).
 
+## A standalone app
+
+`../cmake/standalone.cmake`'s `oscairn_add_standalone` builds the plugin, as a static library, into clap-wrapper's
+standalone app (MIT; RFC 0048 step 11a): its audio, MIDI and settings, and a window for the plugin's CLAP GUI, with no
+Oscairn code beyond this crate, so the plugin's license stands. A license check stops the configure if the app would
+carry anything not permissive. How to use it: [the porting guide](../../docs/plugin-porting.md#a-standalone-app-of-your-own-permissive).
+The sine example is built so with `-DOSCAIRN_DAW_FORMATS=ON` (`oscairn_example_sine_standalone`), and played by
+`sdk-standalone-smoke`.
+
 ## Testing
 
 `oscairn_plugin::testing::Harness` loads a plugin through its own `clap_entry` in-process, renders blocks with
@@ -164,11 +189,18 @@ events, and saves and loads state (the examples' `tests/` use it). The real chec
 examples' tests), `control-plugin-check-rust-effect` and `control-plugin-check-rust-instrument`, through the Rust
 CLAP host.
 
+## VST3 and AU
+
+With `-DOSCAIRN_DAW_FORMATS=ON` the examples also build as VST3 and, on macOS, AU v2 through clap-wrapper: the crate
+again as a static library, linked into each format's module by `sdk/cmake/daw-formats.cmake`'s `oscairn_add_vst3` and
+`oscairn_add_auv2` (this folder's `CMakeLists.txt`). The configure checks the wrapper's and the SDKs' licenses first.
+ctest's `sdk-vst3-*` (Steinberg's validator) and `sdk-vst3-host-*` and `sdk-auv2-host-*` (automation and state through
+each format) check them; the porting guide has the details ("VST3 and AU").
+
 ## Not yet
 
 Listed on issue 403 for the next slices:
 
-- the note handling of `sound-contexts-plugin.hpp`'s Engine (its voice pool with the sustain pedal and chokes);
 - methods for `oscairn.hardware` and for `oscairn.assets`' library folders, item creation and sample lookup (reach them
   through `Host::as_ptr` and `sys`);
 - the parameter table as a derive macro (RFC 0048 names one; the table here is a `const` array, which needs no

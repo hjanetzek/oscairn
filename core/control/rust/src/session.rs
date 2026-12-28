@@ -33,6 +33,7 @@ mod hosts;
 mod install_undo;
 mod item_choice;
 mod link;
+mod live_input;
 mod meters;
 mod morph;
 pub use meters::{PartMeter, WireMeter};
@@ -99,6 +100,7 @@ pub use controller_input::{
     bank_kind, navigation_key, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Navigation,
     NavigationAction, Waiting, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES,
 };
+pub use live_input::{LiveNote, LiveRead, NAMES as LIVE_VALUES, NOTES as LIVE_NOTES};
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
 pub use packages_install::{
@@ -403,6 +405,8 @@ struct Shared {
     held_keys: [AtomicU64; MAX_SOURCES * 2],
     /// Each source's pedals down (CC 64, 66, 67), a bit a channel: what a source that goes away is made to let go.
     held_pedals: [AtomicU64; MAX_SOURCES],
+    /// RFC 0048 step 7a: what is played, for the UIs that read it (ui.performance); the audio thread writes it.
+    live_input: live_input::LiveInput,
     // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
     timing: Arc<workers::CallbackTiming>,
     meter_state: Arc<meters::MeterShared>,
@@ -994,6 +998,7 @@ impl Session {
             gone_sources: AtomicU64::new(0),
             held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             held_pedals: std::array::from_fn(|_| AtomicU64::new(0)),
+            live_input: live_input::LiveInput::new(),
             timing: Arc::new(workers::CallbackTiming::default()),
             meter_state: Arc::new(meters::MeterShared::default()),
         });
@@ -1285,6 +1290,14 @@ impl Session {
         Ok(n.host.has_window())
     }
 
+    /// The UI a node's plugin declares, as its install kept it beside the plugin (RFC 0048 step 3): None for a plugin
+    /// with none, or not installed from a package.
+    pub fn plugin_ui(&self, node: u32) -> Result<Option<oscairn_package::ui::Ui>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        let (id, version) = n.host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned()));
+        Ok(packages_install::read_plugin_ui("clap", &id, &version))
+    }
+
     /// Session::showPluginWindow: show or hide a node's native plugin window.
     pub fn show_window(&self, node: u32, show: bool, title: &str) -> Result<(), oscairn_clap_host::Failure> {
         let n = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?;
@@ -1335,6 +1348,7 @@ impl Session {
         self.forget_glides(node);
         self.observed.retain(|(n, _), _| *n != node);
         self.scenes.untouched.retain(|at| at.0 != node);
+        self.physical.play.pages.retain(|(n, _)| *n != node);
     }
 
     /// Session::editWires: an edit of the parts and wires compiled into the graph; one that fails leaves them as they were.
@@ -2911,6 +2925,7 @@ impl SessionAudio {
         }
         for (event, &source) in self.merged.iter().zip(self.merged_sources.iter()).take(count) {
             hold_keys(&s.held_keys, &s.held_pedals, event, source);
+            s.live_input.take(event, source);
         }
         let t = self.transport.current();
         s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);

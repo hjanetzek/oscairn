@@ -591,7 +591,9 @@ opened from); Edit, the last action of the top bar, opens the Parts list (below)
   target's own words and a bar of where that stands. The label is the target's name (a drawbar parameter's own, "16'"), the first
   target's when a control has several, or the control's own when the target has none. The Performance keeps one choice, "Play view" in
   the top bar's "More" (`play.set`): Mixer (the strips), Controls, or Both side by side; with none made it is Both when it assigns a
-  fader and Mixer otherwise. A press on a cell (or a tap) asks for a label of its own, kept with the Performance; a blank one brings
+  fader and Mixer otherwise. After those the same menu lists the plugin pages the Performance offers ("Drawbars · Organ"), each
+  opening Part Edit on its plugin at that page, Back returning to Play; a plugin's page puts itself on that list or takes itself off
+  with "On Play" in its top bar (lit while it is on), worked on the list read afresh from the engine. A press on a cell (or a tap) asks for a label of its own, kept with the Performance; a blank one brings
   the automatic label back. The cells follow the master on pane 1's cursor, which goes back up out of the first one; Up and Down go
   by the panel's rows; a panel longer than its place scrolls with the cursor, and has the shared scroll bar. While Learn is on the
   strips show, as they are what it is told to play. Values come by `params.changed` (subscribed only while a cell shows a parameter)
@@ -1133,7 +1135,9 @@ its place once it is chosen for it on Settings' Apps page. A launcher has no til
 `--socket`) it starts the engine itself (`desktop.rs`): `oscairn-engine` from beside itself (`Contents/MacOS` in the macOS
 bundle, the install folder on Linux), on `engine.sock` in a private folder (`OSCAIRN_RUNTIME_DIR`, else `XDG_RUNTIME_DIR/oscairn`
 on Linux, else `/tmp/oscairn-UID`), with `--device-profile desktop` (or the `--profile` given) and the engine's own options out
-of its command line (`--plugins`, `--play`, `--startup-performance` and the audio options of `oscairn-engine --help`), its output
+of its command line (`--plugins`, `--play`, `--startup-performance`, `--standalone` and `--standalone-id` (with them the window is the
+DAW editor's embedded shell around one plugin, [Running a plugin standalone](plugin-porting.md#running-a-plugin-standalone)) and the
+audio options of `oscairn-engine --help`), its output
 read into `log/engine.log` beside the socket by a log reader (`logs.rs`, `oscairn-ui --log engine`; [RFC 0038](rfcs/0038-diagnostics-backup-and-reset.md#built-logs-the-screen-and-the-support-file)), and this
 program's own stderr into `log/shell.log`. The engine does what the JUCE host did in process: `--device-profile desktop` is the computer's
 profile (cores, memory, desktop reliability, every app; no screen, which the UI sizes itself), so the engine applies the session's

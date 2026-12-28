@@ -135,6 +135,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("ui.channels", PLAY | EDIT),
     ("ui.read", PLAY | EDIT),
     ("ui.send", PLAY | EDIT),
+    ("ui.performance", PLAY | EDIT),
     ("pads.get", PLAY | EDIT),
     ("assignments.get", PLAY | EDIT),
     ("assignments.link", EDIT),
@@ -426,6 +427,31 @@ fn topics_permitted(granted: u32, method: &str, p: &Value) -> Result<()> {
     Ok(())
 }
 
+/// What a plugin UI's connection may call (RFC 0048, "How a plugin's UI runs on a device"): its own plugin's parameters
+/// and UI channels. Its permissions still apply on top (`permitted`).
+const NODE_METHODS: [&str; 10] = ["params.list", "params.get", "params.set", "params.text", "params.gesture", "widgets.data", "ui.channels", "ui.read", "ui.send", "ui.performance"];
+
+/// A call on a connection bound to `scope`: one of NODE_METHODS, every node it names that one.
+fn scoped(session: &Session, scope: u32, method: &str, p: &Value) -> Result<()> {
+    let refused = || Failure::with_data(-32008, format!("{method} is not open to a plugin's UI: it reaches its own plugin only"), r#"{"permissions":[]}"#);
+    if !NODE_METHODS.contains(&method) {
+        return Err(refused());
+    }
+    let mut named = vec![p.member("node")];
+    if matches!(method, "params.get" | "params.set") {
+        named = array(p.member("values"), 128, 1)?.iter().map(|v| v.member("node")).collect();
+    }
+    for v in named {
+        // A number is compared as it is (a node not there is the method's to refuse); a name is looked up,
+        // and any missing-name error is mapped to refused() so a plugin UI cannot probe other node names.
+        let id = if let Some(Value::String(_)) = v { node(session, v).map_err(|_| refused())? } else { integer(v, u32::MAX)? };
+        if id != scope {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 /// An app's call checked against its grants before it runs (`permitted`). A path on the engine's
 /// filesystem is refused too (RFC 0022), but a folder in the library's own to those reading a
 /// Performance, and a repository's web address.
@@ -483,7 +509,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -501,6 +527,9 @@ fn backup(method: &str, params: String) -> Result<String> {
 fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
+    }
+    if let Some(scope) = client.node {
+        scoped(session, scope, method, p)?;
     }
     match method {
         "session.hello" => {
@@ -934,10 +963,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let play = session.play_view();
             let view = if play.view.is_empty() { "null".to_owned() } else { json::quote(&play.view) };
             let labels: Vec<String> = play.labels.iter().map(|(control, label)| format!("{}:{}", json::quote(control), json::quote(label))).collect();
-            Ok(format!(r#"{{"view":{view},"labels":{{{}}}}}"#, labels.join(",")))
+            let pages: Vec<String> = play.pages.iter().map(|(node, page)| format!(r#"{{"node":{node},"page":{}}}"#, json::quote(page))).collect();
+            Ok(format!(r#"{{"view":{view},"labels":{{{}}},"pages":[{}]}}"#, labels.join(","), pages.join(",")))
         }
         "play.set" => {
-            fields(p, &["view", "control", "label"])?;
+            fields(p, &["view", "control", "label", "pages"])?;
             if p.member("control").is_some() != p.member("label").is_some() {
                 return Err(invalid("control and label go together"));
             }
@@ -950,12 +980,31 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
                     _ => return Err(invalid("a Play view is mixer, controls or both")),
                 },
             };
+            let pages = match p.member("pages") {
+                None => None,
+                pages => Some(
+                    array(pages, 16, 0)?
+                        .iter()
+                        .map(|e| {
+                            fields(e, &["node", "page"])?;
+                            Ok((node(session, e.member("node"))?, string(e.member("page"))?.to_owned()))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+            };
+            // Checked before anything is set: a refused request changes nothing.
+            if let Some(pages) = &pages {
+                session.check_play_pages(pages).map_err(|e| invalid(&e))?;
+            }
             if p.member("control").is_some() {
                 let (control, label) = (string(p.member("control"))?, string(p.member("label"))?);
                 session.set_play_label(control, label).map_err(|e| invalid(&e))?;
             }
             if let Some(view) = view {
                 session.set_play_view(view).map_err(|e| invalid(&e))?;
+            }
+            if let Some(pages) = pages {
+                session.set_play_pages(pages).map_err(|e| invalid(&e))?;
             }
             Ok(r#"{"accepted":true}"#.to_owned())
         }
@@ -1118,6 +1167,50 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.ui_send(n, name, &data).map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        // RFC 0048 step 7a: oscairn.performance, what the node's part is played, read-only (it has no way back).
+        "ui.performance" => {
+            fields(p, &["node", "inputs", "since"])?;
+            let n = node(session, p.member("node"))?;
+            let mut asked: Vec<&str> = Vec::new();
+            for i in array(p.member("inputs"), oscairn_package::ui::INPUTS.len(), 1)? {
+                let name = string(Some(i))?;
+                if !oscairn_package::ui::INPUTS.contains(&name) || asked.contains(&name) {
+                    return Err(invalid("Expected each of notes, pedals, wheels, controls, transport at most once"));
+                }
+                asked.push(name);
+            }
+            let since = p.member("since").map(|v| whole(Some(v)).and_then(|c| u64::try_from(c).map_err(|_| invalid("Integer outside permitted range")))).transpose()?;
+            let live = session.ui_performance(n, since);
+            let values = |range: std::ops::Range<usize>| {
+                let moved: Vec<String> = range.filter_map(|i| Some(format!(r#"{}:{}"#, json::quote(crate::session::LIVE_VALUES.get(i)?), live.values.get(i).copied().flatten()?))).collect();
+                format!("{{{}}}", moved.join(","))
+            };
+            let mut out = Vec::new();
+            for kind in asked {
+                out.push(match kind {
+                    "notes" => {
+                        let notes: Vec<String> = live
+                            .notes
+                            .iter()
+                            .map(|n| {
+                                let channel = n.channel.map_or("null".to_owned(), |c| c.to_string());
+                                format!(r#"{{"key":{},"on":{},"velocity":{},"channel":{channel},"source":{}}}"#, n.key, n.on, n.velocity, n.source)
+                            })
+                            .collect();
+                        let held: Vec<String> = live.held.iter().map(u8::to_string).collect();
+                        format!(r#""cursor":{},"notes":{},"dropped":{},"held":{}"#, live.cursor, join(&notes), live.dropped, join(&held))
+                    }
+                    "wheels" => format!(r#""wheels":{}"#, values(0..2)),
+                    "pedals" => format!(r#""pedals":{}"#, values(2..7)),
+                    "controls" => {
+                        let controls: Vec<String> = live.controls.iter().map(|(id, v)| format!(r#"{{"control":{id},"value":{}}}"#, encode(*v))).collect();
+                        format!(r#""controls":{}"#, join(&controls))
+                    }
+                    _ => format!(r#""transport":{}"#, transport(session)),
+                });
+            }
+            Ok(format!("{{{}}}", out.join(",")))
+        }
         "performance.save" => {
             fields(p, &["directory"])?;
             let directory = string(p.member("directory"))?;
@@ -1264,7 +1357,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             fields(p, &["node"])?;
             let n = node(session, p.member("node"))?;
             let available = session.has_window(n).map_err(|e| invalid(&e))?;
-            Ok(format!(r#"{{"available":{available}}}"#))
+            // Its own UI (RFC 0048 step 3), as read back and checked again, never the file's text.
+            let ui = session.plugin_ui(n).map_err(|e| invalid(&e))?;
+            let module = ui.as_ref().is_some_and(|u| u.module(&oscairn_package::rules::platform()).is_some());
+            let ui = ui.map_or_else(|| "null".to_owned(), |u| u.text());
+            Ok(format!(r#"{{"available":{available},"ui":{ui},"uiModule":{module}}}"#))
         }
         "window.show" => {
             fields(p, &["node", "show", "title"])?;
@@ -2722,6 +2819,9 @@ fn request_control_free(client: &mut JsonRpc, sequence: u64, relay: Option<&mut 
     let p = params.unwrap_or(&empty);
     let answer = match method.as_str() {
         "session.hello" => fields(p, &[]).map(|()| HELLO.to_owned()),
+        m if client.node.is_some() && m != "apps.pong" => {
+            Err(Failure::with_data(-32008, format!("{method} is not open to a plugin's UI: it reaches its own plugin only"), r#"{"permissions":[]}"#))
+        }
         "subscribe" | "unsubscribe" => client.permissions.map_or(Ok(()), |granted| topics_permitted(granted, method, p)).and_then(|()| client.subscribe(sequence, method, p)),
         _ => match relay {
             Some(r) => apps::call_control_free(r, method, p),
@@ -2739,6 +2839,8 @@ fn request_control_free(client: &mut JsonRpc, sequence: u64, relay: Option<&mut 
 #[derive(Debug, Default)]
 pub struct JsonRpc {
     permissions: Option<u32>,
+    /// A plugin UI's connection (RFC 0048): the one node it reaches.
+    node: Option<u32>,
     app: String,
     attached: bool,
     released: bool,
@@ -2881,6 +2983,15 @@ impl JsonRpc {
     /// An app's connection (RFC 0022): only the methods and topics its permissions give.
     pub fn restrict(&mut self, permissions: u32) {
         self.permissions = Some(permissions);
+    }
+
+    /// A plugin UI's connection (RFC 0048): only `NODE_METHODS`, each about `node` alone.
+    pub fn scope(&mut self, node: u32) {
+        self.node = Some(node);
+    }
+
+    pub fn node(&self) -> Option<u32> {
+        self.node
     }
 
     /// Whether the client follows the `status` topic.
@@ -3224,6 +3335,30 @@ mod tests {
         let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, [bank.as_str(); 8].join(","));
         let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
         assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
+    }
+
+    /// #513: play.set's pages are each of a plugin in the Performance, and a refused list changes nothing else.
+    #[test]
+    fn play_pages_name_plugins_here_and_a_refusal_sets_nothing() {
+        let (mut rpc, mut session) = (JsonRpc::new(), Session::new(48000.0, 512).unwrap());
+        let mut call = |params: &str| rpc.dispatch(&mut session, format!(r#"{{"jsonrpc":"2.0","id":1,"method":"play.{params}}}"#).as_bytes()).unwrap_or_default();
+        assert!(call("get\"").contains(r#""pages":[]"#));
+        for refused in [r#"{"view":"controls","pages":[{"node":7,"page":"Main"}]}"#, r#"{"view":"controls","pages":[{"node":7}]}"#, r#"{"view":"controls","pages":{}}"#] {
+            let answer = call(&format!(r#"set","params":{refused}"#));
+            assert!(answer.contains("error"), "{refused}: {answer}");
+        }
+        assert!(call("get\"").contains(r#""view":null"#), "nothing was set");
+        assert!(call(r#"set","params":{"pages":[]}"#).contains("accepted"));
+        // A list that reads but is refused (a page twice, of a plugin here) sets no view either.
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else { return };
+        let node = session.add("memory", &plugin, "org.kick.test.memory").unwrap();
+        session.commit().unwrap();
+        let mut call = |params: &str| rpc.dispatch(&mut session, format!(r#"{{"jsonrpc":"2.0","id":1,"method":"play.{params}}}"#).as_bytes()).unwrap_or_default();
+        let twice = format!(r#"set","params":{{"view":"controls","pages":[{{"node":{node},"page":"A"}},{{"node":{node},"page":"A"}}]}}"#);
+        assert!(call(&twice).contains("a page is shown once"));
+        assert!(call("get\"").contains(r#""view":null"#), "nothing was set");
+        assert!(call(r#"set","params":{"pages":[{"node":"memory","page":"A"}]}"#).contains("accepted"), "a node by its name too");
+        assert!(call("get\"").contains(&format!(r#""pages":[{{"node":{node},"page":"A"}}]"#)));
     }
 
     /// Whatever one client names and adds, a graph's reply fits the queue its connection ends past.
