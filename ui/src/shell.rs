@@ -212,6 +212,11 @@ pub enum Screen {
     Recorder = 16,
 }
 
+/// The screens of a DAW's editor (#954): no Home, Setlist, Recorder or Settings, which are the standalone app's.
+fn embedded_screen(screen: Screen) -> bool {
+    !matches!(screen, Screen::Home | Screen::Setlist | Screen::Recorder | Screen::Settings)
+}
+
 pub struct App {
     /// The window this app is: 0 the main one (Home's in multi-window mode), then each app's (windows.rs).
     id: usize,
@@ -931,12 +936,15 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
         knobs.set_count(profile.screen_knobs.map_or(0, |k| k.count as i32));
         knobs.set_edge(if profile.screen_knobs.is_some_and(|k| k.edge == crate::profile::Edge::Right) { crate::KnobEdge::Right } else { crate::KnobEdge::Bottom });
         knobs.set_labels(app.knobs.clone().into());
-        app.start_home(profile.on_device);
+        app.library.embedded = profile.embedded;
+        if !profile.embedded {
+            app.start_home(profile.on_device); // a DAW's editor has no Home: embed.rs opens Play or the Library
+        }
         app.show_clock();
         // What Oscairn opens to at start (the Settings' Start page): the splash over, Home as always
         // unless the choice says another screen. `go` sends nothing for Home, and what the others
         // ask is queued until the engine answers.
-        match if id == 0 { crate::settings::start_page() } else { crate::settings::StartPage::Home } {
+        match if id == 0 && !profile.embedded { crate::settings::start_page() } else { crate::settings::StartPage::Home } {
             crate::settings::StartPage::Home => {}
             crate::settings::StartPage::Setlist => app.go(Screen::Setlist),
             crate::settings::StartPage::Performance => app.go(Screen::Play),
@@ -1025,11 +1033,22 @@ pub fn drop_apps_host() {
     with_app(0, |a| a.apps_host = None);
 }
 
-/// Ends window `id`'s app and its connection, for a UI that ends before its program.
+/// Ends window `id`'s app and its connection, for a UI that ends before its program; for the main window also what else
+/// of Slint's this thread keeps (the widget tick, the widgets' runtime, the way to the thread), here and not as its storage
+/// goes. Never panics: none of it may be there any more, or be in use.
 #[cfg(feature = "embed")]
 pub fn stop(id: usize) {
-    if let Some(app) = APPS.with(|a| a[id].take()) {
+    let app = APPS.try_with(|a| a.get(id).and_then(|a| a.try_borrow_mut().ok()?.take())).ok().flatten();
+    if let Some(app) = app {
         app.client.stop();
+    }
+    if id == 0 {
+        #[cfg(feature = "widgets")]
+        {
+            let _ = WIDGET_TICK.try_with(slint::Timer::stop);
+            crate::widgets::reset();
+        }
+        let _ = OWN_THREAD.try_with(|o| o.try_borrow_mut().map(|mut o| o.take()));
     }
 }
 
@@ -2648,7 +2667,9 @@ impl App {
     /// The top bar: its title, Back, the actions for the screen shown and the cursor on them, each set only when it changed.
     fn show_bar(&mut self) {
         let learn = (self.screen == Screen::Play && self.play.can_learn()).then(|| self.play.learning());
-        let mut list: Vec<topbar::Act> = self.screen_tools().into_iter().enumerate().map(|(i, t)| topbar::Act { what: topbar::Do::Tool(i), label: t.label, enabled: t.enabled, on: t.on, menu_only: false }).collect();
+        let tools = self.screen_tools();
+        let mut tool_icons: Vec<i32> = tools.iter().map(|t| t.icon).collect();
+        let mut list: Vec<topbar::Act> = tools.into_iter().enumerate().map(|(i, t)| topbar::Act { what: topbar::Do::Tool(i), label: t.label, enabled: t.enabled, on: t.on, menu_only: false }).collect();
         if has_actions(self.screen) {
             let then = topbar::then(self.screen == Screen::Play, matches!(self.screen, Screen::Parts | Screen::Mixer | Screen::Controls | Screen::Routing | Screen::Panel), learn);
             // The scene's setup needs a scene playing: none is (the engine says 0) after an undone `scenes.add` left none selected.
@@ -2675,6 +2696,12 @@ impl App {
         if self.screen == Screen::Home {
             list.extend(self.home_menu());
         }
+        // The switcher taking the screen has no header: its Clear all is the bar's one action, its cursor the switcher's (#969).
+        let switcher = self.switcher.as_ref().filter(|_| self.sub_shown.is_some()).map(|s| (s.can_clear(), s.on_clear()));
+        if let Some((enabled, _)) = switcher {
+            list = vec![topbar::Act { what: topbar::Do::Tool(0), label: "Clear all".into(), enabled, on: false, menu_only: false }];
+            tool_icons.clear();
+        }
         self.bar_list = list;
         let path = topbar::path_options(&self.path());
         let sub = self.sub_shown.is_some();
@@ -2690,17 +2717,19 @@ impl App {
             .bar_list
             .iter()
             .enumerate()
-            .filter(|(_, a)| !a.menu_only && !sub)
+            .filter(|(_, a)| !a.menu_only && (!sub || switcher.is_some()))
             .map(|(i, a)| BarAction {
                 label: a.label.as_str().into(),
                 enabled: a.enabled,
-                cursor: !more && self.bar_at == Some(i + lead),
+                cursor: !more && (self.bar_at == Some(i + lead) || switcher.is_some_and(|(_, on)| on)),
                 on: a.on,
                 icon: match a.what {
-                    topbar::Do::Undo => 1,
-                    topbar::Do::Redo => 2,
-                    topbar::Do::Record => 3,
-                    topbar::Do::Capture => 4,
+                    topbar::Do::Undo => topbar::icon::UNDO,
+                    topbar::Do::Redo => topbar::icon::REDO,
+                    topbar::Do::Save => topbar::icon::SAVE,
+                    topbar::Do::Record => topbar::icon::RECORD,
+                    topbar::Do::Capture => topbar::icon::CAPTURE,
+                    topbar::Do::Tool(t) => tool_icons.get(t).copied().unwrap_or(0),
                     _ => 0,
                 },
             })
@@ -2871,6 +2900,9 @@ impl App {
 
     /// The screen's own action `i` of the bar.
     fn run_tool(&mut self, i: usize) {
+        if self.switcher.is_some() {
+            return self.switcher_clear(); // the bar's one action while the switcher takes the screen
+        }
         match self.screen {
             Screen::Home => self.home_tool(i),
             Screen::Setlist if i == 0 => self.go(Screen::Play),
@@ -3023,6 +3055,7 @@ impl App {
             Screen::Sounds => self.sounds.at_top(),
             Screen::Scene => self.scene.at_top(),
             Screen::Panel => self.panel.at_top(),
+            Screen::Params if self.edit.has_focus() => self.edit.at_top(), // Part Edit's chain column has the dial
             Screen::Params => self.params.at_top(),
             Screen::Library => self.library.at_top(),
             Screen::Settings => self.settings.at_top(),
@@ -3698,7 +3731,8 @@ impl App {
             Screen::Setlist if self.setlist.panel_open() => self.on_setlist(setlist::Screen::close_panel),
             Screen::Setlist if self.setlist.editing() => self.on_setlist(setlist::Screen::back_editor),
             Screen::Setlist => self.go(Screen::Home),
-            Screen::Play if self.embedded => {}
+            // Play is a DAW editor's root: Back there is Play's own, ending a master change, Learn and its cursors (#969).
+            Screen::Play if self.embedded => self.on_play(|p| _ = p.act(Action::Cancel(None))),
             Screen::Play => self.go(self.play_from),
             Screen::Params if self.edit.has_focus() => self.go(self.part_from),
             Screen::Parts => self.go(Screen::Play),
@@ -3963,6 +3997,8 @@ impl App {
     }
 
     fn go_inner(&mut self, screen: Screen, picker_return: bool) {
+        // A DAW's editor is one Performance (#954): what is the standalone app's goes to Play.
+        let screen = if self.embedded && !embedded_screen(screen) { Screen::Play } else { screen };
         // Multi-window mode: another app's screen shows in that app's window (one opened to choose for this one stays over it).
         let for_slot = self.library.picking_for_slot();
         let picker = screen == Screen::Library && (for_slot || self.library.picking().is_some() || self.library.sourcing());
@@ -4228,6 +4264,25 @@ pub fn set_plugin_dir(dir: Option<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `stop` never panics, an app in use or gone, and lets the widget tick and the app go.
+    #[test]
+    #[cfg(all(unix, feature = "embed"))]
+    fn stop_ends_what_the_thread_keeps_and_never_panics() {
+        let screen = crate::tests::Screen::new();
+        let profile = crate::profile::Profile::load(Some("fantom-07")).unwrap();
+        start(0, &screen.ui, "/nonexistent/engine.sock".into(), &profile, |_| {}).unwrap();
+        APPS.with(|a| {
+            let _in_use = a[0].borrow();
+            stop(0);
+        });
+        assert!(screen_in(0).is_some(), "an app in use is left");
+        stop(0);
+        assert!(screen_in(0).is_none());
+        #[cfg(feature = "widgets")]
+        assert!(!WIDGET_TICK.with(slint::Timer::running));
+        stop(0);
+    }
 
     #[test]
     fn the_status_key_is_what_the_bar_and_screens_read_of_it() {

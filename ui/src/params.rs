@@ -1530,9 +1530,21 @@ impl Screen {
                 }
             }
         }
+        // Parameters bound to widgets on this page (whose fallback may carry no parameter items, #973).
+        let own = self.own;
+        for w in self.page_widgets() {
+            for i in w.params.into_iter().filter(|&i| i < own) {
+                let id = self.params[i].id;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
         if !ids.is_empty() {
             let values: Vec<Value> = ids.iter().map(|id| json!({"node": self.node, "param": id})).collect();
-            self.out.push((Request::Values, "params.get", json!({"values": values})));
+            for chunk in values.chunks(128) {
+                self.out.push((Request::Values, "params.get", json!({"values": chunk})));
+            }
         }
     }
 
@@ -3145,6 +3157,15 @@ impl Screen {
         self.strip = None;
         self.show();
         if open { Outcome::Stay } else { Outcome::Back }
+    }
+
+    /// The cursor goes elsewhere (Part Edit's chain column was tapped): none on the page, and a value being changed let go.
+    pub fn drop_cursor(&mut self) {
+        self.end_gestures();
+        self.edit = Edit::None;
+        self.cursor = None;
+        self.strip = None;
+        self.show();
     }
 
     /// A tap on the search button of the bar: the keyboard for its text.

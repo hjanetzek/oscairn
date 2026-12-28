@@ -874,6 +874,11 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
                 return Err(pkg_bad(format!("the item type {} is another package's here, or takes another type's folder ({})", t.id, known.id)));
             }
         }
+        // A type under another package's ID (an export carries its items' types) is taken only where it is not here:
+        // it never replaces the one its owner installed, which the items then use.
+        if owner != p4.manifest.id && known_types.iter().any(|k| k.id == t.id) {
+            continue;
+        }
         let id = t.id.clone();
         declared.push(t);
         declared_manifests.insert(id, bytes);
@@ -1487,6 +1492,13 @@ fn restore4(
             }
             signers.extend(b.signatures.iter().map(|s| key_id(&s.key)));
         }
+        // An app part is code too: its own signers and digest are held to the lists like a build's.
+        if q.kind == Kind::App {
+            if q.platform == this_platform {
+                builds.push(q.sha256.clone());
+            }
+            signers.extend(q.signatures.iter().map(|s| key_id(&s.key)));
+        }
     }
     let w = packages::withdrawal(lists, &package.id, &pick.version, &signers, &builds);
     if !w.reason.is_empty() {
@@ -1582,19 +1594,24 @@ fn restore4(
     Ok(pkg)
 }
 
+/// Whether a release may be installed here: stable, not yanked, made for this platform and Oscairn, and not withdrawn.
+fn offered(package: &repository::Package, v: &repository::Version, lists: &Lists, this_platform: &str) -> bool {
+    let pub_keys = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
+    v.yanked.is_empty()
+        && (v.channel.is_empty() || v.channel == "stable")
+        && repository::incompatible(v, OSCAIRN_VERSION, this_platform).is_empty()
+        && packages::withdrawal(lists, &package.id, &v.version, &pub_keys, &[]).reason.is_empty()
+}
+
 fn newest_version<'a>(
     package: &'a repository::Package,
     least: &str,
     lists: &Lists,
     this_platform: &str,
 ) -> Option<&'a repository::Version> {
-    let pub_keys = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
     let mut pick: Option<&repository::Version> = None;
     for v in &package.versions {
-        if v.yanked.is_empty()
-            && (v.channel.is_empty() || v.channel == "stable")
-            && repository::incompatible(v, OSCAIRN_VERSION, this_platform).is_empty()
-            && packages::withdrawal(lists, &package.id, &v.version, &pub_keys, &[]).reason.is_empty()
+        if offered(package, v, lists, this_platform)
             && (least.is_empty() || !repository::older(&v.version, least))
             && pick.is_none_or(|cur| repository::older(&cur.version, &v.version))
         {
@@ -1744,8 +1761,7 @@ impl ResolveCtx<'_> {
                             .iter()
                             .any(|q| q.kind == "assets" && q.id == d_id && !repository::older(&q.version, &d_ver));
                         if has_asset
-                            && c.yanked.is_empty()
-                            && (c.channel.is_empty() || c.channel == "stable")
+                            && offered(p, c, self.lists, self.this_platform)
                             && best.is_none_or(|cur| repository::older(&cur.version, &c.version))
                         {
                             best = Some(c);
@@ -1996,6 +2012,12 @@ impl Session {
                 }
                 if part.platform == this_platform {
                     builds.push(b.sha256.clone());
+                }
+            }
+            if part.kind == Kind::App {
+                signers.extend(part.signatures.iter().map(|s| key_id(&s.key)));
+                if part.platform == this_platform {
+                    builds.push(part.sha256.clone());
                 }
             }
         }
@@ -3955,25 +3977,31 @@ impl Session {
                     }
                     Err(err) => record_err(&mut done, err),
                 }
-            } else if let Some(top) = parts.last() {
-                // Packages with parts (RFC 0050): the package's code judged before anything goes in,
-                // then each package it needs, then the package.
-                if let Err(err) = self.install_staged_parts(
-                    &top.package,
-                    &top.staged,
-                    true,
-                    &[],
-                    &top.optional,
-                    accept_unsigned,
-                    true,
-                    replace,
-                    None,
-                    &consent,
-                    false,
-                ) {
-                    record_err(&mut done, err);
-                }
+            } else if !parts.is_empty() {
+                // Packages with parts (RFC 0050): every package's code judged before anything goes in,
+                // then each package it needs, then the package. The yes to unknown code was given for the
+                // package shown, so it never covers a package it needs (as an archive's needs, #967).
                 let total = parts.len();
+                for (idx, x) in parts.iter().enumerate() {
+                    let dependency = idx + 1 != total;
+                    if done.state != "failed" {
+                        if let Err(err) = self.install_staged_parts(
+                            &x.package,
+                            &x.staged,
+                            true,
+                            &[],
+                            &x.optional,
+                            accept_unsigned && !dependency,
+                            true,
+                            replace && !dependency,
+                            None,
+                            &consent,
+                            false,
+                        ) {
+                            record_err(&mut done, err);
+                        }
+                    }
+                }
                 for (idx, x) in parts.into_iter().enumerate() {
                     let dependency = idx + 1 != total;
                     if done.state != "failed" {
@@ -3983,7 +4011,7 @@ impl Session {
                             true,
                             &[],
                             &x.optional,
-                            accept_unsigned,
+                            accept_unsigned && !dependency,
                             false,
                             replace && !dependency,
                             Some(&x.source),
@@ -4143,6 +4171,52 @@ fn cached_index_has(file: &Path, id: &str, least: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    struct NoFiles;
+    impl repository::Source for NoFiles {
+        fn read(&mut self, path: &str, _: u64) -> Result<Vec<u8>, String> {
+            Err(format!("read {path}"))
+        }
+        fn fetch(&self, sha256: &str, _: u64, _: &Path, _: &mut dyn FnMut(u64)) -> Result<(), String> {
+            Err(format!("fetch {sha256}"))
+        }
+    }
+
+    // An asset library is looked for only in the releases a package may be installed from, as a package is.
+    #[test]
+    fn an_asset_library_comes_only_from_a_release_offered_here() {
+        let part = repository::Part { kind: "assets".into(), id: "org.example.wave".into(), version: "1".into(), ..repository::Part::default() };
+        let release = |version: &str, needs: &str| repository::Version { version: version.into(), needs: needs.into(), parts: vec![part.clone()], ..repository::Version::default() };
+        let withdrawn = repository::Revoked { id: "org.example.waves".into(), version: "1".into(), reason: "bad".into(), ..repository::Revoked::default() };
+        let lists = Lists { own: vec![repository::Revocations { versions: vec![withdrawn], ..repository::Revocations::default() }], ..Lists::default() };
+        let index = Index {
+            packages: vec![repository::Package { id: "org.example.waves".into(), versions: vec![release("1", ""), release("2", "99")], ..repository::Package::default() }],
+            ..Index::default()
+        };
+        let (mut from, download, assets) = (NoFiles, Download::default(), BTreeMap::new());
+        let mut ctx = ResolveCtx {
+            from: &mut from,
+            index: &index,
+            lists: &lists,
+            called: "Shelf",
+            this_platform: "linux-aarch64",
+            have: &[],
+            held: &[],
+            asset_versions: &assets,
+            download: &download,
+            locked: &[],
+            fetched: Vec::new(),
+            staging_dirs: Vec::new(),
+            order: Vec::new(),
+            chain: vec!["org.example.synth".into()],
+            planned: BTreeMap::new(),
+        };
+        let refused = ctx.resolve(vec![("org.example.wave".into(), "1".into(), true)]).unwrap_err();
+        assert_eq!(refused, "org.example.synth needs the asset library org.example.wave 1 or later, which Shelf does not have");
+        for d in ctx.staging_dirs {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 
     // The reader's own refusals: one for want of room keeps what was downloaded, one of a damaged package does not.
     #[test]

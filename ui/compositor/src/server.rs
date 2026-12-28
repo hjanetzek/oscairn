@@ -76,6 +76,8 @@ pub struct Server {
     windows: Vec<Window>,
     /// The app shown below the bar, else UI.
     front: u32,
+    /// The Super key's press brought the UI back: its release is the compositor's too.
+    meta_taken: bool,
     last_id: u32,
     /// The height of the UI's top bar, in pixels, as the UI says.
     bar: i32,
@@ -311,6 +313,7 @@ impl Server {
             screen,
             windows: vec![],
             front: UI,
+            meta_taken: false,
             last_id: UI,
             bar: 0,
             damage: Damage::default(),
@@ -548,7 +551,8 @@ impl Server {
 
     /// A key by its evdev code, for the window in front.
     pub fn key(&mut self, code: u32, down: bool) {
-        if code == KEY_LEFTMETA && self.front != UI {
+        if code == KEY_LEFTMETA && (self.front != UI || (!down && self.meta_taken)) {
+            self.meta_taken = down;
             if down {
                 self.show(UI);
             }
@@ -636,7 +640,7 @@ impl Server {
             with_buffer_contents(b, |memory, len, d| {
                 // Only the two formats of 32 bits that every client may use are offered, both with the color in the same place.
                 let (w, h, stride, offset) = (d.width.max(0) as usize, d.height.max(0) as usize, d.stride.max(0) as usize, d.offset.max(0) as usize);
-                let fits = w > 0 && h > 0 && w * 4 <= stride && stride.checked_mul(h).and_then(|n| n.checked_add(offset)).is_some_and(|n| n <= len);
+                let fits = w > 0 && h > 0 && w.checked_mul(4).is_some_and(|n| n <= stride) && stride.checked_mul(h).and_then(|n| n.checked_add(offset)).is_some_and(|n| n <= len);
                 let picture = if fits { Rect::new(place.x, place.y, d.width, d.height) } else { Rect::new(0, 0, 0, 0) };
                 let (left, top) = (place.x as usize, place.y as usize);
                 for r in &rects {
@@ -665,7 +669,8 @@ impl Server {
     }
 
     /// Draws the whole frame on the GPU: the UI where no app covers it, the app in front, the pointer. A client's buffer
-    /// the GPU cannot take ends that client, as memory cut short does. An error: the GPU is lost.
+    /// the GPU cannot take ends that client with a protocol error, and its window lets go of it (#969): else every frame
+    /// would try it again. An error: the GPU is lost.
     #[cfg(feature = "gpu")]
     fn draw_gpu(&mut self) -> std::io::Result<()> {
         use smithay::backend::renderer::buffer_dimensions;
@@ -676,18 +681,21 @@ impl Server {
             shown.push((self.front, self.place(self.front), self.place(self.front)));
         }
         let buffers: Vec<Option<WlBuffer>> = shown.iter().map(|&(id, ..)| self.window(id).and_then(|w| w.buffer.clone())).collect();
-        let (pointer, mut ended) = (self.pointer, None);
+        let (pointer, mut ended, mut refused) = (self.pointer, None, vec![]);
         let Some((gpu, target)) = self.screen.gpu() else { return Ok(()) };
         // shortcut: shared memory is uploaded whole each frame; by the surface's damage if a board shows it slow.
         let textures: Vec<_> = buffers
             .iter()
-            .map(|b| {
+            .zip(&shown)
+            .map(|(b, &(id, ..))| {
                 let b = b.as_ref()?;
                 let whole = [Rectangle::from_size(buffer_dimensions(b).unwrap_or_default())];
                 match gpu.renderer.import_buffer(b, None, &whole) {
                     Some(Ok(texture)) => Some(texture),
                     _ => {
                         ended = b.client().map(|c| c.id());
+                        b.post_error(0u32, "the buffer cannot be drawn"); // disconnects its client
+                        refused.push(id);
                         None
                     }
                 }
@@ -700,6 +708,9 @@ impl Server {
             crate::screen::Target::Memory(memory) => gpu.draw(memory, &layers, pointer),
         };
         self.ended = self.ended.take().or(ended);
+        for w in self.windows.iter_mut().filter(|w| refused.contains(&w.id)) {
+            w.buffer = None;
+        }
         drawn.map_err(|e| std::io::Error::other(format!("the GPU: {e}")))
     }
 
