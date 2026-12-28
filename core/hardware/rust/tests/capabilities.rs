@@ -168,6 +168,8 @@ fn the_shipped_profiles_match() {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        // Made after the C++ was gone: no answer recorded (#964, #965); they name no hardware.
+        .filter(|path| !["android.json", "ios.json", "ipad.json"].iter().any(|name| path.ends_with(name)))
         .collect();
     profiles.sort();
     assert!(profiles.len() >= 8, "the shipped profiles are missing: {:?}", profiles);

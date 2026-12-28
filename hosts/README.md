@@ -43,6 +43,8 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   is the app; it starts `oscairn-engine` from beside it, restarts it when it ends, and stops it on quit. The folder holds
   the CMake target that puts them together (the macOS bundle `Oscairn.app`, or a folder), the bundle's `Info.plist.in`, the
   `icons/` the UI embeds and the `desktop-rust-ui` test.
+- `android/`: the Android app's Gradle project, a `NativeActivity` that sets `HOME` and the plugin folders
+  (`OSCAIRN_NATIVE_LIB_DIR`) before the native side loads; not runnable yet ([Android](../docs/devices/android.md)).
 
 ## Sequencer tracks and patterns
 
@@ -340,14 +342,27 @@ takes none and plays on.
 - It is the graph's audio input port 1, "USB audio", beside the device's own inputs (port 0), so a part, a wire or an effect's
   sidechain takes it as it takes any device input. A Performance that uses it opens where there is none, and is silent there.
 - It also goes straight to the main outputs, past the Performance, unless the Performance playing routes port 1 anywhere: then
-  that routing applies instead, muted or not. Between the two it fades over 5 ms. The direct path has no level of its own yet
-  (#436).
+  that routing applies instead, muted or not. Between the two it fades over 5 ms. The direct path has a level of its own,
+  `settings.usbLevel` (0 to 1, saved; #436), which moves over at most 5 ms.
 - Its clock is the computer's. It is resampled to the engine's, with the speed following how many frames wait (at most 0.2%), about
   three callbacks and two of its own blocks behind.
 - `session.status` lists its two channels after the device's inputs, unavailable while no computer is there. It is looked for
   again when the system's devices change.
 
-No profile names one yet, and no image sets the USB gadget up (#434).
+**To a computer over USB** (#435, the same file): `--usb-audio-out NAME` (a profile's `audio.usbOutput`) names the output a
+computer records this device from (the USB gadget's ALSA playback device, on Linux), stereo. It needs the same build option.
+
+- What goes is a pair of the graph's outputs, what the Performance plays: the main pair by default, another chosen with
+  `settings.usbOutput` (saved; the Audio page's "USB to computer"). A last output by itself goes to both sides; a channel this
+  device lacks sends the main pair; a sample that is no number is silence. The computer's own sound on its direct path is not
+  in it, which would echo; a Performance that routes the USB input sends what it makes of it.
+- The engine's clock is the master. Each block goes into a lock-free ring without allocating; the output's own thread, at the
+  engine's priority, takes it resampled to the output's clock, the speed following how many frames wait (at most 0.2%), as the
+  input does. A computer that takes nothing (none connected, or not recording) leaves the ring full: whole blocks are dropped,
+  and what stood in it is skipped when it starts taking again, so it hears only what comes after.
+- It is opened again when the system's devices change, a few times after each change; a device without it plays on.
+
+No profile names either yet, and no image sets the USB gadget up (#434).
 
 `--audio null`, on the desktop or `oscairn-engine`, opens the null device instead of any real one
 (`null_backend.rs`): a thread of its own plays the engine's callback at the pace of its rate and
