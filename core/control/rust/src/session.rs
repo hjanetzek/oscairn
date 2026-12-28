@@ -1122,6 +1122,8 @@ impl Session {
             workers: workers::State::new(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
+        session.performance.usb_level = performance::saved_usb_level();
+        session.performance.usb_output = performance::saved_usb_output();
         session.scene_select = assignments::saved_scene_select();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));

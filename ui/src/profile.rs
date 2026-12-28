@@ -54,6 +54,11 @@ pub struct Profile {
     /// The screen is touch and the device has no knobs, encoders or jog of its own: touch is how it is used, so rows keep a touch
     /// target's height (Theme.touch-primary). A computer (no profile) and a device with knobs, like the FANTOM-07, are not.
     pub touch_primary: bool,
+    /// screens[0].touchFeedback: what a control shows while pressed (#963); the overlay unless the profile says.
+    pub touch_feedback: crate::TouchFeedback,
+    /// screens[0].reorderControl: a reorderable row's grip, Up and Down, or both (#962). Unless the profile says: both, but
+    /// arrows on a device whose screen is not touch (nothing there drags).
+    pub reorder: crate::ReorderControl,
     /// The on-screen playing keyboard is offered: `onScreenKeyboard`, else unless the device has keys of its own for notes (Profile.cpp).
     pub on_screen_keyboard: bool,
     /// panel.map: the panel map's file name (beside the program, in share/oscairn/panels) or path.
@@ -131,6 +136,18 @@ impl Profile {
             text_on_screen: screen["textEntry"] == "onScreen",
             sub_windows: ["small", "medium", "large"].iter().position(|c| screen["subWindows"] == *c).map_or(0, |i| i as i32 + 1),
             touch_primary: screen["touch"] == true && !doc["controls"].as_array().is_some_and(|c| c.iter().any(|c| ["knobs", "encoders", "jog"].contains(&c["kind"].as_str().unwrap_or_default()))),
+            touch_feedback: match screen["touchFeedback"].as_str() {
+                Some("tint") => crate::TouchFeedback::Tint,
+                Some("none") => crate::TouchFeedback::None,
+                _ => crate::TouchFeedback::Overlay,
+            },
+            reorder: match screen["reorderControl"].as_str() {
+                Some("drag") => crate::ReorderControl::Drag,
+                Some("arrows") => crate::ReorderControl::Arrows,
+                Some("both") => crate::ReorderControl::Both,
+                _ if doc["platform"]["runtime"].as_str().is_some_and(|r| !r.is_empty()) && screen["touch"] != true => crate::ReorderControl::Arrows,
+                _ => crate::ReorderControl::Both,
+            },
             on_screen_keyboard: doc["onScreenKeyboard"].as_bool().unwrap_or_else(|| !doc["controls"].as_array().is_some_and(|c| c.iter().any(|c| c["kind"] == "keys" && c["role"] == "notes"))),
             panel_map: doc["panel"]["map"].as_str().unwrap_or_default().into(),
             controls: doc["controls"].as_array().into_iter().flatten().map(crate::knobs::Group::from_profile).collect(),
@@ -172,9 +189,42 @@ mod tests {
     }
 
     #[test]
+    fn the_android_profile_is_built_in_and_touch_first() {
+        let p = Profile::load(Some("android")).unwrap();
+        assert_eq!((p.id.as_str(), p.touch_primary, p.text_on_screen, p.on_screen_keyboard), ("android", true, true, true));
+        assert_eq!((p.apps.len(), p.on_device, p.audio_fixed, p.updates), (5, false, false, false), "an app: the store updates it, the system picks the audio");
+    }
+
+    #[test]
+    fn the_ios_and_ipad_profiles_are_touch_first_apps_at_60_frames() {
+        for (id, spacing) in [("ios", 16.), ("ipad", 0.)] {
+            let p = Profile::load(Some(id)).unwrap();
+            assert!(p.touch_primary && p.on_screen_keyboard && !p.text_on_screen, "{id}: touch, the playing keyboard, the system's typing keyboard");
+            assert!(!p.on_device && !p.updates && !p.audio_fixed, "{id}: an app, updated by the App Store, on the system's audio");
+            assert_eq!((p.frame_rate(), p.bar_spacing, p.apps.len()), (60, spacing, 5), "{id}");
+            assert!(p.scale > 1., "{id}");
+        }
+    }
+
+    #[test]
     fn the_clock_is_what_the_profile_says_and_none_when_it_does_not() {
         let clock = |t: &str| Profile::parse(&format!(r#"{{"format":"oscairn.profile"{t}}}"#)).unwrap().clock;
         assert_eq!([r#","clock":"rtc""#, r#","clock":"network""#, r#","clock":"none""#, r#","clock":1"#, ""].map(clock), [Clock::Rtc, Clock::Network, Clock::None, Clock::None, Clock::None]);
+    }
+
+    #[test]
+    fn press_feedback_and_reorder_controls_follow_the_profile() {
+        let p = |t: &str| Profile::parse(&format!(r#"{{"format":"oscairn.profile",{t}}}"#)).unwrap();
+        use crate::{ReorderControl as R, TouchFeedback as F};
+        let computer = Profile::load(None).unwrap();
+        assert_eq!((computer.touch_feedback, computer.reorder), (F::Overlay, R::Both), "a computer: the overlay, a grip and arrows");
+        let feedback = [r#""screens":[{"touchFeedback":"tint"}]"#, r#""screens":[{"touchFeedback":"none"}]"#, r#""screens":[{"touchFeedback":"overlay"}]"#, r#""screens":[{}]"#];
+        assert_eq!(feedback.map(|t| p(t).touch_feedback), [F::Tint, F::None, F::Overlay, F::Overlay]);
+        let reorder = [r#""screens":[{"reorderControl":"drag"}]"#, r#""screens":[{"reorderControl":"arrows"}]"#, r#""screens":[{"reorderControl":"both","touch":false}],"platform":{"runtime":"x"}"#];
+        assert_eq!(reorder.map(|t| p(t).reorder), [R::Drag, R::Arrows, R::Both]);
+        let device = |touch: bool| p(&format!(r#""screens":[{{"touch":{touch}}}],"platform":{{"runtime":"x"}}"#)).reorder;
+        assert_eq!((device(true), device(false)), (R::Both, R::Arrows), "a device screen without touch has nothing to drag with");
+        assert_eq!(Profile::load(Some("fantom-07")).unwrap().reorder, R::Both);
     }
 
     #[test]

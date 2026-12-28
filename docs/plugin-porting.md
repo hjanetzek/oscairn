@@ -69,6 +69,9 @@ older RFC's text differs (RFC 0052's table of type folders predates `Items/`), t
 
   [Oscairn Effects](https://github.com/oscairn/effects) is built on the SDK;
   [Oscairn FM](https://github.com/oscairn/fm) is written on `oscairn-clap-sys` directly.
+- **Linkable as well as loadable.** Keep the plugin crate's `crate-type = ["cdylib", "rlib"]`: the iPhone and iPad
+  app may not load binaries, so it links first-party engines in and registers their `clap_entry` with the host
+  ([iOS](ios.md#linked-in-engines)).
 - **Two crates per plugin.** The signal path is a `no_std` crate with no CLAP, no files and no allocation: it says how
   much memory it needs at a rate and is handed it. A thin plugin crate holds everything else: parameters, state,
   extensions, reading models, and allocating on the main thread. Build the DSP crate for a target with no standard
@@ -1025,6 +1028,26 @@ static const oscairn_plugin_widget_data_t feeds{
 - **Not for state or for positions.** What a Performance must keep is a parameter or in the state. A voice's place on
   its envelope or a playhead moves with every block; the channel for those is not built yet (#394).
 
+In the Rust SDK (`sdk/rust/oscairn-plugin`) the list is `Plugin::FEEDS`, the read is `MainThread::feed_read` on the object
+`main_thread()` returns (so it never waits for a block), and `Host::feed_changed(id)` tells the host, from any thread:
+
+```rust
+const FEEDS: &'static [Feed] = &[Feed { id: 1, name: "curve", max_length: 64, follows_state: false }];
+
+impl MainThread for Shared {
+    fn feed_read(&self, id: u32, out: &mut [f32]) -> usize {
+        if id != 1 { return 0; }
+        self.envelope_curve(out) // fills at most out.len(), the feed's max_length or less
+    }
+}
+```
+
+The crate offers the extension only when `FEEDS` is not empty, leaves out a name longer than 63 bytes, gives
+`feed_read` a slice no longer than the host's buffer or the feed's `max_length`, and passes on no more than it holds;
+`tests/widget_data.rs` shows it.
+
+`oscairn-plugin-check` refuses a layout whose widget `data` or `led` `feed` names a feed the plugin does not declare.
+
 To test one, ask for it with `widgets.data` ([control protocol](control-protocol.md)) and look at the numbers.
 
 ### Rich views for Oscairn's engines
@@ -1812,7 +1835,8 @@ page:
   draft 2 (`LISTS_ASSETS`, and `Host::resolve` for `oscairn.assets`), and `oscairn.voice-budget` draft 1
   (`VOICE_BUDGET`, `HONORS_VOLUME`) or draft 2 (`VOICE_IMPORTANCE`), whose order over the plugin's own voices is the
   crate's `voices` module; `oscairn.effect-contexts` (`EFFECT_CONTEXTS`), `oscairn.item-choice` (`ITEM_CHOICE`), the
-  output lanes of `oscairn.param-target` (`LANES`), `oscairn.beat` and `oscairn.harmony` events (`BEAT_EVENTS`,
+  output lanes of `oscairn.param-target` (`LANES`), widget data feeds of `oscairn.widget-data` (`FEEDS`,
+  [above](#data-feeds-for-widgets)), `oscairn.beat` and `oscairn.harmony` events (`BEAT_EVENTS`,
   `HARMONY_EVENTS`), and `oscairn.ui`'s tabs, icons, seconds and algorithms. A [layout file](layout-file.md) ships in
   `Layouts/` beside the build and binds the table's module paths, fields and indexes.
 - **Sound contexts and snapshots** (`SOUND_CONTEXTS`, `SOUND_SNAPSHOTS`) are the crate's `contexts` module: the slots,

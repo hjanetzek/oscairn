@@ -44,7 +44,7 @@ authoritative.
   AGPL-3.0-or-later. The engine, module library and patch code of Oscairn Modular are imported
   unchanged with their history from his KICK firmware fork. The plugin is moving to a repository
   of its own ([#441](https://github.com/oscairn/oscairn/issues/441)); until then its source is in
-  [plugins/modular](plugins/modular/README.md), and Oscairn does not build it.
+  [plugins/modular](plugins/modular/README.md). Oscairn builds and tests its Rust port there but does not install it.
 - **Pad layouts:** the C++ control layer's in-key pad fills (rows continuing, up a fourth or up a third), gone with it,
   followed chillbeast's `PadLayout` in the same fork (`kick_pad_layout.h`, AGPL-3.0-or-later); the scales
   (`PAD_SCALES`, [core/control/rust/src/session/parts.rs](core/control/rust/src/session/parts.rs)) come from that file. The per-pad note, channel, velocity and pressure settings
@@ -93,7 +93,9 @@ authoritative.
   `square.svg` `4645687b40de37b41c497e6b7f48e42a7d4bd7d6a8d5364c6101d46aedd9c400`,
   `copy.svg` `86b3f682398f7c4a523c1285fdb62478b3c9e72fe6cf856f3cc88984cec2d2cc`,
   `star.svg` `ebc8483f1006df4cc16551ccbefc511e3cca2e17c7f3a727842e422fdac7a9b0`,
-  `plus.svg` `bf6084d1cb578acf5b8fa48831ecba8ae8f860957b9289ba81ab562f22604df6`.
+  `plus.svg` `bf6084d1cb578acf5b8fa48831ecba8ae8f860957b9289ba81ab562f22604df6`,
+  `grip-vertical.svg` `9c04a1e5b778804ffa8fc23fe6277b9f56806e08607537ded7c956db38aba0a4`,
+  `chevron-up.svg` `6bb0adce788c3338278172e7a19937707e98ebb06284554a1fa28dc86e78f505`.
   [ui/slint/icons](ui/slint/icons) carries one more, unmodified from the same package:
   `flame.svg` `bf6ad66347ac9072436062b9722eaf801ee10f9c205fb95aa341982bc2621a04`.
 

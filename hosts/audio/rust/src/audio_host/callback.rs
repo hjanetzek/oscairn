@@ -127,6 +127,10 @@ pub(super) struct Shared {
     pub load: Real,
     /// From a block's start to its sound: when a MIDI message made in it is due.
     pub latency_ms: Real,
+    /// The level of the computer's USB audio on its direct path (#436), 0 to 1.
+    pub usb_level: Real,
+    /// The first of the graph's output channels sent to the computer (#435).
+    usb_output: AtomicU32,
     /// Why the device's thread is not real-time (an errno), once per stream.
     pub not_realtime: AtomicI32,
     incoming: Ring<2>,       // steady nanoseconds; the message and its source
@@ -147,6 +151,8 @@ impl Default for Shared {
             late: AtomicU64::default(),
             load: Real::default(),
             latency_ms: Real::default(),
+            usb_level: Real(AtomicU64::new(1f64.to_bits())),
+            usb_output: AtomicU32::default(),
             not_realtime: AtomicI32::default(),
             incoming: Ring::new(1024),
             pushing: Mutex::default(),
@@ -158,6 +164,12 @@ impl Default for Shared {
 }
 
 impl Shared {
+    /// The control thread's: graph output `channel` and the next go to the computer (#435), the main pair where the graph's
+    /// `channels` lack it.
+    pub fn set_usb_output(&self, channel: u32, channels: u32) {
+        self.usb_output.store(if channel < channels { channel } else { 0 }, Relaxed);
+    }
+
     /// `AudioEngine::incoming`, on a MIDI thread: a message from the input numbered `source`, to the next block if it takes
     /// it, and to the controllers and the Mackie surfaces if a control sent it.
     pub fn incoming(&self, controllers: &ControllerMidi, surfaces: &SurfaceInput, source: u8, bytes: &[u8]) {
@@ -206,6 +218,8 @@ pub(super) struct Player {
     pub shared: Arc<Shared>,
     /// Where the computer's USB audio is to go; none: this device takes none.
     pub usb: Option<Arc<Line>>,
+    /// What goes to the computer (#435); none: this device sends none.
+    pub usb_out: Option<Arc<Line>>,
 }
 // SAFETY: `state` is reached through `enter` alone, which admits one thread at a time; the rest is atomics.
 unsafe impl Sync for Player {}
@@ -227,6 +241,7 @@ impl Player {
     pub fn new(map: ChannelMap) -> Self {
         let usb = UsbAudio::new(map.configuration());
         let line = usb.as_ref().map(UsbAudio::line);
+        let usb_out = Line::output(map.configuration());
         let state = State {
             session: None,
             map,
@@ -240,7 +255,7 @@ impl Player {
             block_sample: 0,
             last_block_sample: 0,
         };
-        Player { state: UnsafeCell::new(state), thread: EngineAudio::new(), busy: AtomicBool::new(false), shared: Arc::default(), usb: line }
+        Player { state: UnsafeCell::new(state), thread: EngineAudio::new(), busy: AtomicBool::new(false), shared: Arc::default(), usb: line, usb_out }
     }
 
     fn enter(&self) -> Option<Entered<'_>> {
@@ -359,9 +374,11 @@ impl Player {
         let (ni, no) = (inputs.len().min(CHANNELS), outputs.len().min(CHANNELS));
         outs.iter_mut().zip(outputs).for_each(|(slot, channel)| *slot = Some(channel.as_mut_slice()));
         let latency = shared.latency_ms.get() * 1e6;
+        let usb_level = shared.usb_level.get() as f32;
         state.map.set_captures(shared.captures.load(Acquire));
         let (usb, own) = (&mut state.usb, state.map.configuration().inputs.len());
         let callback = frames;
+        let (usb_out, usb_output) = (self.usb_out.as_deref(), shared.usb_output.load(Relaxed) as usize);
         state.map.process(&ins[..ni], &mut outs[..no], frames, |ins, outs, frames, offset| {
             let mut from = [std::ptr::null::<f32>(); CHANNELS];
             from.iter_mut().zip(ins).for_each(|(p, channel)| *p = channel.as_ptr());
@@ -389,8 +406,12 @@ impl Player {
                 session.fail_block(to, frames);
                 false
             });
+            // The Performance's sound to the computer (#435), before the computer's own on its direct path, which would echo.
+            if let Some(line) = usb_out {
+                line.send(outs, usb_output, frames as usize, rate, callback);
+            }
             if let Some(usb) = usb.as_mut() {
-                usb.play_direct(outs, session.hears_input(USB_PORT), rate);
+                usb.play_direct(outs, session.hears_input(USB_PORT), usb_level, rate);
             }
             // The last check before the device: a device input or a played recording passes no plugin's output guard.
             for channel in outs.iter_mut() {

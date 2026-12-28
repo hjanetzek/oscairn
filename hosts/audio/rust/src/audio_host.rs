@@ -77,6 +77,10 @@ impl AudioEngine {
             eprintln!("oscairn: no USB audio from a computer: this build has no USB device mode (OSCAIRN_USB_GADGET is off)");
             config.usb_audio.clear();
         }
+        if cfg!(not(feature = "usb-gadget")) && !config.usb_audio_out.is_empty() {
+            eprintln!("oscairn: no USB audio to a computer: this build has no USB device mode (OSCAIRN_USB_GADGET is off)");
+            config.usb_audio_out.clear();
+        }
         let map = ChannelMap::new(config.clone(), MAX_FRAMES).map_err(|e| match e {
             ChannelMapError::Configuration(e) => e.message(),
             ChannelMapError::ZeroMaxFrames | ChannelMapError::TooLarge => "Invalid audio channel map",
@@ -92,6 +96,9 @@ impl AudioEngine {
         if !player.set_session(Some(audio)) {
             return Err("the audio device plays before it was started".into());
         }
+        player.shared.usb_level.set(session.usb_level());
+        session.set_usb_output_present(player.usb_out.is_some());
+        player.shared.set_usb_output(session.usb_output(), session.output_channels());
         if let Some(profile) = profile {
             session.set_controllers(profile::control_groups(profile).into_iter().map(group).collect(), Vec::new())?;
             eprintln!("oscairn: control groups from the profile {}, until an app sends its own", config.profile);
@@ -197,6 +204,8 @@ impl AudioEngine {
         let mut status = lock(&self.devices).status();
         status.port_list = changes;
         self.session.set_host_audio(status);
+        self.player.shared.usb_level.set(self.session.usb_level()); // #436, played where the device takes USB audio
+        self.player.shared.set_usb_output(self.session.usb_output(), self.session.output_channels()); // #435
         // The inputs or a choice changed: the controllers they make are played.
         if self.controller_changes != Some(changes) {
             self.controller_changes = Some(changes);

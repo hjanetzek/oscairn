@@ -62,6 +62,8 @@ fn limits_across_sections_are_kept() {
         ("\"workerAudioCores\": [0, 1]", "\"workerAudioCores\": [0, 3]", "\"workerAudioCores\": [0, 4]"),
         ("\"performanceMemory\": 900", "\"performanceMemory\": 3796", "\"performanceMemory\": 3797"),
         ("\"frameRate\": 30", "\"frameRate\": 30, \"subWindows\": \"small\"", "\"frameRate\": 30, \"subWindows\": \"huge\""),
+        ("\"frameRate\": 30", "\"frameRate\": 30, \"touchFeedback\": \"tint\"", "\"frameRate\": 30, \"touchFeedback\": \"glow\""),
+        ("\"frameRate\": 30", "\"frameRate\": 30, \"reorderControl\": \"arrows\"", "\"frameRate\": 30, \"reorderControl\": \"swipe\""),
     ] {
         assert!(full.contains(from), "{from}");
         assert!(Profile::parse(&full.replacen(from, last, 1)).is_ok(), "{last} is refused");
@@ -112,6 +114,24 @@ fn a_computers_usb_audio_is_the_engines_unless_an_option_names_another() {
     assert_eq!(applied(&[]), ("hw:3,0".into(), "hw:1,0".into()));
     assert_eq!(applied(&[("--output-device", "mine")]), ("hw:3,0".into(), "mine".into()));
     assert_eq!(applied(&[("--usb-audio", "mine")]).0, "mine");
+    for bad in ["\"\"", "3", "null", "\"a\\u0000b\""] {
+        assert!(with(bad).is_err(), "{bad} is read");
+    }
+}
+
+#[test]
+fn the_output_to_a_computer_is_the_profiles_unless_an_option_names_another() {
+    let with = |output: &str| Profile::parse(&changed("\"audio\": {", &format!("\"audio\": {{ \"usbOutput\": {output},")));
+    let mut profile = with("\"hw:3,0\"").unwrap();
+    profile.platform.runtime.clear();
+    let applied = |options: &[(&str, &str)]| {
+        let mut audio = AudioConfiguration::default();
+        options.iter().for_each(|(name, value)| audio.set_option(name, value).unwrap());
+        apply_device_profile(&mut audio, &profile, std::path::Path::new("/none/oscairn-engine")).unwrap();
+        (audio.usb_audio_out, audio.usb_audio)
+    };
+    assert_eq!(applied(&[]), ("hw:3,0".into(), String::new()), "the output only, not an input");
+    assert_eq!(applied(&[("--usb-audio-out", "mine")]).0, "mine");
     for bad in ["\"\"", "3", "null", "\"a\\u0000b\""] {
         assert!(with(bad).is_err(), "{bad} is read");
     }
