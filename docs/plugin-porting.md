@@ -390,7 +390,10 @@ version; [Packages and signing](#packages-and-signing) has the promise word by w
     signature (`oscairn-sign build`) is over the bundle alone so far.
   - Built so far: the manifest's rules and the pick (`oscairn_package::ui`), `window.info` reporting + the top bar's
     "Plugin's screen" toggle (#393), focus-map handling (`oscairn_ui::focus`, #396), starting/supervising a sandboxed
-    module (`ui/src/apps/plugin_ui.rs`, #397), and packing/checking UI modules (#399).
+    module (`ui/src/apps/plugin_ui.rs`, #397) from the plugin's page, with the panel's navigation going to the shell's
+    focus handling while its surface is in front (`ui/src/shell/own_glue.rs`), and packing/checking UI modules (#399).
+    Not yet: the transport that carries your focus map to the shell and its calls back (until it exists, every module is
+    touch-only), and the install keeping your module beside the bundle.
 - **Choose models with an `item-picker`** ([its fields](layout-file.md#item-pickers)):
 
   ```json
@@ -1940,7 +1943,10 @@ page:
   named values, flags and the `oscairn.ui` hint (widget, priority, group, role, rich view field and index). From it
   come `clap.params` with value texts and the hints. `value_to_text` and `text_to_value` override the table's text
   both ways (`Err(())` refuses). Values are atomics, set by
-  the host's events before the plugin sees them.
+  the host's events before the plugin sees them. The `oscairn-plugin-derive` crate (optional) declares the table as
+  a `#[repr(u32)]` enum with `#[derive(Params)]`, each variant's discriminant its id and its `#[param(min = ...,
+  max = ..., default = ..., ...)]` the `Param` builder calls, and checks it at compile time (`check_params`: equal
+  ids, ranges, defaults, whole steps, a label for every step); sdk/rust/README.md has an example.
   A plugin whose models set defaults (a loaded model's) reports them through `Plugin::param_default`, which the
   param info reads, and calls `Host::rescan_params` (from `on_main_thread`, after `Host::request_callback` on the
   audio thread) with `CLAP_PARAM_RESCAN_INFO`, and `CLAP_PARAM_RESCAN_VALUES` when it set values too. The host takes
@@ -2015,7 +2021,7 @@ page:
   and `rust-sdk-cargo` the crate's own tests, which load plugins through their `clap_entry` with the crate's test
   host (`oscairn_plugin::testing::Harness`).
 
-Not in the crate yet (issue 403): the parameter table as a derive macro and a template repository. A host extension without a method is reached through `Host::as_ptr` and `oscairn_plugin::sys`.
+Not in the crate yet (issue 403): a template repository. A host extension without a method is reached through `Host::as_ptr` and `oscairn_plugin::sys`.
 
 ## JUCE plugins
 
