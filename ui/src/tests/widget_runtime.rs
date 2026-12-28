@@ -587,6 +587,32 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A widget the install check passed is not tried whole again on the UI thread (#969): its stops alone, a frame or two;
+/// one without the check's pass is.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_passed_widget_is_not_tried_whole_on_the_ui_thread() {
+    let version = format!("passed-{}", std::process::id()); // a key of its own: the verdicts are the process's
+    let frames = |s: &mut Screen| {
+        let before = widgets::CHECKED_FRAMES.with(std::cell::Cell::get);
+        while widgets::idle() {}
+        s.frame();
+        widgets::CHECKED_FRAMES.with(std::cell::Cell::get) - before
+    };
+    let mut s = Screen::sized(1440, 900);
+    let p = open(&mut s, &layouts(), &version, layout("adsr.slint", "Adsr", 1), true);
+    let whole = frames(&mut s);
+    let key = widgets::cached().pop().expect("the widget compiled");
+    drop(p);
+    widgets::set_passed(&key, true);
+    let p = open(&mut s, &layouts(), &version, layout("adsr.slint", "Adsr", 1), true);
+    let passed = frames(&mut s);
+    widgets::set_passed(&key, false);
+    assert_eq!(widgets::cached(), vec![key], "it is drawn");
+    assert!(whole > 4 && passed <= 2, "{whole} frames tried whole, {passed} once passed");
+    drop(p);
+}
+
 /// More widgets on a page than the cache holds: the page draws `CACHED` of them, each compiled once, and the shell
 /// stops compiling (it never compiles the same widgets again and again while the page is shown).
 #[test]
@@ -1514,4 +1540,42 @@ fn a_touch_on_a_page_holds_the_idle_compile() {
     widgets::forget_input();
     g.invoke_resized();
     assert!(widgets::quiet());
+}
+
+/// Parameters bound only to a widget (label-only fallback) are still requested by ask_values, chunked at 128 (#973).
+#[test]
+fn widget_bound_parameters_are_fetched_in_chunks_of_128() {
+    let s = Screen::new();
+    let parameters = json!({"parameters": (0..170u32).map(|k| param(k + 1, &format!("Op {k}"), u64::from(k))).collect::<Vec<_>>()});
+    let first: Vec<_> = (0..90u64).map(reference).collect();
+    let second: Vec<_> = (90..170u64).map(reference).collect();
+    let text = json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Operators", "elements": [
+            {"element": "widget", "source": "widgets/envelope.slint", "component": "Envelope", "api": 1,
+                "parameters": first,
+                "fallback": {"element": "label", "text": "Operators A"},
+                "place": {"x": 0, "y": 0, "w": 12, "h": 3}},
+            {"element": "widget", "source": "widgets/envelope.slint", "component": "Envelope", "api": 1,
+                "parameters": second,
+                "fallback": {"element": "label", "text": "Operators B"},
+                "place": {"x": 0, "y": 3, "w": 12, "h": 3}}]}]
+    })
+    .to_string();
+    let mut q = crate::params::Screen::new(&s.ui);
+    q.open(3, "FM");
+    q.set_plugin("org.oscairn.fm", "0.7.0", Some(layouts()));
+    q.set_layouts(vec![text]);
+    q.shown();
+    q.out.clear();
+    q.reply(Request::List, Ok(parameters));
+    let gets: Vec<_> = q.out.iter().filter(|(_, m, _)| *m == "params.get").map(|(_, _, p)| p["values"].as_array().unwrap().clone()).collect();
+    assert!(!gets.is_empty(), "ask_values must request widget-bound parameters");
+    assert!(gets.iter().all(|c| c.len() <= 128), "each params.get chunk must stay within limits.parameterChanges (128): {:?}", gets.iter().map(Vec::len).collect::<Vec<_>>());
+    let mut ids: Vec<u32> = gets.into_iter().flatten().map(|v| v["param"].as_u64().unwrap() as u32).collect();
+    assert_eq!(ids.len(), 170, "all 170 unique widget-bound params requested once");
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids, (1..=170).collect::<Vec<_>>());
 }

@@ -461,7 +461,12 @@ impl Node {
     /// While down, a panic would reach the restarted worker and drop its first block's events. With the extra block the
     /// worker may still be rendering the last block, which a panic now must not reach: it waits for the next one.
     pub fn panic(&self) {
-        if self.process().failed.load(SeqCst) {
+        let was = self.busy.swap(true, SeqCst);
+        let failed = self.process().failed.load(SeqCst);
+        if !was {
+            self.busy.store(false, SeqCst);
+        }
+        if failed {
             return;
         }
         if self.missed.load(Relaxed) {
@@ -478,7 +483,13 @@ impl Node {
     }
     /// As the plugin said in its last block; a failed worker is silent, so asleep too.
     pub fn asleep(&self) -> bool {
-        self.process().failed.load(SeqCst) || self.shared().asleep.load(Relaxed) != 0
+        // Busy while the worker is read, as start: a move waits, so it does not let that worker go meanwhile.
+        let was = self.busy.swap(true, SeqCst);
+        let failed = self.process().failed.load(SeqCst);
+        if !was {
+            self.busy.store(false, SeqCst);
+        }
+        failed || self.shared().asleep.load(Relaxed) != 0
     }
     /// A block its plugin would sleep through, taken without the round trip (RFC 0045): asleep after its last block with
     /// nothing pending there and no wake since. Never a block a call late, or a worker down. Only after REST_HOLD such blocks
@@ -486,10 +497,12 @@ impl Node {
     pub fn rest(&self, frames: u32) -> bool {
         let a = self.audio();
         let s = self.shared();
-        if !*WORKER_REST
-            || a.extra
-            || self.process().failed.load(SeqCst)
-            || self.busy.load(SeqCst)
+        if !*WORKER_REST || a.extra || self.busy.swap(true, SeqCst) {
+            return false;
+        }
+        let failed = self.process().failed.load(SeqCst);
+        self.busy.store(false, SeqCst);
+        if failed
             || self.panic_later.load(Relaxed)
             || a.carried_count != 0
             || a.replay
@@ -589,7 +602,11 @@ impl Node {
         let mut input = [std::ptr::null::<f32>(); 64];
         let mut output = [std::ptr::null_mut::<f32>(); 64];
         let mut ok = true;
+        let was = self.busy.swap(true, SeqCst);
         let rate = self.process().rate();
+        if !was {
+            self.busy.store(false, SeqCst);
+        }
         let mut done = 0u32;
         while done < frames {
             let n = self.capacity.min(frames - done);
@@ -801,6 +818,9 @@ impl Node {
         transport: *const clap_event_transport,
         offset: u32,
     ) -> bool {
+        // While busy (until finish), a restart waits; it sets failed first, so a block that starts later sees it. Before the
+        // worker is read: one read first could be one a move lets go meanwhile.
+        self.busy.store(true, SeqCst);
         let a = self.audio();
         let p = self.process();
         a.importance_fresh = false; // the worker may write the shared block's report from here on
@@ -810,8 +830,6 @@ impl Node {
             self.busy.store(false, SeqCst);
             false
         };
-        // While busy (until finish), a restart waits; it sets failed first, so a block that starts later sees it.
-        self.busy.store(true, SeqCst);
         if !a.holding {
             a.restful = 0; // a block it would not have slept through: the hold starts again
         }
@@ -980,7 +998,7 @@ impl Node {
         if s.setLimits != 0 {
             a.limits_waiting = false;
         }
-        s.ringOut = u32::from(s.ringOutChannels != 0 && no >= self.out_channels);
+        s.ringOut = u32::from(self.ring_out && no >= self.out_channels);
         if !transport.is_null() {
             // SAFETY: the engine's transport, copied whole.
             unsafe { std::ptr::copy_nonoverlapping(transport, &mut s.transport, 1) };
@@ -1113,7 +1131,7 @@ impl Node {
                 f += 1;
             }
             if (c as usize) < a.last.len() {
-                a.last[c as usize] = o[frames as usize - 1];
+                a.last[c as usize] = fade_start(o[frames as usize - 1]);
             }
         }
         a.faded = a.fade_frames.min(a.faded + frames);
@@ -1737,6 +1755,15 @@ fn block_outcome(ready: bool, done: bool, elapsed: i64, allowance: i64) -> Block
     }
 }
 
+/// A channel's last sample, kept as where a fade out starts: never one past the output bound (the guard may not see the fade).
+fn fade_start(x: f32) -> f32 {
+    if x.abs() <= crate::audio::OUTPUT_BOUND {
+        x
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,6 +1776,14 @@ mod tests {
         assert_eq!(block_outcome(false, true, 3_750_000, allowance), BlockOutcome::Late);
         assert_eq!(block_outcome(false, false, 1_333_000, allowance), BlockOutcome::Silent, "never found done is silent");
         assert_eq!(block_outcome(false, false, 200_000, allowance), BlockOutcome::Silent);
+    }
+    #[test]
+    fn a_fade_starts_from_a_bounded_sample() {
+        assert_eq!(fade_start(0.5), 0.5);
+        assert_eq!(fade_start(-1e6), -1e6);
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e7, -2e6] {
+            assert_eq!(fade_start(x), 0.0, "{x}");
+        }
     }
     #[test]
     fn lists() {

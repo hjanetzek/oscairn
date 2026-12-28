@@ -294,6 +294,8 @@ pub struct Screen {
     /// The chain's "Import block...": a press on an item names it as the source, and nothing else is done to it (#17).
     sourcing: bool,
     items: Vec<Item>,
+    /// A DAW's editor (#954): there is no Setlist to add to.
+    pub embedded: bool,
     #[cfg(test)]
     pub row_builds: std::cell::Cell<usize>,
     total: u64,
@@ -410,6 +412,7 @@ impl Screen {
             for_slot: None,
             sourcing: false,
             items: vec![],
+            embedded: false,
             #[cfg(test)]
             row_builds: Default::default(),
             total: 0,
@@ -1199,9 +1202,9 @@ impl Screen {
         self.acts()
             .into_iter()
             .map(|a| match a {
-                Act::Audition => Tool { label: if self.auditioning.id.is_empty() { "Audition" } else { "Stop" }.into(), enabled: !self.auditioning.id.is_empty() || self.can_audition(), on: !self.auditioning.id.is_empty() },
+                Act::Audition => Tool { label: if self.auditioning.id.is_empty() { "Audition" } else { "Stop" }.into(), enabled: !self.auditioning.id.is_empty() || self.can_audition(), on: !self.auditioning.id.is_empty(), icon: if self.auditioning.id.is_empty() { crate::topbar::icon::PLAY } else { crate::topbar::icon::STOP } },
                 Act::Keep => Tool::new("Keep"),
-                Act::Options => Tool { label: "Options".into(), enabled: target, on: false },
+                Act::Options => Tool { label: "Options".into(), enabled: target, on: false, icon: 0 },
                 Act::Install => Tool::new("Install..."),
                 Act::Libraries => Tool::new("Libraries..."),
                 Act::Cancel => Tool::new("Cancel install"),

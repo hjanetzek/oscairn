@@ -42,7 +42,7 @@ How (a) works:
   Rust and draw without X. While a JUCE screen is open it has the X cost as today.
 - **No setting switches it:** the Rust UI is the only one on a device (the default since 2026-11-25, the
   owner: "make rust the default now"; the profile's screen `"ui"` option and `OSCAIRN_UI` in the start
-  script's environment are gone, #285). Screens not yet ported still hand over to JUCE.
+  script's environment are gone, #285). Every screen is Rust now: the JUCE app, and the handover to it, went in #285.
 
 ### 2. Where it lives and how it builds
 
@@ -182,8 +182,10 @@ the FANTOM-07's is 16, so a finger hits the icon it means, #961): Back where the
 shortcuts (#942): an icon for each app the person chose in Settings' Top bar page, Performance (a musical note) and
 Library unless they chose otherwise (`top-bar.json`'s `shortcuts`, a list of app ids in order; an empty list, none),
 each opening its app as the switcher does, the Performance app where it was left, and drawn in the accent color while
-its app is shown. Every icon of the bar (these, More, Record, Capture, Undo and Redo when folded) is drawn bare, with
-no button around it. Then where the musician is, the open Performance and its
+its app is shown. Every icon of the bar (these, More, Record, Capture, Undo, Redo and Save) is drawn bare, with
+no button around it. Undo, Redo and Save (a floppy disk) are icons at every width (#962), as are the screens' own Play,
+Stop, Rename (a pencil) and Delete (a trash can): the Recorder's, and the Library's Audition (Play, Stop while it plays);
+each keeps its whole label, Undo's edit included, as its accessible name and in More. Then where the musician is, the open Performance and its
 scene (`performance.info`, `graph.get`, asked again on each `graph.changed`), Panic (#960: an octagon with a cross,
 `octagon-x.svg`, after the actions and the recording mark, on every screen and never folded into More; a tap or a press
 where the bar's cursor has it asks `notes.panic`, as quick settings' All notes off does, and the touch lock does not stop
@@ -193,8 +195,8 @@ and the resource section. Everything right of the Performance has a fixed
 width, so a changing figure never moves anything.
 
 A narrow bar gives up, in this order, only as much as it must (`slint/topbar.slint`: the widths of the items are
-measured, the stage is chosen by what the Performance's name would be left with): the actions' words (Undo and Redo
-become icons, then all the actions fold into one "More", a menu of them: the cursor's one stop, a press or a tap
+measured, the stage is chosen by what the Performance's name would be left with): the actions' words (those with an
+icon are icons already; then all the actions fold into one "More", a menu of them: the cursor's one stop, a press or a tap
 opens it, a disabled action cannot be chosen; the icon button is `Columns.action` wide, at the bar's right end before the meters)
 while the name keeps 16 small-type heights of room; then the name's
 room goes down to 9 (its text shrinks to 70%, then is cut); then the meters lose their names (CPU, RAM), then half
@@ -245,8 +247,8 @@ The resource section shows two meters, CPU over RAM:
   or `none`. The default is both on every device (the profile's `screens[].topBar` is no longer read for it), and the user
   chooses in Settings' Top bar page (Bar and percent, Bar, Percent, Hidden), which keeps it in the configuration folder's `top-bar.json`
   (beside `appearance.txt`; `OSCAIRN_CONFIG_HOME`, else `~/.config/Oscairn` or
-  `~/Library/Application Support/Oscairn`). While Settings is a JUCE screen, the Rust UI reads it
-  when it starts, which it does after every JUCE screen.
+  `~/Library/Application Support/Oscairn`). The page (`settings_look.rs` `TopBarPage`) writes the file
+  and the bar shows the choice at once.
 - **Fixed width:** the names' column, a bar column when either meter has a bar, a percent column
   when either has a percent; the percent is three fixed digit cells and the sign, so "1%" and
   "100%" take the same room whatever the font. The tests render all sixteen settings with 1%
@@ -1170,8 +1172,8 @@ the todo list, including window structure"); none of this is built:
 2. **Plugin editor windows**: a plugin's own GUI. The Rust UI opens it through `window.show` (#408); the
    JUCE Parts view that opened it (`showPluginWindow`) is deleted (#285).
 3. **The app with a window, tried**: not yet checked with a window: that the Rust window takes keyboard focus and shows
-   one Dock icon, that Cmd-Q reaches the quit question (the window system's own Quit may end the Rust UI without it, leaving
-   its engine running for the next launch), and the banner after an engine is given up.
+   one Dock icon, that Cmd-Q reaches the quit question (`macos.rs` hooks the app delegate's `applicationShouldTerminate:`
+   to ask it), and the banner after an engine is given up.
 4. **Native scaling verified** on a Retina and a non-Retina display, and a window moved between
    them (lib.rs sets `SLINT_SCALE_FACTOR` only from a profile's screen); not yet checked.
 5. **Resizable and responsive**: every Rust screen at small and large window sizes, and its least
@@ -1193,9 +1195,10 @@ the todo list, including window structure"); none of this is built:
     tried on a computer with the Rust UI as the interface.
 11. **Multiple monitors**: each window's place and size are kept in `windows.json` in the configuration folder
     (`places.rs`), and a window no display shows is brought back when it takes the focus. Not yet tried with two displays.
-12. **Screens still JUCE**: Recordings and the Plugins window (above), handed over. (The JUCE Groovebox was removed, #358.)
-13. **Quitting**: the Rust UI has no question about unsaved changes of its own; the JUCE window
-    asks it when the Rust window closes.
+12. **Screens still JUCE**: none; the JUCE app is deleted (#285). Recordings is the Rust Recorder app (`recorder.rs`,
+    #284); the Plugins window's folders to scan (above) have no Rust page yet. (The JUCE Groovebox was removed, #358.)
+13. **Quitting**: the Rust UI asks "Save changes before quitting?" itself, over Home's window (`shell.rs` `quit_requested`):
+    from Home's close box, and on macOS from the app's Quit.
 
 ## In a DAW
 
@@ -1210,8 +1213,9 @@ gives a DAW's main thread an `Editor` to make, put in a window, size, show, hide
   (`embed/win.rs`) and an X11 window on a connection of its own (`embed/x11.rs`).
 - **The end is waited for**: dropping the editor ends its thread and its connection (`Client::stop`) and takes the view out of the
   window. A plugin scan it began may run on, so the module stays loaded.
-- **Not there**: the clipboard, other pointer shapes, plugins' own `.slint` widgets (their check runs this program, which in a DAW
-  is the DAW; their fallbacks show), and Undo by a key, which is the DAW's.
+- **Not there**: the clipboard, other pointer shapes, and Undo by a key, which is the DAW's. Plugins' own `.slint` widgets are
+  checked by `oscairn-widget-check`, which ships beside the plugin's binary (the DAW is not this program, `embed.rs` `CHECKER`);
+  on Windows there is no checker yet, so their fallbacks show.
 - **Thin wrapper** (#954): the editor is `embedded` (profile flag), a single-Performance wrapper with no Home, App Switcher,
   Setlist, Recorder or device settings. The top bar has Back (when inside a sub-screen), Performance and Library shortcut icons,
   the title, and the More menu (Performance actions only, no Record/Capture). Escape on Library goes to Play; Escape on Play
