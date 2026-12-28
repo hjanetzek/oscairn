@@ -43,8 +43,11 @@ Programs built on the core: a file renderer, a live audio/MIDI engine and a desk
   is the app; it starts `oscairn-engine` from beside it, restarts it when it ends, and stops it on quit. The folder holds
   the CMake target that puts them together (the macOS bundle `Oscairn.app`, or a folder), the bundle's `Info.plist.in`, the
   `icons/` the UI embeds and the `desktop-rust-ui` test.
+  With `--standalone PLUGIN` the app is one plugin's standalone ([RFC 0048](../docs/rfcs/0048-plugin-sdk.md) step 11): the
+  engine opens one part playing it, and the window is the DAW editor's thin shell (`engine-shell-standalone`).
 - `android/`: the Android app's Gradle project, a `NativeActivity` that sets `HOME` and the plugin folders
-  (`OSCAIRN_NATIVE_LIB_DIR`) before the native side loads; not runnable yet ([Android](../docs/devices/android.md)).
+  (`OSCAIRN_NATIVE_LIB_DIR`) before the native side loads, its native library (`rust/`, a status screen on AAudio
+  without the engine) and `build-android.sh`; not run on a phone yet ([Android](../docs/devices/android.md)).
 
 ## Sequencer tracks and patterns
 
@@ -259,7 +262,7 @@ After an engine crash, verify it has stopped before removing its stale endpoint 
 starting a new helper. Reconnecting a UI preserves a running engine's state; restarting
 an engine starts the demo graph afresh; use Performance → Open Performance to restore a
 [saved folder](../docs/performance-format.md). An engine not `--managed` opens the Performance last open as it starts,
-unless `--startup-performance` or `--play`. A silent live-device
+unless `--startup-performance`, `--play` or `--standalone` (which opens one part playing that plugin). A silent live-device
 smoke test on macOS now verifies the actual KICK UI can be killed and reopened while
 the same engine keeps processing; an audible listening check remains separate.
 
@@ -341,6 +344,8 @@ takes none and plays on.
 
 - It is the graph's audio input port 1, "USB audio", beside the device's own inputs (port 0), so a part, a wire or an effect's
   sidechain takes it as it takes any device input. A Performance that uses it opens where there is none, and is silent there.
+  A file whose wire names an input port the layout lacks opens with that wire routing nothing, so the direct path plays; one
+  whose port is no port (negative, fractional, past 32 bits, not a number) is refused and the Performance playing plays on.
 - It also goes straight to the main outputs, past the Performance, unless the Performance playing routes port 1 anywhere: then
   that routing applies instead, muted or not. Between the two it fades over 5 ms. The direct path has a level of its own,
   `settings.usbLevel` (0 to 1, saved; #436), which moves over at most 5 ms.

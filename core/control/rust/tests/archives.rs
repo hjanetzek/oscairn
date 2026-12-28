@@ -10,7 +10,7 @@ use oscairn_control::files::library::{LibraryItem, LibraryQuery};
 use oscairn_control::files::setlist::{Page, Setlist, Slot};
 use oscairn_control::json::quote;
 use oscairn_control::session::{Budget, ChainPlace, ExportSigning, InstallError, Installed, InstalledPlugin, PartInput, TrustedKey};
-use oscairn_control::Session;
+use oscairn_control::{JsonRpc, Session};
 use oscairn_package::manifest::Kind;
 use oscairn_package::rules::{platform, plugin_folder_name};
 use oscairn_package::signing::{build_message, key_id, signature_file, Key};
@@ -479,6 +479,9 @@ fn plugin_package(file: &Path, build: &Path, plugins: &[(&str, &str)], claim: &s
     let folder = file.with_extension("parts");
     let leaf = build.file_name().unwrap().to_str().unwrap();
     put(&folder.join(leaf), fs::read(build).unwrap());
+    if claim.contains(r#""ui""#) {
+        put(&folder.join(format!("ui/{}/synth-ui", platform())), "ui");
+    }
     let digest = bundle_digest(build).unwrap();
     let signatures = signature_file(&fs::read(format!("{}.sig", build.display())).unwrap()).unwrap();
     let (mut listed, mut builds) = (Vec::new(), Vec::new());
@@ -695,6 +698,52 @@ fn a_plugin_package_and_its_claim() {
     let mut c = t.device("claimed");
     c.add_plugin_build("clap", SYNTH, "1", &other(), theirs.to_str().unwrap()).unwrap();
     assert_eq!(c.installed_plugins().unwrap()[0].opens_state_from, "0.5", "adding another platform's build keeps the claim");
+}
+
+#[test]
+fn a_plugins_own_ui_is_kept_at_install_and_read_back_for_its_node() {
+    let Some(t) = bench("ui") else { return };
+    let build = t.build("build/Synth.clap", "");
+    let author = Key::from_seed(&[7; 32]);
+    sign(&build, &author, &platform(), &[(SYNTH, "1")]);
+    let ui = format!(
+        r#","ui":{{"modules":[{{"platforms":["{}"],"path":"ui/{{platform}}/synth-ui"}}],"modes":[{{"id":"full","min":[960,560]}}],"prefer":"custom"}}"#,
+        platform()
+    );
+    plugin_package(&t.at("Synth.olib"), &build, &[(SYNTH, "1")], &ui, Some(&author));
+    let mut p = t.device("p");
+    p.set_trusted_key(trusted(&author, false)).unwrap();
+    install(&mut p, &t.file("Synth.olib"), true, false);
+    let folder = t.at("p/Plugins/clap").join(plugin_folder_name(SYNTH, "1"));
+    let stored = folder.join(platform()).join("Synth.clap");
+    let node = p.add("synth", stored.to_str().unwrap(), SYNTH).unwrap();
+    let kept = p.plugin_ui(node).unwrap().unwrap(); // the install keeps the manifest's ui block
+    assert!(kept.prefer_custom && kept.modes[0].min == (960, 560) && kept.module(&platform()) == Some(0), "{kept:?}");
+    // window.info reports it, written again from what was read, and whether a module is built for this platform.
+    let info = |s: &mut Session| JsonRpc::new().dispatch(s, format!(r#"{{"jsonrpc":"2.0","id":1,"method":"window.info","params":{{"node":{node}}}}}"#).as_bytes()).unwrap();
+    let reply = info(&mut p);
+    assert!(reply.contains(&format!(r#""ui":{}"#, kept.text())) && reply.contains(r#""uiModule":true"#), "{reply}");
+    // The kept file is read as hostile: one that breaks the rules is no UI, never a fault.
+    put(&folder.join("ui.json"), r#"{"modes":[{"id":"full","min":[0,0]}]}"#);
+    assert_eq!(p.plugin_ui(node).unwrap(), None);
+    let reply = info(&mut p);
+    assert!(reply.contains(r#""ui":null,"uiModule":false"#), "{reply}");
+    // Keeping an existing build preserves its `ui.json`; storing a new build lacking `ui` removes the old `ui.json`.
+    let mut q = t.device("q");
+    q.set_trusted_key(trusted(&author, false)).unwrap();
+    let unsigned_build = t.build("build/Unsigned.clap", "old-ui");
+    put(&t.at("build/Unsigned.clap.sig"), "[]");
+    plugin_package(&t.at("UnsignedUi.olib"), &unsigned_build, &[(SYNTH, "1")], &ui, None);
+    install(&mut q, &t.file("UnsignedUi.olib"), true, true);
+    let q_folder = t.at("q/Plugins/clap").join(plugin_folder_name(SYNTH, "1"));
+    let q_ui = q_folder.join("ui.json");
+    assert!(q_ui.exists(), "initial install wrote ui.json");
+    plugin_package(&t.at("Plain.olib"), &build, &[(SYNTH, "1")], "", Some(&author));
+    install(&mut q, &t.file("Plain.olib"), true, false);
+    assert!(q_ui.exists(), "kept build preserves its ui.json");
+    fs::remove_dir_all(q_folder.join(platform())).unwrap();
+    install(&mut q, &t.file("Plain.olib"), true, false);
+    assert!(!q_ui.exists(), "storing a build lacking ui removes stale ui.json");
 }
 
 #[test]

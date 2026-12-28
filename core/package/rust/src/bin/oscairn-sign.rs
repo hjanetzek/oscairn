@@ -4,7 +4,7 @@
 //! format's own commands (key, build, archive, file, verify-file). It reads and writes format 4 only.
 use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
-use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, ModelsFor, Part, Plugin};
+use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, ModelsFor, OscairnRange, Part, Plugin};
 use oscairn_package::read::{read, PartState, Selection};
 use oscairn_package::rules::{known_platform, safe_path, PLATFORMS};
 use oscairn_package::signing::{app_message, build_message, key_id, random, verify, write_private_file, Key, Signature};
@@ -35,8 +35,9 @@ const USAGE: &str = "usage:
       check a repository file's signatures and say who signed it
   oscairn-sign package [--key <key-file>] --id <id> --name <name> --release <version>
                        [--license <spdx>] [--license-file <file>]... [--source <url> <commit-or-tag>]
-                       [--package-dependency <package-id> <least-version>]...
-                       [--plugin <id>[@<version>] <name>]... [--build <platform>=<bundle>]... [--layouts <folder>] [--allow-outside-libraries]
+                       [--package-dependency <package-id> <least-version>[..<max-version>]]... [--requires-oscairn <min>[..<max>]]
+                       [--plugin <id>[@<version>] <name>]... [--build <platform>=<bundle>]... [--layouts <folder>] [--ui <id> <file>]...
+                       [--allow-outside-libraries]
                        [--asset-dependency <library-id> <least-version>]... [--estimate <platform> <cpu> <memory-bytes>]...
                        [--opens-state-from <id> <version>]... [--sound-changes <id> <text>]...
                        [--assets <id> <version> <name> <folder>]... [--library <id> <version> <name> <folder> [--optional]]...
@@ -45,23 +46,29 @@ const USAGE: &str = "usage:
       pack a version 4 package (RFC 0050) and, with --key, sign it. Each --build is a part: a .clap
       bundle for a platform, holding every --plugin (its version the release unless given),
       each signed by the signatures in <bundle>.sig beside it; one loading libraries from outside
-      the system and its bundle is refused unless --allow-outside-libraries. Each plugin needs the
+      the system and its bundle is refused unless --allow-outside-libraries. --ui gives a plugin its
+      own UI (RFC 0048): <file> is the manifest's `ui` block, and each module it names for a --build's
+      platform, at its path from <file>'s folder (ui/<platform>/...), is packed with its folder into
+      that build's part; it must be a program loading only the system's libraries and its folder's
+      (or --allow-outside-libraries), and a module for a platform with no --build is refused. Each plugin needs the
       asset libraries packed with --assets and those named by --asset-dependency. --assets packs a
       folder as an asset library under the package's license; --library packs a folder as a library
       part (its Performances/, Sounds/ and Setlists/ items listed from their info), optional when
       followed by --optional. Each --app is an app part: the folder its app.json is in, for a
       platform its app.json names a build for, signed by the signatures in <folder>.sig beside it.
-      --license-file texts make the licenses part. The claim and estimate
+      --license-file texts make the licenses part. --requires-oscairn names the Oscairn versions it
+      installs on, and a dependency's ..<max-version> the newest it works with (each x.y.z); every
+      package command takes both. The claim and estimate
       flags are oscairn-sign plugin-package's. The package is read back whole before it is kept
-  oscairn-sign plugin-package [--key <key-file>] [--plugin <id> <name>]... [--layouts <folder>] [--allow-outside-libraries]
+  oscairn-sign plugin-package [--key <key-file>] [--plugin <id> <name>]... [--layouts <folder>] [--ui <id> <file>]... [--allow-outside-libraries]
                               --license <spdx> [--license-file <file>]... [--source <url> <commit-or-tag>]
-                              [--asset-dependency <library-id> <least-version>]... [--package-dependency <package-id> <least-version>]...
+                              [--asset-dependency <library-id> <least-version>]... [--package-dependency <package-id> <least-version>[..<max-version>]]...
                               [--estimate <platform> <cpu> <memory-bytes>]... [--opens-state-from <id> <version>]... [--sound-changes <id> <text>]...
                               <package.olib> <format> <id> <version> <name> <platform>=<build>...
   oscairn-sign asset-package [--key <key-file>] --license <spdx> [--license-file <file>]... [--source <url> <commit-or-tag>]
-                             [--package-dependency <package-id> <least-version>]... <package.olib> <library-id> <version> <name> <folder>
+                             [--package-dependency <package-id> <least-version>[..<max-version>]]... <package.olib> <library-id> <version> <name> <folder>
   oscairn-sign library-package [--key <key-file>] [--release <version>] [--license <spdx>] [--license-file <file>]...
-                               [--source <url> <commit-or-tag>] [--package-dependency <package-id> <least-version>]... <package.olib> <id> <name> <folder>
+                               [--source <url> <commit-or-tag>] [--package-dependency <package-id> <least-version>[..<max-version>]]... <package.olib> <id> <name> <folder>
       the one-kind forms of package, with version 3's arguments, writing version 4: a plugin
       package's release is its version, an asset package's its library's version, and a library
       package's --release (default 1) is its library's version too
@@ -229,11 +236,13 @@ struct Spec {
     license: String,
     source: (String, String),
     license_files: Vec<PathBuf>,
+    requires_oscairn: Option<OscairnRange>,
     dependencies: Vec<Dependency>,
     models_for: Option<ModelsFor>,
     plugins: Vec<(String, String)>, // <id>[@<version>], name
     builds: Vec<(String, PathBuf)>,
     layouts: Option<PathBuf>,
+    uis: Vec<(String, PathBuf)>,  // plugin ID, its `ui` block's file
     apps: Vec<(String, PathBuf)>, // platform, folder
     allow_outside: bool,
     asset_needs: Vec<AssetNeed>,
@@ -258,6 +267,11 @@ fn selector(p: &Part) -> String {
     }
 }
 
+/// `<least>[..<newest>]`, the newest empty when not given.
+fn range(text: &str) -> (String, String) {
+    text.split_once("..").map_or((text.to_owned(), String::new()), |(a, b)| (a.to_owned(), b.to_owned()))
+}
+
 /// Reads the options every package command shares; returns the arguments left, or None for a usage error.
 fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Vec<String>>> {
     let mut rest: &[String] = args;
@@ -267,13 +281,13 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
         Some(got)
     };
     while let Some(flag) = rest.first().filter(|a| a.starts_with("--")).cloned() {
-        let shared = ["--key", "--license", "--license-file", "--source", "--package-dependency", "--models-for"];
+        let shared = ["--key", "--license", "--license-file", "--source", "--package-dependency", "--models-for", "--requires-oscairn"];
         if !shared.contains(&flag.as_str()) && !extra.contains(&flag.as_str()) {
             return Ok(None);
         }
         let n = match flag.as_str() {
             "--allow-outside-libraries" | "--optional" => 0,
-            "--source" | "--package-dependency" | "--plugin" | "--asset-dependency" | "--opens-state-from" | "--sound-changes" | "--part-license" => 2,
+            "--source" | "--package-dependency" | "--plugin" | "--ui" | "--asset-dependency" | "--opens-state-from" | "--sound-changes" | "--part-license" => 2,
             "--part-source" => 3,
             "--estimate" => 3,
             "--assets" => 4,
@@ -287,7 +301,14 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
             "--license" => spec.license = at(0),
             "--license-file" => spec.license_files.push(at(0).into()),
             "--source" => spec.source = (at(0), at(1)),
-            "--package-dependency" => spec.dependencies.push(Dependency { id: at(0), version: at(1), repository: String::new() }),
+            "--package-dependency" => {
+                let (version, max_version) = range(&at(1));
+                spec.dependencies.push(Dependency { id: at(0), version, max_version, repository: String::new() });
+            }
+            "--requires-oscairn" => {
+                let (min, max) = range(&at(0));
+                spec.requires_oscairn = Some(OscairnRange { min, max });
+            }
             "--models-for" => {
                 let raw = at(0);
                 let (id, version) = raw.split_once('@').map_or((raw.clone(), String::new()), |(i, v)| (i.to_owned(), v.to_owned()));
@@ -302,6 +323,7 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
                 if flag == "--app" { &mut spec.apps } else { &mut spec.builds }.push((platform, path));
             }
             "--layouts" => spec.layouts = Some(at(0).into()),
+            "--ui" => spec.uis.push((at(0), at(1).into())),
             "--allow-outside-libraries" => spec.allow_outside = true,
             "--asset-dependency" => spec.asset_needs.push(AssetNeed { id: at(0), version: at(1) }),
             "--estimate" => {
@@ -462,6 +484,7 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         license: spec.license.clone(),
         source_url: spec.source.0.clone(),
         source_revision: spec.source.1.clone(),
+        requires_oscairn: spec.requires_oscairn.clone(),
         dependencies: spec.dependencies.clone(),
         models_for: spec.models_for.clone(),
         plugins: Vec::new(),
@@ -494,6 +517,16 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         if !m.plugins.iter().any(|p| &p.id == id) {
             return Err(fail(format!("a claim for {id}, which the package does not hold")));
         }
+    }
+    // Each plugin's own UI, its modules found from its file's folder.
+    let mut ui_roots = Vec::new();
+    for (id, file) in &spec.uis {
+        let Some(p) = m.plugins.iter_mut().find(|p| &p.id == id).filter(|p| p.ui.is_none()) else {
+            return Err(fail(format!("--ui for {id}, which the package does not hold or has a --ui for already")));
+        };
+        let text = fs::read(file).map_err(|e| Error::io(e, file))?;
+        p.ui = Some(oscairn_package::ui::read(&text, id)?);
+        ui_roots.push((id.clone(), file.parent().unwrap_or(Path::new(".")).to_owned()));
     }
     let layout_files = match &spec.layouts {
         Some(dir) => Some((dir.as_path(), collect_layouts(dir)?)),
@@ -544,6 +577,25 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         let folder = scratch.0.join(format!("build-{n}"));
         fs::create_dir_all(&folder).map_err(|e| Error::io(e, &folder))?;
         copy(bundle, &folder.join(&leaf))?;
+        // Each UI module for this platform, with its folder (RFC 0048): a program loading only what a device has.
+        for p in &m.plugins {
+            let (Some(ui), Some((_, root))) = (&p.ui, ui_roots.iter().find(|(id, _)| *id == p.id)) else { continue };
+            let Some(module) = ui.module(platform).and_then(|i| ui.modules.get(i)) else { continue };
+            let at = module.path.replace("{platform}", platform);
+            let problems = oscairn_package::ui::module_problems(root, &at).map_err(|e| fail(format!("{e} (from {})", root.display())))?;
+            outside.extend(problems.into_iter().map(|p| format!("{platform} {p}")));
+            if !outside.is_empty() && !spec.allow_outside {
+                return Err(fail(format!(
+                    "the UI module loads libraries from outside the system and its folder, which a device does not have:\n  {}\nbundle them (or link them statically), or pack it anyway with --allow-outside-libraries",
+                    outside.join("\n  ")
+                )));
+            }
+            let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
+            if folder.join(dir).exists() {
+                return Err(fail(format!("two UI modules in one folder of the {platform} build: {dir}")));
+            }
+            copy(&root.join(dir), &folder.join(dir))?;
+        }
         if let Some((layouts_root, files)) = &layout_files {
             let dest = folder.join("Layouts");
             for rel in files {
@@ -733,7 +785,7 @@ fn repository_file(file: &Path) -> Result<Vec<u8>> {
 fn run(args: &[String]) -> Result<Option<()>> {
     let Some((command, args)) = args.split_first() else { return Ok(None) };
     let mut spec = Spec::default();
-    let claims = ["--estimate", "--opens-state-from", "--sound-changes", "--asset-dependency", "--allow-outside-libraries", "--plugin", "--layouts"];
+    let claims = ["--estimate", "--opens-state-from", "--sound-changes", "--asset-dependency", "--allow-outside-libraries", "--plugin", "--layouts", "--ui"];
     match command.as_str() {
         "build" => {
             let [key, format, ids, version, platform, build] = args else { return Ok(None) };

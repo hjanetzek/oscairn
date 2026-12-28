@@ -15,11 +15,20 @@ Bitwig. Oscairn is not affiliated with or endorsed by any of them.
 
 Checked when built and tested; the sections below say how. The device shell's Wayland compositor is #390, under #158.
 
-- [ ] 1. Rust UI: Open plugin window on the Part page and in Routing (desktop) (#391)
+- [x] 1. Rust UI: Open plugin window on the Part page and in Routing (desktop) (#391). A chain box's actions and its
+  Routing panel offer it when `window.info` says the plugin has a window, and send `window.show` (`ui/src/chain.rs`,
+  `ui/src/routing.rs`; tests in `ui/src/tests/chain.rs`, `pages.rs` and `routing.rs`); never on a device. Checked on
+  macOS (2026-12-28): Odin2 (JUCE) opened, closed and opened again by `window.show` on a running engine playing to the
+  built-in output, its worker not restarted and no underruns, deadline misses or late blocks.
 - [ ] 2. SDK template in C++: plugin class, parameters and hints declared once, state, generated editors, CI (#392)
+  - Built: `sdk/cpp`, the header-only MIT library (`oscairn-sdk/plugin.hpp`): the parameter table with its `oscairn.ui`
+    hints, pages and tabs, value texts, state in the Rust SDK's format with a version, preset discovery and loading, and
+    the voice budget (draft 2) from a `VoicePool`; its example instrument, its tests (ctest's `sdk-cpp`) and
+    `control-plugin-check-cpp-instrument`, on every desktop build. Left: the template repository with `oscairn new` and
+    its CI file, signing in the template, and loading the example in Oscairn to see its generated editor.
 - [ ] 2a. Layout files: a plugin's screen as versioned data, validated at install, rendered by the Rust UI, no code (#427)
 - [ ] 3. UI modes in the package manifest, and the host's choice between the plugin's UI and the generated one (#393)
-  - Built: the manifest's `ui` block with its rules (read and written by `core/package/rust/src/ui.rs`), and the host's pick (`Ui::pick`). Left: keeping the block at install and reporting it to the shell, and the shell's use of the pick and toggle.
+  - Built: the manifest's `ui` block with its rules (read and written by `core/package/rust/src/ui.rs`), and the host's pick (`Ui::pick`); the install keeps the block as `ui.json` beside the plugin's `plugin.json`, read back as hostile, and `window.info` reports it (`ui`, `uiModule`); the plugin's page picks for the room below the top bar, says the calm line when no mode fits, and has the top bar's "Plugin's screen" toggle (tests: `core/control/rust/tests/archives.rs` `a_plugins_own_ui_is_kept_at_install_and_read_back_for_its_node`, `ui/src/tests/plugin_layout.rs` `the_plugins_own_screen_is_picked_for_the_room_and_toggled`). Left: remembering the toggle per plugin and part in the shell's settings (it lasts while the page is open). Showing the picked mode needs a running UI module (steps 5 and 7); until then the generated editor stands in with a calm line.
 - [x] 4. The UI channel: parameter gestures and the message extension, never blocking audio (#394). `oscairn.ui-channel/draft-1`
   (`core/clap-ext/include/oscairn-clap/ui-channel.h`) in the CLAP host, the worker and the control protocol (`ui.channels`,
   `ui.read`, `ui.send`, `session.status`'s `uiChannels`) and the Rust SDK (`UI_CHANNELS`); gestures were already
@@ -27,17 +36,83 @@ Checked when built and tested; the sections below say how. The device shell's Wa
   a latest channel and a queue every block while a UI reads as fast as it can, in this process and in a worker, with no
   block late, silent or refused and the queue's drops counted; the audio thread allocates nothing for it.
 - [ ] 5. Oscairn elements: the toolkit-neutral spec, the Slint implementation, theme tokens, a plugin UI as its own process on the desktop (#395)
+  - Built: the spec ([`docs/elements.md`](../elements.md)), with tokens read from the theme file, the knob, fader, button, toggle, selector,
+    meter, tab bar, section and label, and their focus and accessibility rules. The Slint implementation and the desktop runner
+    (`sdk/elements`, ctest's `sdk-elements-rust`) are tested against a fake engine on a real socket: it edits with gestures, follows the
+    engine's changes and a channel, applies a theme file again when it changes, and exits when the engine closes the socket. The knob is
+    also drawn from the spec as SVG with no Slint (`sdk/elements/src/reference.rs`). Left: a run of `examples/gain-ui` against the real
+    engine, and the envelope, key-map, scope and spectrum views.
 - [ ] 6. Input contract: focus targets, encoder, dial and button events, the way out to the generated editor (#396)
+  - Built: the focus map's format and limits and the shell's focus handling (`ui/src/focus.rs`: `FocusMap::parse`,
+    `Focus::input`, the calls' messages), tested by a script of dial, button and encoder events that operates every
+    target with no pointer, and Back held reaching the generated editor from every state, touch-only and after a
+    refused map. Left: the elements' focus rings (needs step 5), and the shell's use of it for a running module with
+    the view toggle (step 7).
 - [ ] 7. The device-side host: the shell's small Wayland compositor, sandbox, supervision, budgets (#397)
+  - Built: a UI module runs as a restricted app bound to its plugin's node (`ui/src/apps/plugin_ui.rs`, `apps.connect`'s
+    `node`, which limits the connection to that node's parameters and UI channels), supervised by the apps' host (crash,
+    hang, memory over its declared budget, too many processes), with no data folder, a Landlock ruleset on Linux that
+    leaves only shared memory writable, nice 10 and, in its cgroup, `cpu.max` half a core and `cpu.weight` 50; closed
+    by the shell it is no crash. The compositor (#390) already shows its surface below the top bar with Cancel back to
+    the shell. Gates: `ui/src/tests/apps_host.rs` (`a_plugin_ui_*`), `ui/src/apps/plugin_ui.rs`'s tests and
+    `core/control/rust/tests/local_stream.rs`'s `a_plugin_uis_connection_reaches_its_own_node_only`. Left: the shell
+    starting it from the view toggle (with #393's shell side), the reference UI on the FANTOM-0 with the module killed
+    mid-play, and the compositor's cost measured there.
 - [ ] 7a. Performance input for the UI: notes, pedals, wheels, assigned controls and transport, read-only on the message channel (#398)
+  Built so far: the engine's side, `ui.performance` in the control protocol (play or edit). The audio thread writes each
+  note into a ring of 256 single words and each wheel and pedal into a word a channel, with no allocation, lock or wait;
+  a reader keeps a cursor, takes what it has not seen and is told how many it lost. The gate is
+  `core/control/rust/tests/ui_performance.rs`. Left: the UI host passing the manifest's `inputs` for a plugin's own UI
+  (#397, #405), and the part's zones followed through transposition and from another part's plugins.
 - [ ] 8. Packaging, signing and checks for a UI module (#399)
+  - Built: `oscairn-sign package` and `plugin-package` take `--ui <id> <file>` and pack each module's `ui/<platform>/`
+    folder into that platform's build part, refusing a module that is missing, a link, not a program, for a platform
+    without a build, or loading libraries from outside the system and its folder; the reader refuses a module path
+    outside `ui/`, a module for a platform without a build, and a build part lacking its module; `oscairn-plugin-check
+    --install` checks this platform's module. The gates are `core/package/rust/tests/sign_tool.rs` and
+    `core/control/rust/tests/plugin_check.rs`. Left: a build signature over the UI module (it is covered by the
+    part's listing and the package signature only), checks that the module starts, reports its modes, draws at each
+    `min`, answers `focus` and `adjust` and exits on request (they need step 7's host), keeping it at install, and
+    the Catalog's mode and elements labels.
 - [ ] 9. The same UI inside the exported plugin (CLAP GUI) (#400)
-- [ ] 10. VST3 and AU through clap-wrapper in the template, CI for each format (#401)
+  - Built: the Rust SDK's `clap.gui` over a toolkit-neutral `gui::Editor` (`sdk/rust/oscairn-plugin/src/gui.rs`):
+    embedded into Cocoa, Win32 or X11, the floating fallback (Linux on Wayland alone, or a floating-only editor), resize
+    hints, and every call checked against a hostile host (`tests/gui.rs`, in ctest's `rust-sdk-cargo`). Left: an
+    `Editor` made from a plugin's UI module, which needs step 5's runner, and opening it in a DAW on macOS and Linux.
+- [x] 10. VST3 and AU through clap-wrapper in the template, CI for each format (#401). `sdk/cmake/daw-formats.cmake`
+  (`oscairn_add_vst3`, `oscairn_add_auv2`, used by the DAW plugin and by the Rust SDK's examples) and its license check
+  (`sdk/cmake/daw-format-licenses.cmake`, ctest's `sdk-daw-licenses-*`). The gate, in CI's `daw-formats` job: Steinberg's
+  validator on each example's VST3 (`sdk-vst3-gain`, `sdk-vst3-sine`), the formats' test host through each format
+  (`sdk-vst3-host-*`, `sdk-auv2-host-*`: a parameter automated, saved, loaded into another instance, torn states
+  refused) and `auval -strict` on each Audio Unit. Not tried in a DAW by hand.
 - [ ] 10a. Sound export and import between homes: Save/Open Sound, Export this Sound, preset discovery, the MIT Sound-file library (#406)
 - [ ] 11. Oscairn-shell standalone: one plugin, its UI, Sounds and the Library (#402)
+  - Built: `oscairn-ui --standalone PLUGIN [--standalone-id ID]` (and `oscairn-engine --standalone`): the engine opens a
+    new Performance of one part, named after the plugin, playing it from its init Sound (`Session::new_standalone`), instead
+    of the last Performance; the window is the DAW editor's embedded shell (Performance and Library only). Save, Save as
+    new, Open (a library Sound) and Export this Sound are the part's Sound screen's. Tests: `new_performance.rs`
+    (`a_standalone_plays_its_one_plugin_and_saves_and_opens_its_sounds`) and `engine-shell-standalone`. Left: pinning (Add
+    Part and other plugins are still offered), opening on the plugin's own page rather than Play, Open Sound from a file in
+    one step and from a Performance's parts, the audio and MIDI settings (no Settings app in the embedded shell), the
+    window not drawn by a test yet, and the packaged app with its license and source offer in the template.
 - [ ] 11a. clap-wrapper standalone, the permissive one, later (#407)
+  - Built: `sdk/cmake/standalone.cmake`'s `oscairn_add_standalone` (clap-wrapper 0.18.0's standalone with the plugin
+    linked in), the license check that stops a configure carrying anything not permissive
+    (`sdk/cmake/standalone-licenses.cmake`: wrapper, headers, RtAudio and RtMidi, the crate graph; tested by
+    `sdk-standalone-licenses-*`), and the SDK's sine example built so with `OSCAIRN_DAW_FORMATS`, played with audio and
+    MIDI by `sdk-standalone-smoke` through the app's host on a device and port of the test's own. Left: the plugin's UI
+    in its window, which waits for the SDK's CLAP GUI (step 9, #400); the template repository (#392).
 - [ ] 12. Rust SDK crate (#403)
+  - Built: `sdk/rust/oscairn-plugin` on clap-sys with the const parameter table, every extension the C++ SDK offers, the voice-budget order, sound contexts, and the C++ Engine's note handling (`notes`: the sustain pedal, MIDI's oldest-first note off, chokes faded over 3 ms); the gain and sine examples pass `oscairn-plugin-check`. Left: the derive macro and the template repository with CI and signing.
 - [ ] 13. JUCE adapter (#404)
+  - Built: `sdk/juce` (MIT), a header and a CLAP entry for a plugin built with clap-juce-extensions. `oscairn_juce_clap(<target>)`
+    (`sdk/juce/oscairn-juce.cmake`) renames the wrapper's `clap_entry` and wraps it, so every plugin it makes answers
+    `oscairn.ui` (drafts 4 to 6) with no change to the plugin's code: switches for boolean parameters, lists for choices
+    whose CLAP range is their indexes, envelope views and groups from stage names in one module, and `seconds()` from
+    labels in seconds or milliseconds. It reads the JUCE parameters through each param info's cookie (the wrapper's
+    `JUCEParameterVariant`); module paths, and so pages and tabs, stay the wrapper's. ctest's `oscairn-juce` tests it
+    against stand-ins for JUCE's classes (`sdk/juce/tests/juce_stubs.h`), with hostile parameter lists. Left: a build
+    against real JUCE and clap-juce-extensions (unverified so far), and a JUCE example plugin.
 - [ ] 14. A reference plugin with a fully custom UI, and the porting guide's new chapters (#405)
 
 ## Problem
@@ -53,7 +128,7 @@ What exists:
 
 - **Desktop:** a plugin with CLAP GUI gets a window from its worker ([plugin
   windows](../plugin-porting.md#the-plugins-window)). It works, and it is the only place a
-  custom UI shows. The Rust UI has no **Open plugin window** button yet.
+  custom UI shows. The Rust UI opens it with **Open plugin window** (step 1).
 - **Devices never show plugin windows.** They draw editors from parameters and `oscairn.ui`
   hints and views ([`ui.h`](../../core/clap-ext/include/oscairn-clap/ui.h)). That is right for
   most plugins, and wrong for one whose identity is its screen.
@@ -197,6 +272,15 @@ and step, `choice`, `button`, `region`) and a position hint. The shell sends `fo
 it. The Oscairn elements (below) build the map and rings automatically; a module that
 draws everything itself implements the three calls.
 
+The map is one JSON message, `{"targets": [...]}`, sent again whenever the targets change: each target an `id`, a
+`kind` (`value` adds `param` and `step`), `at` (its center) and an optional `section` that page-prev and page-next jump
+between; targets are in reading order, which the dial and up and down follow, and the cursor keys take the nearest
+target that way by `at`. The shell bounds it (256 targets, ids and sections plain and at most 64 bytes, 64 KiB a
+message, one `adjust` at most 64 steps) and refuses any other field; a refused map leaves the last good one, and a map
+that drops the focused target moves the cursor to the one in its place. The shell owns the cursor and sends `focus`,
+`activate`, `adjust` and `blur` ([the porting guide](../plugin-porting.md#the-plugins-screen) has the messages); a
+short Back drops the cursor, then leaves the screen.
+
 Touch-only UIs are **allowed** on devices (decided 2026-11-29). Supporting knobs, encoders and
 buttons is **encouraged**: laptops have no touch, and a MIDI controller's knobs are more
 intuitive than a mouse. A module that declares no focus map is shown touch-only, with a plain
@@ -329,7 +413,9 @@ Layers, each usable alone:
    discovery, native sound contexts (building on `sound-contexts-plugin.hpp`), the voice
    budget calls ([RFC 0018](0018-voice-budget-and-stealing.md)) and the worker-friendly
    defaults the porting guide asks for (no allocation in `process`, deterministic state). It
-   builds on the permissively licensed clap-helpers where that saves code (to verify).
+   builds on the permissively licensed clap-helpers where that saves code (to verify). Step 2's first
+   slice (`sdk/cpp`, issue 392) does not: it is one header on the CLAP headers and Oscairn's extension
+   headers the repository already has, so it builds offline; it was not compared with clap-helpers.
    The template builds, runs `oscairn-plugin-check` and signs, and its CI file covers every
    platform ([RFC 0035's CI template](0035-system-base.md#the-sdk)).
 3. **`oscairn-sdk` for Rust:** the same table as a derive macro, on a Rust CLAP binding.
@@ -342,7 +428,7 @@ Layers, each usable alone:
    extension support are read at step 12 before it is chosen. Step 12's first slice (`sdk/rust`, issue 403)
    is on clap-sys 0.5.0 directly, the binding the Rust host already vendors, so an offline build gains no
    dependency; its parameter table is a `const` array rather than a derive macro, for the same reason. clack was
-   not evaluated.
+   not evaluated. The crate's `notes` module is the note side of the C++ Engine (`sound-contexts-plugin.hpp`).
 4. **Elements and runner (Rust, Slint implementation):** components bound to parameters. A UI
    module is `fn main() { oscairn_ui::run(App) }`. Elements built with it get responsive layout
    helpers, the focus map, theming and the desktop window for free. A C++ plugin with a Rust UI
@@ -408,7 +494,12 @@ implementation of the spec is a possible later step, not planned here.
 - **CLAP:** native. The template builds it with the UI embedded (step 9): the SDK implements
   CLAP GUI over the same UI code, in-process in the DAW. Embedding Slint into a host-given
   parent window on macOS, Windows and X11 is **unverified**; step 9 starts with a spike and
-  falls back to the plugin's own floating window if it fails.
+  falls back to the plugin's own floating window if it fails. Built (#400): the SDK answers `clap.gui` and checks the
+  host's calls; the plugin gives a `gui::Editor`. Embedded is preferred: `cocoa`, `win32`, or `x11` when Linux has a
+  `DISPLAY`. Floating is the fallback: on Linux with Wayland alone (`wayland`), for an editor that offers only that,
+  and for a host that asks for it; an editor whose `attach` fails makes `set_parent` fail, so the host can create a
+  floating one. The spike itself is Oscairn's own DAW plugin (`hosts/plugin-clap`), which draws its Slint UI into
+  the host's window (ctest's `plugin-clap-gui`, skipped on Linux without an X display).
 - **VST3 and AU:** through [clap-wrapper](https://github.com/free-audio/clap-wrapper), the
   open wrapper, in the template's build, not by Oscairn's own converter. **VST3 license, fact
   (read 2026-11-29):** the VST 3 SDK was dual-licensed, GPLv3 or Steinberg's free proprietary
@@ -417,9 +508,13 @@ implementation of the spec is a possible later step, not planned here.
   SDK (3.8.x) "is under MIT license" and that "Licensing under GPLv3 and the Steinberg
   proprietary license is no longer available." So a closed-source plugin may export VST3 under
   MIT's terms (keep the notice), with no GPL or AGPL on the plugin, and Oscairn adds none
-  ([RFC 0001](0001-license.md#the-plugin-boundary)). Not read, so **unverified**: Steinberg's
-  current terms for the VST name and logo, and clap-wrapper's own license. An author who pins
-  a pre-3.8 SDK is under the old dual license.
+  ([RFC 0001](0001-license.md#the-plugin-boundary)). **Read 2026-12-28** (step 10): clap-wrapper
+  0.18.0 is MIT; the pinned VST 3 SDK (3.8.0) and each of its parts the wrapper compiles are MIT;
+  Apple's AudioUnitSDK 1.1.0 is Apache-2.0. The SDK's `VST3_Usage_Guidelines.pdf` governs the name
+  and logo: a product that names "VST" shows the VST Compatible logo beside it (packaging, every web
+  page, documentation, About box), may not put "VST" in a company name, and credits Steinberg where
+  the logo does not fit. An author who pins a pre-3.8 SDK is under the old dual license, which the
+  build's license check refuses.
   AU: built on macOS only, with Apple's toolchain and the developer's own signing and
   notarization. Parameters, state and the UI come through the wrapper; the wrapper's limits
   (a fixed parameter list, no rescans on VST3) are why the SDK declares its parameters in one table.

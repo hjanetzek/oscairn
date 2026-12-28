@@ -27,6 +27,13 @@
         }
       ]
     },
+    "requiresOscairn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min"],
+      "description": "The Oscairn versions it installs on; max not older than min. Absent: any.",
+      "properties": { "min": { "$ref": "#/$defs/semver" }, "max": { "$ref": "#/$defs/semver" } }
+    },
     "dependencies": {
       "type": "object",
       "additionalProperties": false,
@@ -41,6 +48,7 @@
             "properties": {
               "id": { "$ref": "#/$defs/plainId" },
               "version": { "$ref": "#/$defs/plainId", "description": "The least version." },
+              "maxVersion": { "$ref": "#/$defs/semver", "description": "The newest version that works; with it, version is x.y.z too and not past it." },
               "repository": { "type": "string", "pattern": "^https://[^\\s\\u007f]+$", "maxLength": 2048 }
             }
           }
@@ -85,7 +93,7 @@
                   "required": ["platforms", "path"],
                   "properties": {
                     "platforms": { "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true, "items": { "$ref": "#/$defs/platform" }, "description": "One module per platform across the list." },
-                    "path": { "type": "string", "description": "The module's executable in the package; {platform} stands for the platform." },
+                    "path": { "type": "string", "description": "The module's executable in the package, under ui/; {platform} stands for the platform. Its folder travels in the build part of each platform it names, which the package must have." },
                     "memory": { "type": "integer", "minimum": 0, "maximum": 4294967296 }
                   }
                 }
@@ -237,6 +245,7 @@
   },
   "$defs": {
     "plainId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", "not": { "pattern": "\\.$" } },
+    "semver": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$" },
     "dotted": { "type": "string", "pattern": "^[0-9]{1,9}(\\.[0-9]{1,9}){0,3}$" },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "uiSize": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 1, "maximum": 16384 }, "description": "Width and height, in the units of a layout file's min." },
