@@ -225,6 +225,8 @@ const GRANTS: &[(&str, u32)] = &[
     ("parts.saveSound", EDIT),
     ("parts.loadSound", EDIT),
     ("parts.fromSound", EDIT),
+    ("parts.state", EDIT),
+    ("parts.loadState", EDIT),
     ("wires.connect", EDIT),
     ("wires.disconnect", EDIT),
     ("wires.enable", EDIT),
@@ -492,10 +494,14 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
         return Err(Failure::with_data(-32008, format!("{method} takes no grant from an app: only the person confirms what an app may do"), r#"{"permissions":[]}"#));
     }
     topics_permitted(granted, method, p)?;
-    // A state is a whole Performance as its folder holds it: an app neither reads one out nor opens one, as it gives no
-    // folder of its own to save to or load from.
-    if method == "performance.state" || (method == "performance.load" && p.member("state").is_some()) {
+    // A state is a whole Performance, or a part's Sound, as its folder holds it: an app neither reads one out nor opens one,
+    // as it gives no folder of its own to save to or load from.
+    let opens_state = |key: &str| p.member(key).is_some();
+    if method == "performance.state" || (method == "performance.load" && (opens_state("state") || opens_state("stateFile"))) {
         return Err(Failure::with_data(-32008, format!("{method} takes or gives no Performance state to an app"), r#"{"permissions":[]}"#));
+    }
+    if matches!(method, "parts.state" | "parts.loadState") || (method == "parts.add" && opens_state("stateFile")) {
+        return Err(Failure::with_data(-32008, format!("{method} takes or gives no part's state to an app"), r#"{"permissions":[]}"#));
     }
     let field = PATHS.iter().find(|(m, _)| *m == method).map(|&(_, f)| f);
     let v = field.and_then(|f| p.member(if method == "performance.prepare" && p.member("directories").is_some() { "directories" } else { f }));
@@ -539,7 +545,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.state","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.jack","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","audio.outputMode","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","apps.registerAudio","apps.unregisterAudio","apps.setAudio","ports.list","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.state","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","parts.state","parts.loadState","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.jack","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","audio.outputMode","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","apps.registerAudio","apps.unregisterAudio","apps.setAudio","ports.list","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -1321,6 +1327,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             };
             let sounds: Vec<(u32, &str)> = sounds.iter().map(|(part, id)| (*part, id.as_str())).collect();
             let flagged = session.load_sounds(&sounds).map_err(|e| Failure::new(-32005, e))?;
+            let flagged = flagged.iter().map(|f| json::quote(f)).collect::<Vec<_>>().join(",");
+            Ok(format!(r#"{{"accepted":true,"flagged":[{flagged}]}}"#))
+        }
+        "parts.state" => {
+            fields(p, &["part", "file"])?;
+            let part = integer(p.member("part"), u32::MAX)?;
+            let file = string(p.member("file"))?;
+            let (bytes, name) = session.write_part_state(part, file).map_err(|e| Failure::new(-32005, e))?;
+            Ok(format!(r#"{{"file":{},"bytes":{bytes},"part":{part},"name":{}}}"#, json::quote(file), json::quote(&name)))
+        }
+        "parts.loadState" => {
+            fields(p, &["part", "stateFile"])?;
+            let part = integer(p.member("part"), u32::MAX)?;
+            let file = string(p.member("stateFile"))?;
+            let flagged = session.load_part_state(part, file).map_err(|e| Failure::new(-32005, e))?;
             let flagged = flagged.iter().map(|f| json::quote(f)).collect::<Vec<_>>().join(",");
             Ok(format!(r#"{{"accepted":true,"flagged":[{flagged}]}}"#))
         }
@@ -2365,11 +2386,27 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
     let refused = |e: String| Failure::new(-32003, e);
     match method {
         "parts.add" => {
-            fields(p, &["name", "input", "output", "jack"])?;
+            fields(p, &["name", "input", "output", "jack", "stateFile"])?;
+            if p.member("jack").is_some() && (p.member("input").is_some() || p.member("output").is_some()) {
+                return Err(invalid("A part's own ports (jack) are its input and output: not with input or output"));
+            }
+            if let Some(file) = p.member("stateFile") {
+                // A part playing the Sound of a part's state (parts.state), with its own ports or not, in one call.
+                let file = string(Some(file))?;
+                let names = if p.member("jack").is_some() { Some(port_names_from(p.member("jack"))?) } else { None };
+                let input = match p.member("input") {
+                    Some(v) => input_from(v)?,
+                    None => PartInput::default(),
+                };
+                let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+                let output = if p.member("output").is_some() { Some(integer(p.member("output"), u32::MAX)?) } else { None };
+                let (id, opened) = session.add_part_from_state(name, input, output, names.as_ref(), file).map_err(|e| Failure::new(-32005, e))?;
+                return Ok(match opened {
+                    Some(opened) => format!(r#"{{"part":{id},"jack":{}}}"#, opened_json(&opened, None)),
+                    None => format!(r#"{{"part":{id}}}"#),
+                });
+            }
             if p.member("jack").is_some() {
-                if p.member("input").is_some() || p.member("output").is_some() {
-                    return Err(invalid("A part's own ports (jack) are its input and output: not with input or output"));
-                }
                 let names = port_names_from(p.member("jack"))?;
                 let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
                 let (id, opened) = session.add_part_with_ports(name, &names).map_err(refused)?;
