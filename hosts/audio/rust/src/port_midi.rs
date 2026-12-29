@@ -47,7 +47,7 @@ pub(crate) fn unpack(word: u64) -> ([u8; 3], usize, u8) {
 }
 
 /// The most MIDI ports a backend has of its own, a direction.
-pub const PORTS: usize = 16;
+pub const PORTS: usize = 65; // the client's own and 64 part slots' inputs (RFC jack, draft)
 
 /// A backend's own MIDI ports, shared by its process callback, the engine's and the control thread.
 pub struct PortMidi {

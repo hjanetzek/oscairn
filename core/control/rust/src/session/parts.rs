@@ -216,6 +216,10 @@ fn regex(pattern: &str) -> Option<regex::bytes::Regex> {
 }
 
 impl DeviceRule {
+    /// A rule of the kind `jack` taking exactly the JACK MIDI input `endpoint` (by its name, ignoring ASCII case).
+    pub fn jack(endpoint: &str) -> DeviceRule {
+        DeviceRule { kind: JACK, matching: EQUALS, port: 0, pattern: endpoint.to_owned(), compiled: OnceLock::new() }
+    }
     /// DeviceRule::valid: a usable pattern where one is needed, and none past 256 bytes.
     pub fn valid(&self) -> bool {
         if self.kind == USB_NAMED && self.pattern.is_empty() {
@@ -532,7 +536,7 @@ pub struct Part {
 }
 
 /// checkInput.
-fn check_input(input: &PartInput) -> Result<(), String> {
+pub(super) fn check_input(input: &PartInput) -> Result<(), String> {
     if input.zones.len() > ZONE_CAPACITY || input.zones.iter().any(|z| !z.valid()) {
         return Err("invalid or too many note zones".into());
     }

@@ -400,7 +400,10 @@ sends to `midi_out` at the frame it was played at, without the sender thread; no
 controller mappings too. Messages of more than three bytes (SysEx) and MIDI clock are not carried yet. The system's
 MIDI ports are not opened beside them unless `--jack-system-midi on` says so, so a host that owns the devices and feeds
 the engine through JACK (zynthian) does not hear each note twice; Mackie feedback and DrivenByMoss' messages go to the
-system's ports only. A server that goes away is a device
+system's ports only. A pool of part slots (`--jack-parts N`, 16 by default, 0 to 64) gives parts ports of their own
+(`parts.add {jack}`, `parts.jack`): each slot is a stereo output port of the graph (`Part N`, after the device's own
+outputs), and its JACK ports, a MIDI input and two audio outputs, are made under the names asked for when a part takes
+it and removed when it lets go; the process callback takes them, and gives them back before they go, without a lock. A server that goes away is a device
 gone: the engine opens its client again once one answers. The backend's test (`tests/jack_backend.rs`) runs against
 a server of its own where `OSCAIRN_TEST_JACK=1` says one plays (a VM's `jackd -d dummy`), and is skipped elsewhere.
 

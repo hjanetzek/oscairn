@@ -43,6 +43,29 @@ use std::time::Duration;
 pub const MAX_FRAMES: u32 = 512;
 
 type Shared<T> = Arc<Mutex<T>>;
+
+/// RFC jack (draft): the Session's pool of a part's own ports (`parts.add {jack}`, `parts.jack`): slot `k`'s pair is
+/// the graph output port `PART_PORT + k`, its JACK ports made in the open stream under the names asked for.
+#[cfg(all(feature = "jack", target_os = "linux"))]
+struct JackPartPorts(Shared<Devices>, usize);
+
+#[cfg(all(feature = "jack", target_os = "linux"))]
+impl oscairn_control::session::PartPorts for JackPartPorts {
+    fn slots(&self) -> usize {
+        self.1
+    }
+
+    fn open(&mut self, slot: usize, names: &oscairn_control::session::PartPortNames) -> Result<oscairn_control::session::OpenedPorts, String> {
+        let names = crate::jack_backend::PartNames { midi_in: names.midi_in.clone(), outputs: names.outputs.clone() };
+        let midi_in = lock(&self.0).part_ports(slot, Some(&names))?;
+        let output = (!names.outputs[0].is_empty()).then_some(crate::channel_map::PART_PORT + slot as u32);
+        Ok(oscairn_control::session::OpenedPorts { output, midi_in })
+    }
+
+    fn close(&mut self, slot: usize) {
+        let _ = lock(&self.0).part_ports(slot, None);
+    }
+}
 fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -81,6 +104,8 @@ impl AudioEngine {
             eprintln!("oscairn: no USB audio to a computer: this build has no USB device mode (OSCAIRN_USB_GADGET is off)");
             config.usb_audio_out.clear();
         }
+        // RFC jack (draft): the part slots' pairs after the device's own output channels.
+        config.with_part_pairs();
         let map = ChannelMap::new(config.clone(), MAX_FRAMES).map_err(|e| match e {
             ChannelMapError::Configuration(e) => e.message(),
             ChannelMapError::ZeroMaxFrames | ChannelMapError::TooLarge => "Invalid audio channel map",
@@ -119,6 +144,11 @@ impl AudioEngine {
         session.set_controller_wake(move || waker.wake()); // RFC 0011's instant controls
         session.set_audio_host(Some(Box::new(DeviceHost(devices.clone()))));
         session.set_controller_host(Some(Box::new(PortHost(controllers.clone()))));
+        // RFC jack (draft): a part's own JACK ports, from the slots' pool, where JACK plays (not on a fallback to cpal).
+        #[cfg(all(feature = "jack", target_os = "linux"))]
+        if config.part_pairs > 0 && matches!(lock(&devices).backend, Backend::Jack(_)) {
+            session.set_part_ports(Some(Box::new(JackPartPorts(devices.clone(), config.part_pairs as usize))));
+        }
         // RFC drivenbymoss (draft): the DrivenByMoss controllers' MIDI (LEDs, displays) to the output of that name.
         #[cfg(feature = "drivenbymoss")]
         session.set_drivenbymoss_output(Some(Box::new(midi.sender_by_name())));
