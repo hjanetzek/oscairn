@@ -394,7 +394,13 @@ one the stream opened at. By default the ports are connected to the server's phy
 `--jack-connect none` none is, for a patchbay or a host that owns the JACK graph (zynthian). The device names, the
 saved choice (`audio.json`) and `--buffer-frames` do not apply; the server's thread is left at its priority and cores.
 libjack is loaded when the engine starts: where it is missing, or no server answers, the engine says so and plays on
-the system's devices. MIDI stays the system's (JACK MIDI is the RFC's step 2). A server that goes away is a device
+the system's devices. Its MIDI ports are `midi_in` and `midi_out`, MIDI endpoints of the kind `jack` (a part's device
+rule `jack` takes them): the process callback hands each message to the block at its frame, and writes what a part
+sends to `midi_out` at the frame it was played at, without the sender thread; notes and controllers reach the
+controller mappings too. Messages of more than three bytes (SysEx) and MIDI clock are not carried yet. The system's
+MIDI ports are not opened beside them unless `--jack-system-midi on` says so, so a host that owns the devices and feeds
+the engine through JACK (zynthian) does not hear each note twice; Mackie feedback and DrivenByMoss' messages go to the
+system's ports only. A server that goes away is a device
 gone: the engine opens its client again once one answers. The backend's test (`tests/jack_backend.rs`) runs against
 a server of its own where `OSCAIRN_TEST_JACK=1` says one plays (a VM's `jackd -d dummy`), and is skipped elsewhere.
 

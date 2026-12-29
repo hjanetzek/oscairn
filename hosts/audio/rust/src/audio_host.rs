@@ -105,7 +105,8 @@ impl AudioEngine {
             eprintln!("oscairn: control groups from the profile {}, until an app sends its own", config.profile);
         }
         let surfaces = ControllerSurfaces::default();
-        let raw = !matches!(devices.backend, Backend::Null(_)) && midi_ports; // the system's MIDI, under JACK too (step 1)
+        // Raw MIDI reads the system's devices itself: not under JACK, whose list has the client's own ports (RFC jack, draft).
+        let raw = matches!(devices.backend, Backend::System(_)) && midi_ports;
         let midi = Midi::new(player.shared.clone(), session.controller_midi_input(), surfaces.input(), readers::keyboard_inputs(&config), raw)?;
         devices.start().map_err(|e| format!("the audio device did not start: {e}"))?;
         devices.settle(&mut session);
@@ -194,6 +195,7 @@ impl AudioEngine {
             eprintln!("{level}oscairn: an internal error in the audio callback at {at}: its block is silent and every note was let go; it plays on");
         }
         self.moves.play(&mut self.session);
+        self.midi.take_port_controls();
         let worked = self.session.service();
         self.contained(worked);
         let _ = self.session.set_lamps(&[]); // none asked for: those the panel's link lost are sent again

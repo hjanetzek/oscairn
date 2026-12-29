@@ -429,14 +429,16 @@ report the compiled per-channel routes.
   default) takes every input. Kinds: `builtIn` (the panel, its keys and pads, and notes
   sent over this protocol), `external`, `all`, `port` (DIN or TRS port number `port`),
   `usb`, `usbNamed` (a USB device whose name matches `pattern`), `network` (every
-  network session, or those matching `pattern`) and `app` (every app's MIDI source,
-  `apps.registerSource`, or those matching `pattern`). `match` is `equals`, `contains` (the
+  network session, or those matching `pattern`), `app` (every app's MIDI source,
+  `apps.registerSource`, or those matching `pattern`) and `jack` (every JACK MIDI input port
+  of the engine, or those matching `pattern`). `match` is `equals`, `contains` (the
   default) or `regex` (ECMAScript); names match ignoring case. Up to 16 rules; an invalid
   pattern is refused. The server resolves rules against `session.status`'s `midiInputs`
   whenever that list changes, applying the result at once unless edits are staged. A
   part whose rules match no input is silent. Each MIDI input has a `source` number (1–63;
-  0 is built in), a `name`, a `kind` (`builtIn`, `port`, `usb`, `network` or `app`) and its
-  `port` number. The desktop app reports every input as `usb`; ports and network
+  0 is built in), a `name`, a `kind` (`builtIn`, `port`, `usb`, `network`, `app` or `jack`) and its
+  `port` number. The desktop app reports every input as `usb` (and, on the JACK backend, each
+  JACK MIDI input port as `jack`, which Octave and Transpose shift as they do a keyboard); ports and network
   sessions need the device's own input table. On Linux an input's name is its ALSA
   sequencer port's; on a kernel without the sequencer the engine reads ALSA raw MIDI
   devices instead and names each input subdevice as the sequencer would name its port, so

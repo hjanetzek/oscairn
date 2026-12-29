@@ -52,7 +52,7 @@ pub(super) const SPLIT_VISITS: usize = 4096; // Session::splitVisits
 pub const PEDAL_NAMES: [&str; 3] = ["sustain", "sostenuto", "soft"];
 pub const RECEIVE_NAMES: [&str; 3] = ["all", "none", "own"];
 pub const FUNCTION_NAMES: [&str; 7] = ["pitchBend", "modulation", "breath", "foot", "expression", "portamento", "aftertouch"];
-pub const DEVICE_RULE_KINDS: [&str; 8] = ["builtIn", "external", "all", "port", "usb", "usbNamed", "network", "app"];
+pub const DEVICE_RULE_KINDS: [&str; 9] = ["builtIn", "external", "all", "port", "usb", "usbNamed", "network", "app", "jack"];
 pub const DEVICE_MATCHES: [&str; 3] = ["equals", "contains", "regex"];
 
 /// A zone on a note connection (note_zone.h's NoteZone): which notes pass, and how they change.
@@ -141,6 +141,9 @@ pub enum EndpointKind {
     Usb,
     Network,
     App,
+    /// A JACK MIDI input or output port of the engine (RFC jack-audio-and-midi, step 2): a device, so Octave and
+    /// Transpose shift it as they do a USB keyboard.
+    Jack,
 }
 
 /// A rule choosing MIDI inputs (parts.h's DeviceRule): `kind` and `matching` index DEVICE_RULE_KINDS and DEVICE_MATCHES.
@@ -189,6 +192,7 @@ const USB: usize = 4;
 const USB_NAMED: usize = 5;
 const NETWORK: usize = 6;
 const APP: usize = 7;
+const JACK: usize = 8;
 const EQUALS: usize = 0;
 const CONTAINS: usize = 1;
 const REGEX: usize = 2;
@@ -240,6 +244,7 @@ impl DeviceRule {
             USB_NAMED => e.kind == EndpointKind::Usb && self.named(&e.name),
             NETWORK => e.kind == EndpointKind::Network && (self.pattern.is_empty() || self.named(&e.name)),
             APP => e.kind == EndpointKind::App && (self.pattern.is_empty() || self.named(&e.name)),
+            JACK => e.kind == EndpointKind::Jack && (self.pattern.is_empty() || self.named(&e.name)),
             _ => false,
         }
     }

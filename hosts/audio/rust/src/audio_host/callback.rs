@@ -6,7 +6,8 @@ use super::usb::{Line, UsbAudio};
 use super::MAX_FRAMES;
 use crate::channel_map::{ChannelMap, MAX_AUDIO_CHANNELS, USB_PORT};
 use crate::controller_surfaces::SurfaceInput;
-use crate::fifo::Fifo;
+pub(super) use crate::port_midi::unpack;
+use crate::port_midi::{pack, PortMidi, Ring};
 use crate::midi_block::{midi_to_clap, Event as BlockEvent, MidiBlock};
 use crate::null_backend::AudioSink;
 use oscairn_control::session::{ControllerMidi, MidiClockEvent, SessionAudio, MAX_CLOCK_EVENTS};
@@ -77,43 +78,6 @@ impl Real {
     }
 }
 
-/// Messages of `W` words from one thread to another, in order (`Fifo` with its slots).
-pub(super) struct Ring<const W: usize> {
-    fifo: Fifo,
-    slots: Box<[[AtomicU64; W]]>,
-}
-impl<const W: usize> Ring<W> {
-    fn new(slots: u16) -> Self {
-        Ring { fifo: Fifo::new(i32::from(slots)), slots: (0..slots).map(|_| std::array::from_fn(|_| AtomicU64::new(0))).collect() }
-    }
-    /// The one producer's. False: full.
-    pub fn push(&self, words: [u64; W]) -> bool {
-        let room = self.fifo.write(1); // the slot is the reader's once this drops
-        let Some(slot) = self.slots.get(room.start_index1 as usize).filter(|_| room.count == 1) else { return false };
-        slot.iter().zip(words).for_each(|(to, word)| to.store(word, Relaxed));
-        true
-    }
-    /// The one consumer's: what was there when it began, so a producer that never stops cannot hold it.
-    pub fn drain(&self, mut each: impl FnMut([u64; W])) {
-        for _ in 0..self.fifo.get_num_ready() {
-            let ready = self.fifo.read(1);
-            if let Some(slot) = self.slots.get(ready.start_index1 as usize).filter(|_| ready.count == 1) {
-                each(std::array::from_fn(|i| slot[i].load(Relaxed)));
-            }
-        }
-    }
-}
-
-/// Up to three MIDI bytes, their count and a number beside them, in a word.
-fn pack(bytes: &[u8], number: u8) -> u64 {
-    let byte = |i: usize| bytes.get(i).copied().unwrap_or(0);
-    u64::from_le_bytes([byte(0), byte(1), byte(2), bytes.len().min(3) as u8, number, 0, 0, 0])
-}
-pub(super) fn unpack(word: u64) -> ([u8; 3], usize, u8) {
-    let [a, b, c, size, number, ..] = word.to_le_bytes();
-    ([a, b, c], usize::from(size.min(3)), number)
-}
-
 /// What the callback shares with the control, MIDI and sender threads: atomics.
 pub(super) struct Shared {
     /// The Session plays: the stream open has its channels and the Session its rate. Else the callback is silent.
@@ -143,6 +107,8 @@ pub(super) struct Shared {
     overflow: AtomicBool,
     pub outgoing: Ring<3>,   // steady nanoseconds it is due at; the outputs, a bit each; the message
     pub midi_drops: AtomicU64,
+    /// RFC jack (draft): the backend's own MIDI ports (JACK's), each message at its frame.
+    pub ports: Arc<PortMidi>,
 }
 
 impl Default for Shared {
@@ -166,6 +132,7 @@ impl Default for Shared {
             overflow: AtomicBool::default(),
             outgoing: Ring::new(4096),
             midi_drops: AtomicU64::default(),
+            ports: Arc::default(),
         }
     }
 }
@@ -370,6 +337,8 @@ impl Player {
                 clock_count += 1;
             }
         });
+        // RFC jack (draft): a backend's own ports' messages, each at its frame of this block, after those of the rings.
+        shared.ports.take_block(|frame, bytes, source| notes.append_at(bytes, source, frame.min(frames.saturating_sub(1))));
         let panic = overflow || notes.dropped > 0;
         if panic {
             shared.midi_drops.fetch_add(u64::from(notes.dropped) + u64::from(notes.count), Relaxed);
@@ -393,6 +362,7 @@ impl Player {
         let (usb, own) = (&mut state.usb, state.map.configuration().inputs.len());
         let callback = frames;
         let (usb_out, usb_output) = (self.usb_out.as_deref(), shared.usb_output.load(Relaxed) as usize);
+        let own_ports = shared.ports.mask(); // RFC jack (draft): the outputs the backend sends itself, at their frames
         state.map.process(&ins[..ni], &mut outs[..no], frames, |ins, outs, frames, offset| {
             let mut from = [std::ptr::null::<f32>(); CHANNELS];
             from.iter_mut().zip(ins).for_each(|(p, channel)| *p = channel.as_ptr());
@@ -445,8 +415,15 @@ impl Player {
                 }
             }
             for m in session.midi_output() {
+                let bytes = &m.bytes[..usize::from(m.size.min(3))];
+                if m.ports & own_ports != 0 && !shared.ports.send(offset + m.time, m.ports & own_ports, bytes) {
+                    shared.midi_drops.fetch_add(1, Relaxed);
+                }
+                if m.ports & !own_ports == 0 {
+                    continue;
+                }
                 let due = start.saturating_add(((f64::from(offset) + f64::from(m.time)) * 1e9 / rate + latency) as i64);
-                if !shared.outgoing.push([due as u64, m.ports, pack(&m.bytes[..usize::from(m.size.min(3))], 0)]) {
+                if !shared.outgoing.push([due as u64, m.ports & !own_ports, pack(bytes, 0)]) {
                     shared.midi_drops.fetch_add(1, Relaxed);
                 }
             }

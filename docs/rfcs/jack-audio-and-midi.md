@@ -1,6 +1,6 @@
 # RFC jack (draft): JACK audio and MIDI
 
-Status: draft, 2026-12-29. Step 1 built on branch `jack` (2026-12-29); nothing upstream.
+Status: draft, 2026-12-29. Steps 1 and 2 built on branch `dev` (2026-12-29); nothing upstream.
 
 The engine as one JACK client on Linux: its external ports' channels as JACK audio ports and its
 MIDI endpoints as JACK MIDI ports, so a patchbay (qpwgraph, Carla, Patchage) connects other
@@ -33,7 +33,18 @@ Builds on:
     started again is found again (the device watch's tries, at most 10 s apart).
   - found: with four outputs the startup Performance is silent on main, with the null device too (only a first output
     port of two channels counts as stereo in the Session's `compile`); a part on channels 3/4 waits for it.
-- [ ] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
+- [x] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
+  - built 2026-12-29: the client's ports `midi_in` and `midi_out` (`port_midi.rs`'s rings between the process
+    callback, the engine's and the control thread); endpoints of the kind `jack`, the device rule kind `jack`
+    (decided by the owner 2026-12-29; `EndpointKind::Jack`, saved in Performances, listed by `session.status`, in the
+    UI's pickers as "JACK MIDI"); the system's MIDI ports beside them only with `--jack-system-midi on` (decided by the
+    owner 2026-12-29: off by default, so zynthian does not hear each note twice). Tested: `tests/jack_backend.rs` in
+    the VM (a note at frame 100 reaches the block at frame 100 under its source number; one sent at frame 10 leaves at
+    frame 10; shown failing with each frame taken out), `core/control/rust/tests/jack_endpoints.rs` and the UI's
+    tests (rules of the kind, saved and opened again). The engine there: `jack_midiseq`'s notes into `midi_in` play the
+    startup Performance's synth.
+  - not yet: SysEx and MIDI clock over JACK; Mackie feedback and DrivenByMoss' messages go to the system's ports only;
+    one port a direction (more by configuration).
 - [ ] 3. More named audio ports: what the host configures, listed by `ports.list` and the Routing screen
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
 - [ ] 5. Oscairn as zynthian's main engine, the whole Performance as one chain (zynthian-ui),
@@ -127,8 +138,8 @@ JACK MIDI output writes it at that frame, where the sender thread now waits for 
 
 **Endpoints:** each JACK MIDI input port is a MIDI endpoint with a source number of its own, as a
 USB keyboard or an App source is (`EndpointKind`, `core/control/rust/src/session/parts.rs:138`;
-#985 adds `App`). Proposed: a kind of its own, `Jack`, with a device rule kind `jack`, as #985 added
-`app`:
+#985 adds `App`). Decided (the owner, 2026-12-29): a kind of its own, `Jack`, with a device rule kind `jack`, as
+#985 added `app`:
 - a part picks "every JACK MIDI input" without knowing the setup's port names (zynthian feeds the
   engine through a port of its router, whose `zynthian:…` names differ by setup);
 - the UI can label and group them, and a Performance made on a desktop with USB keyboards keeps
@@ -246,7 +257,6 @@ leave it off (the products have no JACK), and the backend falls back to cpal at 
 
 ## Open questions
 
-- MIDI endpoints: the kind `Jack` proposed above, or `Port` with the JACK port's name?
 - JACK audio inputs: silent until routed, as proposed above, or the direct path as USB audio?
 - JACK transport: follow it, or leave tempo to MIDI clock and Ableton Link?
 - Latency: report the graph's latency on the JACK ports (`jack_port_set_latency_range`)?

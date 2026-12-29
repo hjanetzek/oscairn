@@ -398,6 +398,7 @@ fn the_jack_options_are_there_only_where_jack_is_built() {
         assert!(!AudioConfiguration::is_option("--jack-name") && !AudioConfiguration::is_option("--jack-connect"));
         assert_eq!(config.set_option("--audio", "jack").unwrap_err().message(), "--audio takes null");
         assert!(config.set_option("--jack-name", "oscairn-2").is_err());
+        assert!(!AudioConfiguration::is_option("--jack-system-midi") && config.set_option("--jack-system-midi", "on").is_err());
         return;
     }
     assert!(AudioConfiguration::is_option("--jack-name") && AudioConfiguration::is_option("--jack-connect"));
@@ -416,6 +417,12 @@ fn the_jack_options_are_there_only_where_jack_is_built() {
     config.set_option("--jack-connect", "none").unwrap();
     assert!(!config.jack_connect);
     assert_eq!(config.arguments().unwrap(), ["--audio", "jack", "--jack-name", "oscairn-2", "--jack-connect", "none"].map(std::ffi::OsString::from));
+    assert!(!config.jack_system_midi, "the system's MIDI is off under JACK by default");
+    assert!(config.set_option("--jack-system-midi", "yes").is_err());
+    config.set_option("--jack-system-midi", "on").unwrap();
+    assert!(config.jack_system_midi && AudioConfiguration::is_option("--jack-system-midi"));
+    assert_eq!(config.arguments().unwrap(), ["--audio", "jack", "--jack-name", "oscairn-2", "--jack-connect", "none", "--jack-system-midi", "on"].map(std::ffi::OsString::from));
+    config.set_option("--jack-system-midi", "off").unwrap();
     config.set_option("--jack-connect", "physical").unwrap();
     config.set_option("--jack-name", "oscairn").unwrap();
     assert_eq!(config.arguments().unwrap(), ["--audio", "jack"].map(std::ffi::OsString::from), "the defaults are not written");

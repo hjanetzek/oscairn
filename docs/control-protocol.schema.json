@@ -13620,7 +13620,8 @@
             "usb",
             "usbNamed",
             "network",
-            "app"
+            "app",
+            "jack"
           ]
         },
         "port": {
@@ -13632,7 +13633,7 @@
         "pattern": {
           "type": "string",
           "maxLength": 256,
-          "description": "For usbNamed (required), network and app (optional): the name to match"
+          "description": "For usbNamed (required), network, app and jack (optional): the name to match"
         },
         "match": {
           "enum": [
@@ -13667,7 +13668,8 @@
             "port",
             "usb",
             "network",
-            "app"
+            "app",
+            "jack"
           ]
         },
         "port": {
