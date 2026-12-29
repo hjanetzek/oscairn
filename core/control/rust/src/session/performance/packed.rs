@@ -240,7 +240,113 @@ fn private_folder() -> Result<TemporaryDirectory, String> {
     Ok(TemporaryDirectory { path })
 }
 
+/// `bytes` written into `file`, a new one (one already there is refused, never written over); its size. A file half written
+/// is removed.
+fn write_new_file(file: &str, bytes: &[u8]) -> Result<u64, String> {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(file).map_err(|e| format!("cannot create {file}: {e}"))?;
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
+        let _ = std::fs::remove_file(file);
+        return Err(format!("cannot write {file}: {e}"));
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// The bytes of a state's `file`, at most MAX_STATE_BYTES, read no further.
+fn read_state_file(file: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(file).map_err(|e| format!("cannot open {file}: {e}"))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_STATE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read {file}: {e}"))?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(bad("larger than the 256 MiB a state may be"));
+    }
+    Ok(bytes)
+}
+
+/// A part's state `file` unpacked whole into a new private folder, the Sound's (sound.json and its nodes), or refused.
+fn unpack_part_state(file: &str) -> Result<TemporaryDirectory, String> {
+    let bytes = read_state_file(file)?;
+    let files = unpack(&bytes)?;
+    if !files.iter().any(|(path, _)| *path == "sound.json") {
+        return Err(bad("no sound.json: not a part's state"));
+    }
+    let holder = private_folder()?;
+    write_files(&files, &holder.path)?;
+    Ok(holder)
+}
+
 impl Session {
+    /// parts.state: the part written as a Sound (sound.json and its nodes, as parts.saveSound writes one, but in no
+    /// library), packed as a Performance's state is, into `file`, a new one. Its size and the Sound's name. Nothing of what
+    /// is open changes: not the part, not the unsaved mark, not the library. A part from a library Sound keeps that Sound's
+    /// ID and revision, as parts.exportSound does.
+    pub fn write_part_state(&mut self, part_id: u32, file: &str) -> Result<(u64, String), String> {
+        let part = self.find_part(part_id)?.clone();
+        let from = if part.from.sound.is_empty() { None } else { self.library()?.find(&part.from.sound).filter(|i| i.kind == "sound").cloned() };
+        let mut info = match &from {
+            Some(item) => {
+                let types = self.library()?.types.clone();
+                let mut info = super::sounds::sound_info(Path::new(&item.path), &types)?;
+                info.revision = part.from.revision.clone();
+                info
+            }
+            None => super::PerformanceInfo::default(),
+        };
+        if info.name.is_empty() {
+            info.name = if part.name.is_empty() { "Sound".to_owned() } else { part.name.clone() };
+        }
+        let holder = private_folder()?;
+        let folder = holder.path.join("sound");
+        let at = folder.to_str().ok_or_else(|| format!("{} is not a UTF-8 path", folder.display()))?;
+        let (written, _, _) = self.write_document_inner(at, info, Some(&part))?;
+        let bytes = pack(&folder)?;
+        Ok((write_new_file(file, &bytes)?, written.name)) // the holder and the Sound in it go here
+    }
+
+    /// parts.loadState: the Sound in a part's state `file` in place of what the part plays, as parts.loadSound loads a
+    /// library Sound (the part's input, output, sends, fader, solo and own ports kept; what it held rings out). The file is
+    /// unpacked into a private folder, which goes once the Sound is read: its plugins hold their states then. A file refused,
+    /// or a Sound that does not load, leaves the part as it was.
+    pub fn load_part_state(&mut self, part_id: u32, file: &str) -> Result<Vec<String>, String> {
+        self.find_part(part_id)?;
+        let holder = unpack_part_state(file)?;
+        self.load_sound_into(part_id, &holder.path) // the folder goes here, loaded or not
+    }
+
+    /// parts.add's `stateFile`: a new part playing the Sound in a part's state `file`, named `name` (empty: the Sound's),
+    /// with its input and output, or its own ports (`jack`), as one undo step. All or nothing: a file refused adds no part
+    /// and opens no ports; a Sound that does not load takes away the part and its ports again.
+    pub fn add_part_from_state(
+        &mut self,
+        name: &str,
+        input: super::super::PartInput,
+        output: Option<u32>,
+        jack: Option<&super::super::PartPortNames>,
+        file: &str,
+    ) -> Result<(u32, Option<super::super::OpenedPorts>), String> {
+        let holder = unpack_part_state(file)?;
+        self.begin_together("Add a part from its state");
+        let result = (|| {
+            let (part, opened) = match jack {
+                Some(names) => self.add_part_with_ports(name, names).map(|(part, opened)| (part, Some(opened)))?,
+                None => (self.add_part(name, input, output)?, None),
+            };
+            self.commit()?;
+            let loaded = self.load_sound_into(part, &holder.path).and_then(|_| if name.is_empty() { Ok(()) } else { self.set_part_name(part, name) });
+            match loaded {
+                Ok(()) => Ok((part, opened)),
+                Err(error) => {
+                    self.remove_part(part)?;
+                    self.commit()?; // its ports go with it
+                    Err(error)
+                }
+            }
+        })();
+        self.end_together();
+        result
+    }
+
     /// performance.state: the open Performance written as `snapshot_performance` writes it, packed and in base64. What is
     /// open stays as it was: its unsaved mark, last.json and the asset roots.
     pub fn performance_state(&mut self) -> Result<String, String> {
@@ -259,30 +365,14 @@ impl Session {
     /// performance.state's `file`: the pack itself (no base64) written into `file`, a new file, for a state too large for
     /// a message of the control socket (a request line is at most 64 KiB, a reply's queue 1 MiB). Its size.
     pub fn write_performance_state(&mut self, file: &str) -> Result<u64, String> {
-        use std::io::Write;
         let bytes = self.performance_pack()?;
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(file).map_err(|e| format!("cannot create {file}: {e}"))?;
-        if let Err(e) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
-            let _ = std::fs::remove_file(file);
-            return Err(format!("cannot write {file}: {e}"));
-        }
-        Ok(bytes.len() as u64)
+        write_new_file(file, &bytes)
     }
 
     /// performance.load's `stateFile`: a file `write_performance_state` wrote, opened as `load_performance_state` opens a
     /// text. At most `MAX_STATE_BYTES`, read no further.
     pub fn load_performance_state_file(&mut self, file: &str, fresh: bool) -> Result<(), String> {
-        use std::io::Read;
-        let read = (|| -> Result<Vec<u8>, String> {
-            let f = std::fs::File::open(file).map_err(|e| format!("cannot open {file}: {e}"))?;
-            let mut bytes = Vec::new();
-            f.take(MAX_STATE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read {file}: {e}"))?;
-            if bytes.len() > MAX_STATE_BYTES {
-                return Err(bad("larger than the 256 MiB a state may be"));
-            }
-            Ok(bytes)
-        })();
-        match read {
+        match read_state_file(file) {
             Ok(bytes) => self.load_performance_pack(&bytes, fresh),
             Err(e) => {
                 self.refused_load(&e);
