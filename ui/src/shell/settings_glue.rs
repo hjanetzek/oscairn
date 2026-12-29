@@ -58,6 +58,14 @@ impl App {
                 }
             });
         }
+        // The on-screen keyboard's switch: every window's bar follows, from the event loop, as the shortcuts do.
+        if let Some(on) = self.settings.take_screen_keys() {
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                for w in 0..crate::windows::COUNT {
+                    with_app(w, |a| a.offer_screen_keys(on));
+                }
+            });
+        }
         // A theme chosen, the bar's meters, the control popup's switch or the Tab placement changed are shown from the event loop: putting a
         // theme in the window runs the handlers of the screens, which this cannot be inside of.
         let (theme, meters, popup, placement) = self.settings.take_look();
@@ -98,6 +106,11 @@ impl App {
                     }
                 }
             });
+        }
+        // The Packages page: the Library's Package Manager, opened from the event loop and closed back onto Settings (#991).
+        if let Some(view) = self.settings.take_manager() {
+            let id = me();
+            slint::Timer::single_shot(Duration::ZERO, move || with_app(id, |a| a.open_manager(view)));
         }
         if let Some((title, items)) = self.settings.take_menu() {
             self.open_menu(Screen::Settings, &title, items);

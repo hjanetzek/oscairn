@@ -122,11 +122,11 @@ impl Screen {
     // ---- Install... ----
 
     pub(super) fn install_menu(&mut self) {
-        self.menu = Some(("Install".into(), vec![menu::Item::choice("Catalog", 1), menu::Item::choice("File", 2)]));
+        self.menu = Some(("Install".into(), vec![menu::Item::choice("Package Manager", 1), menu::Item::choice("File", 2)]));
         self.menu_for = Some(MenuFor::Library(Menus::Install));
     }
 
-    fn import_file(&mut self) {
+    pub(super) fn import_file(&mut self) {
         self.files_open(Want::File, "olib", "", After::Install, "Install a library, an exported Performance or Sound, or a plugin package", false);
     }
 
@@ -226,7 +226,7 @@ impl Screen {
             Ok(r) => {
                 self.say("");
                 self.leave(); // the file chooser
-                self.enter(Mode::Install(Box::new(Install::from_json(file, &r))));
+                self.preinstall = Some(Box::new(Install::from_json(file, &r)));
             }
             Err(e) => {
                 self.say("");
@@ -235,19 +235,16 @@ impl Screen {
         }
     }
 
-    pub(super) fn install_press(&mut self, at: usize) {
-        let Mode::Install(install) = &mut self.mode else { return };
-        match install.press(at) {
-            Some(install::Choice::Install) => match install.request() {
-                Ok(params) => {
-                    self.asker = false; // what came of it is said here
-                    self.start_job(JobKind::Install, "library.install", params, "Installing...");
-                    self.leave();
-                }
-                Err(why) => self.say(why),
-            },
-            Some(install::Choice::Cancel) => self.leave(),
-            _ => {}
+    /// Install pressed on the choices: the request goes, or why not is said at the modal's foot.
+    pub(super) fn install_chosen(&mut self) {
+        let Some(install) = self.preinstall.as_mut() else { return };
+        match install.request() {
+            Ok(params) => {
+                self.preinstall = None;
+                self.asker = false; // what came of it is said here
+                self.start_job(JobKind::Install, "library.install", params, "Installing...");
+            }
+            Err(why) => install.message = why.into(),
         }
     }
 
@@ -437,7 +434,7 @@ impl Screen {
         match what {
             Menus::Install => {
                 match choice {
-                    1 => self.catalog_for_kind(),
+                    1 => self.catalog_open(super::catalog_flow::AVAILABLE),
                     _ => self.import_file(),
                 }
                 Outcome::Stay
@@ -498,9 +495,7 @@ impl Screen {
             }
             NoticeFor::Uninstall(id, name) if choice == Some(0) => self.start_job(JobKind::Uninstall(name), "library.uninstall", json!({"library": id}), "Uninstalling..."),
             NoticeFor::RemovePart(id, part, name) if choice == Some(0) => {
-                // The page closes as it does for an install: what it showed is no longer so.
-                self.leave();
-                self.leave();
+                // The Package Manager stays: the job's end reads what is installed again.
                 self.start_job(JobKind::RemovePart(name), "packages.removePart", json!({"id": id, "part": part}), "Removing...");
             }
             _ => {}

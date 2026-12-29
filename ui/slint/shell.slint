@@ -25,15 +25,17 @@ import { Piano, PianoState, PianoKey, PianoBand, PianoControl } from "piano.slin
 import { Library, LibraryState, SideGeo } from "library.slint";
 import { Settings, SettingsState } from "settings.slint";
 import { Notice, NoticeState } from "notice.slint";
-import { InstallModal, InstallState, InstallStep, InstallSegment } from "install.slint";
+import { InstallModal, InstallState, InstallStep, InstallSegment, PreinstallModal, PreinstallState, PreinstallNeed } from "install.slint";
 import { ControlPopup, ControlPopupState } from "popup.slint";
 import { EditColumn, EditState, EditTile } from "partedit.slint";
 import { WidgetProbe, WidgetSlot, WidgetState } from "@oscairn-widgets/slot.slint";
-export { Theme, ButtonStyle, EdgeStyle, DepthStyle, SliderStyle, TabStyle, TabPlacement, TabLabel, TouchFeedback, ReorderControl, MarkStyle, SectionStyle, RowStyle, Bar, BarAction, BarShortcut, HomeState, TileData, CardData, CardAction, SetlistState, SlotData, BarStop, SetlistPanelState, PanelButton, PlayState, SceneData, StripData, KnobButton, PlayLayout, PartState, SettingData, InfoLine, PartsState, PartRowData, ChipData, SendData, ToolData, MixerState, MixStrip, ControlsState, ControlRowData, TableRowData, TableCellData, ControlToolData, MenuState, MenuRow, SubWindows, TempoState, SwitcherState, AppRow, RoutingState, RoutingBox, RoutingWire, RoutingLink, PanelCellData, PanelRowData, KeyboardState, KeyData, StripState, StripKey, PianoState, PianoKey, PianoBand, PianoControl, GridState, GridTile, GridCard, GridHeading, GridPanel, GridPoint, LibraryState, SideGeo, NoticeState, InstallState, InstallStep, InstallSegment, SettingsState, KnobEdge, ScreenKnobs, ControlPopupState, EditState, EditTile, WidgetProbe, WidgetState }
+export { Theme, ButtonStyle, EdgeStyle, DepthStyle, SliderStyle, TabStyle, TabPlacement, TabLabel, TouchFeedback, ReorderControl, MarkStyle, SectionStyle, RowStyle, Bar, BarAction, BarShortcut, HomeState, TileData, CardData, CardAction, SetlistState, SlotData, BarStop, SetlistPanelState, PanelButton, PlayState, SceneData, StripData, KnobButton, PlayLayout, PartState, SettingData, InfoLine, PartsState, PartRowData, ChipData, SendData, ToolData, MixerState, MixStrip, ControlsState, ControlRowData, TableRowData, TableCellData, ControlToolData, MenuState, MenuRow, SubWindows, TempoState, SwitcherState, AppRow, RoutingState, RoutingBox, RoutingWire, RoutingLink, PanelCellData, PanelRowData, KeyboardState, KeyData, StripState, StripKey, PianoState, PianoKey, PianoBand, PianoControl, GridState, GridTile, GridCard, GridHeading, GridPanel, GridPoint, LibraryState, SideGeo, NoticeState, InstallState, InstallStep, InstallSegment, PreinstallState, PreinstallNeed, SettingsState, KnobEdge, ScreenKnobs, ControlPopupState, EditState, EditTile, WidgetProbe, WidgetState }
 
 export component Shell inherits Window {
     // A computer's window: its title and least size (windows.rs); a device's screen is its size, with neither set.
     in property <string> window-title: "Oscairn";
+    // The desktop's on-screen keyboard window (#992): this shell shows the playing keyboard alone, filling it.
+    in property <bool> piano-window;
     in property <length> least-width;
     in property <length> least-height;
     title: window-title;
@@ -240,6 +242,7 @@ export component Shell inherits Window {
     list := Part {
         list-only: root.screen == 13 && LibraryState.list-only;
         slim-footer: root.screen == 13;
+        action-on: root.screen == 13 && LibraryState.olib;
         x: root.screen == 14 ? settings.content-x - Theme.margin : root.screen == 13 ? library.x + library.content-x - Theme.margin : pane.x;
         y: root.content-top + (root.screen == 14 ? settings.content-y - Theme.margin : root.screen == 13 ? root.inset + library.content-y - Theme.margin : 0px);
         width: root.screen == 14 ? settings.content-width + 2 * Theme.margin : root.screen == 13 ? library.content-width + 2 * Theme.margin : pane.width;
@@ -347,10 +350,18 @@ export component Shell inherits Window {
             height: text-entry.inner-height;
         }
     }
-    if PianoState.open: Piano {
-        y: root.content-top;
-        width: parent.width;
-        height: parent.height - root.content-top;
+    // The playing keyboard as a drawer along the foot (#992), the screen above it still in view.
+    out property <length> piano-y: drawer.y;
+    out property <length> piano-h: drawer.height;
+    drawer := Rectangle {
+        visible: PianoState.open && !root.piano-window;
+        width: root.content-right;
+        height: min(root.content-bottom - root.content-top, 2 * Theme.margin + 3 * Theme.gap + 6 * 6px + 4 * Theme.touch); // the header, the bands, keys three touch targets tall
+        y: root.content-bottom - self.height;
+        if self.visible: Piano {
+            width: parent.width;
+            height: parent.height;
+        }
     }
     if MenuState.open: Menu {
         full: root.takes-screen(false);
@@ -365,6 +376,17 @@ export component Shell inherits Window {
         width: root.content-right;
         height: root.content-bottom - root.content-top;
     }
+    // The choices before an archive installs (#990): over everything, the top bar too, until Install or Cancel.
+    preinstall-modal := PreinstallModal {
+        visible: PreinstallState.open;
+        width: parent.width;
+        height: parent.height;
+    }
+    out property <length> preinstall-panel-y: preinstall-modal.panel-y;
+    out property <length> preinstall-panel-h: preinstall-modal.panel-h;
+    out property <length> preinstall-footer-y: preinstall-modal.footer-y;
+    out property <length> preinstall-row-h: preinstall-modal.row-h;
+    out property <length> preinstall-body-view-h: preinstall-modal.body-view-h;
     // An install job running (#986): over everything, the top bar too, until it ends.
     install-modal := InstallModal {
         visible: InstallState.open;
@@ -389,6 +411,14 @@ export component Shell inherits Window {
     out property <length> popup-y: popup.y;
     out property <length> popup-w: popup.width;
     out property <length> popup-h: popup.height;
+    if root.piano-window: Rectangle {
+        background: Theme.background;
+        TouchArea { }
+        Piano {
+            width: parent.width;
+            height: parent.height;
+        }
+    }
     if root.engine != "": Section {
         x: Theme.margin;
         y: Theme.bar-height + Theme.gap;

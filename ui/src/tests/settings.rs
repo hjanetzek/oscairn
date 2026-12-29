@@ -258,10 +258,10 @@ impl Rig {
 #[test]
 fn the_pages_are_the_profiles_tabs() {
     let r = Rig::desktop("tabs-desktop");
-    assert_eq!(tabs(r.ui()), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Installed", "Available", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "About"]);
+    assert_eq!(tabs(r.ui()), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Packages", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "About"]);
     assert_eq!(r.c.path(), ["Settings", "Appearance"]);
     let r = Rig::new("tabs-fantom", Some("fantom-07"), Fake::null());
-    assert_eq!(tabs(r.ui()), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Installed", "Available", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "Update", "About"], "Audio is there where the profile fixes the device");
+    assert_eq!(tabs(r.ui()), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Packages", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "Update", "About"], "Audio is there where the profile fixes the device");
     for id in ["ignite", "imx8mm-evk", "kick", "modx-m", "qemu-aarch64"] {
         let r = Rig::new(&format!("tabs-{id}"), Some(id), Fake::new());
         assert!(tabs(r.ui()).contains(&"Audio".to_string()), "{id} leaves the device to the engine: it has the page");
@@ -594,7 +594,7 @@ fn choosing_a_start_page_keeps_it() {
     r.act(Action::Confirm(None));
     assert_eq!(r.c.path(), ["Settings", "Start"]);
     r.act(Action::Move { pane: None, by: (last - start_at + 1) as i32 });
-    assert_eq!(labels(r.ui()), ["Opens to", "Control popup"]);
+    assert_eq!(labels(r.ui()), ["Opens to", "Control popup", "On-screen keyboard"]);
     assert_eq!(value_of(r.ui(), "Opens to"), "Home ›", "Home the default");
     r.press_row("Opens to");
     assert_eq!(r.menu_labels(), ("Start".to_string(), ["Home", "Setlist", "Performance", "Library"].map(String::from).to_vec()));

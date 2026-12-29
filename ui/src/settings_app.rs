@@ -19,7 +19,6 @@ use crate::settings_audio::Audio;
 use crate::browser::{Browser, Nav};
 use crate::client::{Error, BUSY};
 use crate::settings_controllers::Controllers;
-use crate::settings_installed::Installed;
 use crate::settings_available::Available;
 use crate::settings_backup::Backup;
 use crate::settings_keys::{About, Keys};
@@ -46,8 +45,7 @@ pub enum Id {
     Audio,
     Link,
     Repositories,
-    Installed,
-    Available,
+    Packages,
     Plugins,
     Keys,
     Backup,
@@ -60,7 +58,7 @@ pub enum Id {
 
 impl Id {
     /// In the order the tabs show them: what a player changes most first.
-    pub const ALL: [Id; 16] = [Id::Appearance, Id::TopBar, Id::Controllers, Id::Audio, Id::Link, Id::Repositories, Id::Installed, Id::Available, Id::Plugins, Id::Keys, Id::Backup, Id::Apps, Id::Start, Id::Diagnostics, Id::Update, Id::About];
+    pub const ALL: [Id; 15] = [Id::Appearance, Id::TopBar, Id::Controllers, Id::Audio, Id::Link, Id::Repositories, Id::Packages, Id::Plugins, Id::Keys, Id::Backup, Id::Apps, Id::Start, Id::Diagnostics, Id::Update, Id::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -70,8 +68,7 @@ impl Id {
             Id::Audio => "Audio",
             Id::Link => "Ableton Link",
             Id::Repositories => "Package repositories",
-            Id::Installed => "Installed",
-            Id::Available => "Available",
+            Id::Packages => "Packages",
             Id::Plugins => "Plugins",
             Id::Keys => "Signing keys",
             Id::Backup => "Backup",
@@ -101,7 +98,6 @@ pub enum Step {
     Link(crate::settings_link::Step),
     Controllers(crate::settings_controllers::Step),
     Repos(crate::settings_repos::Step),
-    Installed(crate::settings_installed::Step),
     Available(crate::settings_available::Step),
     Plugins(crate::settings_plugins::Step),
     Keys(crate::settings_keys::Step),
@@ -128,8 +124,10 @@ pub struct Send {
 /// Another page a page goes to.
 pub enum Go {
     Page(Id),
-    /// The Available page, installing this under this name.
+    /// The Packages page, installing this under this name.
     Install(Box<crate::library::InstallCtx>, String),
+    /// The Library's Package Manager, on this view (#991).
+    Manager(usize),
 }
 
 /// Work of the Diagnostics page off the UI thread: files read and written.
@@ -156,6 +154,8 @@ pub struct Ctx {
     pub shortcuts: Option<Vec<&'static str>>,
     /// The control popup turned on or off (the Start page's switch, issue #513), to show now.
     pub popup: Option<bool>,
+    /// The on-screen keyboard offered or not (the Start page's switch, #992), to show now.
+    pub screen_keys: Option<bool>,
     /// The person's Tab placement chosen (the Appearance page), to show now.
     pub placement: Option<crate::TabPlacement>,
     /// The last status the shell saw, so a page opened after it (the status does not repeat) still reads the MIDI outputs.
@@ -286,8 +286,9 @@ pub struct Screen {
     link: crate::settings_link::Link,
     start: Start,
     repos: Repositories,
-    installed: Installed,
     available: Available,
+    /// The Package Manager asked for, on this view.
+    manager: Option<usize>,
     plugins: Plugins,
     keys: Keys,
     backup: Backup,
@@ -317,10 +318,10 @@ impl Screen {
             controllers: Controllers::default(),
             audio: Audio::default(),
             link: Default::default(),
-            start: Start::new(config),
+            start: Start::new(config, profile.on_screen_keyboard),
             repos: Repositories::default(),
-            installed: Installed::default(),
             available: Available::default(),
+            manager: None,
             plugins: Plugins::default(),
             keys: Keys::default(),
             backup: Backup::new(&profile.id),
@@ -392,8 +393,7 @@ impl Screen {
             Id::Audio => &self.audio,
             Id::Link => &self.link,
             Id::Repositories => &self.repos,
-            Id::Installed => &self.installed,
-            Id::Available => &self.available,
+            Id::Packages => &self.available,
             Id::Plugins => &self.plugins,
             Id::Keys => &self.keys,
             Id::Backup => &self.backup,
@@ -414,8 +414,7 @@ impl Screen {
             Id::Audio => f(&mut self.audio, &mut self.ctx),
             Id::Link => f(&mut self.link, &mut self.ctx),
             Id::Repositories => f(&mut self.repos, &mut self.ctx),
-            Id::Installed => f(&mut self.installed, &mut self.ctx),
-            Id::Available => f(&mut self.available, &mut self.ctx),
+            Id::Packages => f(&mut self.available, &mut self.ctx),
             Id::Plugins => f(&mut self.plugins, &mut self.ctx),
             Id::Keys => f(&mut self.keys, &mut self.ctx),
             Id::Backup => f(&mut self.backup, &mut self.ctx),
@@ -450,7 +449,7 @@ impl Screen {
                 }
             }
             Some(Go::Install(install, name)) => {
-                if let Some(at) = self.pages.iter().position(|p| *p == Id::Available) {
+                if let Some(at) = self.pages.iter().position(|p| *p == Id::Packages) {
                     self.at = at;
                     self.tab_at = None;
                     self.b.reset_cursor();
@@ -458,6 +457,7 @@ impl Screen {
                     self.take_up();
                 }
             }
+            Some(Go::Manager(view)) => self.manager = Some(view),
             None => {}
         }
     }
@@ -466,6 +466,11 @@ impl Screen {
     /// theme in the window runs the screens' handlers, which the shell cannot be inside of.
     pub fn take_look(&mut self) -> (Option<crate::theme::Loaded>, Option<MeterSettings>, Option<bool>, Option<crate::TabPlacement>) {
         (self.ctx.theme.take(), self.ctx.meters.take(), self.ctx.popup.take(), self.ctx.placement.take())
+    }
+
+    /// The on-screen keyboard's switch turned over, to show.
+    pub fn take_screen_keys(&mut self) -> Option<bool> {
+        self.ctx.screen_keys.take()
     }
 
     /// The top bar's shortcuts chosen, to show.
@@ -524,6 +529,28 @@ impl Screen {
     /// Whether the profile has page `id`.
     pub fn has(&self, id: Id) -> bool {
         self.pages.contains(&id)
+    }
+
+    /// An install as the Plugins page brings one (`Go::Install`), for the tests of the Packages page's installs.
+    #[cfg(test)]
+    pub fn bring(&mut self, install: crate::library::InstallCtx, name: &str) {
+        self.ctx.go = Some(Go::Install(Box::new(install), name.into()));
+        self.take_up();
+        self.show();
+    }
+
+    /// The Library's Package Manager asked for, on a view: the shell opens it.
+    pub fn take_manager(&mut self) -> Option<usize> {
+        self.manager.take()
+    }
+
+    /// The Package repositories page, its Add... asked at once (the Package Manager's "+ Add repository...").
+    pub fn open_repositories(&mut self, add: bool) -> Outcome {
+        self.open_page(Id::Repositories);
+        if add && self.pages[self.at] == Id::Repositories {
+            return self.tool(0);
+        }
+        Outcome::Stay
     }
 
     pub fn open_page(&mut self, id: Id) {
@@ -803,7 +830,6 @@ impl Screen {
             Step::Link(s) => self.link.reply(s, result, &mut self.ctx),
             Step::Controllers(s) => self.controllers.reply(s, result, &mut self.ctx),
             Step::Repos(s) => self.repos.reply(s, result, &mut self.ctx),
-            Step::Installed(s) => self.installed.reply(s, result, &mut self.ctx),
             Step::Available(s) => self.available.reply(s, result, &mut self.ctx),
             Step::Plugins(s) => self.plugins.reply(s, result, &mut self.ctx),
             Step::Keys(s) => self.keys.reply(s, result, &mut self.ctx),
@@ -824,7 +850,7 @@ mod tests {
     #[test]
     fn the_pages_are_the_tabs_each_its_own_title() {
         let titles: Vec<&'static str> = Id::ALL.iter().map(|&id| id.title()).collect();
-        assert_eq!(titles, ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Installed", "Available", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "Update", "About"]);
+        assert_eq!(titles, ["Appearance", "Top bar", "MIDI controllers", "Audio", "Ableton Link", "Package repositories", "Packages", "Plugins", "Signing keys", "Backup", "Apps", "Start", "Diagnostics", "Update", "About"]);
         let mut sorted = titles.clone();
         sorted.sort_unstable();
         sorted.dedup();
