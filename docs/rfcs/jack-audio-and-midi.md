@@ -50,8 +50,19 @@ Builds on:
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
 - [ ] 5. Oscairn as zynthian's main engine, the whole Performance as one chain (zynthian-ui),
       checked by its scenario tests in a VM
-- [ ] 6. Parameter modulation from the host: the TPI of clapjack and zynthian, read by the engine (proposed,
-      [below](#parameter-modulation-from-the-host-proposed-2026-12-29); to discuss)
+- [x] 6. Parameter modulation from the host: the TPI of clapjack and zynthian, read by the engine
+      ([below](#parameter-modulation-from-the-host-proposed-2026-12-29))
+  - built 2026-12-29 (the owner's go after the reviews): `hosts/audio/rust/src/tpi.rs` (the area, `--automation-fd`,
+    read in the audio callback every cycle at the records' frames, `reader_alive`, `n_targets` 4096), the JACK
+    client's `order` port and each block's JACK time for frame-stamped records; `GraphAudio::automate` (glides of a
+    record's duration and start, log, modulation glides), the targets' table, `automation.target`/`release`/`base`,
+    `automation.dropped`, the base held in the plugin while a document is written, no `params.changed` echo,
+    `params.list`'s `logarithmic` (LV2) and `modulatable`, status and the `automation` capability. Tested: tpi.rs's
+    reader, the graph's records, tests/automation.rs (each shown failing), and the engine with a writer of its own:
+    Basic Synth's Level `SET` to 0, `RAMP` back, `MOD` down, `RELEASE` heard on its part's meter.
+  - open: the base is in the plugin while a save writes it (audible for that moment); RFC 0002's lane modulation
+    and a TPI offset on one parameter are not summed (the last wins); `params.get` does not learn automated values;
+    a `RAMP` replacing a glide mid-block drops that glide's earlier points; the descriptor over the socket.
 
 ## Problem
 
@@ -308,8 +319,11 @@ at once.
 
 ## Parameter modulation from the host (proposed, 2026-12-29)
 
-To discuss with zynthian's modulation side (zynthian-oscairn, and the session that supervised zynmod). Nothing of
-it is built.
+To discuss with zynthian's modulation side (zynthian-oscairn, and the session that supervised zynmod). The engine's
+side is being built: the graph's audio-thread entry point (`GraphAudio::automate`, `core/engine/rust/src/graph/automation.rs`),
+the targets, bases and drops (`core/control/rust/src/session/automation.rs`, `SessionAudio::automate`), `automation.target`,
+`automation.release`, `automation.base`, `automation.dropped` and `session.status`'s `automation`
+([control protocol](../control-protocol.md)), `params.list`'s `logarithmic` and `modulatable`; the host's TPI reader next.
 
 ### What there is
 

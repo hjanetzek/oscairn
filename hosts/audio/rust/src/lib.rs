@@ -52,6 +52,8 @@ pub mod midi_stream;
 pub mod null_backend;
 #[cfg(feature = "host")]
 pub mod port_midi;
+#[cfg(all(feature = "host", unix))]
+pub mod tpi;
 pub mod preinstalled_folder;
 pub mod profile;
 pub mod raw_midi;

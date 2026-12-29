@@ -17,6 +17,7 @@ pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock 
   [--audio jack [--jack-name NAME] [--jack-connect physical|none] [--jack-system-midi on|off] [--jack-parts N]] (a JACK client: audio ports in_N, out_N, MIDI midi_in, midi_out, and N part slots, 16 by default; built with OSCAIRN_JACK)
   [--startup-performance] (the startup Performance, not the one last open)
   [--new-performance] (an empty Performance, silent until one is loaded, not the one last open)
+  [--automation-fd N] (a TPI area's descriptor: timed parameter values and modulation from the host, as jalv's)
   [--play] (the startup Performance, its sequencer playing)
   [--standalone FILE [--standalone-id ID]] (the Oscairn-shell standalone: one part playing that plugin, ID in a file of several)
 Channel indices are zero-based; list order defines logical graph channels.";
@@ -48,6 +49,10 @@ impl Options {
                 "--managed" => o.managed = true,
                 "--startup-performance" => o.startup = true,
                 "--new-performance" => o.new = true,
+                "--automation-fd" => {
+                    let fd = value()?;
+                    o.audio.automation_fd = fd.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(|| format!("--automation-fd takes a descriptor number: {fd}"))?;
+                }
                 "--play" => o.play = true,
                 "--help" => return Ok(None),
                 "--socket" => o.socket = value()?,

@@ -61,6 +61,9 @@ pub struct PortMidi {
     sources: [AtomicU8; PORTS],
     /// Each output port's bit among the engine's MIDI outputs, 0 while it is not open.
     bits: [AtomicU64; PORTS],
+    /// RFC jack (draft), modulation from the host: the backend's time of the block about to play, for the TPI reader.
+    #[cfg(unix)]
+    pub clock: crate::tpi::CycleClock,
 }
 
 impl Default for PortMidi {
@@ -71,6 +74,8 @@ impl Default for PortMidi {
             output: Ring::new(1024),
             sources: std::array::from_fn(|_| AtomicU8::new(0)),
             bits: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(unix)]
+            clock: crate::tpi::CycleClock::default(),
         }
     }
 }

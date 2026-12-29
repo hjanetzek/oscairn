@@ -304,7 +304,8 @@ fn jack_backend(config: &AudioConfiguration, player: &Player) -> Backend {
     {
         let ports = player.shared.ports.clone();
         let (part_pairs, parts) = (config.part_pairs, Arc::default());
-        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports, part_pairs, parts };
+        let order_port = config.automation_fd >= 0;
+        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports, part_pairs, parts, order_port };
         if jack.available() {
             return Backend::Jack(jack);
         }

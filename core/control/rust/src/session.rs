@@ -73,6 +73,9 @@ mod undo;
 mod drivenbymoss;
 mod versions;
 mod workers;
+mod automation;
+pub use automation::{AutomationAttached, AutomationDrops, AutomationStatus, AUTOMATION_VERSION};
+pub use oscairn_engine_core::graph::{AutomateResult, AutomationKind, AUTOMATION_TARGETS};
 pub use workers::{EngineTiming, InstanceTiming, Lost, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub(crate) use assets::store as asset_store;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
@@ -851,6 +854,7 @@ pub struct Session {
     hosts: hosts::Hosts,
     workers: workers::State, // plugins in workers: the load guard, engine.timing's counts at its last reset
     part_ports: part_ports::State, // the host's pool of a part's own ports and who holds each (RFC jack, draft)
+    automation: automation::State, // the parameters registered as automation targets (RFC jack, draft)
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -1205,6 +1209,7 @@ impl Session {
             hosts: hosts::Hosts::default(),
             workers: workers::State::new(),
             part_ports: Default::default(),
+            automation: Default::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.performance.usb_level = performance::saved_usb_level();
@@ -1361,7 +1366,10 @@ impl Session {
         // Saved in a folder beside it, on the drive before it takes its name.
         let bundle = oscairn_clap_host::state::Bundle::new(directory)?;
         let whole = bundle.temporary.join("whole");
-        host.save_state(&whole.to_string_lossy())?;
+        let held = self.hold_bases(node); // automated parameters save their bases
+        let saved = host.save_state(&whole.to_string_lossy());
+        self.restore_bases(node, held);
+        saved?;
         crate::files::versions::sync_tree(&whole);
         bundle.publish_folder(&whole)?;
         crate::files::versions::sync_path(std::path::Path::new(directory).parent().unwrap_or(std::path::Path::new("")));
@@ -1996,6 +2004,7 @@ impl Session {
         }
         self.record(); // the edits up to a commit are one step
         self.reconcile_part_ports();
+        self.reconcile_automation();
         Ok(())
     }
     /// Whether there are edits since the last commit.
@@ -2047,6 +2056,7 @@ impl Session {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
         self.reconcile_part_ports(); // a part gone by any way lets its own ports go
+        self.reconcile_automation(); // and an automation target its node
         self.advance_scenes()?;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
@@ -2083,7 +2093,10 @@ impl Session {
                 if h.type_ == CLAP_EVENT_PARAM_VALUE {
                     let p: clap_event_param_value = event.get();
                     if p.note_id == -1 && p.port_index == -1 && p.channel == -1 && p.key == -1 && self.has_parameter(node, p.param_id) {
-                        self.publish(ChangeKind::Value, node, p.param_id, p.value, true);
+                        // A value automation drives is its records', no change for clients (RFC jack, draft: no echo).
+                        if !self.automation_echo(node, p.param_id) {
+                            self.publish(ChangeKind::Value, node, p.param_id, p.value, true);
+                        }
                         let before = self.observed.insert((node, p.param_id), p.value);
                         if self.glides.held.contains(&(node, p.param_id)) {
                             self.edited_in_window(node, p.param_id, before.unwrap_or(p.value), p.value)?;
@@ -2114,7 +2127,7 @@ impl Session {
                 if self.gliding_to(node, param).is_some() {
                     continue; // on its way
                 }
-                if self.observed.insert((node, param), value) != Some(value) {
+                if self.observed.insert((node, param), value) != Some(value) && !self.automation_echo(node, param) {
                     self.publish(ChangeKind::Value, node, param, value, true);
                 }
             }

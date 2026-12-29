@@ -520,6 +520,14 @@
         "stepped": {
           "type": "boolean"
         },
+        "logarithmic": {
+          "type": "boolean",
+          "description": "Its values best move along a logarithmic curve (an LV2 port's pprops:logarithmic); CLAP declares none"
+        },
+        "modulatable": {
+          "type": "boolean",
+          "description": "CLAP_PARAM_IS_MODULATABLE: it takes modulation, an offset around its value; false for LV2"
+        },
         "flags": {
           "type": "integer",
           "minimum": 0,
@@ -1040,6 +1048,54 @@
             "method",
             "params"
           ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.target" },
+            "params": {
+              "type": "object",
+              "properties": { "node": { "$ref": "#/$defs/Node" }, "param": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
+              "required": ["node", "param"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.release" },
+            "params": {
+              "type": "object",
+              "properties": { "target": { "type": "integer", "minimum": 0, "maximum": 4095 } },
+              "required": ["target"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.base" },
+            "params": {
+              "type": "object",
+              "properties": { "target": { "type": "integer", "minimum": 0, "maximum": 4095 }, "value": { "type": "number" } },
+              "required": ["target", "value"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
           "additionalProperties": true
         },
         {
@@ -11553,6 +11609,24 @@
         {
           "type": "object",
           "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "method": { "const": "automation.dropped", "description": "Automation targets dropped, their node or parameter gone (RFC jack, draft)" },
+            "params": {
+              "type": "object",
+              "properties": {
+                "targets": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 4095 }, "maxItems": 4096 },
+                "lost": { "const": true }
+              },
+              "required": ["targets"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "jsonrpc": {
               "const": "2.0"
             },
@@ -11604,6 +11678,20 @@
     "SessionStatus": {
       "type": "object",
       "properties": {
+        "automation": {
+          "type": "object",
+          "description": "The host's timed parameter input (RFC jack, draft): its TPI version, the targets registered, whether an area is attached, the records refused (invalid, past a block's room) and the JACK port a renderer connects its order output to",
+          "properties": {
+            "version": { "type": "integer", "minimum": 1 },
+            "targets": { "type": "integer", "minimum": 0, "maximum": 4096 },
+            "attached": { "type": "boolean" },
+            "invalid": { "type": "integer", "minimum": 0 },
+            "full": { "type": "integer", "minimum": 0 },
+            "orderPort": { "type": "string", "minLength": 1 }
+          },
+          "required": ["version", "targets", "attached", "invalid", "full"],
+          "additionalProperties": false
+        },
         "partPorts": {
           "type": "object",
           "description": "The pool of a part's own ports (parts.jack): its slots and how many are free; absent on an engine with none",
