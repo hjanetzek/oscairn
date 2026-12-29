@@ -161,7 +161,9 @@ request members.
 | `graph.map` | `from`, `lane`, `to`, `param` | `{"accepted":true}` |
 | `graph.unmap` | `from`, `lane` | `{"accepted":true}` |
 | `graph.commit` | omitted or `{}` | new `revision` |
-| `parts.add` | optional `name`, `input` (`{"kind":"notes"\|"audio"\|"none","port":N}`, default notes) and `output` port; a name is at most 256 bytes and a Performance has at most 256 parts. Or, in place of `input` and `output` (refused with either), `jack`: the part's own ports, `{"midiIn":name,"outputs":[left,right]}`, as `parts.jack` takes them | numeric `part`; with `jack`, also `"jack":{"port","midiIn"}` as `parts.jack` answers |
+| `parts.add` | optional `name`, `input` (`{"kind":"notes"\|"audio"\|"none","port":N}`, default notes) and `output` port; a name is at most 256 bytes and a Performance has at most 256 parts. Or, in place of `input` and `output` (refused with either), `jack`: the part's own ports, `{"midiIn":name,"outputs":[left,right]}`, as `parts.jack` takes them. And `stateFile`: a file `parts.state` wrote, the new part playing its Sound, with `jack` or `input`/`output` as above, named `name` or else the Sound's name; all or nothing ([Sounds](#sounds)) | numeric `part`; with `jack`, also `"jack":{"port","midiIn"}` as `parts.jack` answers |
+| `parts.state` | `part`, `file` | `{file, bytes, part, name}`: the part alone as a Sound, packed into a new file, in no library ([Sounds](#sounds)) |
+| `parts.loadState` | `part`, `stateFile` | `{"accepted":true,"flagged":[…]}`: the file's Sound in place of the part's chain, as `parts.loadSound` loads one ([Sounds](#sounds)) |
 | `parts.remove` | `part` | `{"accepted":true}` |
 | `parts.insert` | `part`, `index`, `node`; optional `split` and `lane` for a lane's chain | `{"accepted":true}` |
 | `parts.removeNode` | `part`, `node`, wherever it is in the part | `{"accepted":true}` |
@@ -969,8 +971,8 @@ app"): `performance.save`, `.load`, `.prepare`, `.warmth`, `.contents`, `.import
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
 `graph.add`, `graph.replace`, a `path` value in `properties.set` and a folder's path as an
 `address` in `packages.setDeviceRepositories`' `repositories`. Nor may an app take a Performance's state or open one
-(`performance.state`, `performance.load`'s `state`: "takes or gives no Performance state to an app"), as it may save or load
-no folder of its own. Nor may an app give
+(`performance.state`, `performance.load`'s `state` and `stateFile`: "takes or gives no Performance state to an app"), nor a
+part's (`parts.state`, `parts.loadState`, `parts.add`'s `stateFile`), as it may save or load no folder of its own. Nor may an app give
 `packages.install` `replace: true`: replacing what is installed is the user's choice. Allowed are a Performance's
 or Sound's folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that
 read one, and a repository's `https://` or `http://` address. Items are named by their store
@@ -1570,6 +1572,25 @@ fader or name in the Performance, nor wires to or from the rest of the graph.
   under `budget.estimate`). With a budget that has no room for both, tails still ringing from
   earlier changes fade out in 150 ms, then the old chain, with a notice in `session.status`.
   It is one step to undo, and refused while graph edits are staged. Loading it again when the library has a newer revision is Update from library.
+- `parts.state` takes `{part,file}` and returns `{"file":PATH,"bytes":N,"part":ID,"name":NAME}`: the part alone, as one
+  file a client keeps (zynthian's engine, a chain's state in its snapshot). The engine writes the part as `parts.saveSound`
+  writes a Sound (`sound.json` and its nodes; a part from a library Sound keeps that Sound's ID and revision, as
+  `parts.exportSound` does) into a folder of the moment private to its user, packs it as `performance.state {file}` packs a
+  Performance (`OSPF`, [Performance persistence](#performance-persistence)) into `file`, a new file (one that exists is
+  refused, -32005, and stays as it was), and removes the folder. `name` is the Sound's: the part's name, or its library
+  Sound's. Nothing of what is open changes: not the part (its `from` included), not `unsaved`, not the library. Refused
+  (-32005) while graph edits are staged or parameter edits are pending.
+- `parts.loadState` takes `{part,stateFile}` and loads the file's Sound into the part as `parts.loadSound` loads a library
+  Sound (above: the part keeps its input, output, sends, fader, solo and its own ports; its controls are the Sound's; held
+  notes play on through the old chain; one undo step), returning the same `{"accepted":true,"flagged":[…]}`. The part takes
+  the Sound's name, and `from` names the Sound's ID, whether or not the library has it. `parts.add {stateFile}` (with
+  `name`, and `jack` or `input`/`output`) adds a part playing it in one call and one undo step: a file refused adds no part
+  and opens no ports, and a Sound that does not load takes the part and its ports away again. The file is unpacked into a
+  folder of the moment private to the engine's user, removed once the Sound is read (its plugins hold their states then;
+  the file itself is the client's). It is input from outside, refused whole (-32005) before anything changes as a
+  Performance's `stateFile` is (at most 256 MiB, 65,536 files, every path inside its folder, cut short or past its end,
+  not `OSPF` version 1), and when it holds no `sound.json` (a Performance's state is not a part's). Neither, nor
+  `parts.add`'s `stateFile`, is open to apps (-32008, "takes or gives no part's state to an app").
 - Each part in `graph.get` has `from`: `{sound,revision,name,modified}` or `null`.
   `modified` turns true when an undoable step changes the part's chain, splits, plugins, the
   wires and mappings inside it or its own controls, or a parameter of one of its plugins (as

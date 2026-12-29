@@ -6252,6 +6252,86 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
+              "const": "parts.state",
+              "description": "The part alone as a Sound, packed (OSPF) into a new file, in no library; nothing of what is open changes"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4294967295
+                },
+                "file": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "part",
+                "file"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "parts.loadState",
+              "description": "The Sound in a file parts.state wrote in place of the part's chain, as parts.loadSound loads a library Sound"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4294967295
+                },
+                "stateFile": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "part",
+                "stateFile"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
               "const": "parts.loadSound"
             },
             "params": {
@@ -6836,6 +6916,11 @@
                 "jack": {
                   "$ref": "#/$defs/PartPortNames",
                   "description": "The part's own ports (RFC jack, draft), in place of input and output (refused with either)"
+                },
+                "stateFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A file parts.state wrote: the new part plays its Sound, named name or else the Sound's name; all or nothing"
                 },
                 "input": {
                   "type": "object",
@@ -10521,6 +10606,9 @@
                   "$ref": "#/$defs/PerformanceState"
                 },
                 {
+                  "$ref": "#/$defs/PartState"
+                },
+                {
                   "$ref": "#/$defs/PartResult"
                 },
                 {
@@ -12142,6 +12230,33 @@
       },
       "required": [
         "loaded"
+      ],
+      "additionalProperties": false
+    },
+    "PartState": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "part": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "bytes",
+        "part",
+        "name"
       ],
       "additionalProperties": false
     },
