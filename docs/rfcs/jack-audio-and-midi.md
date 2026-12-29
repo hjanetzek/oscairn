@@ -276,12 +276,14 @@ What is missing, in the order a chain per part needs it:
    `port_routes_follow_the_channel_rules_and_each_sources_mix`: stereo to four channels needs an
    explicit choice); whether a Performance's own wire should play the first pair of a wider device
    port is a design question for upstream.
-3. **A part's state as one text.** `performance.state` (built 2026-12-29) is the whole
-   Performance; a chain's snapshot needs a part alone, without a library folder: a `parts.state`
-   and a `parts.loadSound` that takes `{part,state}`, the same pack and limits, in the same two
-   forms as the Performance's: the text over the socket, and a file for large states
-   (`performance.state {file}` / `performance.load {stateFile}`, as a request is at most 64 KiB and
-   a reply 1 MiB).
+3. **A part's state as one file** (built 2026-12-29, a4b46ce69). `performance.state` is the whole
+   Performance; a chain's snapshot needs a part alone, without a library folder. `parts.state
+   {part,file}` writes the part as a Sound, packed as a Performance's state is, into a new file,
+   changing nothing open and nothing in the library; `parts.loadState {part,stateFile}` replaces a
+   part's chain as `parts.loadSound` does (input, output, fader and slot kept), and `parts.add`'s
+   `stateFile` adds a part from one, with `jack` too, so a chain is rebuilt in one call. A file
+   only, no text form: a request is at most 64 KiB over the socket. Tests:
+   `core/control/rust/tests/part_state.rs`.
 4. **One owner of the part list.** zynthian adds, removes and orders the parts; Oscairn's own UI
    does not edit them meanwhile (a mode the engine class sets, or Oscairn's shell not run), and a
    snapshot restores the chains and their parts in one step: a `performance.load {state}` for the
