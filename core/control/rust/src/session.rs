@@ -384,6 +384,7 @@ struct Shared {
     // The note queue: one producer (the control thread), one consumer (the audio thread); each event as its words.
     notes: Box<[[AtomicU64; 8]]>,
     note_sources: Box<[AtomicU8]>,
+    note_targets: Box<[AtomicU32]>,
     note_head: AtomicU64,
     note_tail: AtomicU64,
     panic: AtomicBool,
@@ -394,6 +395,7 @@ struct Shared {
     block_frames: AtomicU32, // the audio thread's last block (Session::blockFrames_)
     pause_held: AtomicBool,   // Session::pause_ (AudioPause): control thread wants whole callbacks paused
     pause_inside: AtomicBool, // audio thread is currently inside SessionAudio::process_with
+    install_pauses: AtomicU32, // package install pauses held (#986): every block is silent while any is
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
@@ -403,6 +405,7 @@ struct Shared {
     gone_sources: AtomicU64, // inputs that went away, which the next block takes: their wheels go back to rest
     // Keyboard octave/transpose (#982): the combined shift in semitones, written by the control thread.
     note_shift: AtomicI8,
+    unshifted: AtomicU64, // apps' own sources (#985), a bit each: Octave/Transpose leaves them alone
     // The keys held on each source (Session::heldKeys_), two words a source: the audio thread's holdKeys writes them.
     held_keys: [AtomicU64; MAX_SOURCES * 2],
     /// Each source's pedals down (CC 64, 66, 67), a bit a channel: what a source that goes away is made to let go.
@@ -432,6 +435,28 @@ impl PauseHold {
 impl Drop for PauseHold {
     fn drop(&mut self) {
         self.shared.pause_held.store(false, SeqCst);
+    }
+}
+
+/// Audio paused while a package install job runs (#986): held notes are let go, and every block is silent until every
+/// one held drops. The job and its thread each hold one, so a thread that ends or panics, or a cancel, lets the audio go.
+/// Unlike `PauseHold` it never waits for the audio thread, and a `PauseHold` taken during the install leaves it in place.
+pub(super) struct InstallPause {
+    shared: Arc<Shared>,
+}
+
+impl InstallPause {
+    fn new(shared: Arc<Shared>) -> Self {
+        if shared.install_pauses.fetch_add(1, SeqCst) == 0 {
+            all_notes_off(&shared);
+        }
+        Self { shared }
+    }
+}
+
+impl Drop for InstallPause {
+    fn drop(&mut self) {
+        self.shared.install_pauses.fetch_sub(1, SeqCst);
     }
 }
 
@@ -838,6 +863,7 @@ pub struct SessionAudio {
     ramp_taken: u32,
     merged: Box<[Event]>,
     merged_sources: Box<[u8]>,
+    merged_targets: Box<[u32]>,
     // fold_pressure's: each channel's keys' pressure, and the channel pressure last sent.
     key_pressure: [[u8; 128]; 16],
     pressure_sent: [u8; 16],
@@ -983,6 +1009,7 @@ impl Session {
             status_bar: [AtomicF64::new(0.0), AtomicF64::new(4.0)],
             notes: (0..NOTE_QUEUE).map(|_| Default::default()).collect(),
             note_sources: (0..NOTE_QUEUE).map(|_| AtomicU8::new(0)).collect(),
+            note_targets: (0..NOTE_QUEUE).map(|_| AtomicU32::new(0)).collect(),
             note_head: AtomicU64::new(0),
             note_tail: AtomicU64::new(0),
             panic: AtomicBool::new(false),
@@ -993,12 +1020,14 @@ impl Session {
             block_frames: AtomicU32::new(0),
             pause_held: AtomicBool::new(false),
             pause_inside: AtomicBool::new(false),
+            install_pauses: AtomicU32::new(0),
             poly_aftertouch: AtomicBool::new(true),
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
             gone_sources: AtomicU64::new(0),
             note_shift: AtomicI8::new(0),
+            unshifted: AtomicU64::new(0),
             held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             held_pedals: std::array::from_fn(|_| AtomicU64::new(0)),
             live_input: live_input::LiveInput::new(),
@@ -1022,6 +1051,7 @@ impl Session {
             ramp_taken: 0,
             merged: vec![Event::default(); capacity].into_boxed_slice(),
             merged_sources: vec![0; capacity].into_boxed_slice(),
+            merged_targets: vec![0; capacity].into_boxed_slice(),
             key_pressure: [[0; 128]; 16],
             pressure_sent: [0; 16],
             midi_out: vec![MidiMessage { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
@@ -1828,6 +1858,7 @@ impl Session {
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         self.tend_residents();
         self.guard_load();
+        self.reap_package_work();
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
@@ -2235,6 +2266,10 @@ impl Session {
         set_playing(&self.shared, playing);
         self.tell_link(playing);
     }
+    /// A package install job holds the audio paused (#986).
+    pub fn install_audio_paused(&self) -> bool {
+        self.shared.install_pauses.load(SeqCst) > 0
+    }
     pub fn set_clock_source(&mut self, source: ClockSource) {
         self.shared.clock_source.store(u8::from(source == ClockSource::MidiClock), SeqCst);
     }
@@ -2420,6 +2455,18 @@ impl Session {
     }
     /// Session::note with an optional named MIDI input (session.cpp).
     pub fn note_from(&mut self, on: bool, key: i32, velocity: f64, channel: i32, input: &str) -> Result<bool, String> {
+        self.note_from_targeted(on, key, velocity, channel, input, 0)
+    }
+    /// As `note_from`, for one part only (`notes.send`'s `part`, #985; 0: every part and wire that hears the input): one
+    /// event, which only that part's connections, harmony and MIDI out from the input hear.
+    pub fn note_to_part(&mut self, on: bool, key: i32, velocity: f64, channel: i32, input: &str, part: u32) -> Result<bool, String> {
+        if part != 0 && !self.wires.iter().any(|w| w.owner == WireOwner::Part && w.part == part && w.from == GRAPH_INPUT && w.kind == WireKind::Notes) {
+            return Err("that part takes no notes from the input".into());
+        }
+        self.note_from_targeted(on, key, velocity, channel, input, part)
+    }
+    /// As `note_from`, the note for one part's connections from the input only (0: all of them).
+    fn note_from_targeted(&mut self, on: bool, key: i32, velocity: f64, channel: i32, input: &str, target: u32) -> Result<bool, String> {
         if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("invalid note key, channel or velocity".into());
         }
@@ -2433,7 +2480,7 @@ impl Session {
         } else {
             UNTAGGED_SOURCE // gone since its note on: the release reaches every zone
         };
-        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), source))
+        Ok(self.enqueue_targeted(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), source, target))
     }
     /// MIDI inputs that went away (a controller unplugged mid-song) let go of the keys and pedals they held: their own
     /// releases will never come. A queue too full for them panics the input, which releases as well.
@@ -2451,7 +2498,39 @@ impl Session {
             }
         }
     }
+    /// An app's named virtual MIDI source (`apps.registerSource`, #985): a source number of its own, counted down from 63
+    /// so the host's inputs, numbered up from 1, keep theirs. Listed with the MIDI inputs, so parts' rules can choose it.
+    pub fn register_app_source(&mut self, name: &str) -> Result<u8, String> {
+        parts::check_name("an app's MIDI source", name)?;
+        if name.is_empty() {
+            return Err("an app's MIDI source needs a name".into());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("an app's MIDI source's name has no control characters".into());
+        }
+        if self.midi_inputs.iter().any(|e| e.name == name) {
+            return Err(format!("a MIDI input named {name} is already there"));
+        }
+        let used = self.midi_inputs.iter().filter(|e| usize::from(e.source) < MAX_SOURCES).fold(0u64, |m, e| m | 1 << e.source);
+        let id = (1..MAX_SOURCES as u8).rev().find(|&i| used >> i & 1 == 0).ok_or("no MIDI source number is free")?;
+        let mut inputs = self.midi_inputs.clone();
+        inputs.push(parts::MidiEndpoint { kind: parts::EndpointKind::App, source: id, name: name.into(), port: 0 });
+        self.replace_midi_inputs(inputs);
+        Ok(id)
+    }
+    /// Whether a MIDI input of that name is an app's own source (#985).
+    pub fn is_app_source(&self, name: &str) -> bool {
+        self.midi_inputs.iter().any(|e| e.kind == parts::EndpointKind::App && e.name == name)
+    }
+    /// An app's sources gone (it disconnected or crashed): the keys and pedals they held let go, as an input unplugged.
+    pub fn unregister_app_sources(&mut self, names: &[String]) {
+        let inputs = self.midi_inputs.iter().filter(|e| !(e.kind == parts::EndpointKind::App && names.contains(&e.name))).cloned().collect();
+        self.replace_midi_inputs(inputs);
+    }
     fn enqueue(&mut self, event: &Event, source: u8) -> bool {
+        self.enqueue_targeted(event, source, 0)
+    }
+    fn enqueue_targeted(&mut self, event: &Event, source: u8, target: u32) -> bool {
         let s = &self.shared;
         let head = s.note_head.load(Relaxed);
         if head - s.note_tail.load(Acquire) == NOTE_QUEUE as u64 {
@@ -2460,11 +2539,12 @@ impl Session {
             return false;
         }
         let at = (head % NOTE_QUEUE as u64) as usize;
-        if let (Some(slot), Some(src)) = (s.notes.get(at), s.note_sources.get(at)) {
+        if let (Some(slot), Some(src), Some(tgt)) = (s.notes.get(at), s.note_sources.get(at), s.note_targets.get(at)) {
             for (word, bytes) in slot.iter().zip(event.0.chunks_exact(8)) {
                 word.store(u64::from_ne_bytes(bytes.try_into().unwrap_or_default()), Relaxed);
             }
             src.store(source, Relaxed);
+            tgt.store(target, Relaxed);
         }
         s.note_head.store(head + 1, Release);
         true
@@ -2630,7 +2710,7 @@ fn lets_go(event: &Event) -> bool {
         return false;
     }
     let (_, [status, a, b]) = event.midi_bytes();
-    matches!((status & 0xf0, a, b), (0x80, _, _) | (0x90, _, 0) | (0xb0, 64, 0..=63))
+    matches!((status & 0xf0, a, b), (0x80, _, _) | (0x90, _, 0) | (0xb0, 64 | 66 | 67, 0..=63))
 }
 /// Session::holdKeys (audio thread): a note entering the graph from a source, on or off in that source's keys; an
 /// untagged release (its input gone) lets go of the key on every source.
@@ -2808,6 +2888,10 @@ impl SessionAudio {
             self.graph.silence(outputs, frames);
             return true; // Session::setSampleRate is reactivating the plugins.
         }
+        if self.shared.install_pauses.load(Relaxed) > 0 {
+            self.graph.silence(outputs, frames);
+            return true;
+        }
         #[cfg(test)]
         #[allow(clippy::panic)]
         if PANIC_IN_BLOCK.replace(false) {
@@ -2885,44 +2969,63 @@ impl SessionAudio {
         } else {
             while tail != head {
                 let at = (tail % NOTE_QUEUE as u64) as usize;
-                if let (Some(slot), Some(src), Some(to), Some(to_src)) =
-                    (s.notes.get(at), s.note_sources.get(at), self.merged.get_mut(count), self.merged_sources.get_mut(count))
+                if let (Some(slot), Some(src), Some(tgt), Some(to), Some(to_src), Some(to_tgt)) =
+                    (s.notes.get(at), s.note_sources.get(at), s.note_targets.get(at), self.merged.get_mut(count), self.merged_sources.get_mut(count), self.merged_targets.get_mut(count))
                 {
                     for (bytes, word) in to.0.chunks_exact_mut(8).zip(slot) {
                         bytes.copy_from_slice(&word.load(Relaxed).to_ne_bytes());
                     }
                     *to_src = src.load(Relaxed);
+                    *to_tgt = tgt.load(Relaxed);
                     count += 1;
                 }
                 tail += 1;
             }
         }
         s.note_tail.store(tail, Release);
-        self.graph.sources_gone(s.gone_sources.swap(0, AcqRel));
+        let gone = s.gone_sources.swap(0, AcqRel);
+        let from = |mask: u64, source: u8| (source as usize) < MAX_SOURCES && mask >> source & 1 != 0;
+        if gone != 0 {
+            // A source gone in the tick it played (#985): what it still had queued may not start a note nothing will release.
+            let mut kept = 0;
+            for i in 0..count {
+                let (Some(&e), Some(&source), Some(&target)) = (self.merged.get(i), self.merged_sources.get(i), self.merged_targets.get(i)) else { break };
+                if from(gone, source) && !lets_go(&e) {
+                    continue;
+                }
+                if let (Some(to), Some(to_source), Some(to_tgt)) = (self.merged.get_mut(kept), self.merged_sources.get_mut(kept), self.merged_targets.get_mut(kept)) {
+                    (*to, *to_source, *to_tgt) = (e, source, target);
+                }
+                kept += 1;
+            }
+            count = kept;
+        }
+        self.graph.sources_gone(gone);
         let ignored = s.ignored_sources.load(Acquire);
         for (i, event) in events.iter().enumerate() {
             let source = sources.get(i).copied().unwrap_or(UNTAGGED_SOURCE);
-            // A duplicate input's (RFC 0024). What lets go still passes: a key or pedal held when its input came to be
-            // ignored would never be released.
-            if (source as usize) < MAX_SOURCES && ignored >> source & 1 != 0 && !lets_go(event) {
+            // A duplicate input's (RFC 0024). What lets go still passes: a key or pedal held when its
+            // input came to be ignored would never be released.
+            if from(ignored, source) && !lets_go(event) {
                 continue;
             }
-            if let (Some(to), Some(to_source)) = (self.merged.get_mut(count), self.merged_sources.get_mut(count)) {
-                (*to, *to_source) = (*event, source);
+            if let (Some(to), Some(to_source), Some(to_tgt)) = (self.merged.get_mut(count), self.merged_sources.get_mut(count), self.merged_targets.get_mut(count)) {
+                (*to, *to_source, *to_tgt) = (*event, source, 0);
                 count += 1;
             }
         }
         // Octave/transpose (#982): the combined semitone shift, applied in the route layer after
         // zone acceptance so split boundaries stay on the physical keybed.
         self.graph.note_shift = i16::from(s.note_shift.load(Acquire));
+        self.graph.unshifted = s.unshifted.load(Acquire);
         if !s.poly_aftertouch.load(Relaxed) {
             // input.aftertouch channel, only where the Performance says so (poly is the default)
             let mut kept = 0;
             for i in 0..count {
-                let (Some(mut e), Some(&source)) = (self.merged.get(i).copied(), self.merged_sources.get(i)) else { break };
+                let (Some(mut e), Some(&source), Some(&target)) = (self.merged.get(i).copied(), self.merged_sources.get(i), self.merged_targets.get(i)) else { break };
                 if Self::fold_pressure(&mut self.key_pressure, &mut self.pressure_sent, &mut e) {
-                    if let (Some(to), Some(to_source)) = (self.merged.get_mut(kept), self.merged_sources.get_mut(kept)) {
-                        (*to, *to_source) = (e, source);
+                    if let (Some(to), Some(to_source), Some(to_tgt)) = (self.merged.get_mut(kept), self.merged_sources.get_mut(kept), self.merged_targets.get_mut(kept)) {
+                        (*to, *to_source, *to_tgt) = (e, source, target);
                     }
                     kept += 1;
                 }
@@ -2944,7 +3047,8 @@ impl SessionAudio {
         let frames_before = s.frames_processed.load(Relaxed);
         self.recorder.begin(frames_before, &t);
         self.recorder.graph_events(events);
-        let ok = self.graph.process_with_listener(inputs, outputs, frames, Some(&t), events, tags, Some(&mut self.recorder));
+        let targets = self.merged_targets.get(..count);
+        let ok = self.graph.process_with_listener(inputs, outputs, frames, Some(&t), events, tags, targets, Some(&mut self.recorder));
         self.recorder.end(&self.graph, inputs, outputs, frames);
         // MIDI for hardware outputs: the taps', then the clock's, in time order, each source's own order kept (an
         // insertion sort: no allocation, nearly sorted).
@@ -3432,6 +3536,29 @@ mod tests {
         assert!(rendered);
         assert_eq!(audio.transport.current().song_pos_beats, beat, "a paused block advanced the transport");
         assert_eq!(session.shared.frames_processed.load(Relaxed), frames, "a paused block advanced the frame counter");
+    }
+
+    // #986: while an install job holds the audio paused, a block is silent and moves nothing on; it plays again after.
+    #[test]
+    fn an_install_pause_silences_blocks_until_it_ends() {
+        let mut session = Session::new(48_000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_playing(true);
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        let outs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        assert!(audio.process(&outs, 64));
+        let frames = session.shared.frames_processed.load(Relaxed);
+        let pause = InstallPause::new(session.shared.clone());
+        assert!(session.install_audio_paused());
+        left.fill(1.0);
+        let outs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        assert!(audio.process(&outs, 64));
+        assert!(left.iter().all(|x| *x == 0.0), "a paused block is silent");
+        assert_eq!(session.shared.frames_processed.load(Relaxed), frames, "a paused block advanced the frame counter");
+        drop(pause);
+        assert!(!session.install_audio_paused());
+        assert!(audio.process(&outs, 64));
+        assert!(session.shared.frames_processed.load(Relaxed) > frames, "the audio plays again");
     }
 
     /// A block that panics part-way leaves its outputs silent and sends no MIDI, not what was there before (as the hosts call it).

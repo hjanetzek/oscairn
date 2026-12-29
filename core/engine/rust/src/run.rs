@@ -52,6 +52,8 @@ pub struct Block<'a> {
     pub fade: u32,
     pub events: &'a [Event],
     pub tags: Option<&'a [u8]>,
+    /// Each input event's node (0: every connection from the input hears it).
+    pub targets: Option<&'a [u32]>,
     pub params: &'a [Param],
     pub beat: &'a Event,
     pub panic_input: bool,
@@ -80,6 +82,8 @@ pub struct HarmonySource {
     pub root: u8,
     pub scale: u16,
     pub last: Mut<Harmony>,
+    pub key: u32,       // its part's ID
+    pub nodes: Vec<u32>, // its part's nodes
 }
 struct Part {
     s: HarmonySource,
@@ -92,6 +96,7 @@ pub struct Tap {
     pub zones: Zones,
     pub ports: u64,
     pub channel: u8,
+    pub key: u32, // its part's ID
 }
 pub struct Control {
     pub path: Vec<ControlCurve>,
@@ -162,6 +167,7 @@ pub struct Run {
     keys: Vec<Key>,
     failed: bool, // the last block ended in a panic: the taps let go of what they hold (abandon)
     pub note_shift: i16,
+    pub unshifted: u64, // sources Octave/Transpose leaves alone, a bit each
     held: Positions,     // where each source left its controls: a connection new to the plan starts there
     returned: Positions, // this block's: those of sources gone, where they are now
 }
@@ -406,6 +412,7 @@ impl Run {
             after: vec![0.0; waves.len()],
             keys: Vec::with_capacity(MAX_PROCESS_EVENTS),
             note_shift: 0,
+            unshifted: 0,
             failed: false,
             held: Positions::new(),
             returned: Positions::new(),
@@ -616,7 +623,21 @@ impl Run {
             if !s.input {
                 continue;
             }
-            route::route_events(rs, s.route, &s.zones, b.events, b.tags.unwrap_or(&[]), false, b.next_id, &mut |_| true, &mut part.keys, 0);
+            if let Some(targets) = b.targets.filter(|t| t.iter().any(|&t| t != 0 && t != s.key)) {
+                // Another part's notes (#985) leave this part's chord as it was.
+                for (i, e) in b.events.iter().enumerate() {
+                    let held = rs[s.route].held_keys;
+                    let Some(keys) = part.keys.get_mut(i..=i) else { break };
+                    if targets.get(i).is_some_and(|&t| t != 0 && t != s.key) {
+                        keys[0] = held;
+                    } else {
+                        let tags = b.tags.and_then(|t| t.get(i..=i)).unwrap_or(&[]);
+                        route::route_events(rs, s.route, &s.zones, std::slice::from_ref(e), tags, false, b.next_id, &mut |_| true, keys, 0);
+                    }
+                }
+            } else {
+                route::route_events(rs, s.route, &s.zones, b.events, b.tags.unwrap_or(&[]), false, b.next_id, &mut |_| true, &mut part.keys, 0);
+            }
             for (i, e) in b.events.iter().enumerate().filter(|(_, e)| e.space() == CORE_SPACE) {
                 add(&mut part.events, e.time().min(frames - 1), part.keys[i]);
             }
@@ -740,13 +761,22 @@ impl Run {
                 };
                 route::route_events(rs, t.route, &t.zones, list, tags, true, b.next_id, &mut emit, &mut [], 0);
             };
+
             if t.step < 0 {
                 send(rs, &self.returned.events, &[]);
                 if !std::mem::replace(&mut rs[t.route].opened, true) {
                     send(rs, &self.held.events, &self.held.sources); // new to the plan: where the controls are, as a plugin's
                 }
             }
-            send(rs, list, tags);
+            // Another part's notes from the input (#985) are not this part's MIDI out.
+            let others = |i: usize| t.step < 0 && b.targets.and_then(|x| x.get(i)).is_some_and(|&x| x != 0 && x != t.key);
+            if (0..list.len()).any(others) {
+                for (i, e) in list.iter().enumerate().filter(|&(i, _)| !others(i)) {
+                    send(rs, std::slice::from_ref(e), tags.get(i..=i).unwrap_or(&[]));
+                }
+            } else {
+                send(rs, list, tags);
+            }
         }
         for (i, e) in b.events.iter().enumerate() {
             self.held.take(e, b.tags.map_or(UNTAGGED, |t| t[i]));
@@ -879,6 +909,14 @@ impl Run {
             }
             let list = if source.from < 0 { b.events } else { p.sent(source.from as usize) };
             for (i, e) in list.iter().enumerate().filter(|(_, e)| e.space() == CORE_SPACE && e.kind() != NOTE_END) {
+                // An input event for one part (#985's notes.send) reaches no other part's connection from the input.
+                let target = if source.from < 0 { b.targets.and_then(|t| t.get(i).copied()).unwrap_or(0) } else { 0 };
+                if target != 0 {
+                    let node = contexts.iter().find(|x| x.channel == source.channel).map_or(step.id, |x| x.id);
+                    if !parts.iter().any(|x| x.s.key == target && x.s.nodes.contains(&node)) {
+                        continue;
+                    }
+                }
                 total += 1; // note ends belong to their destination
                 if keys.len() < capacity {
                     key(keys, e, e.time(), c as i16, if source.from < 0 { b.tags.map_or(UNTAGGED, |t| t[i]) } else { UNTAGGED }, false);
@@ -890,7 +928,7 @@ impl Run {
         // Routed through its connections, with stolen notes' fade steps among them; a lost release must reset the
         // destination in its own dialect (the core empties its ledgers).
         let heard = if step.heard.is_empty() { None } else { Some(&mut step.heard[..]) };
-        let (n, lost) = notes.route(rs, s, keys, b.frames, b.next_id, &mut step.merged, heard, overflow, self.note_shift);
+        let (n, lost) = notes.route(rs, s, keys, b.frames, b.next_id, &mut step.merged, heard, overflow, self.note_shift, self.unshifted);
         step.merged_count = n;
         if lost {
             b.drops.fetch_add(total, Relaxed);
@@ -1222,8 +1260,8 @@ mod tests {
         };
         let steps = [step(0), step(1)];
         let mut last = Harmony::default();
-        let harmony = oscairn_harmony_source { route: routes[2], zones: &zones, input: true, root: 0, scale: 0xAB5, last: &mut last };
-        let tap = oscairn_tap { step: 0, route: routes[3], zones: &zones, ports: 1, channel: 0 };
+        let harmony = oscairn_harmony_source { route: routes[2], zones: &zones, input: true, root: 0, scale: 0xAB5, last: &mut last, key: 0, node_count: 0, nodes: std::ptr::null() };
+        let tap = oscairn_tap { step: 0, route: routes[3], zones: &zones, ports: 1, channel: 0, key: 0 };
         let outs = [oscairn_audio_route { source: 1, from: 0, to: 0, gain: 0.5, live: [1, 0, 0, 0] }];
         let audio_steps = [0usize, 1].map(|s| oscairn_audio_step {
             host: std::ptr::null::<u8>().wrapping_add(s + 1).cast(),
@@ -1297,6 +1335,7 @@ mod tests {
                 events: input.as_ptr(),
                 count: if b % 3 == 0 { 3 } else { 0 },
                 tags: std::ptr::null(),
+                targets: std::ptr::null(),
                 params: params.as_ptr(),
                 param_count: 2,
                 beat: &beat,
@@ -1625,6 +1664,7 @@ mod tests {
                 events: input.as_ptr(),
                 count: input.len() as u32,
                 tags: std::ptr::null(),
+                targets: std::ptr::null(),
                 params: std::ptr::null(),
                 param_count: 0,
                 beat: &beat,
