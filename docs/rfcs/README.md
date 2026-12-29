@@ -67,4 +67,4 @@ when it is merged, and its citations are changed then. Drafts are listed below t
 | [0051](0051-layout-widgets-and-tabs.md) | Custom widgets in layout files, and tabs the host places | proposed; steps 1 to 5 built |
 | [0052](0052-models-as-library-items.md) | Models as library items: plugins list models by type | proposed; built but for slices 12 and 16 |
 | [draft](drivenbymoss-controllers.md) | Controllers with modes, through DrivenByMoss, in Rust | draft, 2026-12-17: steps 1 and 2 under way |
-| [draft](jack-audio-and-midi.md) | JACK audio and MIDI | draft, 2026-12-29: not built |
+| [draft](jack-audio-and-midi.md) | JACK audio and MIDI | draft, 2026-12-29: step 1 built |
