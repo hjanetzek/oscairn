@@ -1449,6 +1449,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             } else {
                 fields(p, &[])?;
             }
+            // An edit that needs no commit (a control added) is a step when the history is asked for: `unsaved` says it
+            // at once, as edit.history would.
+            session.record_edits();
             let i = session.performance_info();
             let tags: Vec<String> = i.tags.iter().map(|t| json::quote(t)).collect();
             Ok(format!(
