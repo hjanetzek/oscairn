@@ -11,7 +11,7 @@
 //! (`TargetState`): from the value the control thread had at registration, its own records, and the values and amounts
 //! queued for the target since. Nothing here allocates or locks on the audio thread.
 
-use super::{param_event, Exchange, Glide, Graph, GraphAudio, QUEUED_PARAMETERS};
+use super::{oscairn_param, param_event, Exchange, Glide, Graph, GraphAudio, GLIDE_PIECE, QUEUED_PARAMETERS};
 use std::sync::atomic::{fence, AtomicU64, Ordering::*};
 
 /// The targets a graph has room for: a TPI area's `n_targets`.
@@ -236,6 +236,11 @@ impl GraphAudio {
                 }
                 let dur = if kind == AutomationKind::Ramp && !stepped { dur_frames } else { 0 };
                 let moving = self.glides.iter().position(|g| (g.node, g.param) == (node, param) && !g.modulation);
+                // A glide in progress plays on up to this record's frame: zynthian's segments chain so, each replacing
+                // the last mid-block (the value would otherwise stand still from the block's start to the record).
+                if let Some(g) = moving.and_then(|i| self.glides.get_mut(i)) {
+                    self.automated = advance(g, frame, &mut self.params, self.automated);
+                }
                 if dur == 0 {
                     let Some(p) = self.params.get_mut(self.automated) else { return AutomateResult::Full };
                     *p = param_event(node, param, crate::event::PARAM_VALUE, to, frame);
@@ -303,6 +308,39 @@ impl GraphAudio {
 }
 
 /// `g` in place of the glide at `moving`, or added where the list has room (it never grows past QUEUED_PARAMETERS).
+/// Plays `g` on to `until` in this block (a point every 32 frames, as `process` does, into `params` from `count`, while
+/// there is room); its value, frames left and start are then where it is at `until`. Returns the events' count.
+fn advance(g: &mut Glide, until: u32, params: &mut [oscairn_param], mut count: usize) -> usize {
+    if until <= g.start || g.left == 0 {
+        return count;
+    }
+    let span = (until - g.start).min(g.left);
+    let pieces = (span / GLIDE_PIECE).max(1);
+    let (left, from, begin) = (g.left, g.at, g.start);
+    let mut start = begin;
+    for k in 1..=pieces {
+        let end = (u64::from(span) * u64::from(k) / u64::from(pieces)) as u32;
+        let fraction = f64::from(end) / f64::from(left);
+        g.at = if end >= left {
+            g.to
+        } else if g.log {
+            from * (g.to / from).powf(fraction)
+        } else {
+            from + (g.to - from) * fraction
+        };
+        if count < QUEUED_PARAMETERS {
+            if let Some(p) = params.get_mut(count) {
+                *p = param_event(g.node, g.param, crate::event::PARAM_VALUE, g.at, start);
+                count += 1;
+            }
+        }
+        start = begin + end;
+    }
+    g.left = left - span;
+    g.start = until;
+    count
+}
+
 fn place(glides: &mut Vec<Glide>, moving: Option<usize>, g: Glide) -> bool {
     if let Some(at) = moving.and_then(|i| glides.get_mut(i)) {
         *at = g;
@@ -355,6 +393,23 @@ mod tests {
         assert!(graph.automation_engaged(0).0 && near(graph.automation_value(0), 4.0));
         assert_eq!(audio.automate(0, AutomationKind::Set, 99.0, 0, 0, false), AutomateResult::Applied);
         assert_eq!(block(&mut audio), vec![(PARAM_VALUE, 0, 10.0)], "within its range");
+    }
+
+    /// zynthian's modulation manager chains RAMP segments: the next one, mid-block, takes over where the last one is at
+    /// its frame, and the last one plays up to it.
+    #[test]
+    fn a_ramp_replacing_a_glide_mid_block_takes_over_where_it_is() {
+        let (_graph, mut audio) = graph(false);
+        audio.automate(0, AutomationKind::Ramp, 9.0, 0, 256, false); // 1 to 9 over two blocks
+        let first = block(&mut audio);
+        assert!(first.last().is_some_and(|p| near(p.2, 5.0)), "{first:?}");
+        audio.automate(0, AutomationKind::Ramp, 1.0, 64, 128, false); // back to 1 from frame 64
+        let points = block(&mut audio);
+        let want = [(0, 6.0), (32, 7.0), (64, 5.5), (96, 4.0)];
+        assert_eq!(points.len(), 4, "{points:?}");
+        for ((kind, at, v), (t, w)) in points.iter().zip(want) {
+            assert!(*kind == PARAM_VALUE && *at == t && near(*v, w), "{points:?}");
+        }
     }
 
     #[test]
