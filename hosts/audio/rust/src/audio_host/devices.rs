@@ -9,7 +9,9 @@ use crate::controller_ports::{data_home, write_atomically};
 use crate::cpal_backend::{CpalBackend, CpalMidiInput, CpalMidiOutput, CpalStream};
 use crate::device_selection::{device_candidates, device_fixed, make_stream_request, validate_device_setting, AudioDevice, AudioDevices, AudioSetting, DeviceSettings};
 #[cfg(all(feature = "jack", target_os = "linux"))]
-use crate::jack_backend::{JackBackend, JackStream};
+use crate::jack_backend::{own_midi_port, JackBackend, JackStream};
+#[cfg(all(feature = "jack", target_os = "linux"))]
+use crate::port_midi::PortMidi;
 use crate::json::{self, Value};
 use crate::null_backend::{AudioCaps, Device, MidiInputPort, MidiOutputPort, MidiPortInfo, MidiReceive, NullBackend, NullStream, StreamInfo, StreamRequest, StreamStats};
 #[cfg(target_os = "linux")]
@@ -47,11 +49,37 @@ pub(super) enum MidiInput {
     /// Raw MIDI, read on a thread of its own, and whether that ended.
     #[cfg(target_os = "linux")]
     Raw(#[allow(dead_code)] RawMidiReader, Arc<AtomicBool>),
+    /// RFC jack (draft): a JACK client's own port, its messages taken in the process callback under its source number.
+    #[cfg(all(feature = "jack", target_os = "linux"))]
+    Port(#[allow(dead_code)] PortSlot),
 }
 
 pub(super) enum MidiOutput {
     System(CpalMidiOutput),
     Null(MidiOutputPort),
+    /// RFC jack (draft): a JACK client's own port, written in the process callback: what the callback sends to its bit
+    /// goes there at its frame, and `send` from another thread goes nowhere (Mackie feedback, DrivenByMoss' LEDs).
+    #[cfg(all(feature = "jack", target_os = "linux"))]
+    Port(#[allow(dead_code)] PortSlot),
+}
+
+/// A JACK client's own MIDI port open: its source number or output bit given to the process callback, taken back when
+/// it closes.
+#[cfg(all(feature = "jack", target_os = "linux"))]
+pub(super) struct PortSlot {
+    ports: Arc<PortMidi>,
+    port: usize,
+    output: bool,
+}
+#[cfg(all(feature = "jack", target_os = "linux"))]
+impl Drop for PortSlot {
+    fn drop(&mut self) {
+        if self.output {
+            self.ports.set_output(self.port, None);
+        } else {
+            self.ports.set_source(self.port, 0);
+        }
+    }
 }
 
 impl MidiOutput {
@@ -61,6 +89,8 @@ impl MidiOutput {
                 port.send(bytes); // refused: the port went away, which the next look at the ports finds
             }
             MidiOutput::Null(port) => port.send(bytes),
+            #[cfg(all(feature = "jack", target_os = "linux"))]
+            MidiOutput::Port(_) => {}
         }
     }
 }
@@ -103,7 +133,7 @@ impl Backend {
             Backend::System(b) => b.midi_ports(input),
             Backend::Null(b) => b.midi_ports(input),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(_) => CpalBackend.midi_ports(input),
+            Backend::Jack(b) => [b.midi_ports(input), if b.system_midi { CpalBackend.midi_ports(input) } else { Vec::new() }].concat(),
         }
     }
     pub(super) fn midi_generation(&self) -> u64 {
@@ -111,7 +141,7 @@ impl Backend {
             Backend::System(b) => b.midi_generation(),
             Backend::Null(b) => b.midi_generation(),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(_) => CpalBackend.midi_generation(),
+            Backend::Jack(b) => if b.system_midi { CpalBackend.midi_generation() } else { 0 },
         }
     }
     /// Whether a port opened is still connected: one unplugged and plugged in again between two looks is not.
@@ -120,23 +150,39 @@ impl Backend {
             Backend::System(b) => b.midi_connected(identifier, input),
             Backend::Null(b) => b.midi_connected(identifier, input),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(_) => CpalBackend.midi_connected(identifier, input),
+            Backend::Jack(_) => own_midi_port(identifier).is_some() || CpalBackend.midi_connected(identifier, input),
         }
     }
-    pub(super) fn open_midi_input(&self, identifier: &str, receive: MidiReceive) -> Result<MidiInput, String> {
+    /// `source`: the number its messages come under, which a JACK client's own port is given (the others' `receive` has it).
+    #[cfg_attr(not(all(feature = "jack", target_os = "linux")), allow(unused_variables))]
+    pub(super) fn open_midi_input(&self, identifier: &str, source: u8, receive: MidiReceive) -> Result<MidiInput, String> {
         match self {
             Backend::System(b) => b.open_midi_input(identifier, receive).map(MidiInput::System),
             Backend::Null(b) => Ok(MidiInput::Null(b.open_midi_input(identifier, receive))),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(_) => CpalBackend.open_midi_input(identifier, receive).map(MidiInput::System),
+            Backend::Jack(b) => match own_midi_port(identifier) {
+                Some(port) => {
+                    b.ports.set_source(port, source);
+                    Ok(MidiInput::Port(PortSlot { ports: b.ports.clone(), port, output: false }))
+                }
+                None => CpalBackend.open_midi_input(identifier, receive).map(MidiInput::System),
+            },
         }
     }
-    pub(super) fn open_midi_output(&self, identifier: &str) -> Result<MidiOutput, String> {
+    /// `number`: its bit among the outputs, which a JACK client's own port is given.
+    #[cfg_attr(not(all(feature = "jack", target_os = "linux")), allow(unused_variables))]
+    pub(super) fn open_midi_output(&self, identifier: &str, number: u8) -> Result<MidiOutput, String> {
         match self {
             Backend::System(b) => b.open_midi_output(identifier).map(MidiOutput::System),
             Backend::Null(b) => Ok(MidiOutput::Null(b.open_midi_output(identifier))),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(_) => CpalBackend.open_midi_output(identifier).map(MidiOutput::System),
+            Backend::Jack(b) => match own_midi_port(identifier) {
+                Some(port) => {
+                    b.ports.set_output(port, Some(number));
+                    Ok(MidiOutput::Port(PortSlot { ports: b.ports.clone(), port, output: true }))
+                }
+                None => CpalBackend.open_midi_output(identifier).map(MidiOutput::System),
+            },
         }
     }
 }
@@ -253,10 +299,11 @@ fn channels(config: &AudioConfiguration, list: &[u32]) -> u32 {
 
 /// `--audio jack`'s server, or the system's devices where no server answers (or JACK is not built, which takes no
 /// `--audio jack`; a configuration made by hand may still say it).
-fn jack_backend(config: &AudioConfiguration) -> Backend {
+fn jack_backend(config: &AudioConfiguration, player: &Player) -> Backend {
     #[cfg(all(feature = "jack", target_os = "linux"))]
     {
-        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect };
+        let ports = player.shared.ports.clone();
+        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports };
         if jack.available() {
             return Backend::Jack(jack);
         }
@@ -264,7 +311,7 @@ fn jack_backend(config: &AudioConfiguration) -> Backend {
     }
     #[cfg(not(all(feature = "jack", target_os = "linux")))]
     {
-        let _ = config;
+        let _ = (config, player);
         eprintln!("oscairn: this engine is built without JACK, so the system's audio devices play");
     }
     Backend::System(CpalBackend)
@@ -341,7 +388,7 @@ impl Devices {
             if config.null_device {
                 Backend::Null(null_device(&config, frames))
             } else if config.jack {
-                jack_backend(&config)
+                jack_backend(&config, &player)
             } else {
                 Backend::System(CpalBackend)
             }

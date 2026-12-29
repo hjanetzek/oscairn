@@ -263,7 +263,9 @@ pub(crate) fn devices_found(rules: &Value, inputs: &[Value]) -> bool {
         Some("port") => inputs.iter().any(|e| e["kind"] == "port" && e["port"] == r["port"]),
         Some("usb") => inputs.iter().any(|e| e["kind"] == "usb"),
         Some("usbNamed") => inputs.iter().any(|e| e["kind"] == "usb" && named(r, e["name"].as_str().unwrap_or_default())),
-        Some("network") => inputs.iter().any(|e| e["kind"] == "network" && (r["pattern"].as_str().unwrap_or_default().is_empty() || named(r, e["name"].as_str().unwrap_or_default()))),
+        Some(kind @ ("network" | "app" | "jack")) => {
+            inputs.iter().any(|e| e["kind"] == kind && (r["pattern"].as_str().unwrap_or_default().is_empty() || named(r, e["name"].as_str().unwrap_or_default())))
+        }
         _ => false,
     })
 }
@@ -1398,6 +1400,13 @@ mod tests {
         assert!(devices_found(&rule(json!({"kind": "network"})), &[json!({"kind": "network", "name": "LAN"})]), "a network rule with no pattern is found");
         assert!(devices_found(&rule(json!({"kind": "network", "pattern": "lan"})), &[json!({"kind": "network", "name": "LAN"})]));
         assert!(!devices_found(&rule(json!({"kind": "network", "pattern": "x"})), &[json!({"kind": "network", "name": "LAN"})]));
+        let jack = [json!({"kind": "jack", "name": "zynthian:midi_out"})];
+        assert!(devices_found(&rule(json!({"kind": "jack"})), &jack), "a jack rule with no pattern finds any JACK MIDI input");
+        assert!(devices_found(&rule(json!({"kind": "jack", "pattern": "ZYNTHIAN", "match": "contains"})), &jack), "a jack rule by name");
+        assert!(!devices_found(&rule(json!({"kind": "jack", "pattern": "x"})), &jack));
+        assert!(!devices_found(&rule(json!({"kind": "jack"})), &usb), "a jack rule does not find a usb input");
+        assert!(!devices_found(&rule(json!({"kind": "usb"})), &jack), "nor a usb rule a JACK input");
+        assert!(devices_found(&rule(json!({"kind": "app"})), &[json!({"kind": "app", "name": "Groovebox"})]), "an app rule finds an app's source");
         assert!(!devices_found(&rule(json!({"kind": "unknown"})), &usb));
     }
 

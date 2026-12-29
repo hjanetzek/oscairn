@@ -113,6 +113,7 @@ impl Output {
             Some("builtIn") => rule("builtIn", 0, "", "contains"),
             Some("port") => rule("port", v["port"].as_i64().unwrap_or(0), "", "contains"),
             Some("network") => rule("network", 0, v["name"].as_str().unwrap_or_default(), "equals"),
+            Some("jack") => rule("jack", 0, v["name"].as_str().unwrap_or_default(), "equals"),
             _ => rule("usbNamed", 0, v["name"].as_str().unwrap_or_default(), "equals"),
         }
     }
@@ -556,14 +557,16 @@ mod tests {
         let os = Output::all(&json!({"midiOutputs": [
             {"source": 1, "name": "Volca", "kind": "port", "port": 1},
             {"source": 2, "name": "Keys", "kind": "usbNamed", "port": 0},
-            {"source": 3, "name": "Other", "kind": "port", "port": 3}
+            {"source": 3, "name": "Other", "kind": "port", "port": 3},
+            {"source": 4, "name": "midi_out", "kind": "jack", "port": 0}
         ]}), clock.as_array().unwrap());
-        assert_eq!(os.len(), 3);
+        assert_eq!(os.len(), 4);
         assert!(os[0].clock, "a named port's rule is the clock's");
         assert!(os[1].clock, "a named USB output's rule is the clock's");
         assert!(!os[2].clock, "an output the clock does not name is off");
         assert_eq!(os[0].rule, json!({"kind": "port", "port": 1, "pattern": "", "match": "contains"}));
         assert_eq!(os[1].rule, json!({"kind": "usbNamed", "port": 0, "pattern": "Keys", "match": "equals"}));
+        assert_eq!(os[3].rule, json!({"kind": "jack", "port": 0, "pattern": "midi_out", "match": "equals"}), "a JACK MIDI output is chosen as jack, by name");
         assert!(Output::all(&json!({}), &[]).is_empty(), "no outputs where the status has none");
         assert!(Output::all(&json!({"midiOutputs": []}), &[]).is_empty());
     }

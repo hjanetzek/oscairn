@@ -126,10 +126,16 @@ impl MidiBlock {
     /// `UNTAGGED_SOURCE`). Invalid messages and ones `midiToClap` does not convert are ignored; a valid message
     /// into a full block increments `dropped` instead of being stored.
     pub fn append(&mut self, bytes: &[u8], source: u8) {
-        let Some(mut event) = midi_to_clap(bytes, 0, 0) else { return };
+        self.append_at(bytes, source, 0);
+    }
+
+    /// `append`, the message at `time` of the block (RFC jack, draft: a JACK MIDI port's, at its frame). Messages are
+    /// appended in time order.
+    pub fn append_at(&mut self, bytes: &[u8], source: u8, time: u32) {
+        let Some(mut event) = midi_to_clap(bytes, time, 0) else { return };
         let kind = bytes[0] & 0xF0;
         if kind == 0x80 || kind == 0x90 {
-            event = Event::midi(bytes[0], bytes[1], bytes[2], 0, 0);
+            event = Event::midi(bytes[0], bytes[1], bytes[2], time, 0);
         }
         if self.count == self.events.len() as u32 {
             self.dropped = self.dropped.wrapping_add(1);
@@ -144,6 +150,19 @@ impl MidiBlock {
 #[cfg(test)]
 mod tests {
     use super::{midi_to_clap, Event, MidiBlock, CLAP_NOTE_EXPRESSION_PRESSURE, UNTAGGED_SOURCE};
+
+    #[test]
+    fn a_message_appended_at_a_time_keeps_it() {
+        // RFC jack (draft): a JACK port's message, at its frame of the block.
+        let mut block = MidiBlock::new();
+        block.append_at(&[0x90, 60, 100], 7, 100);
+        block.append_at(&[0xE0, 0, 64], 7, 120);
+        block.append(&[0x80, 60, 0], 2);
+        assert_eq!(block.events[0], Event::Midi { status: 0x90, data1: 60, data2: 100, time: 100, port: 0 });
+        assert_eq!(block.events[1], Event::Midi { status: 0xE0, data1: 0, data2: 64, time: 120, port: 0 });
+        assert_eq!(block.events[2], Event::Midi { status: 0x80, data1: 60, data2: 0, time: 0, port: 0 });
+        assert_eq!(block.sources[..3], [7, 7, 2]);
+    }
 
     #[test]
     fn notes_become_raw_midi_and_other_messages_convert() {
