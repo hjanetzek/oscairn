@@ -16,6 +16,7 @@ pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock 
   [--audio null] (a device that writes nowhere, at real-time pace, and no MIDI device: for tests)
   [--audio jack [--jack-name NAME] [--jack-connect physical|none] [--jack-system-midi on|off]] (a JACK client: audio ports in_N, out_N, MIDI midi_in, midi_out; built with OSCAIRN_JACK)
   [--startup-performance] (the startup Performance, not the one last open)
+  [--new-performance] (an empty Performance, silent until one is loaded, not the one last open)
   [--play] (the startup Performance, its sequencer playing)
   [--standalone FILE [--standalone-id ID]] (the Oscairn-shell standalone: one part playing that plugin, ID in a file of several)
 Channel indices are zero-based; list order defines logical graph channels.";
@@ -26,6 +27,9 @@ pub struct Options {
     pub plugins: String,
     pub managed: bool,
     pub startup: bool,
+    /// `--new-performance`: an empty Performance, not the startup one or the last one open, for a host that loads its own
+    /// (RFC jack, draft: zynthian's engine).
+    pub new: bool,
     pub play: bool,
     /// `--standalone`: the plugin file and ID a standalone opens with in place of the last Performance (RFC 0048 step 11).
     pub standalone: String,
@@ -43,6 +47,7 @@ impl Options {
             match arg.as_str() {
                 "--managed" => o.managed = true,
                 "--startup-performance" => o.startup = true,
+                "--new-performance" => o.new = true,
                 "--play" => o.play = true,
                 "--help" => return Ok(None),
                 "--socket" => o.socket = value()?,
@@ -55,6 +60,9 @@ impl Options {
         }
         if o.socket.is_empty() {
             return Err("--socket is required; its parent must be a private directory owned by this user".into());
+        }
+        if o.new && (o.startup || o.play || !o.standalone.is_empty()) {
+            return Err("--new-performance takes no --startup-performance, --play or --standalone".into());
         }
         if !o.standalone_id.is_empty() && o.standalone.is_empty() {
             return Err("--standalone-id needs --standalone".into());
@@ -82,6 +90,8 @@ mod tests {
         assert!(parse("--help").unwrap().is_none());
         let o = parse("--socket s --standalone /p/synth.clap --standalone-id org.x.synth").unwrap().unwrap();
         assert_eq!((o.standalone.as_str(), o.standalone_id.as_str()), ("/p/synth.clap", "org.x.synth"));
+        let o = parse("--socket s --new-performance").unwrap().unwrap();
+        assert!(o.new && !o.startup);
     }
 
     #[test]
@@ -90,6 +100,8 @@ mod tests {
             ("--socket", "Unknown or incomplete argument: --socket"),
             ("--loud", "Unknown or incomplete argument: --loud"),
             ("--audio null", "--socket is required"),
+            ("--socket s --new-performance --startup-performance", "--new-performance takes no"),
+            ("--socket s --play --new-performance", "--new-performance takes no"),
             ("--socket s --buffer-frames 0", "--buffer-frames is 16 to 8192"),
             ("--socket s --managed --keyboard-device", "Unknown or incomplete argument: --keyboard-device"),
             ("--socket s --standalone-id org.x.synth", "--standalone-id needs --standalone"),
