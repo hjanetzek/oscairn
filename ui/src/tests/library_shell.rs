@@ -195,8 +195,8 @@ fn at_rest_it_costs_no_request_and_no_frame() {
     assert!(s.f.engine.try_request(Duration::from_millis(500)).is_none(), "nothing is asked at rest");
 }
 
-// The Catalog on the shell: Install... then Catalog, the repository read by a job the shell asks about on its own timer, the
-// plugin scan answered at once where no scanner is beside the program, and the packages listed.
+// The Package Manager on the shell: Install... then Package Manager, the repository read by a job the shell asks about on
+// its own timer, the plugin scan answered at once where no scanner is beside the program, and the packages listed (#991).
 #[test]
 fn the_catalog_is_read_on_the_shell() {
     let mut s = Shelf::new("library-catalog");
@@ -210,11 +210,12 @@ fn the_catalog_is_read_on_the_shell() {
     )];
     let ui = s.ui();
     super::library_shots::bar_do(&mut s, "Install");
-    ui.global::<crate::MenuState>().invoke_tapped(0); // Catalog
+    ui.global::<crate::MenuState>().invoke_tapped(0); // Package Manager
     s.serve();
-    assert_eq!(title(&ui), "Library › Catalog");
-    assert_eq!(super::library::labels(&ui), ["Dawn Pads  1.0.0"], "{:?} {:?}", s.e.methods(), super::library::info(&ui));
-    assert_eq!(tabs(&ui), ["Performances", "Sounds", "Plugins", "Content"]);
+    assert_eq!(title(&ui), "Library › Packages");
+    assert_eq!(super::library::labels(&ui), ["Dawn Pads"], "{:?} {:?}", s.e.methods(), super::library::info(&ui));
+    assert_eq!(tabs(&ui), ["Available", "Installed", "Updates"]);
+    assert!(ui.global::<crate::LibraryState>().get_side_on(), "the repositories and tags beside the list");
     assert!(s.e.methods().contains(&"packages.job".to_string()));
 }
 
@@ -239,7 +240,7 @@ fn home_says_what_is_installed() {
     assert_eq!(line(&s), "0 Performances");
 }
 
-// The install prompt on the shell (M1 of the #714 review): an app of an unknown publisher from the Catalog opens the
+// The install prompt on the shell (M1 of the #714 review): an app of an unknown publisher from the Package Manager opens the
 // prompt over the screen with the unknown-publisher mark set on the notice itself, which is what the window draws.
 #[test]
 fn the_install_prompt_marks_an_unknown_publisher_on_the_shell() {
@@ -253,16 +254,18 @@ fn the_install_prompt_marks_an_unknown_publisher_on_the_shell() {
     s.e.repo_packages = vec![("https://repo.example".into(), Ok(vec![gig]))];
     let ui = s.ui();
     super::library_shots::bar_do(&mut s, "Install");
-    ui.global::<crate::MenuState>().invoke_tapped(0); // Catalog
+    ui.global::<crate::MenuState>().invoke_tapped(0); // Package Manager
     s.serve();
-    let tap = |s: &mut Shelf, label: &str| {
-        let at = labels(&s.ui()).iter().position(|l| l.starts_with(label)).unwrap_or_else(|| panic!("{label} in {:?}", labels(&s.ui())));
-        s.ui().global::<PartState>().invoke_tapped(at as i32);
-        s.serve();
-    };
-    tap(&mut s, "Gig");
-    tap(&mut s, "Install");
+    let at = labels(&ui).iter().position(|l| l == "Gig").unwrap_or_else(|| panic!("Gig in {:?}", labels(&ui)));
+    ui.global::<PartState>().invoke_tapped(at as i32); // shown in the panel
+    s.serve();
+    assert_eq!(ui.global::<PartState>().get_action().as_str(), "Install");
+    ui.global::<PartState>().invoke_action_pressed(); // the panel's pinned button: asked first
+    s.serve();
     let ns = ui.global::<NoticeState>();
+    assert_eq!(ns.get_title().as_str(), "Install Gig 1.0.0?");
+    ns.invoke_tapped(0); // Install
+    s.serve();
     assert!(ns.get_open(), "the prompt is over the screen: {:?}", footer(&ui));
     assert_eq!(ns.get_title().as_str(), "Install Gig?");
     assert!(ns.get_warning().starts_with("Unknown publisher: this app is not signed"), "the mark is on the notice: {:?}", ns.get_warning());
@@ -275,7 +278,7 @@ fn the_install_prompt_marks_an_unknown_publisher_on_the_shell() {
     assert_eq!(s.e.called("packages.install").len(), 1, "declined: not sent again");
 }
 
-// A package from the Catalog to Cancel without touch: its optional parts' checkboxes are turned by the dial, the install
+// A package from the Package Manager to Cancel without touch: its optional parts' ticks are turned by the dial, the install
 // says the bytes as they arrive, and Cancel is reached on the top bar and stops it (RFC 0050).
 #[test]
 fn a_package_is_chosen_installed_and_canceled_by_the_dial() {
@@ -311,17 +314,51 @@ fn a_package_is_chosen_installed_and_canceled_by_the_dial() {
         }
         panic!("{label} not reached: {:?}", labels(&ui));
     };
+    let menu = ui.global::<crate::MenuState>();
+    let menu_press = |label: &str| {
+        for by in [1, -1] {
+            for _ in 0..30 {
+                if menu.get_rows().iter().any(|r| r.label == label && r.cursor) {
+                    return press();
+                }
+                step(by);
+            }
+        }
+        panic!("{label} not reached in the menu");
+    };
+    // The install question, answered Install: the dial's first step is its first choice.
+    let install = || {
+        assert!(ui.global::<NoticeState>().get_open(), "asked first");
+        step(1);
+        press();
+    };
     bar_press("Install...");
-    // The Catalog is first, and opened by the dial the menu has its cursor there.
+    // The Package Manager is first, and opened by the dial the menu has its cursor there.
     press();
     s.serve();
-    assert_eq!(title(&ui), "Library › Catalog");
-    row_press("Pipe Organ  1.0.0");
+    assert_eq!(title(&ui), "Library › Packages");
+    // The cursor onto the row: its package in the panel.
+    'found: for by in [1, -1] {
+        for _ in 0..30 {
+            if rows(&ui).iter().any(|r| r.label == "Pipe Organ" && r.cursor) {
+                break 'found;
+            }
+            step(by);
+        }
+    }
+    assert_eq!(ui.global::<PartState>().get_action().as_str(), "Install");
+    bar_press("Parts...");
+    assert!(menu.get_open());
+    assert!(menu.get_rows().iter().any(|r| r.label == "examples" && r.tick == 1));
+    menu_press("examples");
     s.serve();
-    row_press("examples");
-    assert!(!rows(&ui)[1].on, "the checkbox is turned off");
+    bar_press("Parts...");
+    assert!(menu.get_rows().iter().any(|r| r.label == "examples" && r.tick == 0), "the checkbox is turned off");
+    shell::act(Action::Cancel(None)); // Exit closes the menu
+    assert!(!menu.get_open());
     (s.e.progress, s.e.job_polls) = (Some((12 << 20, 340 << 20)), 60);
-    row_press("Install");
+    row_press("Pipe Organ");
+    install();
     s.serve_until(|_| footer(&ui).0.contains("MB"));
     assert_eq!(footer(&ui).0, "Installing org.example.organ 1.0.0... 12.0 MB of 340.0 MB");
     assert_eq!(s.e.called("packages.install")[0]["optional"], json!(["org.example.organ.more"]));
@@ -341,14 +378,10 @@ fn a_package_is_chosen_installed_and_canceled_by_the_dial() {
         package("Tonewheels", "done", 40 * mb), package("Pipe Organ", "active", 10 * mb), package("Leslie", "pending", 0),
         {"kind": "import", "id": "", "label": "Library contents", "version": "", "detail": "", "totalBytes": mb, "doneBytes": 0, "state": "pending"},
     ]}));
-    s.e.job_polls = 0; // the listing at once
-    bar_press("Install...");
-    press();
-    s.serve();
-    row_press("Pipe Organ  1.0.0");
-    s.serve();
+    // The Package Manager stayed open after the cancel: the same row, installed again.
     s.e.job_polls = 1000; // the install's, not the listing's
-    row_press("Install");
+    row_press("Pipe Organ");
+    install();
     s.serve_until(|_| modal().get_open());
     assert_eq!((modal().get_title().to_string(), modal().get_percent()), ("Installing Pipe Organ".to_string(), 41));
     assert_eq!((modal().get_step_line().to_string(), modal().get_bytes().to_string()), ("Step 3 of 5 · Pipe Organ".to_string(), "10.0 MB / 40.0 MB".to_string()));
@@ -403,14 +436,18 @@ fn a_setlist_is_imported_through_the_librarys_flow() {
     s.e.archives = vec![(dir.join("gig.olib").display().to_string(), json!({"id": "gig", "name": "Gig", "kind": "package",
         "items": [{"kind": "setlist", "id": "l9", "name": "Gig"}, {"kind": "performance", "id": "p9", "name": "Dawn Pad"}], "programs": [],
         "code": [], "signer": {"status": "unsigned"}, "license": "", "source": null}))];
+    // A row of the list, or a stop of the install's choices (#990) where they are open over it.
     let press = |s: &mut Shelf, label: &str| {
         let ui = s.ui();
         for _ in 0..20 {
-            if rows(&ui).iter().any(|r| r.cursor && r.label.as_str() == label) {
+            let modal = ui.global::<crate::PreinstallState>().get_open();
+            let toward = if modal { super::library::stops(&ui).iter().position(|l| l == label).map_or(1, |t| t as i32 - super::library::stop_at(&ui) as i32) } else { 1 };
+            let there = if modal { toward == 0 } else { rows(&ui).iter().any(|r| r.cursor && r.label.as_str() == label) };
+            if there {
                 shell::act(Action::Confirm(None));
                 return s.serve();
             }
-            shell::act(Action::Move { pane: None, by: 1 });
+            shell::act(Action::Move { pane: None, by: toward.signum() });
         }
         panic!("{label} not reached in {:?}", labels(&ui));
     };
@@ -516,4 +553,133 @@ fn a_new_performance_left_unanswered_does_not_hold_the_next() {
         assert!(!notice.get_open());
     }
     assert!(s.e.called("performance.new").is_empty());
+}
+
+// #990: the choices before an archive installs are a modal over the Library with rows of the Library's own height, the
+// destination a toggle above the list, the packages it needs with their pills, and Cancel and Install pinned at its foot
+// however long the list is: inside the window on the desktop, the keyboard and a small screen, reached by the dial and
+// by touch. Drawn to target/screens/preinstall-WINDOW.png.
+#[test]
+fn the_install_choices_fit_with_their_buttons_pinned() {
+    fit_to_window();
+    let dir = super::library_install::folder("preinstall-shots");
+    std::fs::write(dir.join("baroque-organ.olib"), b"x").unwrap();
+    let file = dir.join("baroque-organ.olib").display().to_string();
+    let items: Vec<serde_json::Value> = (0..120).map(|i| json!({"kind": if i < 40 { "performance" } else { "sound" }, "id": format!("x{i}"), "name": format!("Pipe Organ {i:03}")})).collect();
+    let mut s = Shelf::new("preinstall-shots");
+    let ui = s.ui();
+    shell::library_files_dir(dir.clone());
+    s.e.archives = vec![(file.clone(), json!({"id": "baroque", "name": "Baroque Pipe Organ", "kind": "library", "items": items, "code": [],
+        "signer": {"kind": "archive", "status": "trusted", "key": "0123456789abcdef", "keyName": "Quill"}, "license": "CC-BY-4.0", "source": null,
+        "parts": [{"kind": "build", "role": "required", "id": "", "name": "PipeOrgan DSP", "version": "1.4.0", "here": true}],
+        "needs": [{"id": "org.example.reverb", "version": "2.1.0", "state": "installed"}, {"id": "org.example.cathedral-ir", "version": "1.2.0", "state": "download"}]}))];
+    shell::goto(shell::Screen::Library);
+    s.serve();
+    super::library_shots::bar_do(&mut s, "Install");
+    ui.global::<crate::MenuState>().invoke_tapped(1); // File
+    s.serve();
+    let at = labels(&ui).iter().position(|l| l == "baroque-organ.olib").expect("the file is listed");
+    ui.global::<PartState>().invoke_tapped(at as i32);
+    s.serve();
+    let pre = ui.global::<crate::PreinstallState>();
+    assert!(pre.get_open(), "the choices are open over the list");
+    let needs: Vec<(String, String)> = pre.get_needs().iter().map(|n| (n.name.to_string(), n.badge.to_string())).collect();
+    assert_eq!(needs, [("org.example.cathedral-ir", "Will download"), ("org.example.reverb", "Installed"), ("PipeOrgan DSP", "Included")].map(|(a, b)| (a.to_string(), b.to_string())));
+    assert_eq!(pre.get_note().as_str(), "1 package it needs is downloaded first.");
+    let theme = ui.global::<crate::Theme>();
+    for (window, w, h, scale) in [("desktop", 1280, 720, 1.0f32), ("keyboard", 1280, 720, 1.55), ("hw", 800, 480, 1.0)] {
+        s.f.screen.resize(w, h);
+        s.f.screen.set_scale(scale);
+        s.f.screen.frame();
+        s.f.screen.frame();
+        let tall = h as f32 / scale;
+        let (y, panel, foot) = (ui.get_preinstall_panel_y(), ui.get_preinstall_panel_h(), ui.get_preinstall_footer_y());
+        assert!(y >= 0.0 && y + panel <= tall + 0.5, "{window}: the panel {y}+{panel} of {tall}");
+        assert!(foot > y && foot + theme.get_touch() <= y + panel + 0.5, "{window}: Cancel and Install {foot} inside the panel {y}+{panel}");
+        assert_eq!(ui.get_preinstall_row_h(), theme.get_list_row(), "{window}: the Library's own row height");
+        assert!(pre.get_per_view() >= 1 && pre.get_most_first() > 0, "{window}: the list scrolls under the pinned foot");
+        png(&s.f.screen, &format!("preinstall-{window}"));
+    }
+    // The dial: from Install up to the last item, which comes into view; the foot stays where it was.
+    let foot = ui.get_preinstall_footer_y();
+    assert_eq!(pre.get_cursor(), 4, "the cursor starts on Install");
+    shell::act(Action::Arrow { dx: -1, dy: 0 });
+    assert_eq!(pre.get_cursor(), 3, "left to Cancel");
+    shell::act(Action::Arrow { dx: 0, dy: -1 });
+    s.f.screen.frame();
+    assert_eq!(pre.get_cursor(), 2);
+    assert_eq!(pre.get_rows().iter().position(|r| r.cursor), Some(119), "the last item");
+    assert_eq!(pre.get_first() as usize, 120 - pre.get_per_view() as usize, "in view");
+    assert_eq!(ui.get_preinstall_footer_y(), foot, "the foot does not move");
+    // Touch: the toggle, then Install.
+    pre.invoke_destination_chosen(true);
+    assert!(pre.get_own());
+    s.e.calls.clear();
+    pre.invoke_install();
+    s.serve();
+    assert!(!pre.get_open());
+    assert_eq!(s.e.called("library.install"), [json!({"file": file, "asLibrary": false, "items": [], "acceptUnsignedCode": false})]);
+}
+
+/// The install choices of an archive of plugins built `n` times without a signature, open over the Library.
+fn choices_open_with_unsigned(name: &str, n: usize) -> Shelf {
+    let dir = super::library_install::folder(name);
+    std::fs::write(dir.join("synth.olib"), b"x").unwrap();
+    let code: Vec<serde_json::Value> = (0..n).map(|i| json!({"kind": "clap", "name": format!("Fuzz {i}"), "version": "1.2", "platform": "linux-arm64", "status": "unsigned", "key": "", "keyName": "", "publicKey": ""})).collect();
+    let mut s = Shelf::new(name);
+    let ui = s.ui();
+    shell::library_files_dir(dir.clone());
+    s.e.archives = vec![(dir.join("synth.olib").display().to_string(), json!({"id": "synth", "name": "Friend Pack", "kind": "library",
+        "items": [{"kind": "sound", "id": "x1", "name": "Warm Bass"}], "code": code,
+        "signer": {"kind": "archive", "status": "trusted", "key": "0123456789abcdef", "keyName": "Quill"}, "license": "CC0", "source": null}))];
+    shell::goto(shell::Screen::Library);
+    s.serve();
+    super::library_shots::bar_do(&mut s, "Install");
+    ui.global::<crate::MenuState>().invoke_tapped(1); // File
+    s.serve();
+    let at = labels(&ui).iter().position(|l| l == "synth.olib").expect("the file is listed");
+    ui.global::<PartState>().invoke_tapped(at as i32);
+    s.serve();
+    assert!(ui.global::<crate::PreinstallState>().get_open(), "the choices are open");
+    s
+}
+
+// #990: however many plugins are warned about, Cancel and Install stay inside the panel on a small screen; past two the
+// warning says how many more and the details name every one.
+#[test]
+fn many_unsigned_plugins_leave_the_buttons_in_view() {
+    fit_to_window();
+    let mut s = choices_open_with_unsigned("preinstall-unsigned", 25);
+    let ui = s.ui();
+    let warnings: Vec<String> = ui.global::<crate::PreinstallState>().get_warnings().iter().map(|l| l.text.to_string()).collect();
+    assert_eq!(warnings.last().map(String::as_str), Some("+23 more, listed below"), "{warnings:?}");
+    assert!(super::library::preinstall_text(&ui).contains("Fuzz 24 1.2 (linux-arm64)"), "the details name the last one");
+    s.f.screen.resize(800, 480);
+    s.f.screen.frame();
+    s.f.screen.frame();
+    let (y, panel, foot) = (ui.get_preinstall_panel_y(), ui.get_preinstall_panel_h(), ui.get_preinstall_footer_y());
+    let touch = ui.global::<crate::Theme>().get_touch();
+    assert!(y >= 0.0 && y + panel <= 480.5, "the panel {y}+{panel}");
+    assert!(foot > y && foot + touch <= y + panel + 0.5, "Cancel and Install {foot} inside the panel {y}+{panel}");
+    let (body, row) = (ui.get_preinstall_body_view_h(), ui.get_preinstall_row_h());
+    assert!(body >= 3.0 * row, "the warnings leave the list room: {body} for rows of {row}");
+}
+
+// #990: the choices go with the screen that held them: left for another screen, or the engine lost, they are not left
+// open over what shows next, and the Library opened again starts without them.
+#[test]
+fn the_install_choices_close_when_the_library_is_left_or_the_engine_lost() {
+    let mut s = choices_open_with_unsigned("preinstall-left", 1);
+    let ui = s.ui();
+    let pre = ui.global::<crate::PreinstallState>();
+    shell::goto(shell::Screen::Play);
+    s.serve();
+    assert!(!pre.get_open(), "left for Play");
+    shell::goto(shell::Screen::Library);
+    s.serve();
+    assert!(!pre.get_open(), "the Library opened again starts without them");
+    drop(s);
+    let s = choices_open_with_unsigned("preinstall-lost", 1);
+    shell::dispatch(Event::Lost("closed".into()));
+    assert!(!s.ui().global::<crate::PreinstallState>().get_open(), "the engine lost");
 }
