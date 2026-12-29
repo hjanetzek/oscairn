@@ -1064,10 +1064,12 @@ impl Session {
                 (None, None) => return Err(bad(format!("{name} shares its engine with a plugin outside the part"))),
             };
             let folder = nodes_folder.join(&k);
+            let held = self.hold_bases(id); // automated parameters save their bases (RFC jack, draft)
             let saved = match alone {
                 Some(context) => load::save_sound_on(&host, context.own(), &folder),
                 None => pool::save(&host, &folder.to_string_lossy()).map_err(|f| f.message),
             };
+            self.restore_bases(id, held);
             saved
                 .and_then(|()| match shared.filter(|_| source == id) {
                     Some(context) => context.engine.host.save_snapshot(&folder.join("engine").to_string_lossy()).map_err(|f| f.message),

@@ -1277,6 +1277,7 @@ pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reas
             index: 0,
             algorithms: Vec::new(),
             seconds: Vec::new(),
+            logarithmic: false,
         })
         .collect();
     let absent = !refused || (pinned.is_some() && Session::stored_plugin(text(plugin.member("format"))?, id, version).is_none());

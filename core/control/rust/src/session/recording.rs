@@ -864,6 +864,7 @@ mod tests {
             index: 0,
             algorithms: Vec::new(),
             seconds: Vec::new(),
+            logarithmic: false,
         };
         let host = Host::direct(Instance::stand_in(StandInPlugin {
             descriptor: Descriptor::default(),

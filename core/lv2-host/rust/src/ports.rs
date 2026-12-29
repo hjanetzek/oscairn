@@ -194,7 +194,8 @@ pub unsafe fn setup(
             initial = initial.clamp(minimum, maximum);
             port.control = initial as f32;
             values[i as usize] = initial;
-            parameters.push(Parameter { id: i, name: label_text, module: String::new(), minimum, maximum, default_value: initial, flags });
+            let logarithmic = ctx.property(source, PORT_PROPS__LOGARITHMIC);
+            parameters.push(Parameter { id: i, name: label_text, module: String::new(), minimum, maximum, default_value: initial, flags, logarithmic });
         } else if ctx.is(source, ATOM__ATOM_PORT) {
             let buffer_type = OwnedNode::uri(world, ATOM__BUFFER_TYPE);
             let sequence_type = OwnedNode::uri(world, ATOM__SEQUENCE);

@@ -30,6 +30,8 @@ pub const MIDI_IN: &str = "jack:midi_in";
 pub const MIDI_OUT: &str = "jack:midi_out";
 const MIDI_IN_PORT: &str = "midi_in";
 const MIDI_OUT_PORT: &str = "midi_out";
+/// The order port's name in the client (`JackBackend::order_port`).
+pub const ORDER_PORT: &str = "order";
 
 /// A part slot's MIDI input among the engine's MIDI ports.
 pub fn part_midi_identifier(slot: usize) -> String {
@@ -94,6 +96,9 @@ pub struct JackBackend {
     /// part takes one (`JackStream::open_part`).
     pub part_pairs: u32,
     pub parts: Arc<PartRegistry>,
+    /// Modulation from the host: an audio input never read, `order`, so a TPI writer (zynthian's zynmod) connected to it
+    /// runs before the engine each cycle and its records are due in the cycle they are for.
+    pub order_port: bool,
 }
 
 impl std::fmt::Debug for JackBackend {
@@ -164,6 +169,7 @@ impl JackBackend {
             .map_err(|e| format!("the JACK output ports: {e}"))?;
         let midi_in = client.register_port(MIDI_IN_PORT, MidiIn::default()).map_err(|e| format!("the JACK MIDI input port: {e}"))?;
         let midi_out = client.register_port(MIDI_OUT_PORT, MidiOut::default()).map_err(|e| format!("the JACK MIDI output port: {e}"))?;
+        let order = if self.order_port { Some(client.register_port(ORDER_PORT, AudioIn::default()).map_err(|e| format!("the JACK order port: {e}"))?) } else { None };
         let (rate, frames) = (client.sample_rate(), client.buffer_size());
         let info = StreamInfo {
             output: DEVICE.to_owned(),
@@ -177,6 +183,7 @@ impl JackBackend {
         let exchanges: Arc<[Exchange]> = (0..pairs).map(|_| Exchange::default()).collect();
         let mut process = Process::new(inputs, outputs, request.output_channels as usize, frames, sink, stats.clone());
         process.midi = Some((midi_in, midi_out, self.ports.clone()));
+        process.order = order;
         process.parts = Parts { base: main as usize, exchanges: exchanges.clone(), held: (0..pairs).map(|_| None).collect() };
         let name = self.name.clone();
         Ok(JackStream { state: Some(State::Ready(client, Box::new(process))), info, stats, connect: self.connect, name, parts: self.parts.clone(), exchanges })
@@ -405,6 +412,8 @@ struct Process {
     /// The MIDI ports and what they share with the engine's callback.
     midi: Option<(Port<MidiIn>, Port<MidiOut>, Arc<PortMidi>)>,
     parts: Parts,
+    /// The order port, held so it stays registered; never read.
+    order: Option<Port<AudioIn>>,
 }
 
 /// The part slots, as the process callback holds them.
@@ -421,7 +430,7 @@ impl Process {
         let block = (frames as usize).max(1);
         let made = |n: usize| (0..n).map(|_| Vec::with_capacity(block)).collect();
         let parts = Parts { base: outs.len(), exchanges: Arc::from(Vec::new()), held: Vec::new() };
-        Process { inputs: made(ins.len()), outputs: made(channels.max(outs.len())), ins, outs, block, sink, stats, midi: None, parts }
+        Process { inputs: made(ins.len()), outputs: made(channels.max(outs.len())), ins, outs, block, sink, stats, midi: None, parts, order: None }
     }
 
     /// The slots' ports the control thread made, taken, and those it wants back handed back: no allocation, no lock.
@@ -448,12 +457,18 @@ impl Process {
 }
 
 impl ProcessHandler for Process {
-    fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
+    fn process(&mut self, client: &Client, scope: &ProcessScope) -> Control {
         self.stats.callbacks.fetch_add(1, Relaxed);
         self.exchange();
         let total = scope.n_frames() as usize;
         let Process { ins, outs, inputs, outputs, block, sink, midi, parts, .. } = self;
         let Parts { base: part_base, held, .. } = parts;
+        // The cycle's start in JACK's frames and in CLOCK_MONOTONIC µs (JACK's own clock is MONOTONIC_RAW under jackd2:
+        // its offset measured now, as tpi.h says).
+        let (cycle_f0, cycle_t0, rate) = match scope.cycle_times() {
+            Ok(t) => (t.current_frames, t.current_usecs as i64 + (crate::tpi::monotonic_us() - client.time() as i64), f64::from(client.sample_rate())),
+            Err(_) => (scope.last_frame_time(), crate::tpi::monotonic_us(), f64::from(client.sample_rate())),
+        };
         let (mut taken, mut writer, ports) = match midi {
             Some((midi_in, midi_out, ports)) => (Some(midi_in.iter(scope).peekable()), Some(midi_out.writer(scope)), Some(&**ports)),
             None => (None, None, None),
@@ -483,6 +498,10 @@ impl ProcessHandler for Process {
             for output in outputs.iter_mut() {
                 output.clear();
                 output.resize(n, 0.0);
+            }
+            // The block's time for the TPI reader: its first frame's frame time and CLOCK_MONOTONIC µs.
+            if let Some(ports) = ports {
+                ports.clock.set(cycle_f0.wrapping_add(done as u32), cycle_t0 + (done as f64 * 1e6 / rate) as i64);
             }
             sink.process(inputs, outputs, n as u32);
             // What it sent to the output port, at its frames; JACK takes a port's messages in time order.

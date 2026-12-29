@@ -326,6 +326,7 @@ pub mod uri {
     pub const PATCH__MESSAGE: &str = "http://lv2plug.in/ns/ext/patch#Message";
     pub const PATCH__READABLE: &str = "http://lv2plug.in/ns/ext/patch#readable";
     pub const PATCH__SET: &str = "http://lv2plug.in/ns/ext/patch#Set";
+    pub const PORT_PROPS__LOGARITHMIC: &str = "http://lv2plug.in/ns/ext/port-props#logarithmic";
     pub const PRESETS__PRESET: &str = "http://lv2plug.in/ns/ext/presets#Preset";
     pub const RESIZE_PORT__MINIMUM_SIZE: &str = "http://lv2plug.in/ns/ext/resize-port#minimumSize";
     pub const RDFS__LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";

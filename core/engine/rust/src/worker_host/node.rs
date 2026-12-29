@@ -202,6 +202,7 @@ fn read_parameters(r: &mut Reader) -> R<(Vec<Param>, Vec<u8>)> {
             return Err("Worker sent too many times".into());
         }
         r.bytes(seconds as usize * 8)?;
+        r.u8()?; // logarithmic (RFC jack, draft): face.rs reads it, as the worker writes it after the times
         params.push(Param { id, flags, default });
     }
     Ok((params, r.data[from..r.at].to_vec()))
@@ -1495,5 +1496,44 @@ impl Drop for Node {
             }
         }
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The worker's description of its parameters (worker::put_parameters) is read whole by both readers: this one,
+    /// the node's, and the face's (RFC jack, draft: the logarithmic byte the worker added after the times made the
+    /// node's reader fall out of step, and no session started with a worker).
+    #[test]
+    fn both_readers_take_what_the_worker_writes() {
+        let one = |id: u32, logarithmic: bool| oscairn_clap_host::Parameter {
+            id,
+            name: std::ffi::CString::new(format!("p{id}")).expect("a name"),
+            module: std::ffi::CString::default(),
+            minimum: 0.0,
+            maximum: 1.0,
+            default_value: 0.5,
+            flags: 0,
+            widget: 0,
+            priority: 0,
+            range_high: 0,
+            group: 0,
+            role: 0,
+            view: 0,
+            field: 0,
+            index: 0,
+            algorithms: vec![[0; 11]],
+            seconds: vec![0.25],
+            logarithmic,
+        };
+        let mut w = Writer::default();
+        assert!(crate::worker::put_parameters(&mut w, &[one(3, true), one(5, false)]).is_ok(), "written");
+        w.u32(0xdead_beef); // what comes after the parameters in a description
+        let mut r = Reader::new(w.0.clone());
+        let (params, _) = read_parameters(&mut r).expect("the node's reader");
+        assert_eq!(params.iter().map(|p| p.id).collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(r.u32().ok(), Some(0xdead_beef), "and it ends where the parameters end");
     }
 }

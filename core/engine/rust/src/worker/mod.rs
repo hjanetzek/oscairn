@@ -859,7 +859,7 @@ fn put_ports(w: &mut Writer, ports: &[Port]) {
         w.u32(p.id).str(p.name.as_bytes()).u32(p.channels).u32(p.flags);
     }
 }
-fn put_parameters(w: &mut Writer, params: &[Parameter]) -> Result<(), Failure> {
+pub(crate) fn put_parameters(w: &mut Writer, params: &[Parameter]) -> Result<(), Failure> {
     if params.len() > MAX_PARAMETERS {
         return Err(Failure::runtime("Plugin has too many parameters for a worker"));
     }
@@ -875,6 +875,7 @@ fn put_parameters(w: &mut Writer, params: &[Parameter]) -> Result<(), Failure> {
         q.seconds.iter().for_each(|s| {
             w.f64(*s);
         });
+        w.u8(u8::from(q.logarithmic));
     }
     Ok(())
 }

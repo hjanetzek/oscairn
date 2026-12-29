@@ -63,7 +63,7 @@ fn the_engines_channels_are_ports_of_one_client_that_another_client_hears() {
         return;
     }
     let name = "oscairn-test";
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: Arc::default(), part_pairs: 0, parts: Arc::default() };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: Arc::default(), part_pairs: 0, parts: Arc::default(), order_port: false };
     assert!(backend.available(), "a JACK server answers");
     assert_eq!(backend.list(false), [DEVICE]);
     let sink = Arc::new(Sink::default());
@@ -150,7 +150,7 @@ fn a_note_reaches_the_block_at_its_frame_and_one_sent_leaves_at_its_frame() {
     }
     let name = "oscairn-midi";
     let ports = Arc::new(PortMidi::default());
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 0, parts: Arc::default() };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 0, parts: Arc::default(), order_port: false };
     assert_eq!(backend.midi_ports(true)[0].identifier, MIDI_IN);
     assert_eq!((backend.midi_ports(false)[0].identifier.as_str(), backend.midi_ports(false)[0].name.as_str()), (MIDI_OUT, "oscairn-midi:midi_out"));
     let echo = Arc::new(Echo { ports: ports.clone(), frame: AtomicU32::new(u32::MAX), key: AtomicU32::default(), source: AtomicU32::default() });
@@ -224,12 +224,13 @@ fn a_part_slots_ports_are_made_under_their_names_and_go_when_it_closes() {
     // Two device outputs and two part slots: the stream's six channels, slot 0's pair channels 2 and 3.
     let name = "oscairn-parts";
     let ports = Arc::new(PortMidi::default());
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 2, parts: Arc::default() };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 2, parts: Arc::default(), order_port: true };
     let sink = Arc::new(Levels { ports: ports.clone(), source: AtomicU32::default() });
     let mut stream = backend.open(&StreamRequest { output_channels: 6, ..Default::default() }, sink.clone()).expect("the client");
     assert_eq!(stream.start(), "");
     let (probe, _) = Client::new("oscairn-parts-probe", ClientOptions::NO_START_SERVER).unwrap();
     assert!(probe.port_by_name(&format!("{name}:out_2")).is_some() && probe.port_by_name(&format!("{name}:out_3")).is_none(), "the device's two, not the slots'");
+    assert!(probe.port_by_name(&format!("{name}:order")).is_some(), "the order port, for a TPI writer to run before the engine");
     assert!(backend.midi_ports(true).iter().all(|p| p.identifier == MIDI_IN), "no slot's MIDI input yet");
     let generation = backend.midi_generation();
 
