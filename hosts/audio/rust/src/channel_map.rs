@@ -79,6 +79,9 @@ pub struct AudioConfiguration {
     pub jack_parts: u32,
     /// The part slots' pairs at the end of `outputs`, once `with_part_pairs` added them; 0 before.
     pub part_pairs: u32,
+    /// RFC jack (draft), modulation from the host: the descriptor of a TPI area (`--automation-fd`, the engine's
+    /// option), -1 for none.
+    pub automation_fd: i32,
     /// The input the computer's USB audio arrives on; empty: none.
     pub usb_audio: String,
     /// The output a computer's USB audio input is sent to (#435); empty: none.
@@ -111,6 +114,7 @@ impl Default for AudioConfiguration {
             jack_system_midi: false,
             jack_parts: 16,
             part_pairs: 0,
+            automation_fd: -1,
             usb_audio: String::new(),
             usb_audio_out: String::new(),
         }

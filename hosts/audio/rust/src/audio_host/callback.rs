@@ -106,6 +106,9 @@ pub(super) struct Shared {
     pub midi_drops: AtomicU64,
     /// RFC jack (draft): the backend's own MIDI ports (JACK's), each message at its frame.
     pub ports: Arc<PortMidi>,
+    /// RFC jack (draft), modulation from the host: the TPI area the callback reads each block, once attached.
+    #[cfg(unix)]
+    pub automation: std::sync::OnceLock<crate::tpi::Area>,
 }
 
 impl Default for Shared {
@@ -129,6 +132,8 @@ impl Default for Shared {
             outgoing: Ring::new(4096),
             midi_drops: AtomicU64::default(),
             ports: Arc::default(),
+            #[cfg(unix)]
+            automation: std::sync::OnceLock::new(),
         }
     }
 }
@@ -166,6 +171,23 @@ impl Shared {
     }
 }
 
+/// A TPI record due in this callback, for `SessionAudio::automate`.
+#[derive(Clone, Copy)]
+struct Automated {
+    target: u32,
+    kind: oscairn_control::session::AutomationKind,
+    value: f64,
+    frame: u32,
+    dur_frames: u32,
+    log: bool,
+}
+
+impl Default for Automated {
+    fn default() -> Self {
+        Automated { target: 0, kind: oscairn_control::session::AutomationKind::Set, value: 0.0, frame: 0, dur_frames: 0, log: false }
+    }
+}
+
 struct State {
     session: Option<SessionAudio>, // none until the first stream's rate is known
     map: ChannelMap,
@@ -175,6 +197,8 @@ struct State {
     /// The events of one piece of a block the channel map cuts (a callback longer than the Session's block), their times
     /// from the piece's start, and their sources (RFC jack, draft: a JACK period of 1024 frames played in two of 512).
     piece: ([Event; 128], [u8; 128]),
+    /// RFC jack (draft), modulation from the host: the TPI records due in this callback, by their frames in it.
+    automated: [Automated; 256],
     clocks: Box<[MidiClockEvent]>,
     stream: u32,            // `Shared::streams` when this one's first callback came
     last: i64,              // the last callback's start, steady nanoseconds; 0: none in this stream
@@ -222,6 +246,7 @@ impl Player {
             notes: MidiBlock::new(),
             events: [Event::default(); 128],
             piece: ([Event::default(); 128], [0; 128]),
+            automated: [Automated::default(); 256],
             clocks: vec![MidiClockEvent::default(); MAX_CLOCK_EVENTS].into(),
             stream: 0,
             last: 0,
@@ -332,6 +357,30 @@ impl Player {
                 clock_count += 1;
             }
         });
+        // RFC jack (draft), modulation from the host: the TPI records due in this callback, by their frames (the backend's
+        // time of the block, else now), at most 256; the rest wait for the next.
+        let mut automated = 0;
+        #[cfg(unix)]
+        if let Some(area) = shared.automation.get() {
+            use crate::tpi::{TPI_LOG, TPI_MOD, TPI_RAMP, TPI_RELEASE, TPI_SET};
+            use oscairn_control::session::AutomationKind;
+            let cycle = shared.ports.clock.cycle(frames, rate);
+            let buffer = &mut state.automated;
+            area.read(&cycle, buffer.len(), |e, frame| {
+                let kind = match e.kind {
+                    TPI_SET => AutomationKind::Set,
+                    TPI_RAMP => AutomationKind::Ramp,
+                    TPI_MOD => AutomationKind::Mod,
+                    TPI_RELEASE => AutomationKind::Release,
+                    _ => return, // a kind of a later version
+                };
+                if let Some(slot) = buffer.get_mut(automated) {
+                    let dur_frames = (f64::from(e.dur_us) * rate / 1e6).round().min(f64::from(u32::MAX)) as u32;
+                    *slot = Automated { target: e.target, kind, value: f64::from(e.value), frame, dur_frames, log: e.flags & TPI_LOG != 0 };
+                    automated += 1;
+                }
+            });
+        }
         // RFC jack (draft): a backend's own ports' messages, each at its frame of this block, after those of the rings.
         shared.ports.take_block(|frame, bytes, source| notes.append_at(bytes, source, frame.min(frames.saturating_sub(1))));
         let panic = overflow || notes.dropped > 0;
@@ -386,6 +435,10 @@ impl Player {
                 }
             }
             let clocks = if offset == 0 { clock_count } else { 0 };
+            // The TPI records of this piece's frames, before it plays (a record past the callback's end: its last piece).
+            for a in state.automated[..automated].iter().filter(|a| (offset..offset + frames).contains(&a.frame) || (a.frame >= offset + frames && offset + frames >= callback)) {
+                let _ = session.automate(a.target, a.kind, a.value, (a.frame - offset).min(frames - 1), a.dur_frames, a.log); // refusals are counted there
+            }
             if offset == 0 && panic {
                 session.panic_input();
             }

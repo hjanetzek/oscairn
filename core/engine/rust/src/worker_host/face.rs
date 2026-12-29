@@ -332,6 +332,7 @@ fn read_parameters(r: &mut Reader) -> R<Vec<Parameter>> {
             index,
             algorithms,
             seconds: times,
+            logarithmic: r.u8()? != 0,
         });
     }
     Ok(parameters)
@@ -931,7 +932,21 @@ mod tests {
         assert_eq!(g.len(), nodes.len());
     }
 
-    /// f64::clamp panics on such a range, which would end the engine at the next parameter set.
+    /// A worker's LV2 plugin's logarithmic hint reaches the engine (RFC jack, draft).
+    #[test]
+    fn a_parameter_keeps_its_logarithmic_hint() {
+        for hint in [0u8, 1] {
+            let mut w = crate::worker::wire::Writer::default();
+            w.u32(1).u32(7).str(b"Cutoff").str(b"").f64(20.0).f64(20000.0).f64(1000.0);
+            (0..11).for_each(|_| {
+                w.u32(0);
+            });
+            w.u8(hint);
+            assert!(read_parameters(&mut Reader::new(w.0)).is_ok_and(|p| p.len() == 1 && p[0].logarithmic == (hint == 1)));
+        }
+    }
+
+        /// f64::clamp panics on such a range, which would end the engine at the next parameter set.
     #[test]
     fn a_parameter_range_no_clamp_takes_is_refused() {
         let blob = |minimum: f64, maximum: f64, default: f64| {
@@ -940,6 +955,7 @@ mod tests {
             (0..11).for_each(|_| {
                 w.u32(0);
             });
+            w.u8(0); // not logarithmic
             Reader::new(w.0)
         };
         assert!(read_parameters(&mut blob(0.0, 1.0, 0.5)).is_ok_and(|p| p.len() == 1));

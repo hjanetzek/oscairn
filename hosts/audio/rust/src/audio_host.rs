@@ -123,6 +123,22 @@ impl AudioEngine {
         }
         player.shared.usb_level.set(session.usb_level());
         session.set_usb_output_present(player.usb_out.is_some());
+        // RFC jack (draft), modulation from the host: the TPI area given (`--automation-fd`), read in the callback.
+        #[cfg(unix)]
+        if config.automation_fd >= 0 {
+            match crate::tpi::Area::attach(config.automation_fd, oscairn_control::session::AUTOMATION_TARGETS as u32) {
+                Ok(area) => {
+                    let _ = player.shared.automation.set(area);
+                    #[cfg(all(feature = "jack", target_os = "linux"))]
+                    let order_port = if matches!(devices.backend, Backend::Jack(_)) { format!("{}:{}", config.jack_name, crate::jack_backend::ORDER_PORT) } else { String::new() };
+                    #[cfg(not(all(feature = "jack", target_os = "linux")))]
+                    let order_port = String::new();
+                    session.set_automation_attached(Some(oscairn_control::session::AutomationAttached { version: crate::tpi::TPI_VERSION, order_port }));
+                    eprintln!("oscairn: automation: a TPI area attached ({} targets)", oscairn_control::session::AUTOMATION_TARGETS);
+                }
+                Err(e) => eprintln!("oscairn: no automation: {e}"),
+            }
+        }
         player.shared.set_usb_output(session.usb_output(), session.output_channels());
         if let Some(profile) = profile {
             session.set_controllers(profile::control_groups(profile).into_iter().map(group).collect(), Vec::new())?;

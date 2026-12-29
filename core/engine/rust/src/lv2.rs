@@ -123,6 +123,7 @@ impl Lv2Plugin {
                 index: 0,
                 algorithms: Vec::new(),
                 seconds: Vec::new(),
+                logarithmic: p.logarithmic,
             })
             .collect();
         let ports = |list: &[lv2::Port]| list.iter().map(|p| Port { id: p.id, name: c(&p.name), channels: p.channels, flags: p.flags }).collect();

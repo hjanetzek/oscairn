@@ -40,6 +40,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+mod automation;
+pub use automation::{AutomateResult, AutomationKind, AutomationTarget, AUTOMATION_TARGETS};
+use automation::{Slot, TargetState, NO_TARGET};
+
 pub const GRAPH_INPUT: u32 = 0xFFFF_FFFE;
 pub const GRAPH_OUTPUT: u32 = 0xFFFF_FFFF;
 pub const MAX_AUDIO_CHANNELS: u32 = 256; // Graph::maxAudioChannels
@@ -321,6 +325,8 @@ struct Exchange {
     voice_budget: AtomicU32,  // Graph::setVoiceBudget's microseconds (f32 bits): RFC 0018's budget, -1 RFC 0045's load guard
     drops: AtomicU64,         // Graph::eventDrops_: events lost past a plugin's block or the MIDI out, counted by the audio thread
     output_peaks: [AtomicU32; 16], // the graph output channels' peaks, written by the audio thread, read by take_output_peaks
+    automation: Box<[Slot]>,       // AUTOMATION_TARGETS: the targets the control thread registered, read by GraphAudio::automate
+    automation_refused: [AtomicU64; 2], // the records GraphAudio::automate refused: invalid, and past the block's room
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -361,6 +367,7 @@ pub struct Graph {
     replacement: u64, // Graph::replacementSerial_
     exchange: Arc<Exchange>,
     param_targets: BTreeMap<(u32, u32), (u32, u32)>, // (source, lane) -> (target, param)
+    automation_index: BTreeMap<(u32, u32), u32>,     // (node, param) -> its automation target, which queued entries carry
     control_targets: ControlTargets,
     planned: BTreeMap<u32, *const Host>, // the nodes at the last commit, by their plugin (Graph::planned_)
     // Control thread: see grouped().
@@ -404,13 +411,18 @@ impl Default for NoteCost {
     }
 }
 
-/// A parameter on its way to a value (`Graph::glide_parameter`): where it is, and the frames left.
+/// A parameter on its way to a value (`Graph::glide_parameter`, or an automation record's `RAMP` or `MOD`): where it is,
+/// and the frames left.
 struct Glide {
     node: u32,
     param: u32,
     at: f64,
     to: f64,
-    left: u32,
+    left: u32,        // its duration still to go, in frames
+    start: u32,       // the frames of the next block before it moves (an automation record's frame); 0 for the rest
+    target: u32,      // the automation target it is for; NO_TARGET for glide_parameter's
+    modulation: bool, // a PARAM_MOD amount's, from the target's offset to the record's
+    log: bool,        // geometric: both ends of one sign and neither 0
 }
 
 /// A parameter's value or modulation as the plugin gets it, at `time`.
@@ -440,6 +452,9 @@ pub struct GraphAudio {
     midi_count: u32,
     params: Box<[oscairn_param]>, // QUEUED_PARAMETERS: this block's queued values and modulation (Graph::blockParameters_)
     glides: Vec<Glide>,                         // room for QUEUED_PARAMETERS, never grown
+    targets: Box<[TargetState]>,                // AUTOMATION_TARGETS: where each automation target has its value and offset
+    automated: usize,                           // the events automate put in `params` for the next block, before the queue's
+    param_count: usize,                         // the last block's events in `params`
     panic_input: bool,                          // the next block releases the graph input's notes (Graph::panicInput)
     gone: u64,                                  // sources whose controls the next block puts at rest (sources_gone)
     panic_notes: bool,                          // the next block resets every plugin that takes notes (Graph::panicNotes)
@@ -512,6 +527,8 @@ impl Graph {
             voice_budget: AtomicU32::new(0f32.to_bits()),
             drops: AtomicU64::new(0),
             output_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
+            automation: (0..AUTOMATION_TARGETS).map(|_| Slot::default()).collect(),
+            automation_refused: [AtomicU64::new(0), AtomicU64::new(0)],
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -534,6 +551,9 @@ impl Graph {
             midi_count: 0,
             params: (0..QUEUED_PARAMETERS).map(|_| oscairn_param { node: 0, event: Event([0; 64]) }).collect(),
             glides: Vec::with_capacity(QUEUED_PARAMETERS),
+            targets: (0..AUTOMATION_TARGETS).map(|_| TargetState::default()).collect(),
+            automated: 0,
+            param_count: 0,
             panic_input: false,
             gone: 0,
             panic_notes: false,
@@ -561,6 +581,7 @@ impl Graph {
             replacement: 0,
             exchange,
             param_targets: BTreeMap::new(),
+            automation_index: BTreeMap::new(),
             control_targets: BTreeMap::new(),
             planned: BTreeMap::new(),
             grouped: Vec::new(),
@@ -1242,7 +1263,9 @@ impl Graph {
             slot[0].store(u64::from(node), Relaxed);
             slot[1].store(u64::from(param) | kind, Relaxed);
             slot[2].store(value.to_bits(), Relaxed);
-            slot[3].store(from.to_bits(), Relaxed);
+            // A glide's start; a value's or an amount's automation target, so the audio thread knows where it is.
+            let fourth = if kind == QUEUED_GLIDE { from.to_bits() } else { self.automation_index.get(&(node, param)).map_or(0, |&t| u64::from(t) + 1) };
+            slot[3].store(fourth, Relaxed);
         }
         x.queue_head.store(head + 1, Release);
         true
@@ -2482,6 +2505,7 @@ impl GraphAudio {
             || outputs.iter().take(self.output_channels as usize).any(|o| o.is_null())
         {
             clear(outputs);
+            self.automated = 0; // the records for a block not played go with it
             return false;
         }
         let x = &*self.exchange;
@@ -2495,6 +2519,7 @@ impl GraphAudio {
         let _block = PauseBlock(x);
         if x.pause_held.load(SeqCst) {
             clear(outputs);
+            self.automated = 0;
             return true;
         }
         let rate = f64::from_bits(x.rate.load(Acquire));
@@ -2540,22 +2565,58 @@ impl GraphAudio {
             }
         }
         // Parameter values and modulation queued since the last block (queueParameter, queueModulation), for their nodes'
-        // steps.
+        // steps, after the automation records' (GraphAudio::automate), each at its frame of this block.
         let x = &*self.exchange;
-        let mut param_count = 0;
+        let mut param_count = std::mem::take(&mut self.automated).min(QUEUED_PARAMETERS);
+        for p in self.params.iter_mut().take(param_count) {
+            p.event.set_time(p.event.time().min(frames - 1));
+        }
+        let automated = param_count;
         let (mut tail, head) = (x.queue_tail.load(Relaxed), x.queue_head.load(Acquire));
-        while tail != head {
-            if let (Some(q), Some(p)) = (x.queued.get(tail % QUEUED_PARAMETERS), self.params.get_mut(param_count)) {
-                let (node, word, value) = (q[0].load(Relaxed) as u32, q[1].load(Relaxed), f64::from_bits(q[2].load(Relaxed)));
+        // Past the block's room what is left waits for the next block.
+        while tail != head && param_count < QUEUED_PARAMETERS {
+            if let Some(q) = x.queued.get(tail % QUEUED_PARAMETERS) {
+                let (node, word, mut value) = (q[0].load(Relaxed) as u32, q[1].load(Relaxed), f64::from_bits(q[2].load(Relaxed)));
                 let param = word as u32;
                 let modulation = word & QUEUED_MODULATION != 0;
-                let moving = if modulation { None } else { self.glides.iter().position(|g| (g.node, g.param) == (node, param)) };
+                let glide = word & QUEUED_GLIDE != 0;
+                // A value or an amount for an automation target: where it is, and the target's offset added to the controls'.
+                let tag = if glide { 0 } else { q[3].load(Relaxed) };
+                let target = (tag as u32).wrapping_sub(1);
+                if let Some(st) = automation::resolve(x, &mut self.targets, target).filter(|st| (st.node, st.param) == (node, param)) {
+                    if modulation {
+                        let change = value - st.control;
+                        st.control = value;
+                        value += st.offset;
+                        // The records' own amounts this block hold the controls' last one: this one in its place.
+                        let (before, _) = self.params.split_at_mut(param_count);
+                        let theirs = |e: &&mut crate::bindings::oscairn_param| e.node == node && e.event.u32_at(16) == param && e.event.kind() == crate::event::PARAM_MOD;
+                        for e in before.iter_mut().take(automated).filter(theirs) {
+                            e.event.set_f64(48, e.event.f64_at(48) + change);
+                        }
+                    } else {
+                        st.value = value;
+                        automation::published(x, target, st);
+                    }
+                }
+                let Some(p) = self.params.get_mut(param_count) else { break };
+                let moving = if modulation { None } else { self.glides.iter().position(|g| (g.node, g.param) == (node, param) && !g.modulation) };
                 // shortcut: past QUEUED_PARAMETERS moving at once a glide is a jump; more room if a morph ever needs it
-                if word & QUEUED_GLIDE != 0 && (moving.is_some() || self.glides.len() < QUEUED_PARAMETERS) {
+                if glide && (moving.is_some() || self.glides.len() < QUEUED_PARAMETERS) {
                     let left = ((self.rate * GLIDE_SECONDS) as u32).max(1);
                     match moving.and_then(|i| self.glides.get_mut(i)) {
-                        Some(g) => (g.to, g.left) = (value, left),
-                        None => self.glides.push(Glide { node, param, at: f64::from_bits(q[3].load(Relaxed)), to: value, left }),
+                        Some(g) => (g.to, g.left, g.start, g.log) = (value, left, 0, false),
+                        None => self.glides.push(Glide {
+                            node,
+                            param,
+                            at: f64::from_bits(q[3].load(Relaxed)),
+                            to: value,
+                            left,
+                            start: 0,
+                            target: NO_TARGET,
+                            modulation: false,
+                            log: false,
+                        }),
                     }
                 } else {
                     if let Some(i) = moving {
@@ -2570,25 +2631,59 @@ impl GraphAudio {
         }
         if !self.glides.is_empty() {
             // The room left, shared alike; a glide without any waits where it is.
-            let pieces = ((QUEUED_PARAMETERS - param_count) / self.glides.len()).clamp(1, (frames / GLIDE_PIECE).max(1) as usize) as u32;
+            let room = ((QUEUED_PARAMETERS - param_count) / self.glides.len()).max(1);
             let mut out = self.params.iter_mut().skip(param_count);
+            let targets = &mut self.targets;
             self.glides.retain_mut(|g| {
-                let (mut start, left, from) = (0, g.left, g.at);
+                // An automation target's: gone with its target, and a value's held while a save has its base in the plugin.
+                let mut st = None;
+                if g.target != NO_TARGET {
+                    match automation::resolve(x, targets, g.target).filter(|st| (st.node, st.param) == (g.node, g.param)) {
+                        Some(s) if g.modulation || !s.held() => st = Some(s),
+                        _ => return false,
+                    }
+                }
+                if g.start >= frames {
+                    g.start -= frames;
+                    return true;
+                }
+                let span = frames - g.start;
+                let pieces = room.min((span / GLIDE_PIECE).max(1) as usize) as u32;
+                let (mut start, left, from) = (g.start, g.left, g.at);
+                let (kind, control) =
+                    if g.modulation { (crate::event::PARAM_MOD, st.as_ref().map_or(0.0, |s| s.control)) } else { (crate::event::PARAM_VALUE, 0.0) };
                 for k in 1..=pieces {
                     let Some(p) = out.next() else { break };
-                    let end = (u64::from(frames) * u64::from(k) / u64::from(pieces)) as u32;
-                    g.at = if end >= left { g.to } else { from + (g.to - from) * (f64::from(end) / f64::from(left)) };
+                    let end = (u64::from(span) * u64::from(k) / u64::from(pieces)) as u32;
+                    let fraction = f64::from(end) / f64::from(left);
+                    g.at = if end >= left {
+                        g.to
+                    } else if g.log {
+                        from * (g.to / from).powf(fraction)
+                    } else {
+                        from + (g.to - from) * fraction
+                    };
                     g.left = left.saturating_sub(end);
-                    *p = param_event(g.node, g.param, crate::event::PARAM_VALUE, g.at, start);
+                    *p = param_event(g.node, g.param, kind, g.at + control, start);
                     param_count += 1;
-                    start = end;
+                    start = g.start + end;
                     if g.left == 0 {
                         break;
+                    }
+                }
+                g.start = 0;
+                if let Some(s) = st {
+                    if g.modulation {
+                        s.offset = g.at;
+                    } else {
+                        s.value = g.at;
+                        automation::published(x, g.target, s);
                     }
                 }
                 g.left > 0
             });
         }
+        self.param_count = param_count;
         if self.current.is_null() {
             clear(outputs);
             return true;

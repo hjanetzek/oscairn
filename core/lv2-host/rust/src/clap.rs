@@ -269,6 +269,8 @@ pub struct Parameter {
     pub maximum: f64,
     pub default_value: f64,
     pub flags: u32,
+    /// `pprops:logarithmic`: its values are best moved along a logarithmic curve.
+    pub logarithmic: bool,
 }
 
 /// `kick::clap::Port`.
