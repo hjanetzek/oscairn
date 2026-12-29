@@ -6,6 +6,10 @@ The engine as one JACK client on Linux: its external ports' channels as JACK aud
 MIDI endpoints as JACK MIDI ports, so a patchbay (qpwgraph, Carla, Patchage) connects other
 programs to the graph. On a desktop with PipeWire the same client runs through `pipewire-jack`.
 
+The first host to run it is zynthian: Oscairn as an engine type there, as the norns engine runs
+SuperCollider (zynthian-ui branch `norns`, `zyngine/zynthian_engine_norns.py`). Its needs are in
+[In zynthian](#in-zynthian).
+
 Builds on:
 - **External ports and routes** ([architecture](../architecture.md#audio-ports-and-hardware-routing),
   [control protocol](../control-protocol.md#audio-routing),
@@ -23,6 +27,7 @@ Builds on:
 - [ ] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
 - [ ] 3. More named audio ports: what the host configures, listed by `ports.list` and the Routing screen
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
+- [ ] 5. An Oscairn engine in zynthian (zynthian-ui), checked by its scenario tests in a VM
 
 ## Problem
 
@@ -48,7 +53,9 @@ What is missing is a backend that shows those channels and the MIDI endpoints as
 
 ## Outcome
 
-- `oscairn-engine --audio jack` (or a setting) runs the engine as a JACK client named `oscairn`.
+- `oscairn-engine --audio jack` (or a setting) runs the engine as a JACK client named `oscairn`,
+  or the name given (`--jack-name oscairn-2`): a fixed name, never one JACK makes unique, so a host
+  that connects by name finds it.
 - Its JACK audio ports are the external ports' logical channels, named after the port and channel
   (`Device outputs 1`, `Device outputs 2`, ...), and they keep their names across Performances.
 - A part routed to output channels 2/3 plays into JACK ports 3 and 4; a JACK input port is a
@@ -83,7 +90,13 @@ The backend:
   new size. A period above the engine's maximum is refused with a
   message.
 - **Connections:** by default the main pair connects to the system playback ports, as the device
-  does now; `--jack-connect none` leaves every port unconnected for a patchbay to do it.
+  does now; `--jack-connect none` leaves every port unconnected, for a patchbay or a host that owns
+  the graph (zynthian's zynautoconnect) to do it.
+- **Ready:** every port is registered before the engine reports that it is ready (PipeWire's
+  JACK shows ports late; a host connects them once the engine says it is ready).
+- **Time:** the frame time is 64 bits wide (or `jack_get_time`): a 32-bit JACK frame time wraps
+  after 2^31 frames, about 12 hours at 48 kHz, and froze the norns engine's clock on a
+  long-running PipeWire.
 - **Faults:** a server that goes away (its shutdown callback) is a lost device: the host reopens,
   JACK again once a server is there, else cpal. xruns count in the stream's statistics.
 - **Freewheel** (JACK's offline mode) is not followed: the engine plays in real time only.
@@ -101,8 +114,17 @@ JACK MIDI output writes it at that frame, where the sender thread now waits for 
 
 **Endpoints:** each JACK MIDI input port is a MIDI endpoint with a source number of its own, as a
 USB keyboard or an App source is (`EndpointKind`, `core/control/rust/src/session/parts.rs:138`;
-#985 adds `App`). Open question: a kind of its own (`Jack`) with a device rule kind, or `Port` with
-the port's name to match. The limits stay: 64 sources and 63 MIDI outputs (the `u64` masks).
+#985 adds `App`). Proposed: a kind of its own, `Jack`, with a device rule kind `jack`, as #985 added
+`app`:
+- a part picks "every JACK MIDI input" without knowing the setup's port names (zynthian feeds each
+  chain's MIDI through one port of its own, `zynthian:…` names differ by setup);
+- the UI can label and group them, and a Performance made on a desktop with USB keyboards keeps
+  working under JACK.
+
+Against it: one more kind in the device rules, the Performance format and the pickers; and a kind
+says how a message arrives, not what plays it (a keyboard through a2jmidid, a DAW, a router).
+`Port` with a name rule would need no format change, but `Port` is a physical DIN or TRS port with
+a number, and names tie a Performance to one setup. The limits stay: 64 sources and 63 MIDI outputs (the `u64` masks).
 By default one input and one output (`midi_in`, `midi_out`), more by configuration.
 
 ## More named audio ports (step 3)
@@ -114,9 +136,16 @@ follow #438 and #985:
   `hosts/audio/rust/src/channel_map.rs:443`), as `USB audio` is, with a stable ID;
 - listed in `graph.get`'s `audioInputs`/`audioOutputs` and `ports.list`, and offered on the
   Routing screen and in the part input and sidechain pickers;
-- an input port plays through a direct path to the main outputs while the playing Performance does
-  not route it, as USB audio and #985's App audio inputs do. Open question: whether a JACK port
-  wants that, or is silent until routed (a JACK input is often connected on purpose).
+- proposed: **silent until routed**, unlike USB audio and #985's App audio inputs, which play
+  through a direct path to the main outputs while the playing Performance does not route them.
+  A JACK input is connected on purpose, by a patchbay or a host, to be processed:
+  - in zynthian the mixer strip already monitors the chain's inputs, so a direct path plays them
+    twice, and feeds back with a microphone (the norns engine had to turn its pass-through off);
+  - a program connected to the engine's input and output would loop through the direct path.
+
+  Against it: two rules inside Oscairn for external inputs, and a Performance that does not route a
+  connected input is silent, which the Routing screen has to show ("not routed"). A setting can turn
+  the direct path on for a desktop where nothing else monitors.
 
 The layout is fixed when the graph is built (`Graph::with_layout`,
 `core/engine/rust/src/graph.rs:484`; a replacement with another output count is refused,
@@ -130,6 +159,33 @@ Not checked yet: the routes to output channels other than the first port's main 
 `compile` treats only wires into the first output port as the main output, with the master's
 gain (`core/control/rust/src/session/parts.rs:2232`); the others take no master gain.
 
+## In zynthian
+
+What the zynthian engine class needs from the engine (from the norns engine's experience,
+fm1player, 2026-12-29); the class itself is zynthian-ui's (`zyngine/zynthian_engine_oscairn.py`):
+- **One engine process per chain**, each its own JACK client (`oscairn-N`) with its own ports and
+  control socket, which dies and restarts alone. Several parts in one process would need a port
+  pair and a control per chain, and a restart of one must not cut the others; not planned.
+- **Ports by name:** zynautoconnect connects by a regex on the client and ports. The chain wires
+  the first two outputs to its mixer strip; further outputs stay for routes by hand or the class's
+  own port routes (`get_midi_port_routes`, zynautoconnect's `add_processor_port_routes`).
+- **MIDI:** the chain's one MIDI input, fed by zynthian's router with that chain's channel; a part
+  that wants every channel takes it as it comes (`midi_chan` off in the class).
+- **No connections of its own** (`--jack-connect none`): zynthian owns the graph.
+- **Ready and loading:** the engine reports "loading, n %" and "ready" (zynthian's UI shows the
+  class's `get_loading`), and the ports exist before "ready".
+- **Presets:** the class lists banks and presets (Oscairn's Sounds and Performances) from the
+  library's files, not over the socket at every listing; loading one goes over the socket.
+- **Controllers:** zctrls built from the engine's parameters, values set over the socket (not as
+  CC), with a path to scan them again when a load changes them.
+- **Snapshots:** the engine's state as one blob in the class's processor state; a restore waits
+  for the engine's load to finish and sets only changed values.
+- **Lifecycle:** the class starts and stops the process (zynthian's base engine: a command and its
+  environment), notices one that ends at once, and ends leftovers of an earlier zynthian at the
+  first start.
+- **Tests:** zynthian's CI has no engine binary, so start and stop can be mocked there; real sound
+  is checked by scenario tests in a VM through the chain's level meter.
+
 ## Implementation plan
 
 1. `Backend::Jack` in `hosts/audio/rust`, behind the feature `jack`; the engine's
@@ -141,17 +197,20 @@ gain (`core/control/rust/src/session/parts.rs:2232`); the others take no master 
    them.
 4. The desktop by hand with `pipewire-jack` and qpwgraph: another program through an effect and
    back, a part's output recorded in a DAW.
+5. The zynthian engine class (zynthian-ui, a branch of its own): start and stop, ports, presets and
+   controllers, the loading state; scenario tests in a VM checking the chain's sound.
 
 The CMake option `OSCAIRN_JACK` turns the feature on for Linux desktop builds; device builds
 leave it off (the products have no JACK), and the backend falls back to cpal at run time.
 
 ## Open questions
 
-- MIDI endpoints: a kind `Jack`, or `Port` with the JACK port's name?
-- The direct path for JACK audio inputs: as USB audio and App audio, or silent until routed?
+- MIDI endpoints: the kind `Jack` proposed above, or `Port` with the JACK port's name?
+- JACK audio inputs: silent until routed, as proposed above, or the direct path as USB audio?
 - JACK transport: follow it, or leave tempo to MIDI clock and Ableton Link?
 - Latency: report the graph's latency on the JACK ports (`jack_port_set_latency_range`)?
-- One client per engine, or a client per Performance's routed ports? One is assumed here.
+- One client per engine process is assumed; zynthian runs a process per chain. A process hosting
+  several chains (each its own ports and control) only if one per chain costs too much memory.
 
 ## Ruled out
 
