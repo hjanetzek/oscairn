@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use jack::{AudioIn, AudioOut, Client, ClientOptions, Control, MidiIn, MidiOut, ProcessScope, RawMidi};
-use oscairn_audio_host::jack_backend::{JackBackend, DEVICE, MIDI_IN, MIDI_OUT};
+use oscairn_audio_host::jack_backend::{part_midi_identifier, own_midi_port, JackBackend, PartNames, DEVICE, MIDI_IN, MIDI_OUT};
 use oscairn_audio_host::null_backend::{AudioSink, StreamRequest};
 use oscairn_audio_host::port_midi::PortMidi;
 use std::sync::atomic::Ordering::*;
@@ -63,7 +63,7 @@ fn the_engines_channels_are_ports_of_one_client_that_another_client_hears() {
         return;
     }
     let name = "oscairn-test";
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: Arc::default() };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: Arc::default(), part_pairs: 0, parts: Arc::default() };
     assert!(backend.available(), "a JACK server answers");
     assert_eq!(backend.list(false), [DEVICE]);
     let sink = Arc::new(Sink::default());
@@ -150,7 +150,7 @@ fn a_note_reaches_the_block_at_its_frame_and_one_sent_leaves_at_its_frame() {
     }
     let name = "oscairn-midi";
     let ports = Arc::new(PortMidi::default());
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone() };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 0, parts: Arc::default() };
     assert_eq!(backend.midi_ports(true)[0].identifier, MIDI_IN);
     assert_eq!((backend.midi_ports(false)[0].identifier.as_str(), backend.midi_ports(false)[0].name.as_str()), (MIDI_OUT, "oscairn-midi:midi_out"));
     let echo = Arc::new(Echo { ports: ports.clone(), frame: AtomicU32::new(u32::MAX), key: AtomicU32::default(), source: AtomicU32::default() });
@@ -194,5 +194,87 @@ fn a_note_reaches_the_block_at_its_frame_and_one_sent_leaves_at_its_frame() {
     go.store(true, Relaxed);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(echo.frame.load(Relaxed), u32::MAX, "a port not open takes nothing");
+    drop(stream);
+}
+
+/// Each output channel plays its number as a level (channel c: 0.25 * (c + 1)), and the source of the last note on.
+struct Levels {
+    ports: Arc<PortMidi>,
+    source: AtomicU32,
+}
+
+impl AudioSink for Levels {
+    fn process(&self, _inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], _frames: u32) {
+        for (c, output) in outputs.iter_mut().enumerate() {
+            output.fill(0.25 * (c + 1) as f32);
+        }
+        self.ports.take_block(|_, bytes, source| {
+            if bytes[0] & 0xF0 == 0x90 {
+                self.source.store(u32::from(source), Relaxed);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_part_slots_ports_are_made_under_their_names_and_go_when_it_closes() {
+    if !server() {
+        return;
+    }
+    // Two device outputs and two part slots: the stream's six channels, slot 0's pair channels 2 and 3.
+    let name = "oscairn-parts";
+    let ports = Arc::new(PortMidi::default());
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 2, parts: Arc::default() };
+    let sink = Arc::new(Levels { ports: ports.clone(), source: AtomicU32::default() });
+    let mut stream = backend.open(&StreamRequest { output_channels: 6, ..Default::default() }, sink.clone()).expect("the client");
+    assert_eq!(stream.start(), "");
+    let (probe, _) = Client::new("oscairn-parts-probe", ClientOptions::NO_START_SERVER).unwrap();
+    assert!(probe.port_by_name(&format!("{name}:out_2")).is_some() && probe.port_by_name(&format!("{name}:out_3")).is_none(), "the device's two, not the slots'");
+    assert!(backend.midi_ports(true).iter().all(|p| p.identifier == MIDI_IN), "no slot's MIDI input yet");
+    let generation = backend.midi_generation();
+
+    let names = PartNames { midi_in: "p1_in".into(), outputs: ["p1_out_1".into(), "p1_out_2".into()] };
+    stream.open_part(0, &names).unwrap();
+    assert!(probe.port_by_name(&format!("{name}:p1_out_1")).is_some() && probe.port_by_name(&format!("{name}:p1_in")).is_some(), "there when it returns");
+    assert!(backend.midi_generation() != generation, "the MIDI ports are looked at again");
+    let listed = backend.midi_ports(true);
+    let part = listed.iter().find(|p| p.identifier == part_midi_identifier(0)).expect("the slot's MIDI input listed");
+    assert_eq!((part.name.as_str(), own_midi_port(&part.identifier)), ("oscairn-parts:p1_in", Some(1)));
+
+    // The test's client hears the slot's pair and plays a note into its MIDI input.
+    let ins = [probe.register_port("hear_1", AudioIn::default()).unwrap(), probe.register_port("hear_2", AudioIn::default()).unwrap()];
+    let mut send = probe.register_port("send", MidiOut::default()).unwrap();
+    let heard: Arc<[AtomicU32; 2]> = Arc::default();
+    let go = Arc::new(AtomicBool::new(false));
+    let (h, g) = (heard.clone(), go.clone());
+    let handler = jack::contrib::ClosureProcessHandler::new(move |_: &Client, scope: &ProcessScope| {
+        for (port, level) in ins.iter().zip(h.iter()) {
+            if let Some(&v) = port.as_slice(scope).last() {
+                level.store(v.to_bits(), Relaxed);
+            }
+        }
+        if g.swap(false, Relaxed) {
+            send.writer(scope).write(&RawMidi { time: 0, bytes: &[0x90, 60, 100] }).unwrap();
+        }
+        Control::Continue
+    });
+    let probe = probe.activate_async((), handler).unwrap();
+    let client = probe.as_client();
+    for (from, to) in [(format!("{name}:p1_out_1"), "oscairn-parts-probe:hear_1".to_string()), (format!("{name}:p1_out_2"), "oscairn-parts-probe:hear_2".into()), ("oscairn-parts-probe:send".into(), format!("{name}:p1_in"))] {
+        client.connect_ports_by_name(&from, &to).unwrap_or_else(|e| panic!("{from} -> {to}: {e}"));
+    }
+    until("the slot's pair heard", || level(&heard[0]) == 0.75 && level(&heard[1]) == 1.0);
+    ports.set_source(1, 9); // as the engine opens the slot's input
+    std::thread::sleep(Duration::from_millis(50));
+    go.store(true, Relaxed);
+    until("the note from the slot's input", || sink.source.load(Relaxed) == 9);
+
+    stream.close_part(0);
+    assert!(client.port_by_name(&format!("{name}:p1_out_1")).is_none() && client.port_by_name(&format!("{name}:p1_in")).is_none(), "gone when it returns");
+    assert!(backend.midi_ports(true).iter().all(|p| p.identifier == MIDI_IN), "and its MIDI input unlisted");
+    let other = PartNames { midi_in: String::new(), outputs: ["c2_l".into(), "c2_r".into()] };
+    stream.open_part(1, &other).unwrap();
+    assert!(client.port_by_name(&format!("{name}:c2_l")).is_some(), "another slot, other names");
+    assert!(stream.open_part(2, &names).is_err(), "no third slot");
     drop(stream);
 }

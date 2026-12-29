@@ -423,6 +423,19 @@ fn the_jack_options_are_there_only_where_jack_is_built() {
     assert!(config.jack_system_midi && AudioConfiguration::is_option("--jack-system-midi"));
     assert_eq!(config.arguments().unwrap(), ["--audio", "jack", "--jack-name", "oscairn-2", "--jack-connect", "none", "--jack-system-midi", "on"].map(std::ffi::OsString::from));
     config.set_option("--jack-system-midi", "off").unwrap();
+    // The part slots: 16 by default, each a pair after the device's own outputs and a port of the layout.
+    assert_eq!(config.jack_parts, 16);
+    assert!(config.set_option("--jack-parts", "65").is_err());
+    config.set_option("--jack-parts", "2").unwrap();
+    let mut slots = config.clone();
+    slots.with_part_pairs();
+    assert_eq!((slots.outputs.as_slice(), slots.part_pairs), (&[0, 1, 2, 3, 4, 5][..], 2));
+    slots.with_part_pairs();
+    assert_eq!(slots.outputs.len(), 6, "once");
+    let layout = ChannelMap::new(slots, 128).unwrap().layout();
+    let ports: Vec<_> = layout.outputs.iter().map(|p| (p.id, p.channels)).collect();
+    assert_eq!(ports, [(0, 2), (oscairn_audio_host::channel_map::PART_PORT, 2), (oscairn_audio_host::channel_map::PART_PORT + 1, 2)]);
+    config.set_option("--jack-parts", "16").unwrap();
     config.set_option("--jack-connect", "physical").unwrap();
     config.set_option("--jack-name", "oscairn").unwrap();
     assert_eq!(config.arguments().unwrap(), ["--audio", "jack"].map(std::ffi::OsString::from), "the defaults are not written");

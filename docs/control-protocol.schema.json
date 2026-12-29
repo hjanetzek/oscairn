@@ -6833,6 +6833,10 @@
                 "name": {
                   "type": "string"
                 },
+                "jack": {
+                  "$ref": "#/$defs/PartPortNames",
+                  "description": "The part's own ports (RFC jack, draft), in place of input and output (refused with either)"
+                },
                 "input": {
                   "type": "object",
                   "properties": {
@@ -8324,6 +8328,52 @@
               },
               "required": [
                 "part"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "parts.jack"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                "jack": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/PartPortNames"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The part's own ports set or changed; null: let go (the part plays to the main output and takes notes from every input). Refused on an engine with no pool (one not started with --audio jack)"
+                }
+              },
+              "required": [
+                "part",
+                "jack"
               ],
               "additionalProperties": false
             }
@@ -10316,6 +10366,9 @@
                   "$ref": "#/$defs/PartResult"
                 },
                 {
+                  "$ref": "#/$defs/PartPortsResult"
+                },
+                {
                   "$ref": "#/$defs/MetersResult"
                 },
                 {
@@ -11223,6 +11276,25 @@
     "SessionStatus": {
       "type": "object",
       "properties": {
+        "partPorts": {
+          "type": "object",
+          "description": "The pool of a part's own ports (parts.jack): its slots and how many are free; absent on an engine with none",
+          "properties": {
+            "slots": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "free": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "slots",
+            "free"
+          ],
+          "additionalProperties": false
+        },
         "audioDevice": {
           "type": "string"
         },
@@ -12146,6 +12218,43 @@
       "description": "An RFC 0011 part as graph.get reports it.",
       "type": "object",
       "properties": {
+        "jack": {
+          "type": "object",
+          "description": "The part's own ports (parts.jack), when it has them: what they opened and the names they were given",
+          "properties": {
+            "port": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "midiIn": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "names": {
+              "$ref": "#/$defs/PartPortNames"
+            }
+          },
+          "required": [
+            "port",
+            "midiIn",
+            "names"
+          ],
+          "additionalProperties": false
+        },
         "id": {
           "type": "integer",
           "minimum": 0,
@@ -12427,6 +12536,85 @@
       ],
       "additionalProperties": false
     },
+    "PartPortNames": {
+      "type": "object",
+      "description": "A part's own ports (RFC jack, draft; parts.jack): the names of its JACK MIDI input and two audio outputs, 1 to 64 bytes, no ':' and no control characters; an empty name: that port is not made (the outputs both named or neither, at least one name)",
+      "properties": {
+        "midiIn": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[^:\\u0000-\\u001f\\u007f]*$"
+        },
+        "outputs": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[^:\\u0000-\\u001f\\u007f]*$"
+          }
+        }
+      },
+      "required": [
+        "midiIn",
+        "outputs"
+      ],
+      "additionalProperties": false
+    },
+    "PartPortsOpened": {
+      "type": "object",
+      "description": "What a part's own ports opened: its slot's graph output port and its MIDI input's name as session.status midiInputs lists it (kind jack); null: that port not made",
+      "properties": {
+        "port": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "midiIn": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "port",
+        "midiIn"
+      ],
+      "additionalProperties": false
+    },
+    "PartPortsResult": {
+      "type": "object",
+      "description": "parts.jack's answer: the part's own ports, null when let go",
+      "properties": {
+        "jack": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PartPortsOpened"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "jack"
+      ],
+      "additionalProperties": false
+    },
     "PartResult": {
       "type": "object",
       "properties": {
@@ -12434,6 +12622,9 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 4294967295
+        },
+        "jack": {
+          "$ref": "#/$defs/PartPortsOpened"
         }
       },
       "required": [

@@ -141,7 +141,7 @@ impl Backend {
             Backend::System(b) => b.midi_generation(),
             Backend::Null(b) => b.midi_generation(),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(b) => if b.system_midi { CpalBackend.midi_generation() } else { 0 },
+            Backend::Jack(b) => b.midi_generation() + if b.system_midi { CpalBackend.midi_generation() } else { 0 },
         }
     }
     /// Whether a port opened is still connected: one unplugged and plugged in again between two looks is not.
@@ -303,7 +303,8 @@ fn jack_backend(config: &AudioConfiguration, player: &Player) -> Backend {
     #[cfg(all(feature = "jack", target_os = "linux"))]
     {
         let ports = player.shared.ports.clone();
-        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports };
+        let (part_pairs, parts) = (config.part_pairs, Arc::default());
+        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports, part_pairs, parts };
         if jack.available() {
             return Backend::Jack(jack);
         }
@@ -508,6 +509,20 @@ impl Devices {
         }
         self.shared.rate.set(rate);
         self.shared.started.store(true, Release);
+    }
+
+    /// RFC jack (draft): part slot `slot`'s JACK ports made under `names` (the stream open's), or closed (None); the
+    /// MIDI endpoint's name its input has. Refused without a JACK stream.
+    #[cfg(all(feature = "jack", target_os = "linux"))]
+    pub fn part_ports(&mut self, slot: usize, names: Option<&crate::jack_backend::PartNames>) -> Result<Option<String>, String> {
+        let Backend::Jack(backend) = &self.backend else { return Err("this engine has no ports of a part's own: start it with --audio jack".into()) };
+        let midi = names.filter(|n| !n.midi_in.is_empty()).map(|n| backend.part_midi_name(&n.midi_in));
+        let Some((Stream::Jack(stream), _)) = self.stream.as_mut() else { return Err("the JACK client is not open".into()) };
+        match names {
+            Some(names) => stream.open_part(slot, names)?,
+            None => stream.close_part(slot),
+        }
+        Ok(midi)
     }
 
     /// Stops the callbacks: none runs once this returns.

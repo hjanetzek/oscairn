@@ -50,6 +50,7 @@ pub use hosts::{
 mod packages_read;
 mod packages_uninstall;
 mod part_boxes;
+mod part_ports;
 mod parts;
 pub(crate) mod performance;
 mod plugins;
@@ -113,6 +114,7 @@ pub use packages_lookup::{Candidate, Found, LookedIn, Lookup, WantedPlugin, MAX_
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use part_boxes::Boxes;
+pub use part_ports::{OpenedPorts, PartPortNames, PartPorts, MAX_PORT_NAME, NO_PART_PORTS};
 pub use parts::{
     functions_from, nonzero, pedals_from, pedals_json, resolve_devices, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, PartSource, Send,
     Group, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
@@ -839,6 +841,7 @@ pub struct Session {
     versions: versions::State,
     hosts: hosts::Hosts,
     workers: workers::State, // plugins in workers: the load guard, engine.timing's counts at its last reset
+    part_ports: part_ports::State, // the host's pool of a part's own ports and who holds each (RFC jack, draft)
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -1195,6 +1198,7 @@ impl Session {
             versions: versions::State::default(),
             hosts: hosts::Hosts::default(),
             workers: workers::State::new(),
+            part_ports: Default::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.performance.usb_level = performance::saved_usb_level();
@@ -1851,6 +1855,7 @@ impl Session {
             self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         }
         self.record(); // the edits up to a commit are one step
+        self.reconcile_part_ports();
         Ok(())
     }
     /// Whether there are edits since the last commit.
@@ -1901,6 +1906,7 @@ impl Session {
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
+        self.reconcile_part_ports(); // a part gone by any way lets its own ports go
         self.advance_scenes()?;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
