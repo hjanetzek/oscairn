@@ -14,7 +14,7 @@
 //!
 //! shortcut: no ignored inputs from a host profile yet.
 
-use super::assignments::{cc_name, resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
+use super::assignments::{cc_name, flatten, resolve_controls, role_name, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
 use super::parts::MidiEndpoint;
 use super::scenes::{Launch, LaneState, Scene, SceneCurve, WireMix, WireRef, ENABLED, MAPPINGS, MIX, MUTES, PARAMETERS};
@@ -47,6 +47,16 @@ const BANK_KINDS: [(&str, BankKind); 6] = [
 ];
 pub fn bank_kind(name: &str) -> Option<BankKind> {
     BANK_KINDS.iter().find(|k| k.0 == name).map(|k| k.1)
+}
+
+/// The panel's knob bank mode: Assign (default paging), PanLevel (pan on knobs, level on faders),
+/// or Ctrl (Attack, Release, Reverb, Chorus, Low/Mid/High Gain, EQ On).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KnobBank {
+    #[default]
+    Assign,
+    PanLevel,
+    Ctrl,
 }
 
 /// ControlGroup::Role.
@@ -209,6 +219,10 @@ pub struct ControllerState {
     pub touches: u64,
     pub navigation: BTreeMap<String, i64>,
     pub waiting: Vec<Waiting>,
+    /// Keyboard octave shift in semitones (multiples of 12, clamped to ±36).
+    pub octave_shift: i8,
+    /// Fine transpose shift in semitones (clamped to ±12).
+    pub transpose_shift: i8,
 }
 /// Control::ControlView: what controllers.view sets, each only when given.
 #[derive(Default)]
@@ -725,7 +739,7 @@ impl ControllerMapping {
         let mut kept = Vec::new();
         let mut seen: Vec<Assignment> = Vec::new();
         for a in actions.into_iter().rev() {
-            if matches!(a.target.kind, AssignmentKind::Parameter | AssignmentKind::Control | AssignmentKind::PartLevel | AssignmentKind::SendLevel) {
+            if matches!(a.target.kind, AssignmentKind::Parameter | AssignmentKind::Control | AssignmentKind::PartLevel | AssignmentKind::SendLevel | AssignmentKind::RoleOffset) {
                 if seen.contains(&a.target) {
                     continue;
                 }
@@ -900,6 +914,23 @@ struct Range {
     writable: bool,
 }
 
+/// All unmuted non-bus parts' parameters matching a role, as (node, param) pairs.
+fn role_offset_params(s: &AssignmentSource, role: u32) -> Vec<(u32, u32)> {
+    let name = role_name(role);
+    let mut out = Vec::new();
+    for part in &s.parts {
+        if part.mute || part.input.kind == super::parts::InputKind::Bus { continue; }
+        for node_id in flatten(part) {
+            if let Some(node) = s.nodes.get(&node_id) {
+                for param in &node.params {
+                    if param.role == name { out.push((node_id, param.id)); }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// ControllerInput: the groups and ports as set, what the views sent, and the snapshot the controls play against.
 pub(super) struct ControllerInput {
     pub(super) groups: Vec<ControlGroup>,
@@ -935,6 +966,9 @@ pub(super) struct ControllerInput {
     touches: u64,
     navigation: BTreeMap<String, i64>,
     shift: bool, // the panel's SHIFT is held
+    pub(super) knob_bank: KnobBank,
+    pub(super) zone_select: bool,
+    pub(super) zone_offset: bool,
     born: std::time::Instant, // what the TEMPO button's presses are timed from
     /// The controls whose press confirmed and that are still down: each one let go counts a `release`.
     confirming: BTreeSet<String>,
@@ -943,6 +977,11 @@ pub(super) struct ControllerInput {
     inputs: Vec<MidiEndpoint>,
     live_seen: Option<LiveValues>,
     pub(super) midi: Arc<MidiQueue>,
+    // Role-offset state: the knob position for each role (default 0.5), and the base parameter value
+    // (normalized) for each (role, node, param) when the offset first touched it. Persistent across
+    // compile(); cleared on Performance load (opened) and scene switch.
+    role_offsets: BTreeMap<u32, f64>,
+    role_bases: BTreeMap<(u32, u32, u32), f64>,
     // Panel controls (ControllerInput::control): each one's link (the logical control it follows, and its rest, NaN when
     // unsprung), the Performance's unlinked ones, and by logical control the value held and the input holding it.
     links: BTreeMap<String, (String, f64)>,
@@ -951,6 +990,14 @@ pub(super) struct ControllerInput {
     // The app's groups and ports (controllers.set), and the host profile's, after them.
     own: (Vec<ControlGroup>, Vec<ControllerPort>),
     host: (Vec<ControlGroup>, Vec<ControllerPort>),
+    // Octave/transpose (#982): octave in multiples of 12 (clamped ±36), fine in semitones (clamped ±12),
+    // and whether the transpose button is held for fine-semitone mode.
+    octave_shift: i8,
+    transpose_shift: i8,
+    transpose_held: bool,
+    octave_down_held: bool,
+    octave_up_held: bool,
+    transpose_adjusted: bool,
 }
 impl Default for ControllerInput {
     fn default() -> Self {
@@ -988,17 +1035,28 @@ impl Default for ControllerInput {
             touches: 0,
             navigation: BTreeMap::new(),
             shift: false,
+            knob_bank: KnobBank::default(),
+            zone_select: true,
+            zone_offset: false,
             born: std::time::Instant::now(),
             confirming: BTreeSet::new(),
             compiled: None,
             inputs: Vec::new(),
             live_seen: None,
             midi: Arc::new(MidiQueue::new()),
+            role_offsets: BTreeMap::new(),
+            role_bases: BTreeMap::new(),
             links: BTreeMap::new(),
             unlinked: BTreeSet::new(),
             holding: BTreeMap::new(),
             own: Default::default(),
             host: Default::default(),
+            octave_shift: 0,
+            transpose_shift: 0,
+            transpose_held: false,
+            octave_down_held: false,
+            octave_up_held: false,
+            transpose_adjusted: false,
         }
     }
 }
@@ -1016,6 +1074,7 @@ fn value_of(values: &BTreeMap<Key, f64>, macros: &[Macro], scene: u32, playing: 
         }
         AssignmentKind::Transport => f64::from(u8::from(playing)),
         AssignmentKind::None | AssignmentKind::Panic => 0.0,
+        AssignmentKind::RoleOffset => values.get(&key(a)).copied().unwrap_or(0.5),
         _ => values.get(&key(a)).copied().unwrap_or(0.0),
     }
 }
@@ -1050,6 +1109,8 @@ impl ControllerInput {
     /// move chooses again.
     pub(super) fn opened(&mut self) {
         self.mapping.by_value.clear();
+        self.role_offsets.clear();
+        self.role_bases.clear();
     }
     /// ControllerInput::setUnlinked: the Performance's unlinked controls; what each held starts afresh.
     pub(super) fn set_unlinked(&mut self, unlinked: &[String]) {
@@ -1129,6 +1190,18 @@ impl ControllerInput {
             self.write(graph, slot, if muted { -level } else { level }); // as write_live_gains
         }
     }
+    /// A part's pan: a live one is heard at the next block; any other waits for service(). `v` is 0..1.
+    fn set_pan(&mut self, graph: &Graph, part: u32, v: f64) {
+        let k = kind_key(AssignmentKind::PartPan, 0, 0, part);
+        self.values.insert(k, v);
+        self.unapplied.insert(k);
+        if let Some(&[l, r]) = self.pans.get(&part) {
+            let pan = v * 2.0 - 1.0; // 0..1 → -1..1
+            self.write(graph, l, (1.0 - pan).min(1.0));
+            self.write(graph, r, (1.0 + pan).min(1.0));
+        }
+    }
+
     /// A send's level: a live one is heard at the next block; any other waits for service().
     fn set_send(&mut self, graph: &Graph, part: u32, bus: u32, level: f64) {
         let k = (SEND_KEY, 0, bus, part);
@@ -1321,6 +1394,7 @@ impl ControllerInput {
         match target.kind {
             AssignmentKind::PartLevel => self.set_fader(reach.graph, target.id, Some(v), None),
             AssignmentKind::PartMute => self.set_fader(reach.graph, target.id, None, Some(v >= 0.5)),
+            AssignmentKind::PartPan => self.set_pan(reach.graph, target.id, v),
             AssignmentKind::Parameter => {
                 self.values.insert(key(&target), v);
                 self.unapplied.insert(key(&target));
@@ -1348,6 +1422,22 @@ impl ControllerInput {
                         self.scene = scene.id;
                         self.blend(reach, &scene, &scene, 1.0, scene.scope)?;
                     }
+                }
+            }
+            AssignmentKind::RoleOffset => {
+                let role = target.param;
+                self.values.insert(key(&target), v);
+                self.unapplied.insert(key(&target));
+                self.role_offsets.insert(role, v);
+                let params = role_offset_params(&self.source, role);
+                for (node_id, param_id) in params {
+                    let pk = kind_key(AssignmentKind::Parameter, node_id, param_id, 0);
+                    let base = *self.role_bases.entry((role, node_id, param_id))
+                        .or_insert_with(|| self.values.get(&pk).copied().unwrap_or(0.5));
+                    let new = (base + (v - 0.5)).clamp(0.0, 1.0);
+                    self.values.insert(pk, new);
+                    self.unapplied.insert(pk);
+                    self.send(reach.graph, pk, false);
                 }
             }
             AssignmentKind::None => {}
@@ -1437,6 +1527,7 @@ impl Session {
             self.build_parts()?;
             self.sync_wires()?;
         }
+        self.set_bank_lamps();
         Ok(())
     }
 
@@ -1482,7 +1573,17 @@ impl Session {
         } else {
             Vec::new()
         };
-        ControllerState { part: c.part, lists: c.lists, positions: c.positions.clone(), touched: c.touched.clone(), touches: c.touches, navigation: c.navigation.clone(), waiting }
+        ControllerState {
+            part: c.part,
+            lists: c.lists,
+            positions: c.positions.clone(),
+            touched: c.touched.clone(),
+            touches: c.touches,
+            navigation: c.navigation.clone(),
+            waiting,
+            octave_shift: c.octave_shift,
+            transpose_shift: c.transpose_shift,
+        }
     }
 
     /// What a MIDI input thread holds to hand its messages to the controller input.
@@ -1587,6 +1688,47 @@ impl Session {
         if let Some(press) = self.function_button(control, input) {
             return press;
         }
+        // SHIFT + Zone: mute/unmute the part, always (even with zoneSelect on).
+        if self.controller.shift && input.kind == InputKind::Switch && input.value >= 0.5 {
+            if let Some(n) = control.strip_prefix("button:").and_then(|s| s.parse::<u32>().ok()) {
+                if (101..=108).contains(&n) {
+                    let index = (n - 101) as usize + if self.controller.zone_offset { 8 } else { 0 };
+                    let bus = super::parts::InputKind::Bus;
+                    let order: Vec<u32> = self.parts.iter().filter(|p| p.input.kind != bus)
+                        .chain(self.parts.iter().filter(|p| p.input.kind == bus))
+                        .map(|p| p.id)
+                        .collect();
+                    if let Some(&id) = order.get(index) {
+                        if let Some(p) = self.parts.iter().find(|p| p.id == id) {
+                            let (level, mute) = (p.level, !p.mute);
+                            if self.play_part_level(id, level, mute).is_ok() {
+                                self.write_live_gains();
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Zone select: a convention button press selects the part instead of toggling its mute.
+        if self.controller.zone_select && input.kind == InputKind::Switch && input.value >= 0.5 {
+            if let Some(n) = control.strip_prefix("button:").and_then(|s| s.parse::<u32>().ok()) {
+                if (101..=108).contains(&n) {
+                    let index = (n - 101) as usize + if self.controller.zone_offset { 8 } else { 0 };
+                    let bus = super::parts::InputKind::Bus;
+                    let order: Vec<u32> = self.parts.iter().filter(|p| p.input.kind != bus)
+                        .chain(self.parts.iter().filter(|p| p.input.kind == bus))
+                        .map(|p| p.id)
+                        .collect();
+                    if let Some(&id) = order.get(index) {
+                        let was = self.controller.part;
+                        self.controller.part = if was == id { 0 } else { id };
+                        self.controller.compiled = None;
+                        return true;
+                    }
+                }
+            }
+        }
         let c = &mut self.controller;
         if input.kind == InputKind::Switch && input.value < 0.5 && c.confirming.remove(control) {
             *c.navigation.entry("release".into()).or_insert(0) += 1;
@@ -1629,32 +1771,151 @@ impl Session {
     /// control is not such a button. A release does nothing.
     fn function_button(&mut self, control: &str, input: ControlInput) -> Option<bool> {
         let press = input.kind == InputKind::Switch && input.value >= 0.5;
-        let c = &mut self.controller;
-        match control {
-            "record" => self.recording.pressed |= press, // toggles a take (service() does it)
-            "play" | "stop" if press => self.set_playing(control == "play"),
-            "play" | "stop" => {}
-            // The UI opens its tempo popup and taps: each press is timed here, not when the UI hears of it (#471).
-            "tempo" if press => {
-                *c.navigation.entry("tempo".to_owned()).or_insert(0) += 1;
-                let at = i64::try_from(c.born.elapsed().as_millis()).unwrap_or(i64::MAX);
-                c.navigation.insert("tempoAt".to_owned(), at);
+        let mut update_bank_lamps = false;
+        {
+            let c = &mut self.controller;
+            match control {
+                "record" => self.recording.pressed |= press,
+                "play" | "stop" if press => self.set_playing(control == "play"),
+                "play" | "stop" => {}
+                "tempo" if press => {
+                    *c.navigation.entry("tempo".to_owned()).or_insert(0) += 1;
+                    let at = i64::try_from(c.born.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    c.navigation.insert("tempoAt".to_owned(), at);
+                }
+                "tempo" => {}
+                "menu" if press => *c.navigation.entry("apps".to_owned()).or_insert(0) += 1,
+                "menu" => {}
+                "write" if c.shift && press => *c.navigation.entry("reload".to_owned()).or_insert(0) += 1,
+                "shift" => {
+                    c.shift = press;
+                    return None;
+                }
+                "panLevel" if press => {
+                    c.knob_bank = KnobBank::PanLevel;
+                    c.compiled = None;
+                    update_bank_lamps = true;
+                }
+                "panLevel" => {}
+                "ctrl" if press => {
+                    c.knob_bank = KnobBank::Ctrl;
+                    c.compiled = None;
+                    update_bank_lamps = true;
+                }
+                "ctrl" => {}
+                "assign" if press => {
+                    c.knob_bank = KnobBank::Assign;
+                    c.compiled = None;
+                    update_bank_lamps = true;
+                }
+                "assign" => {}
+                "zoneSelect" if press => {
+                    c.zone_select = !c.zone_select;
+                    update_bank_lamps = true;
+                }
+                "zoneSelect" => {}
+                "zone9to16" if press => {
+                    c.zone_offset = !c.zone_offset;
+                    c.compiled = None;
+                    update_bank_lamps = true;
+                }
+                "zone9to16" => {}
+                "octaveDown" | "octaveUp" | "transpose" => {}
+                _ => return None,
             }
-            "tempo" => {}
-            // The app switcher (#274): not on the panel's bus, so no panel map gives it a `navigate`.
-            "menu" if press => *c.navigation.entry("apps".to_owned()).or_insert(0) += 1,
-            "menu" => {}
-            // Back to what was written: the UI reloads the Performance, asking first when there are unsaved edits (#333).
-            "write" if c.shift && press => *c.navigation.entry("reload".to_owned()).or_insert(0) += 1,
-            "shift" => {
-                c.shift = press;
-                return None; // it may be assigned as any button
-            }
-            _ => return None,
+        }
+        if matches!(control, "octaveDown" | "octaveUp" | "transpose") {
+            self.octave_transpose_button(control, press);
+        }
+        if update_bank_lamps {
+            self.set_bank_lamps();
         }
         Some(press)
     }
 
+    /// Set the LED lamps for the active knob bank, zoneSelect and zone9to16.
+    fn set_bank_lamps(&mut self) {
+        use super::Lamp;
+        let bank = self.controller.knob_bank;
+        let lamps = [
+            Lamp { control: "panLevel".into(), on: bank == KnobBank::PanLevel, ..Lamp::default() },
+            Lamp { control: "ctrl".into(), on: bank == KnobBank::Ctrl, ..Lamp::default() },
+            Lamp { control: "assign".into(), on: bank == KnobBank::Assign, ..Lamp::default() },
+            Lamp { control: "zoneSelect".into(), on: self.controller.zone_select, ..Lamp::default() },
+            Lamp { control: "zone9to16".into(), on: self.controller.zone_offset, ..Lamp::default() },
+        ];
+        let _ = self.set_lamps(&lamps);
+    }
+
+    /// Octave/transpose button press and release (#982).
+    fn octave_transpose_button(&mut self, control: &str, press: bool) {
+        let c = &mut self.controller;
+        match (control, press) {
+            ("transpose", true) => {
+                c.transpose_held = true;
+                c.transpose_adjusted = false;
+            }
+            ("transpose", false) => {
+                if !c.transpose_adjusted && c.transpose_shift != 0 {
+                    c.transpose_shift = 0;
+                }
+                c.transpose_held = false;
+            }
+            ("octaveDown", true) | ("octaveUp", true) => {
+                let up = control == "octaveUp";
+                if control == "octaveDown" { c.octave_down_held = true; }
+                if control == "octaveUp" { c.octave_up_held = true; }
+                if c.transpose_held {
+                    c.transpose_adjusted = true;
+                    let delta: i8 = if up { 1 } else { -1 };
+                    c.transpose_shift = (c.transpose_shift + delta).clamp(-12, 12);
+                } else {
+                    let delta: i8 = if up { 12 } else { -12 };
+                    c.octave_shift = (c.octave_shift + delta).clamp(-36, 36);
+                }
+                // Both octave buttons: reset the active mode.
+                if c.octave_down_held && c.octave_up_held {
+                    if c.transpose_held {
+                        c.transpose_shift = 0;
+                        c.transpose_adjusted = true;
+                    } else {
+                        c.octave_shift = 0;
+                    }
+                }
+            }
+            ("octaveDown", false) => { c.octave_down_held = false; }
+            ("octaveUp", false) => { c.octave_up_held = false; }
+            _ => {}
+        }
+        self.shared.note_shift.store(
+            (c.octave_shift as i16 + c.transpose_shift as i16).clamp(-48, 48) as i8,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.set_octave_transpose_lamps();
+    }
+
+    fn set_octave_transpose_lamps(&mut self) {
+        let c = &self.controller;
+        let lamps = [
+            super::hosts::Lamp { control: "octaveDown".into(), on: c.octave_shift < 0, ..super::hosts::Lamp::default() },
+            super::hosts::Lamp { control: "octaveUp".into(), on: c.octave_shift > 0, ..super::hosts::Lamp::default() },
+            super::hosts::Lamp { control: "transpose".into(), on: c.transpose_shift != 0 || c.transpose_held, ..super::hosts::Lamp::default() },
+        ];
+        let _ = self.set_lamps(&lamps);
+    }
+
+    /// Reset octave and transpose to zero (#982), for the UI or for both-buttons-together.
+    pub fn reset_octave_transpose(&mut self) {
+        let c = &mut self.controller;
+        c.octave_shift = 0;
+        c.transpose_shift = 0;
+        c.transpose_held = false;
+        c.octave_down_held = false;
+        c.octave_up_held = false;
+        c.transpose_adjusted = false;
+        self.shared.note_shift.store(0, std::sync::atomic::Ordering::Release);
+        self.set_octave_transpose_lamps();
+    }
     /// ControllerInput::control(name, input, navigation): in list mode (`controllers.view` `lists: true`) the control
     /// does not play and always records its navigation; outside list mode it plays first and records navigation only if
     /// nothing played it.
@@ -1823,10 +2084,31 @@ impl Session {
                     self.play_part_level(t.id, level, value >= 0.5)?;
                 }
             }
+            AssignmentKind::PartPan => {
+                let pan = value * 2.0 - 1.0;
+                self.play_part_pan(t.id, pan)?;
+            }
             AssignmentKind::Scene => self.select_scene(t.id)?,
             AssignmentKind::SendLevel => self.play_send(t.id, t.param, value)?,
             AssignmentKind::Bypass => self.play_bypass(t.node, value >= 0.5)?,
             AssignmentKind::Transport => self.tell_link(value >= 0.5), // played at once, told here
+            AssignmentKind::RoleOffset => {
+                let role = t.param;
+                let params = role_offset_params(&self.controller.source, role);
+                for (node, param) in params {
+                    if self.has_parameter(node, param) {
+                        let info = self.find_parameter(node, param)?;
+                        let base = self.controller.role_bases.get(&(role, node, param)).copied().unwrap_or(0.5);
+                        let norm = (base + (value - 0.5)).clamp(0.0, 1.0);
+                        self.set_parameter(node, param, info.minimum + norm * (info.maximum - info.minimum))?;
+                    }
+                }
+                if (value - 0.5).abs() < 1e-9
+                    && self.controller.role_offsets.get(&role).is_none_or(|&cur| (cur - 0.5).abs() < 1e-9)
+                {
+                    self.controller.role_bases.retain(|&(r, _, _), _| r != role);
+                }
+            }
             AssignmentKind::None | AssignmentKind::Panic => {} // a panic was played at once
         }
         Ok(())
@@ -1845,6 +2127,28 @@ impl Session {
         };
         if self.live_fader(id) {
             // Session::editFaders, its live gains left to the caller.
+            self.edit_faders(|s| { change(s); Ok(()) }, false)?;
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })?;
+        }
+        self.commit()
+    }
+
+    /// A part's pan played, not edited.
+    fn play_part_pan(&mut self, id: u32, pan: f64) -> Result<(), String> {
+        let pan = pan.clamp(-1.0, 1.0);
+        if !self.parts.iter().any(|p| p.id == id) {
+            return Ok(());
+        }
+        let change = |s: &mut Session| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.pan = pan;
+            }
+        };
+        if self.live_pan(id) {
             self.edit_faders(|s| { change(s); Ok(()) }, false)?;
         } else {
             self.edit_wires(|s| {
@@ -2000,6 +2304,7 @@ impl Session {
         for p in &self.parts {
             values.insert(kind_key(AssignmentKind::PartLevel, 0, 0, p.id), p.level);
             values.insert(kind_key(AssignmentKind::PartMute, 0, 0, p.id), if p.mute { 1.0 } else { 0.0 });
+            values.insert(kind_key(AssignmentKind::PartPan, 0, 0, p.id), (p.pan + 1.0) / 2.0);
             for x in &p.sends {
                 values.insert((SEND_KEY, 0, x.bus, p.id), x.level);
             }
@@ -2051,6 +2356,8 @@ impl Session {
         source.screen.clone_from(&c.screen);
         source.momentary.clone_from(&self.physical.momentary);
         source.scene_select.clone_from(&self.scene_select);
+        source.knob_bank = c.knob_bank;
+        source.zone_offset = c.zone_offset;
         c.source = source;
         // A value played since the moves were taken is newer than the model's.
         for k in &c.unapplied {
@@ -2059,6 +2366,14 @@ impl Session {
             }
         }
         c.values = values;
+        // A scene switch resets the role-offset state: the scene changes parameter values.
+        if c.scene != self.scenes.selected {
+            c.role_offsets.clear();
+            c.role_bases.clear();
+        }
+        for (&role, &v) in &c.role_offsets {
+            c.values.insert(kind_key(AssignmentKind::RoleOffset, 0, role, 0), v);
+        }
         let mut macros = self.controls.list.clone();
         for m in &mut macros {
             if c.unapplied.contains(&kind_key(AssignmentKind::Control, 0, 0, m.id)) {
@@ -2134,6 +2449,7 @@ pub fn navigation_key(action: NavigationAction, pane: i32) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -2465,6 +2781,371 @@ mod tests {
         session.clear_controller_wake(); // the host may free what the wake reaches
         assert!(midi.push(1, &[0xB0, 1, 67]));
         assert_eq!(wakes.load(Relaxed), 2, "no wake once cleared");
+        Ok(())
+    }
+
+    /// Bank switching buttons set the knob bank mode and light the matching LED lamps (#979).
+    #[test]
+    fn bank_buttons_switch_the_knob_bank_and_light_lamps() -> Result<(), String> {
+        use crate::session::{Lamp, Lamps};
+        let mut session = Session::new(48_000.0, 128)?;
+        let lamps: Arc<Mutex<Vec<Vec<Lamp>>>> = Arc::new(Mutex::new(Vec::new()));
+        let l = lamps.clone();
+        session.set_lamp_host(Some(Box::new(move |batch: &[Lamp]| {
+            l.lock().unwrap().push(batch.to_vec());
+            Ok(Lamps { supported: true, sent: batch.len() as u32, unknown: Vec::new() })
+        })));
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        let release = ControlInput { kind: InputKind::Switch, value: 0.0 };
+        // Press panLevel: lights panLevel lamp, turns off assign lamp.
+        assert!(session.controller_control("panLevel", press));
+        let last = lamps.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(last.iter().any(|l| l.control == "panLevel" && l.on), "panLevel lamp on");
+        assert!(last.iter().any(|l| l.control == "assign" && !l.on), "assign lamp off");
+        // Release does nothing.
+        let lamp_count = lamps.lock().unwrap().len();
+        assert!(!session.controller_control("panLevel", release));
+        assert_eq!(lamps.lock().unwrap().len(), lamp_count, "release sends no lamps");
+        // Press ctrl: lights ctrl, turns off panLevel.
+        assert!(session.controller_control("ctrl", press));
+        let last = lamps.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(last.iter().any(|l| l.control == "ctrl" && l.on), "ctrl lamp on");
+        assert!(last.iter().any(|l| l.control == "panLevel" && !l.on), "panLevel lamp off");
+        // Press assign: lights assign, turns off ctrl.
+        assert!(session.controller_control("assign", press));
+        let last = lamps.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(last.iter().any(|l| l.control == "assign" && l.on), "assign lamp on");
+        assert!(last.iter().any(|l| l.control == "ctrl" && !l.on), "ctrl lamp off");
+        Ok(())
+    }
+
+    /// zoneSelect toggles zone-select mode; zone buttons select a part when active (#979).
+    #[test]
+    fn zone_select_makes_zone_buttons_select_parts() -> Result<(), String> {
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        let p1 = session.add_part("Piano", PartInput::default(), None)?;
+        let p2 = session.add_part("Strings", PartInput::default(), None)?;
+        session.commit()?;
+        let buttons = ControlGroup { kind: "buttons".into(), count: 8, role: GroupRole::Assign, ..ControlGroup::default() };
+        session.set_controllers(vec![buttons], Vec::new())?;
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        assert_eq!(session.controller_state().part, 0, "no part selected initially");
+        // zoneSelect defaults ON; button:101 selects the first part in fader order.
+        assert!(session.controller_control("button:101", press));
+        assert_eq!(session.controller_state().part, p1, "first zone button selects first part");
+        // button:102 selects the second part.
+        assert!(session.controller_control("button:102", press));
+        assert_eq!(session.controller_state().part, p2, "second zone button selects second part");
+        // Pressing the same button again deselects.
+        assert!(session.controller_control("button:102", press));
+        assert_eq!(session.controller_state().part, 0, "same button deselects");
+        Ok(())
+    }
+
+    /// zone9to16 shifts to parts 9-16 for zone buttons in zone-select mode (#979).
+    #[test]
+    fn zone_offset_shifts_zone_select_to_parts_9_16() -> Result<(), String> {
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        for i in 1..=16 {
+            session.add_part(&format!("P{i}"), PartInput::default(), None)?;
+        }
+        session.commit()?;
+        let buttons = ControlGroup { kind: "buttons".into(), count: 8, role: GroupRole::Assign, ..ControlGroup::default() };
+        session.set_controllers(vec![buttons], Vec::new())?;
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        // zoneSelect defaults ON; shift to 9-16.
+        session.controller_control("zone9to16", press);
+        // button:101 with zone offset selects part 9 (index 8 in fader order).
+        assert!(session.controller_control("button:101", press));
+        assert_eq!(session.controller_state().part, 9, "zone offset shifts to part 9");
+        Ok(())
+    }
+
+    /// zoneSelect defaults ON at boot: zone buttons select parts without pressing the zoneSelect
+    /// button first; set_bank_lamps runs when host controllers are set (#979).
+    #[test]
+    fn zone_select_defaults_on_at_boot() -> Result<(), String> {
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        let p1 = session.add_part("P1", PartInput::default(), None)?;
+        session.commit()?;
+        let buttons = ControlGroup { kind: "buttons".into(), count: 8, role: GroupRole::Assign, ..ControlGroup::default() };
+        session.set_controllers(vec![buttons], Vec::new())?;
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        // Without pressing zoneSelect, zone buttons select parts (zone_select defaults ON).
+        assert!(session.controller_control("button:101", press));
+        assert_eq!(session.controller_state().part, p1, "zone select active at boot");
+        Ok(())
+    }
+
+    /// SHIFT + Zone buttons mute/unmute even when zoneSelect is ON (#979).
+    #[test]
+    fn shift_zone_mutes_while_zone_select_on() -> Result<(), String> {
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        session.add_part("Piano", PartInput::default(), None)?;
+        session.add_part("Strings", PartInput::default(), None)?;
+        session.commit()?;
+        let buttons = ControlGroup { kind: "buttons".into(), count: 8, role: GroupRole::Assign, ..ControlGroup::default() };
+        session.set_controllers(vec![buttons], Vec::new())?;
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        // zoneSelect is ON by default. Hold SHIFT and press button:101 to mute part 1.
+        session.controller_control("shift", press);
+        assert!(session.controller_control("button:101", press), "SHIFT+Zone mutes");
+        assert!(session.parts.iter().find(|p| p.id == 1).unwrap().mute, "part 1 muted after SHIFT+Zone");
+        // SHIFT+button:101 again unmutes.
+        assert!(session.controller_control("button:101", press), "SHIFT+Zone unmutes");
+        assert!(!session.parts.iter().find(|p| p.id == 1).unwrap().mute, "part 1 unmuted after second SHIFT+Zone");
+        Ok(())
+    }
+
+    /// zone9to16 shifts mute buttons to parts 9-16 when zoneSelect is OFF (#979).
+    #[test]
+    fn zone_offset_shifts_mute_buttons() -> Result<(), String> {
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        for i in 1..=16 {
+            session.add_part(&format!("P{i}"), PartInput::default(), None)?;
+        }
+        session.commit()?;
+        let buttons = ControlGroup { kind: "buttons".into(), count: 8, role: GroupRole::Assign, ..ControlGroup::default() };
+        session.set_controllers(vec![buttons], Vec::new())?;
+        let press = ControlInput { kind: InputKind::Switch, value: 1.0 };
+        // Turn zoneSelect OFF so buttons revert to mute behavior.
+        session.controller_control("zoneSelect", press);
+        // Turn zone9to16 ON, then service to refresh the assignment source.
+        session.controller_control("zone9to16", press);
+        session.service_controllers();
+        // button:101 should mute part 9 (shifted by +8).
+        session.controller_control("button:101", press);
+        session.service_controllers();
+        assert!(session.parts.iter().find(|p| p.id == 9).unwrap().mute, "zone offset shifts mute to part 9");
+        assert!(!session.parts.iter().find(|p| p.id == 1).unwrap().mute, "part 1 unaffected");
+        Ok(())
+    }
+
+    /// RoleOffset knobs use persistent base values and survive clamping (#979).
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn role_offset_uses_base_values_and_survives_clamping() -> Result<(), String> {
+        use super::super::assignments::{AssignableNode, AssignableParam};
+        use crate::session::PartInput;
+        let mut session = Session::new(48_000.0, 128)?;
+        session.add_part("Synth A", PartInput::default(), None)?;
+        session.add_part("Synth B", PartInput::default(), None)?;
+        session.commit()?;
+        // Inject fake nodes with a "cutoff" role (role 1) into the controller's source.
+        let node_a = AssignableNode::test(100, "Synth A", true, vec![AssignableParam::test(10, "cutoff")]);
+        let node_b = AssignableNode::test(200, "Synth B", true, vec![AssignableParam::test(20, "cutoff")]);
+        {
+            let c = &mut session.controller;
+            c.source.parts = session.parts.clone();
+            c.source.parts[0].chain = vec![100];
+            c.source.parts[1].chain = vec![200];
+            c.source.nodes.insert(100, node_a);
+            c.source.nodes.insert(200, node_b);
+            let pk_a = kind_key(AssignmentKind::Parameter, 100, 10, 0);
+            let pk_b = kind_key(AssignmentKind::Parameter, 200, 20, 0);
+            c.values.insert(pk_a, 0.9);
+            c.values.insert(pk_b, 0.3);
+            c.ranges.insert(pk_a, Range { minimum: 0.0, maximum: 1.0, stepped: false, writable: false });
+            c.ranges.insert(pk_b, Range { minimum: 0.0, maximum: 1.0, stepped: false, writable: false });
+        }
+        let pk_a = kind_key(AssignmentKind::Parameter, 100, 10, 0);
+        let pk_b = kind_key(AssignmentKind::Parameter, 200, 20, 0);
+        let role_key = kind_key(AssignmentKind::RoleOffset, 0, 1, 0);
+        let role_target = Assignment { kind: AssignmentKind::RoleOffset, param: 1, ..Assignment::default() };
+        let reach = Reach { graph: &session.graph, shared: &session.shared, playing: false };
+
+        // (a) Move knob to 0.7: +0.2 offset. A's base 0.9 + 0.2 clamps at 1.0, B's 0.3 + 0.2 = 0.5.
+        session.controller.play(&reach, &|| {}, Action { control: String::new(), target: role_target, value: 0.7 })?;
+        let va = session.controller.values.get(&pk_a).copied().unwrap();
+        let vb = session.controller.values.get(&pk_b).copied().unwrap();
+        assert!((va - 1.0).abs() < 1e-9, "A clamped at 1.0: {va}");
+        assert!((vb - 0.5).abs() < 1e-9, "B at 0.5: {vb}");
+
+        // (b) Consecutive small move to 0.71 — must NOT double-apply.
+        session.controller.play(&reach, &|| {}, Action { control: String::new(), target: role_target, value: 0.71 })?;
+        let va = session.controller.values.get(&pk_a).copied().unwrap();
+        let vb = session.controller.values.get(&pk_b).copied().unwrap();
+        assert!((va - 1.0).abs() < 1e-9, "A still clamped: {va}");
+        assert!((vb - 0.51).abs() < 1e-9, "B at 0.51: {vb}");
+
+        // (c) Return to center: both parts restored to their exact original base values.
+        session.controller.play(&reach, &|| {}, Action { control: String::new(), target: role_target, value: 0.5 })?;
+        let va = session.controller.values.get(&pk_a).copied().unwrap();
+        let vb = session.controller.values.get(&pk_b).copied().unwrap();
+        assert!((va - 0.9).abs() < 1e-9, "A restored to base 0.9: {va}");
+        assert!((vb - 0.3).abs() < 1e-9, "B restored to base 0.3: {vb}");
+        assert_eq!(session.controller.values.get(&role_key).copied(), Some(0.5));
+        assert!(!session.controller.role_bases.is_empty(), "bases retained until apply_played runs");
+        // (d) Muted parts are untouched (run before service_controllers() replaces fake test nodes).
+        session.controller.values.insert(pk_a, 0.9);
+        session.controller.values.insert(pk_b, 0.3);
+        session.controller.role_bases.clear();
+        session.controller.source.parts[0].mute = true;
+        session.controller.play(&reach, &|| {}, Action { control: String::new(), target: role_target, value: 0.8 })?;
+        assert!((session.controller.values[&pk_a] - 0.9).abs() < 1e-9, "muted A unchanged");
+        assert!((session.controller.values[&pk_b] - 0.6).abs() < 1e-9, "unmuted B moved: {}", session.controller.values[&pk_b]);
+        // (e) Returning to center and servicing clears role_bases in apply_played.
+        session.controller.play(&reach, &|| {}, Action { control: String::new(), target: role_target, value: 0.5 })?;
+        assert!(!session.controller.role_bases.is_empty(), "bases retained until apply_played");
+        session.service_controllers();
+        assert!(session.controller.role_bases.is_empty(), "bases cleared after apply_played at center");
+        Ok(())
+    }
+
+    // --- Octave/transpose (#982) ---
+
+    #[test]
+    fn octave_up_down_shifts_by_twelve_and_clamps() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 12);
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 24);
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 36, "third press: +36");
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 36, "clamped at +36");
+        session.controller_control("octaveDown", switch(1.0));
+        session.controller_control("octaveDown", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 24, "one step back");
+        // Go all the way down.
+        for _ in 0..6 {
+            session.controller_control("octaveDown", switch(1.0));
+            session.controller_control("octaveDown", switch(0.0));
+        }
+        assert_eq!(session.controller_state().octave_shift, -36, "clamped at -36");
+        session.controller_control("octaveDown", switch(1.0));
+        session.controller_control("octaveDown", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, -36, "stays at -36");
+        Ok(())
+    }
+
+    #[test]
+    fn both_octave_buttons_reset() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 12);
+        // Hold both: reset.
+        session.controller_control("octaveDown", switch(1.0));
+        session.controller_control("octaveUp", switch(1.0));
+        assert_eq!(session.controller_state().octave_shift, 0, "both held resets octave");
+        session.controller_control("octaveDown", switch(0.0));
+        session.controller_control("octaveUp", switch(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn transpose_hold_plus_octave_adjusts_semitones_and_clamps() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        // Set octave to +12 first, transpose must not clobber it.
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().octave_shift, 12);
+        // Hold transpose, press octaveUp for +1 semitone.
+        session.controller_control("transpose", switch(1.0));
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        assert_eq!(session.controller_state().transpose_shift, 1);
+        assert_eq!(session.controller_state().octave_shift, 12, "octave not clobbered");
+        // Go to the limit.
+        for _ in 0..12 {
+            session.controller_control("octaveUp", switch(1.0));
+            session.controller_control("octaveUp", switch(0.0));
+        }
+        assert_eq!(session.controller_state().transpose_shift, 12, "clamped at +12");
+        // And negative.
+        for _ in 0..25 {
+            session.controller_control("octaveDown", switch(1.0));
+            session.controller_control("octaveDown", switch(0.0));
+        }
+        assert_eq!(session.controller_state().transpose_shift, -12, "clamped at -12");
+        session.controller_control("transpose", switch(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn transpose_tap_resets_when_nonzero() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        // Set a transpose shift.
+        session.controller_control("transpose", switch(1.0));
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        session.controller_control("transpose", switch(0.0));
+        assert_eq!(session.controller_state().transpose_shift, 1);
+        // Tap transpose (press + release without octave): resets to 0.
+        session.controller_control("transpose", switch(1.0));
+        session.controller_control("transpose", switch(0.0));
+        assert_eq!(session.controller_state().transpose_shift, 0, "tap reset");
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::type_complexity)]
+    fn lamps_updated_on_press_and_release() -> Result<(), String> {
+        use std::sync::{Arc, Mutex};
+        use crate::session::hosts::{Lamp, Lamps};
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        let log: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        session.set_lamp_host(Some(Box::new(move |lamps: &[Lamp]| {
+            l.lock().unwrap().push(lamps.iter().map(|l| (l.control.clone(), l.on)).collect());
+            Ok(Lamps { supported: true, sent: lamps.len() as u32, unknown: vec![] })
+        })));
+        session.controller_control("octaveUp", switch(1.0));
+        let calls = log.lock().unwrap().len();
+        assert!(calls >= 1, "lamp set on press");
+        session.controller_control("octaveUp", switch(0.0));
+        assert!(log.lock().unwrap().len() > calls, "lamp set again on release");
+        // Check octaveUp is lit.
+        let last = log.lock().unwrap().last().cloned().unwrap_or_default();
+        let up = last.iter().find(|(c, _)| c == "octaveUp");
+        assert_eq!(up, Some(&("octaveUp".to_owned(), true)), "octaveUp lamp on after +12");
+        Ok(())
+    }
+
+    #[test]
+    fn reset_octave_transpose_clears_both() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        session.controller_control("transpose", switch(1.0));
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        session.controller_control("transpose", switch(0.0));
+        assert_ne!(session.controller_state().octave_shift, 0);
+        assert_ne!(session.controller_state().transpose_shift, 0);
+        session.reset_octave_transpose();
+        let s = session.controller_state();
+        assert_eq!(s.octave_shift, 0, "octave reset");
+        assert_eq!(s.transpose_shift, 0, "transpose reset");
+        Ok(())
+    }
+
+    #[test]
+    fn controllers_get_returns_shift() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
+        let switch = |value| ControlInput { kind: InputKind::Switch, value };
+        session.controller_control("octaveUp", switch(1.0));
+        session.controller_control("octaveUp", switch(0.0));
+        let s = session.controller_state();
+        assert_eq!(s.octave_shift, 12);
+        assert_eq!(s.transpose_shift, 0);
         Ok(())
     }
 }
