@@ -16,7 +16,7 @@
 
 use super::assignments::{cc_name, flatten, resolve_controls, role_name, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
-use super::parts::MidiEndpoint;
+use super::parts::{EndpointKind, MidiEndpoint};
 use super::scenes::{Launch, LaneState, Scene, SceneCurve, WireMix, WireRef, ENABLED, MAPPINGS, MIX, MUTES, PARAMETERS};
 use super::{Session, WireOwner, MASTER_SLOTS};
 use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
@@ -1533,13 +1533,22 @@ impl Session {
 
     /// Session::setHostStatus for its MIDI inputs: a changed list re-resolves the parts' device selectors, applied at
     /// once unless edits are staged (then with them). A part sending MIDI may send its input's.
-    pub fn set_midi_inputs(&mut self, inputs: Vec<MidiEndpoint>) {
+    /// Apps' own sources (#985) are kept, unless the host now numbers one of its inputs the same.
+    pub fn set_midi_inputs(&mut self, mut inputs: Vec<MidiEndpoint>) {
+        let apps: Vec<MidiEndpoint> =
+            self.midi_inputs.iter().filter(|e| e.kind == EndpointKind::App && !inputs.iter().any(|i| i.source == e.source || i.name == e.name)).cloned().collect();
+        inputs.extend(apps);
+        self.replace_midi_inputs(inputs);
+    }
+    pub(super) fn replace_midi_inputs(&mut self, inputs: Vec<MidiEndpoint>) {
         if inputs == self.midi_inputs {
             return;
         }
         let gone: Vec<u8> = self.midi_inputs.iter().map(|e| e.source).filter(|s| !inputs.iter().any(|e| e.source == *s)).collect();
         self.shared.gone_sources.fetch_or(gone.iter().filter(|s| **s < 64).fold(0, |mask, s| mask | 1 << s), Release);
         self.midi_inputs = inputs;
+        let apps = self.midi_inputs.iter().filter(|e| e.kind == EndpointKind::App && e.source < 64).fold(0u64, |m, e| m | 1 << e.source);
+        self.shared.unshifted.store(apps, Release);
         self.release_sources(&gone);
         self.apply_ignored();
         if self.parts.iter().any(|p| !p.input.devices.is_empty() || !p.midi_out.devices.is_empty()) {

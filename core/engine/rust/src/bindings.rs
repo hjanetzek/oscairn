@@ -441,10 +441,14 @@ pub struct oscairn_harmony_source {
     pub root: u8,
     pub scale: u16,
     pub last: *mut oscairn_harmony,
+    /// Its part's ID and its nodes: an input event for one part (#985) reaches only that part's.
+    pub key: u32,
+    pub node_count: u32,
+    pub nodes: *const u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of oscairn_harmony_source"][::core::mem::size_of::<oscairn_harmony_source>() - 32usize];
+    ["Size of oscairn_harmony_source"][::core::mem::size_of::<oscairn_harmony_source>() - 48usize];
     ["Alignment of oscairn_harmony_source"][::core::mem::align_of::<oscairn_harmony_source>() - 8usize];
     ["Offset of field: oscairn_harmony_source::route"][::core::mem::offset_of!(oscairn_harmony_source, route) - 0usize];
     ["Offset of field: oscairn_harmony_source::zones"][::core::mem::offset_of!(oscairn_harmony_source, zones) - 8usize];
@@ -452,6 +456,9 @@ const _: () = {
     ["Offset of field: oscairn_harmony_source::root"][::core::mem::offset_of!(oscairn_harmony_source, root) - 17usize];
     ["Offset of field: oscairn_harmony_source::scale"][::core::mem::offset_of!(oscairn_harmony_source, scale) - 18usize];
     ["Offset of field: oscairn_harmony_source::last"][::core::mem::offset_of!(oscairn_harmony_source, last) - 24usize];
+    ["Offset of field: oscairn_harmony_source::key"][::core::mem::offset_of!(oscairn_harmony_source, key) - 32usize];
+    ["Offset of field: oscairn_harmony_source::node_count"][::core::mem::offset_of!(oscairn_harmony_source, node_count) - 36usize];
+    ["Offset of field: oscairn_harmony_source::nodes"][::core::mem::offset_of!(oscairn_harmony_source, nodes) - 40usize];
 };
 /// A MIDI tap (Graph::setMidiTaps): from a step's notes (-1: the input), its ledger and zones, ports and channel.
 #[repr(C)]
@@ -462,6 +469,8 @@ pub struct oscairn_tap {
     pub zones: *const oscairn_zones,
     pub ports: u64,
     pub channel: u8,
+    /// Its part's ID: an input event for another part (#985) is not sent.
+    pub key: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -472,6 +481,7 @@ const _: () = {
     ["Offset of field: oscairn_tap::zones"][::core::mem::offset_of!(oscairn_tap, zones) - 16usize];
     ["Offset of field: oscairn_tap::ports"][::core::mem::offset_of!(oscairn_tap, ports) - 24usize];
     ["Offset of field: oscairn_tap::channel"][::core::mem::offset_of!(oscairn_tap, channel) - 32usize];
+    ["Offset of field: oscairn_tap::key"][::core::mem::offset_of!(oscairn_tap, key) - 36usize];
 };
 /// Graph::MidiMessage
 #[repr(C)]
@@ -601,6 +611,7 @@ pub struct oscairn_run_block {
     pub events: *const oscairn_event,
     pub count: u32,
     pub tags: *const u8,
+    pub targets: *const u32,
     pub params: *const oscairn_param,
     pub param_count: u32,
     pub beat: *const oscairn_event,
@@ -624,7 +635,7 @@ pub struct oscairn_run_block {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of oscairn_run_block"][::core::mem::size_of::<oscairn_run_block>() - 216usize];
+    ["Size of oscairn_run_block"][::core::mem::size_of::<oscairn_run_block>() - 224usize];
     ["Alignment of oscairn_run_block"][::core::mem::align_of::<oscairn_run_block>() - 8usize];
     ["Offset of field: oscairn_run_block::inputs"][::core::mem::offset_of!(oscairn_run_block, inputs) - 0usize];
     ["Offset of field: oscairn_run_block::ni"][::core::mem::offset_of!(oscairn_run_block, ni) - 8usize];
@@ -635,26 +646,27 @@ const _: () = {
     ["Offset of field: oscairn_run_block::events"][::core::mem::offset_of!(oscairn_run_block, events) - 40usize];
     ["Offset of field: oscairn_run_block::count"][::core::mem::offset_of!(oscairn_run_block, count) - 48usize];
     ["Offset of field: oscairn_run_block::tags"][::core::mem::offset_of!(oscairn_run_block, tags) - 56usize];
-    ["Offset of field: oscairn_run_block::params"][::core::mem::offset_of!(oscairn_run_block, params) - 64usize];
-    ["Offset of field: oscairn_run_block::param_count"][::core::mem::offset_of!(oscairn_run_block, param_count) - 72usize];
-    ["Offset of field: oscairn_run_block::beat"][::core::mem::offset_of!(oscairn_run_block, beat) - 80usize];
-    ["Offset of field: oscairn_run_block::panic_input"][::core::mem::offset_of!(oscairn_run_block, panic_input) - 88usize];
-    ["Offset of field: oscairn_run_block::panic_notes"][::core::mem::offset_of!(oscairn_run_block, panic_notes) - 89usize];
-    ["Offset of field: oscairn_run_block::listening"][::core::mem::offset_of!(oscairn_run_block, listening) - 90usize];
-    ["Offset of field: oscairn_run_block::parallel"][::core::mem::offset_of!(oscairn_run_block, parallel) - 91usize];
-    ["Offset of field: oscairn_run_block::deadlines"][::core::mem::offset_of!(oscairn_run_block, deadlines) - 92usize];
-    ["Offset of field: oscairn_run_block::transport_wake"][::core::mem::offset_of!(oscairn_run_block, transport_wake) - 93usize];
-    ["Offset of field: oscairn_run_block::timing"][::core::mem::offset_of!(oscairn_run_block, timing) - 96usize];
-    ["Offset of field: oscairn_run_block::deadline"][::core::mem::offset_of!(oscairn_run_block, deadline) - 136usize];
-    ["Offset of field: oscairn_run_block::worth"][::core::mem::offset_of!(oscairn_run_block, worth) - 144usize];
-    ["Offset of field: oscairn_run_block::live_from"][::core::mem::offset_of!(oscairn_run_block, live_from) - 152usize];
-    ["Offset of field: oscairn_run_block::live_to"][::core::mem::offset_of!(oscairn_run_block, live_to) - 160usize];
-    ["Offset of field: oscairn_run_block::live_set"][::core::mem::offset_of!(oscairn_run_block, live_set) - 168usize];
-    ["Offset of field: oscairn_run_block::next_id"][::core::mem::offset_of!(oscairn_run_block, next_id) - 176usize];
-    ["Offset of field: oscairn_run_block::drops"][::core::mem::offset_of!(oscairn_run_block, drops) - 184usize];
-    ["Offset of field: oscairn_run_block::midi"][::core::mem::offset_of!(oscairn_run_block, midi) - 192usize];
-    ["Offset of field: oscairn_run_block::midi_count"][::core::mem::offset_of!(oscairn_run_block, midi_count) - 200usize];
-    ["Offset of field: oscairn_run_block::gone"][::core::mem::offset_of!(oscairn_run_block, gone) - 208usize];
+    ["Offset of field: oscairn_run_block::targets"][::core::mem::offset_of!(oscairn_run_block, targets) - 64usize];
+    ["Offset of field: oscairn_run_block::params"][::core::mem::offset_of!(oscairn_run_block, params) - 72usize];
+    ["Offset of field: oscairn_run_block::param_count"][::core::mem::offset_of!(oscairn_run_block, param_count) - 80usize];
+    ["Offset of field: oscairn_run_block::beat"][::core::mem::offset_of!(oscairn_run_block, beat) - 88usize];
+    ["Offset of field: oscairn_run_block::panic_input"][::core::mem::offset_of!(oscairn_run_block, panic_input) - 96usize];
+    ["Offset of field: oscairn_run_block::panic_notes"][::core::mem::offset_of!(oscairn_run_block, panic_notes) - 97usize];
+    ["Offset of field: oscairn_run_block::listening"][::core::mem::offset_of!(oscairn_run_block, listening) - 98usize];
+    ["Offset of field: oscairn_run_block::parallel"][::core::mem::offset_of!(oscairn_run_block, parallel) - 99usize];
+    ["Offset of field: oscairn_run_block::deadlines"][::core::mem::offset_of!(oscairn_run_block, deadlines) - 100usize];
+    ["Offset of field: oscairn_run_block::transport_wake"][::core::mem::offset_of!(oscairn_run_block, transport_wake) - 101usize];
+    ["Offset of field: oscairn_run_block::timing"][::core::mem::offset_of!(oscairn_run_block, timing) - 104usize];
+    ["Offset of field: oscairn_run_block::deadline"][::core::mem::offset_of!(oscairn_run_block, deadline) - 144usize];
+    ["Offset of field: oscairn_run_block::worth"][::core::mem::offset_of!(oscairn_run_block, worth) - 152usize];
+    ["Offset of field: oscairn_run_block::live_from"][::core::mem::offset_of!(oscairn_run_block, live_from) - 160usize];
+    ["Offset of field: oscairn_run_block::live_to"][::core::mem::offset_of!(oscairn_run_block, live_to) - 168usize];
+    ["Offset of field: oscairn_run_block::live_set"][::core::mem::offset_of!(oscairn_run_block, live_set) - 176usize];
+    ["Offset of field: oscairn_run_block::next_id"][::core::mem::offset_of!(oscairn_run_block, next_id) - 184usize];
+    ["Offset of field: oscairn_run_block::drops"][::core::mem::offset_of!(oscairn_run_block, drops) - 192usize];
+    ["Offset of field: oscairn_run_block::midi"][::core::mem::offset_of!(oscairn_run_block, midi) - 200usize];
+    ["Offset of field: oscairn_run_block::midi_count"][::core::mem::offset_of!(oscairn_run_block, midi_count) - 208usize];
+    ["Offset of field: oscairn_run_block::gone"][::core::mem::offset_of!(oscairn_run_block, gone) - 216usize];
 };
 pub const OSCAIRN_WORKER_MAX_EVENTS: _bindgen_ty_23 = 1057;
 pub const OSCAIRN_WORKER_MAX_OUTPUT_EVENTS: _bindgen_ty_23 = 1024;

@@ -228,7 +228,7 @@ request members.
 | `input.set` | optional `aftertouch`: `"poly"` (the default: key pressure passed on per note) or `"channel"` (folded into channel pressure, the highest of the channel's keys'); optional `controls`: `true` (the default) or `false` | `{"accepted":true}`. An edit, undone with `edit.undo`, saved with the Performance. `controls` `false` switches every assignable control's input (the panel's knobs, faders, strips and buttons, and the external controllers mapped to them) off at once — an assigned knob or fader plays nothing — while notes, pedals and wheels still play |
 | `play.get` | omitted or `{}` | `{"view":null,"labels":{},"pages":[]}`: what the Play screen shows for the Performance (its `play`, [format](performance-format.md)): `view` is `"mixer"`, `"controls"`, `"both"` or `null`, the default (both when the Performance assigns a fader, else the mixer); `labels`, by control (`{"fader:1":"16'"}`), are shown in place of what the control plays; `pages`, in order, are its plugins' pages Play offers too (`{"node":3,"page":"Drawbars"}`, the node by ID) |
 | `play.set` | optional `view` (`"mixer"`, `"controls"`, `"both"`, or `null` for the default); optional `control` and `label` together: that control's label, up to 64 bytes with no control characters, empty for the control's own again; at most 256 labels; optional `pages`: the whole list in its order, at most 16, each `{"node","page"}` once, the node by ID or name and of this Performance, the page's name 1 to 64 bytes with no control characters | `{"accepted":true}`; anything else is `-32602`. An edit, undone with `edit.undo`, saved with the Performance; nothing in it changes a sound |
-| `notes.send` | `on` (boolean), `key` (0..127), optional `velocity` (0..1), optional `channel` (0..15), optional `input` (a MIDI input's name in `session.status`'s `midiInputs`) | `{"accepted":true}`. With `input` the note enters as that input's, as if it sent it: parts' device selectors and zones apply as for its own notes (an on-screen keyboard playing as a device); without it, the built-in source's (`builtIn` in a part's devices). A note on naming an input not there is `-32602`; a note off for one, an input unplugged while the note was held, reaches every zone, so it is never lost. A client whose connection ends lets go of the notes it holds, and a MIDI input that goes away of the keys and pedals (controllers 64, 66 and 67) it held |
+| `notes.send` | `on` (boolean), `key` (0..127), optional `velocity` (0..1), optional `channel` (0..15), optional `input` (a MIDI input's name in `session.status`'s `midiInputs`), optional `part` (a part's ID) | `{"accepted":true}`. With `input` the note enters as that input's, as if it sent it: parts' device selectors and zones apply as for its own notes (an on-screen keyboard playing as a device); without it, the built-in source's (`builtIn` in a part's devices). A note on naming an input not there is `-32602`; a note off for one, an input unplugged while the note was held, reaches every zone, so it is never lost. With `part` the note plays that part only, through its own wires from the Performance's input (its zones and device selectors still apply), and no other part or user wire, harmony or `parts.midiOut` hears it: a groovebox or sequencer app plays a part with no wire edited; a part not in the Performance, or one taking no notes from the input, is `-32602`. Its note off is best sent with the same `part`; one without reaches every part that hears the input. A client whose connection ends lets go of the notes it holds, each in the part it was sent to, and a MIDI input that goes away of the keys and pedals (controllers 64, 66 and 67) it held |
 | `notes.controller` | `controller` (0..119), `value` (0..127), optional `channel` (0..15), optional `input` (as for `notes.send`) | `{"accepted":true}`: a MIDI control change into the playing Performance through `notes.send`'s queue and source, as the keys' or that input's own: a sustain pedal (64; 66 sostenuto, 67 soft, 1 modulation, 11 expression and so on), for tests and remote clients. Parts' zones, device selectors and ignored controllers apply as for a device's. Channel mode messages (120 to 127) are refused: `notes.panic` ends notes. A full queue answers `-32005`, as `notes.send` |
 | `notes.panic` | `{}` | `{"accepted":true}`: all notes off. Every note played from the keys, MIDI inputs and `notes.send` is released at the next block, every plugin that takes notes is reset (behind a note effect too, so a voice a plugin kept past its release ends), and a Performance still ringing out after a change ends at once ([RFC 0021](rfcs/0021-sounds-performances-and-library.md)) |
 | `midi.ignore` | `inputs`: up to 64 MIDI input names, as `session.status` lists them (may be empty) | `{"accepted":true}`: the engine leaves out every message from those inputs, replacing the last list, until it exits; a name not connected now applies when it appears. Beside these, the engine leaves out the ports its controllers say to (`controllers.ignore`, a duplicate port, a Mackie Control port) |
@@ -427,13 +427,14 @@ report the compiled per-channel routes.
   plays the part if any rule matches the input it came from, and an empty list (the
   default) takes every input. Kinds: `builtIn` (the panel, its keys and pads, and notes
   sent over this protocol), `external`, `all`, `port` (DIN or TRS port number `port`),
-  `usb`, `usbNamed` (a USB device whose name matches `pattern`) and `network` (every
-  network session, or those matching `pattern`). `match` is `equals`, `contains` (the
+  `usb`, `usbNamed` (a USB device whose name matches `pattern`), `network` (every
+  network session, or those matching `pattern`) and `app` (every app's MIDI source,
+  `apps.registerSource`, or those matching `pattern`). `match` is `equals`, `contains` (the
   default) or `regex` (ECMAScript); names match ignoring case. Up to 16 rules; an invalid
   pattern is refused. The server resolves rules against `session.status`'s `midiInputs`
   whenever that list changes, applying the result at once unless edits are staged. A
   part whose rules match no input is silent. Each MIDI input has a `source` number (1–63;
-  0 is built in), a `name`, a `kind` (`builtIn`, `port`, `usb` or `network`) and its
+  0 is built in), a `name`, a `kind` (`builtIn`, `port`, `usb`, `network` or `app`) and its
   `port` number. The desktop app reports every input as `usb`; ports and network
   sessions need the device's own input table. On Linux an input's name is its ALSA
   sequencer port's; on a kernel without the sequencer the engine reads ALSA raw MIDI
@@ -886,6 +887,16 @@ transport ([Apps in packages](#libraries), below).
   [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
   answered for the app's main connection (an app started again has a new one), `silent` the milliseconds since the oldest ping it
   has not answered (0 when none).
+- `apps.registerSource {name}` (`play`): a named MIDI source of the connection's own, answered
+  `{source}`, its number (counted down from 63, so the host's inputs keep theirs). It is listed in
+  `session.status`'s `midiInputs` as kind `app` and enters the Performance's `Keys & MIDI` input:
+  `notes.send` and `notes.controller` with it as `input` play the Performance as it is wired, no
+  wire edited, and a part's `devices` rule of kind `app` hears only it. A name already among the
+  MIDI inputs, an empty one, one past 256 bytes or with a control character is `-32005`, as is a
+  ninth source for one connection or a 64th in all. Another connection's source as `input` is
+  `-32602`: no app plays as another. Octave and Transpose shift the keyboard's notes, never an app
+  source's. When the connection ends, closed or crashed, the keys and pedals held on its sources
+  are let go, once each, and the sources are gone from `midiInputs`.
 
 Arguments and results are strings of at most 16 KiB. Notifications addressed to a connection
 (`apps.requested`, `apps.answered`, `apps.ping`, `apps.status`) need no subscription.
@@ -902,7 +913,7 @@ it is refused to apps whatever they were granted.
 | Permission | Methods and topics |
 | --- | --- |
 | any app | `session.hello`, `session.status`, `subscribe`, `unsubscribe`, `hardware.capabilities`, `audio.devices`, `apps.connect`, `apps.request`, `apps.answer`, `apps.pong`, `memory.reserve` and `memory.unreserve` (its own); the `status` topic |
-| `play` | `notes.*`, `transport.set`, `scenes.select`, `controls.set`, `pads.play`, `pads.pressure` |
+| `play` | `notes.*`, `apps.registerSource`, `transport.set`, `scenes.select`, `controls.set`, `pads.play`, `pads.pressure` |
 | `play` or `edit` | reading what plays: `transport.get`, `graph.get`, `params.list`, `params.get`, `params.text`, `widgets.data`, `ui.channels`, `ui.read`, `ui.send`, `ui.performance`, `pads.get`, `assignments.get`, `harmony.get`, `parts.meters`, `wires.meters`, `sounds.get`, `effects.resources`, `state.info`, `window.info`, `presets.list`, `properties.list`, `properties.get`; the `transport`, `params.changed`, `graph.changed` and `controls.changed` topics |
 | `edit` | the rest of `graph`, `parts`, `wires`, `params`, `scenes`, `controls`, `pads`, `edit`, `sounds`, `properties` and `assignments`; `master.set`, `effects.create`, `instruments.share`, `harmony.set`, `state.save`, `window.show` |
 | `library` | `library.*`, `performance.*`, `budget.estimate`, `audition.*`, `assets.*`, `record.*`, `versions.*`; the `record` topic |
@@ -2050,7 +2061,20 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   saying why; `reason` is `unknown-source` or `permissions` when `state` is `failed` for its code, `canceled` when
   `packages.cancel` ended it, `other-build` when it is not the build asked for (`locked`), empty otherwise. `progress` is `{downloaded,total}` in bytes: those of the blobs here so far
   (a resumed blob's earlier bytes counted) and of all to download as far as known yet. `total` is 0 until the first
-  listings are read and grows as they, and each package it needs, name more; both stay 0 for a version 3 release. `rootKey` is the repository's root key once read. `name` is this device's name for
+  listings are read and grows as they, and each package it needs, name more; both stay 0 for a version 3 release.
+  An install (`packages.install`, or `library.install` of an archive that fetches what it needs) also has `title`,
+  `steps`, `currentStep`, `totalSteps`, `percent` and `audioPaused`, while it runs and once it ends (#986); a listing
+  or a lookup has none of them. `title` is the archive's file name or the package's name. `steps` are each
+  `{kind,id,label,version,detail,totalBytes,doneBytes,state}`: first `plan` (`label` `Dependency plan`, `detail`
+  `N packages`, `1 package` or `No extra packages` once the repositories' indexes are read), then a `package` for each
+  package fetched in the order fetched (`id`, `label` its name, `version`, `totalBytes` its download size from the
+  index, `doneBytes` those here so far), and last, for an archive, `import` (`label` what it holds, as `264
+  Performances & 368 Sounds` or `Library contents`, `totalBytes` the file's size). The plan comes from the indexes:
+  a package a fetched manifest names beyond them is added as it is fetched, and one planned but not needed after all
+  is dropped when fetching ends. `state` is `pending`, `active`, `done` or `failed`. `currentStep` (from 1) is the
+  first step not done, else the last; `percent` (0 to 100) counts each step alike and the active one by its bytes,
+  100 only once every step is done. `audioPaused` is true while the install holds the audio paused: from its start
+  until it ends, fails or is canceled, every block is silent and held notes are let go. `rootKey` is the repository's root key once read. `name` is this device's name for
   the repository read, as `packages.repositories` gives it: the one at `source`'s address, or for
   a folder the one with the verified root key; empty when the device knows none. Show a
   repository by `name` alone. `claimedName` is the name its root gives itself, once its
