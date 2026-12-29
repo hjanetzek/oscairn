@@ -31,8 +31,9 @@ Builds on:
     doubled server period played in the stream's blocks, one client per name. The engine there: the startup
     Performance's note on `out_1`/`out_2`; no server at the start plays on the system's device; a server killed and
     started again is found again (the device watch's tries, at most 10 s apart).
-  - found: with four outputs the startup Performance is silent on main, with the null device too (only a first output
-    port of two channels counts as stereo in the Session's `compile`); a part on channels 3/4 waits for it.
+  - found: with four outputs the startup Performance is silent on main, with the null device too: a part's stereo
+    wire into a wider port is left unconnected, by upstream's channel rules ("stereo to four channels needs an
+    explicit choice"); the part slots don't need it, each a two-channel port of its own.
 - [x] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
   - built 2026-12-29: the client's ports `midi_in` and `midi_out` (`port_midi.rs`'s rings between the process
     callback, the engine's and the control thread); endpoints of the kind `jack`, the device rule kind `jack`
@@ -50,6 +51,8 @@ Builds on:
 - [ ] 5. Oscairn as zynthian's main engine, the whole Performance as one chain (zynthian-ui),
       checked by its scenario tests in a VM
 
+- [ ] 6. Parameter modulation from the host: the TPI of clapjack and zynthian, read by the engine (proposed,
+      [below](#parameter-modulation-from-the-host-proposed-2026-12-29); to discuss)
 ## Problem
 
 On Linux the engine opens its devices through cpal on ALSA and midir on the ALSA sequencer
@@ -302,6 +305,80 @@ The Setlist's machinery (`performance.prepare` of the neighbors, instances kept 
 whole Performance switched as the Setlist switches its slots, the last one ringing out beside the
 new one. Chains sounding together are parts, as above; the Setlist does not run two Performances
 at once.
+
+## Parameter modulation from the host (proposed, 2026-12-29)
+
+To discuss with zynthian's modulation side (zynthian-oscairn, and the session that supervised zynmod). Nothing of
+it is built.
+
+### What there is
+
+- **Inside Oscairn** (upstream, built and frozen): modulator plugins (an LFO, an envelope follower, the step
+  sequencer's locks) drive other plugins' parameters through lanes ([RFC 0002](0002-param-target.md)), at the
+  sample, as CLAP `PARAM_VALUE` or `PARAM_MOD`; a control's relative targets on parameters that take modulation
+  (`CLAP_PARAM_IS_MODULATABLE`) are `PARAM_MOD`, summed per parameter, the parameter's own value (the base)
+  untouched ([RFC 0011](0011-performance-ui-and-editors.md)).
+- **From a client**: values only. `params.set` (plain values), `controls.set` (0..1), `notes.controller` (MIDI
+  CC), applied when the control thread reads them (its tick is 5 ms), untimed; and each value set comes back as
+  `params.changed`, which a client that modulates must not take for a new base (zynthian calls it the echo trap).
+- **The graph's queue** (`core/engine/rust/src/graph.rs`), lock-free from the control thread to the audio thread,
+  256 entries a block, applied at the next block's start: a value (`queue`), a glide to a value over 10 ms
+  (`glide_parameter`, `GLIDE_SECONDS`), a modulation amount (`queue_modulation`, `PARAM_MOD`).
+- **zynthian and clapjack**: the TPI ("timed parameter input", clapjack's `src/tpi.h`, zynthian-ui's
+  `zynlibs/zyntpi`, docs/modulation.md "Timed automation"): a shared memory area per plugin host, up to four
+  lock-free single-writer rings of 32-byte records, `SET` (a value at a time), `RAMP` (to a value over a
+  duration; `LOG` geometric), `MOD` (an offset around the value, which stays: CLAP's `PARAM_MOD`), `RELEASE`;
+  times are `CLOCK_MONOTONIC` microseconds or JACK frames; targets are the host's control indices. zynthian's
+  modulation manager writes `RAMP` segments 15 ms ahead at a 100 Hz tick (continuous curves, 10 ms corners),
+  `SET`s for discrete controllers, as soon as possible for untimed sources; zynmod's renderer writes a ring of its
+  own. A zctrl's value stays the base; a base change while automated goes to jalv as `base N V`.
+
+### Proposal: the same TPI, read by the engine
+
+The engine reads a TPI area as jalv and clapjack do, so zynthian's `zyntpi` and its modulation manager drive
+Oscairn's parameters unchanged; only the engine class maps zctrls to targets.
+
+- **One area per engine**, not per plugin: Oscairn is one process for every part. Passed as jalv's is
+  (`--automation-fd N`, a memfd the engine class makes), or over the control socket with a reply's descriptor
+  (the socket already passes one). The engine attaches as the reader (`n_targets`, `reader_alive`).
+- **Targets by registration.** A TPI target is a 32-bit index; the client asks for one per parameter:
+  `automation.target {node, param}` gives `{target}` (and `automation.release {target}`), so a node's
+  parameters need no fixed numbering; a target whose node goes (a part removed, a load) is dropped, and its
+  records are counted invalid.
+- **Records to the graph's queue**, read on the control thread first (every tick, 5 ms), each record due by its
+  time:
+  - `SET`: the value (`queue`);
+  - `RAMP`: a glide (`glide_parameter`). The glide is 10 ms, which is zynthian's segment; a longer `RAMP` is cut
+    into 10 ms glides, a geometric one (`LOG`) into its segments;
+  - `MOD`: `queue_modulation`, in the parameter's units, added to the controls' own modulation of it;
+  - `RELEASE`: the modulation ended, the value kept.
+- **No echo**: `MOD` changes no value, so nothing comes back. Values a `SET` or `RAMP` drives are not reported in
+  `params.changed` while automated (or marked `source: "automation"`), so a client never takes them for a base.
+- **The base**: Oscairn's own state, a Sound or a Performance saved, keeps the parameter's value; under `MOD`
+  that is the base already. Under `SET`/`RAMP` the client sends the base as the value when it unbinds (as zynthian
+  does for jalv), and a save meanwhile keeps the automated value, as jalv's does without `base N V`; whether
+  Oscairn should take a base of its own is an open question below.
+
+### Later
+
+- **At the frame**: reading the rings on the audio thread, each record at its frame of the block (as JACK MIDI's
+  events, `port_midi.rs`), rather than at the next block's start: the TPI's time to a frame is
+  `tpi_cycle_frame()`'s mapping. The first version keeps jalv's accuracy for control ports (a value a block).
+- **Per note**: zynthian's note ring (zynring) carries per-note modulation, a parameter and an amount for a note's
+  ID, which clapjack turns into CLAP's per-note `PARAM_MOD`. Oscairn's graph has per-note events (RFC 0002's
+  per-note lanes); taking zynring would follow the JACK MIDI path.
+- **A part's controls as targets**: `controls.set`'s 0..1 values as TPI targets too, so a zynthian modulator can
+  drive an Oscairn control (which then drives its targets, summed as RFC 0011 says).
+
+### Open questions
+
+- Does zynthian's modulation manager need anything Oscairn's model lacks, e.g. a target's range and its stepped
+  or logarithmic kind (`params.list` has minimum, maximum, stepped and flags, not a logarithmic hint)?
+- `base N V`: should Oscairn keep a base of its own for parameters `SET`/`RAMP` drive, so a Performance or Sound
+  saved while modulated keeps the user's value, or is `MOD` (where the value is the base) enough for zynthian?
+- One area per engine with targets registered, or one per part (a part's area given with `parts.jack`)?
+- The descriptor: `--automation-fd` at start (one area for the engine's life, as jalv), or passed over the
+  socket (a new area after a restart without restarting the engine)?
 
 ## Implementation plan
 
