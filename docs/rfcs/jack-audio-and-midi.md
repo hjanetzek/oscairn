@@ -257,12 +257,12 @@ What is missing, in the order a chain per part needs it:
 1. **More JACK MIDI ports.** Step 2 has one port a direction; a chain per part needs a MIDI input per
    chain (zynthian routes each chain's devices to it), so ports by configuration, matched by a
    part's rule of the kind `jack` with the port's name.
-2. **Output channels past the first pair.** Step 1 found that with `--audio-outputs` of four
-   channels (one external output port of four channels; channels 3/4 on the same port 0, not a
-   second port) the startup Performance is silent even on its main pair, with the null device too.
-   Suspected cause, not traced yet: `compile` counts only a first output port of exactly two
-   channels as stereo (`stereo_out`, `core/control/rust/src/session/parts.rs`, around line 2232).
-   A part on channels 3/4 waits for it.
+2. **Output channels past the first pair** (fixed 2026-12-29, 6f521b9e8). Step 1 found that with
+   `--audio-outputs` of four channels (one external output port of four channels; channels 3/4 on
+   the same port 0) the startup Performance was silent even on its main pair. The cause was the
+   default channel rules in `pairs` (`core/control/rust/src/session.rs`): only equal counts, 1 to 2
+   and 2 to 1 were connected, so a stereo part into a four-channel port stayed unconnected; it plays
+   its first pair now. A part on channels 3/4 of its own is the per-part JACK ports' work.
 3. **A part's state as one text.** `performance.state` (built 2026-12-29) is the whole
    Performance; a chain's snapshot needs a part alone, without a library folder: a `parts.state`
    and a `parts.loadSound` that takes `{part,state}`, the same pack and limits, in the same two
