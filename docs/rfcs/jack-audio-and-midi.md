@@ -256,13 +256,26 @@ part is its own already ([control protocol](../control-protocol.md)):
 What is missing, in the order a chain per part needs it:
 1. **More JACK MIDI ports.** Step 2 has one port a direction; a chain per part needs a MIDI input per
    chain (zynthian routes each chain's devices to it), so ports by configuration, matched by a
-   part's rule of the kind `jack` with the port's name.
-2. **Output channels past the first pair** (fixed 2026-12-29, 6f521b9e8). Step 1 found that with
-   `--audio-outputs` of four channels (one external output port of four channels; channels 3/4 on
-   the same port 0) the startup Performance was silent even on its main pair. The cause was the
-   default channel rules in `pairs` (`core/control/rust/src/session.rs`): only equal counts, 1 to 2
-   and 2 to 1 were connected, so a stereo part into a four-channel port stayed unconnected; it plays
-   its first pair now. A part on channels 3/4 of its own is the per-part JACK ports' work.
+   part's rule of the kind `jack` with the port's name. The control side is built (2026-12-29):
+   a pool of slots the host has (`--jack-parts N`, the trait `PartPorts` in
+   `core/control/rust/src/session/part_ports.rs`), each a 2-channel graph output port of the
+   layout's and a JACK MIDI input, made under the names the client gives when a part takes the
+   slot (`parts.add {jack}`, `parts.jack`; [control protocol](../control-protocol.md)) and removed
+   when it lets it go. The part plays to the slot's port and takes notes from its MIDI input alone
+   (one device rule of kind `jack`, `equals` the input's name). A slot is the engine run's, not
+   the Performance's: a part lets it go when it is removed, plays elsewhere or another Performance
+   opens (a snapshot's `performance.load {state}` too, so zynthian sets each chain's ports again
+   after it), checked after every commit and at each control tick; undo and redo never open ports
+   again (zynthian owns the structure). Left: a saved Performance's parts keep the slot's port as
+   their output, so one reopened plays to ports without JACK ports until `parts.jack` sets them.
+2. **Output channels past the first pair: not needed for the parts' slots.** Each per-part slot is
+   a two-channel graph output port of its own. Step 1 found that with `--audio-outputs` of four
+   channels (one external output port of four channels) the startup Performance is silent even on
+   its main pair: a stereo wire into a wider port stays unconnected. That is upstream's rule, not a
+   bug (`core/control/rust/tests/parts_wiring.rs`,
+   `port_routes_follow_the_channel_rules_and_each_sources_mix`: stereo to four channels needs an
+   explicit choice); whether a Performance's own wire should play the first pair of a wider device
+   port is a design question for upstream.
 3. **A part's state as one text.** `performance.state` (built 2026-12-29) is the whole
    Performance; a chain's snapshot needs a part alone, without a library folder: a `parts.state`
    and a `parts.loadSound` that takes `{part,state}`, the same pack and limits, in the same two
