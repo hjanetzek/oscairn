@@ -400,14 +400,26 @@ engine class maps each node parameter's zctrl to a target (its `graph_path`).
 - **A part's controls as targets**: `controls.set`'s 0..1 values as targets too (a part's controls are zctrls in
   the engine class), driving their own targets as RFC 0011 sums them.
 
-### Open questions
+### Decided and found (2026-12-29)
 
-- The logarithmic hint's source: a plugin's role (cutoff, frequency), Oscairn's UI hints, or a field plugins
-  declare?
-- One area per engine is the start; if the manager's per-engine budget or the ring sizes don't hold with many
-  parts, one area per part (with an order port each)?
-- Whether the audio thread's record entry point is the graph's existing per-block parameter path (the queue's
-  reader side, `params` of the block) with durations added, or a path of its own.
+- **The logarithmic hint comes from the plugin hosts** (the owner): the LV2 host, which reads `lv2:integer` and
+  `lv2:toggled` already (`core/lv2-host/rust/src/ports.rs`), adds `pprops:logarithmic`; CLAP has no such field, so
+  its parameters are linear unless a plugin declares more through an extension later.
+- **The audio thread's entry point**: the graph builds each block's parameter events on the audio thread already
+  (`GraphAudio::process`, `core/engine/rust/src/graph.rs` around 2541): the control thread's queue (values and
+  modulation), and the glides it holds, each cut into points every 32 frames (`GLIDE_PIECE`) at their frames, into
+  one array of 256 (`params`, `QUEUED_PARAMETERS`); the glide list has room for 256 and never grows. The TPI reader
+  is a third source of the same builder: an audio-side method (`GraphAudio::automate`, called by the host's
+  callback before `process`) taking a record: `SET` an event at its frame, `RAMP` a glide of the record's duration
+  and start frame (the `Glide` gains both, where it has a fixed 10 ms now), `MOD` a `PARAM_MOD`, ramped as a
+  modulation glide (`Glide` gains a modulation flag). A target's node and parameter come from a table the control
+  thread fills at registration and the audio thread only reads. Nothing allocates on the audio thread.
+- **One area or several** (recommended, to measure): one per engine. The limit is the graph's budget of 256
+  parameter events a block, which areas per part would not raise: a ramping parameter takes a point every 32
+  frames, so at 128 frames about 64 parameters ramp at full resolution at once, beyond that fewer points each,
+  down to one a block (about 256 at most); a `MOD` or a `SET` takes one event a change. So: one area per engine with
+  rings of 4096 records (not 1024), `MOD` where a parameter takes it, then measured in a VM with 16 parts and a
+  realistic number of modulated parameters; if the budget binds, `QUEUED_PARAMETERS` (upstream's) goes up.
 
 ## Implementation plan
 
