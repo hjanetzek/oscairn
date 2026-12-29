@@ -50,9 +50,9 @@ Builds on:
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
 - [ ] 5. Oscairn as zynthian's main engine, the whole Performance as one chain (zynthian-ui),
       checked by its scenario tests in a VM
-
 - [ ] 6. Parameter modulation from the host: the TPI of clapjack and zynthian, read by the engine (proposed,
       [below](#parameter-modulation-from-the-host-proposed-2026-12-29); to discuss)
+
 ## Problem
 
 On Linux the engine opens its devices through cpal on ALSA and midir on the ALSA sequencer
