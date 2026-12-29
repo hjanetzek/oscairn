@@ -79,6 +79,7 @@ mod import;
 pub(crate) mod load;
 mod loading;
 mod missing;
+mod packed;
 mod pool;
 mod prepare;
 pub(crate) mod sounds;
@@ -88,6 +89,7 @@ pub use blocks::{BlockEntry, BlockPlace, ImportedBlock, NewBlock};
 pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 pub use loading::Loading;
 pub use missing::Missing;
+pub use packed::{MAX_STATE_BYTES, MAX_STATE_FILES, MAX_STATE_TEXT};
 
 /// How each switch's outgoing notes went, counted since the engine started (`SessionStatus::RingOut`, control.h).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +154,11 @@ pub(super) struct State {
     pub(in crate::session) prepared_more: Vec<load::Prepared>,
     /// While auditioning a Performance: take over none of the set-aside instances and do not remember/update open_root (keepInstances_).
     pub(in crate::session) keep_instances: bool,
+    /// While opening a Performance from a state (`load_performance_state`): the folder it was unpacked into, which is not
+    /// remembered nor made the open root, and which the open moves into `state_folder`.
+    pub(in crate::session) from_state: Option<load::TemporaryDirectory>,
+    /// The folder the open Performance was unpacked into from a state, kept while it is open; removed when another opens.
+    pub(in crate::session) state_folder: Option<load::TemporaryDirectory>,
     pub(in crate::session) opens: u64, // `Session::opens`
     /// Refused loads count, latest refusal message, and notices recorded by reopenPerformance (Session::refusedLoads_, refusal_, notices_).
     pub(in crate::session) refused_loads: u64,
