@@ -3277,6 +3277,7 @@ fn session_status_json(session: &Session) -> String {
                     crate::session::EndpointKind::Usb => "usb",
                     crate::session::EndpointKind::Network => "network",
                     crate::session::EndpointKind::App => "app",
+                    crate::session::EndpointKind::Jack => "jack",
                 };
                 format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
             })

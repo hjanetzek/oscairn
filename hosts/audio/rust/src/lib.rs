@@ -50,6 +50,8 @@ pub mod midi_block;
 pub mod midi_monitor;
 pub mod midi_stream;
 pub mod null_backend;
+#[cfg(feature = "host")]
+pub mod port_midi;
 pub mod preinstalled_folder;
 pub mod profile;
 pub mod raw_midi;

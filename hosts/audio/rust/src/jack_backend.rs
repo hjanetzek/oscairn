@@ -2,12 +2,15 @@
 //! RFC jack (draft) step 1: the engine as one JACK client (`--audio jack`). Its audio ports are the stream's channels,
 //! `in_1`... and `out_1`..., and one process callback plays both, with no ring between an input and an output stream.
 //! The rate and period are the server's. libjack is loaded at run time (the `jack` crate's `dynamic_loading`): without
-//! it, or without a server, `open` fails and the host plays on the system's devices. MIDI stays the system's (step 2 is
-//! JACK MIDI).
+//! it, or without a server, `open` fails and the host plays on the system's devices. Step 2: a MIDI input port
+//! `midi_in` and output port `midi_out`, each message at its frame in the process callback (`PortMidi`); the system's
+//! MIDI ports beside them only when asked for (`--jack-system-midi on`).
 
-use crate::null_backend::{AudioSink, StreamInfo, StreamRequest, StreamStats};
+use crate::null_backend::{AudioSink, MidiPortInfo, StreamInfo, StreamRequest, StreamStats};
+use crate::port_midi::PortMidi;
 use jack::{
-    AudioIn, AudioOut, Client, ClientOptions, ClientStatus, Control, Frames, NotificationHandler, Port, PortFlags, PortSpec, ProcessHandler, ProcessScope,
+    AudioIn, AudioOut, Client, ClientOptions, ClientStatus, Control, Frames, MidiIn, MidiOut, NotificationHandler, Port, PortFlags, PortSpec, ProcessHandler,
+    ProcessScope, RawMidi,
 };
 use std::sync::atomic::Ordering::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -21,10 +24,32 @@ const MAX_CHANNELS: u32 = 256;
 
 /// The JACK server, as the engine's devices: one client of `name`, its ports connected to the server's physical ones when
 /// `connect` (else left for a patchbay or a host that owns the graph, as zynthian's zynautoconnect does).
-#[derive(Clone, Debug)]
+/// The MIDI ports' identifiers among the engine's MIDI ports (`midi_ports`), and their JACK names in the client.
+pub const MIDI_IN: &str = "jack:midi_in";
+pub const MIDI_OUT: &str = "jack:midi_out";
+const MIDI_IN_PORT: &str = "midi_in";
+const MIDI_OUT_PORT: &str = "midi_out";
+
+/// Whether `identifier` is one of a JACK backend's own MIDI ports, and which: its index among `PortMidi`'s.
+pub fn own_midi_port(identifier: &str) -> Option<usize> {
+    (identifier == MIDI_IN || identifier == MIDI_OUT).then_some(0)
+}
+
+#[derive(Clone)]
 pub struct JackBackend {
     pub name: String,
     pub connect: bool,
+    /// The system's MIDI ports beside the client's own (`--jack-system-midi on`): off, a host that owns the devices
+    /// (zynthian, through its router) does not hear each note twice.
+    pub system_midi: bool,
+    /// The client's MIDI ports, shared with the engine's callback.
+    pub ports: Arc<PortMidi>,
+}
+
+impl std::fmt::Debug for JackBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JackBackend").field("name", &self.name).field("connect", &self.connect).field("system_midi", &self.system_midi).finish()
+    }
 }
 
 impl JackBackend {
@@ -36,6 +61,13 @@ impl JackBackend {
     /// The one device either way, whether or not a server is there now (`open` says).
     pub fn list(&self, _input: bool) -> Vec<String> {
         vec![DEVICE.to_owned()]
+    }
+
+    /// The client's own MIDI ports of a direction, as the engine lists MIDI ports; they are there while a stream is
+    /// open, so a message to them before goes nowhere.
+    pub fn midi_ports(&self, input: bool) -> Vec<MidiPortInfo> {
+        let (identifier, port) = if input { (MIDI_IN, MIDI_IN_PORT) } else { (MIDI_OUT, MIDI_OUT_PORT) };
+        vec![MidiPortInfo { identifier: identifier.to_owned(), name: format!("{}:{port}", self.name) }]
     }
 
     /// Changes whenever the devices come or go: never, the server being the one device; a server that goes away is a
@@ -62,6 +94,8 @@ impl JackBackend {
             .map(|i| client.register_port(&register("out", i), AudioOut::default()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("the JACK output ports: {e}"))?;
+        let midi_in = client.register_port(MIDI_IN_PORT, MidiIn::default()).map_err(|e| format!("the JACK MIDI input port: {e}"))?;
+        let midi_out = client.register_port(MIDI_OUT_PORT, MidiOut::default()).map_err(|e| format!("the JACK MIDI output port: {e}"))?;
         let (rate, frames) = (client.sample_rate(), client.buffer_size());
         let info = StreamInfo {
             output: DEVICE.to_owned(),
@@ -72,7 +106,8 @@ impl JackBackend {
             frames,
         };
         let stats = Arc::new(Stats::default());
-        let process = Process::new(inputs, outputs, frames, sink, stats.clone());
+        let mut process = Process::new(inputs, outputs, frames, sink, stats.clone());
+        process.midi = Some((midi_in, midi_out, self.ports.clone()));
         Ok(JackStream { state: Some(State::Ready(client, process)), info, stats, connect: self.connect, name: self.name.clone() })
     }
 }
@@ -183,13 +218,15 @@ struct Process {
     block: usize,
     sink: Arc<dyn AudioSink>,
     stats: Arc<Stats>,
+    /// The MIDI ports and what they share with the engine's callback.
+    midi: Option<(Port<MidiIn>, Port<MidiOut>, Arc<PortMidi>)>,
 }
 
 impl Process {
     fn new(ins: Vec<Port<AudioIn>>, outs: Vec<Port<AudioOut>>, frames: Frames, sink: Arc<dyn AudioSink>, stats: Arc<Stats>) -> Self {
         let block = (frames as usize).max(1);
         let made = |n: usize| (0..n).map(|_| Vec::with_capacity(block)).collect();
-        Process { inputs: made(ins.len()), outputs: made(outs.len()), ins, outs, block, sink, stats }
+        Process { inputs: made(ins.len()), outputs: made(outs.len()), ins, outs, block, sink, stats, midi: None }
     }
 }
 
@@ -197,20 +234,43 @@ impl ProcessHandler for Process {
     fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
         self.stats.callbacks.fetch_add(1, Relaxed);
         let total = scope.n_frames() as usize;
-        let mut done = 0;
+        let Process { ins, outs, inputs, outputs, block, sink, midi, .. } = self;
+        let (mut taken, mut writer, ports) = match midi {
+            Some((midi_in, midi_out, ports)) => (Some(midi_in.iter(scope).peekable()), Some(midi_out.writer(scope)), Some(&**ports)),
+            None => (None, None, None),
+        };
+        let (mut done, mut last) = (0, 0);
         while done < total {
-            let n = (total - done).min(self.block);
-            for (port, input) in self.ins.iter().zip(&mut self.inputs) {
+            let n = (total - done).min(*block);
+            // The messages of this block's frames, into the block the engine plays now.
+            if let (Some(taken), Some(ports)) = (taken.as_mut(), ports) {
+                while let Some(m) = taken.next_if(|m| (m.time as usize) < done + n) {
+                    ports.received(0, (m.time as usize).saturating_sub(done) as u32, m.bytes);
+                }
+            }
+            for (port, input) in ins.iter().zip(inputs.iter_mut()) {
                 input.clear();
                 input.extend_from_slice(port.as_slice(scope).get(done..done + n).unwrap_or_default());
                 input.resize(n, 0.0); // within the capacity made: a port shorter than its period plays silence
             }
-            for output in &mut self.outputs {
+            for output in outputs.iter_mut() {
                 output.clear();
                 output.resize(n, 0.0);
             }
-            self.sink.process(&self.inputs, &mut self.outputs, n as u32);
-            for (port, output) in self.outs.iter_mut().zip(&self.outputs) {
+            sink.process(inputs, outputs, n as u32);
+            // What it sent to the output port, at its frames; JACK takes a port's messages in time order.
+            if let (Some(writer), Some(ports)) = (writer.as_mut(), ports) {
+                let bit = ports.bit(0);
+                ports.take_sent(|frame, bits, bytes| {
+                    if bits & bit != 0 {
+                        let time = (done + frame as usize).clamp(last, total.saturating_sub(1));
+                        if writer.write(&RawMidi { time: time as Frames, bytes }).is_ok() {
+                            last = time;
+                        }
+                    }
+                });
+            }
+            for (port, output) in outs.iter_mut().zip(outputs.iter()) {
                 if let Some(to) = port.as_mut_slice(scope).get_mut(done..done + n) {
                     to.copy_from_slice(output);
                 }

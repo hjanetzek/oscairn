@@ -67,6 +67,9 @@ pub struct AudioConfiguration {
     pub jack: bool,
     pub jack_name: String,
     pub jack_connect: bool,
+    /// The system's MIDI ports beside the JACK client's own (`--jack-system-midi on`); off by default, so a host that owns
+    /// the devices and feeds the engine through JACK (zynthian) does not hear each note twice.
+    pub jack_system_midi: bool,
     /// The input the computer's USB audio arrives on; empty: none.
     pub usb_audio: String,
     /// The output a computer's USB audio input is sent to (#435); empty: none.
@@ -96,6 +99,7 @@ impl Default for AudioConfiguration {
             jack: false,
             jack_name: "oscairn".to_string(),
             jack_connect: true,
+            jack_system_midi: false,
             usb_audio: String::new(),
             usb_audio_out: String::new(),
         }
@@ -106,7 +110,7 @@ impl AudioConfiguration {
     /// Whether `name` is one of the audio options (`AudioConfiguration::isOption`).
     pub fn is_option(name: &str) -> bool {
         // RFC jack (draft): its options only where it is built, so a build without it answers as the C++ did.
-        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect"))
+        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect" | "--jack-system-midi"))
             || matches!(
             name,
             "--audio-inputs"
@@ -188,6 +192,11 @@ impl AudioConfiguration {
                 }
                 self.jack_name = value.to_string();
             }
+            "--jack-system-midi" if cfg!(feature = "jack") => match value {
+                "on" => self.jack_system_midi = true,
+                "off" => self.jack_system_midi = false,
+                _ => return Err(ConfigError::Invalid("--jack-system-midi takes on or off")),
+            },
             "--jack-connect" if cfg!(feature = "jack") => match value {
                 "physical" => self.jack_connect = true,
                 "none" => self.jack_connect = false,
@@ -259,6 +268,9 @@ impl AudioConfiguration {
             }
             if !self.jack_connect {
                 args.extend([OsString::from("--jack-connect"), OsString::from("none")]);
+            }
+            if self.jack_system_midi {
+                args.extend([OsString::from("--jack-system-midi"), OsString::from("on")]);
             }
         }
         if !self.input_device.is_empty() {

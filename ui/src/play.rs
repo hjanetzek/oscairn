@@ -119,6 +119,8 @@ pub(crate) fn devices_name(rules: &Value) -> String {
                 Some("network") => format!("Network {}", matched(pattern.into())),
                 Some("app") if pattern.is_empty() => "Apps".into(),
                 Some("app") => matched(pattern.into()),
+                Some("jack") if pattern.is_empty() => "JACK MIDI".into(),
+                Some("jack") => format!("JACK {}", matched(pattern.into())),
                 _ => String::new(),
             }
         })
@@ -1361,6 +1363,9 @@ mod tests {
         assert_eq!(devices_name(&json!([{"kind": "network", "pattern": "Op", "match": "regex"}])), "Network /Op/");
         assert_eq!(devices_name(&json!([{"kind": "app"}])), "Apps");
         assert_eq!(devices_name(&json!([{"kind": "app", "pattern": "Groovebox"}])), "Groovebox");
+        assert_eq!(devices_name(&json!([{"kind": "jack"}])), "JACK MIDI");
+        assert_eq!(devices_name(&json!([{"kind": "jack", "pattern": "midi_in"}])), "JACK midi_in");
+        assert_eq!(devices_name(&json!([{"kind": "jack", "pattern": "zyn", "match": "contains"}])), "JACK “zyn”");
         assert_eq!(devices_name(&json!([{"kind": "external"}, {"kind": "builtIn"}])), "All external + Built in");
     }
 

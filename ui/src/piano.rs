@@ -349,6 +349,7 @@ impl Piano {
                 (Some("usbNamed"), Some(e)) => e["kind"] == "usb" && named(e),
                 (Some("network"), Some(e)) => e["kind"] == "network" && (r["pattern"].as_str().unwrap_or_default().is_empty() || named(e)),
                 (Some("app"), Some(e)) => e["kind"] == "app" && (r["pattern"].as_str().unwrap_or_default().is_empty() || named(e)),
+                (Some("jack"), Some(e)) => e["kind"] == "jack" && (r["pattern"].as_str().unwrap_or_default().is_empty() || named(e)),
                 _ => false,
             }
         })
@@ -564,6 +565,7 @@ mod tests {
             json!({"name": "Midi", "source": 5, "kind": "port", "port": 1}),
             json!({"name": "net1", "source": 9, "kind": "network", "port": 0}),
             json!({"name": "Groovebox", "source": 63, "kind": "app", "port": 0}),
+            json!({"name": "midi_in", "source": 7, "kind": "jack", "port": 0}),
         ];
         assert!(p.plays(&json!([])), "no rules plays everything");
         assert!(p.plays(&json!([{"kind": "all"}])), "all plays anything");
@@ -588,6 +590,13 @@ mod tests {
         assert!(p.plays(&json!([{"kind": "app", "pattern": ""}])), "an unnamed app rule plays any app's source");
         assert!(p.plays(&json!([{"kind": "app", "pattern": "Groovebox"}])), "the app source's name");
         assert!(!p.plays(&json!([{"kind": "usbNamed", "pattern": "Groovebox"}])), "usbNamed skips an app's source");
+        assert!(!p.plays(&json!([{"kind": "jack"}])), "a jack rule skips an app's source");
+        p.input = "midi_in".into();
+        assert!(p.plays(&json!([{"kind": "jack", "pattern": ""}])), "an unnamed jack rule plays any JACK MIDI input");
+        assert!(p.plays(&json!([{"kind": "jack", "pattern": "MIDI_IN"}])), "the JACK port's name, any case");
+        assert!(!p.plays(&json!([{"kind": "jack", "pattern": "other"}])), "another JACK port's name does not");
+        assert!(!p.plays(&json!([{"kind": "usb"}])), "usb skips a JACK input");
+        assert!(p.plays(&json!([{"kind": "external"}])), "a JACK input is external");
         p.input = "Missing".into();
         assert!(!p.plays(&json!([{"kind": "external"}])), "a plugged device that is gone plays no external rule");
     }
