@@ -982,20 +982,10 @@ fn pairs(graph: &Graph, w: &Wire, gain: f64) -> Option<Vec<(u32, u32, f64)>> {
         vec![(0, 0, gain), (0, 1, gain)]
     } else if n == 2 && m == 1 {
         vec![(0, 0, gain * std::f64::consts::FRAC_1_SQRT_2), (1, 0, gain * std::f64::consts::FRAC_1_SQRT_2)]
-    } else if n <= 2 && m > 2 {
-        // A mono or stereo source into a port of more channels plays its first pair, as the routing promises
-        // (docs/architecture.md: node-only connections keep their first-stereo-pair behavior); the others stay free for
-        // routes of their own. Before, it was left unconnected: four device outputs silenced the startup Performance.
-        if n == 1 {
-            vec![(0, 0, gain), (0, 1, gain)]
-        } else {
-            vec![(0, 0, gain), (1, 1, gain)]
-        }
     } else {
         return None;
     };
-    // The pan on a stereo pair: the port's, or the first pair a stereo source plays into a wider one.
-    if m == 2 || (w.channels.is_empty() && n <= 2 && m > 2) {
+    if m == 2 {
         for p in &mut result {
             p.2 *= if p.1 != 0 { (1.0 + w.pan).min(1.0) } else { (1.0 - w.pan).min(1.0) };
         }
