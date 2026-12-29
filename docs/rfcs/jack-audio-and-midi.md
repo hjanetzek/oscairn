@@ -160,7 +160,8 @@ follow #438 and #985:
   `hosts/audio/rust/src/channel_map.rs:443`), as `USB audio` is, with a stable ID;
 - listed in `graph.get`'s `audioInputs`/`audioOutputs` and `ports.list`, and offered on the
   Routing screen and in the part input and sidechain pickers;
-- proposed: **silent until routed**, unlike USB audio and #985's App audio inputs, which play
+- decided (the owner, 2026-12-29): **silent until routed**, routed by hand or by the host's engine (zynthian's engine
+  class configures it), unlike USB audio and #985's App audio inputs, which play
   through a direct path to the main outputs while the playing Performance does not route them.
   A JACK input is connected on purpose, by a patchbay or a host, to be processed:
   - in zynthian the mixer strip already monitors the chain's inputs, so a direct path plays them
@@ -168,8 +169,8 @@ follow #438 and #985:
   - a program connected to the engine's input and output would loop through the direct path.
 
   Against it: two rules inside Oscairn for external inputs, and a Performance that does not route a
-  connected input is silent, which the Routing screen has to show ("not routed"). A setting can turn
-  the direct path on for a desktop where nothing else monitors.
+  connected input is silent, which the Routing screen has to show ("not routed"). No setting turns a direct path
+  on.
 
 The layout is fixed when the graph is built (`Graph::with_layout`,
 `core/engine/rust/src/graph.rs:484`; a replacement with another output count is refused,
@@ -257,7 +258,6 @@ leave it off (the products have no JACK), and the backend falls back to cpal at 
 
 ## Open questions
 
-- JACK audio inputs: silent until routed, as proposed above, or the direct path as USB audio?
 - JACK transport: follow it, or leave tempo to MIDI clock and Ableton Link?
 - Latency: report the graph's latency on the JACK ports (`jack_port_set_latency_range`)?
 - A zynthian chain per Oscairn part, later: how chains and the Performance stay one structure
