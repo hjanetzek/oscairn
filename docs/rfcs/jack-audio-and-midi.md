@@ -238,6 +238,55 @@ The hard part is two owners of one structure: adding or removing a chain would a
 part, and a snapshot would restore zynthian's chains and the Performance together. Only once the
 first way plays well, and if zynthian's mixer and chain view should show the parts.
 
+The goal: the chains as independent as in zynthian's own engines, in one Performance. Most of a
+part is its own already ([control protocol](../control-protocol.md)):
+
+| A zynthian chain's | An Oscairn part's, today |
+|---|---|
+| MIDI input | `parts.input`: device rules (kind `jack` since step 2), channels, key and velocity zones |
+| audio output | `parts.output` to an output channel pair, its own JACK ports |
+| audio input (an effect chain) | a JACK input routed to the part (step 3, silent until routed) |
+| preset change | `parts.loadSound {part,id}` replaces the part's chain alone, its input, output and fader kept; held notes play on through the old chain and its tails ring out, new notes play the Sound; several parts in one commit |
+| preset save | `parts.saveSound {part}`: the part as a Sound in the library |
+| sound change within an instrument | `sounds.prepare` / `sounds.select` (sound contexts, [RFC 0005](0005-sound-contexts.md)) |
+| not starving the others | one voice budget shared by all, with a part's `maxNotes`, `reserve` and `priority` |
+| a plugin that crashes | restarted in its worker, the engine and the other parts playing on ([RFC 0010](0010-plugin-worker-isolation.md)) |
+| added or removed | `parts.add` / `parts.remove`, a graph commit |
+
+What is missing, in the order a chain per part needs it:
+1. **More JACK MIDI ports.** Step 2 has one port a direction; a chain per part needs a MIDI input per
+   chain (zynthian routes each chain's devices to it), so ports by configuration, matched by a
+   part's rule of the kind `jack` with the port's name.
+2. **Output channels past the first pair.** Step 1 found that with `--audio-outputs` of four
+   channels (one external output port of four channels; channels 3/4 on the same port 0, not a
+   second port) the startup Performance is silent even on its main pair, with the null device too.
+   Suspected cause, not traced yet: `compile` counts only a first output port of exactly two
+   channels as stereo (`stereo_out`, `core/control/rust/src/session/parts.rs`, around line 2232).
+   A part on channels 3/4 waits for it.
+3. **A part's state as one text.** `performance.state` (built 2026-12-29) is the whole
+   Performance; a chain's snapshot needs a part alone, without a library folder: a `parts.state`
+   and a `parts.loadSound` that takes `{part,state}`, the same pack and limits, in the same two
+   forms as the Performance's: the text over the socket, and a file for large states
+   (`performance.state {file}` / `performance.load {stateFile}`, as a request is at most 64 KiB and
+   a reply 1 MiB).
+4. **One owner of the part list.** zynthian adds, removes and orders the parts; Oscairn's own UI
+   does not edit them meanwhile (a mode the engine class sets, or Oscairn's shell not run), and a
+   snapshot restores the chains and their parts in one step: a `performance.load {state}` for the
+   whole, then nothing to reconcile.
+5. **Measured, not assumed:** that adding, removing or loading one part leaves the other parts
+   free of dropouts under JACK at zynthian's period (128 or 256 frames on a Pi), with the engine
+   timing (`engine.timing`) and the chain level meters of the scenario tests.
+6. **Preparing a part's next preset.** `performance.prepare` prepares a whole Performance;
+   `parts.loadSound` loads when asked. A Sound prepared for a part ahead (as the Setlist prepares
+   its neighbors) makes a preset change only a publish; the same for the whole Performance's
+   state (`performance.prepare {state}`), for zynthian's presets of the first way.
+
+The Setlist's machinery (`performance.prepare` of the neighbors, instances kept warm,
+`performance.warmth`) fits the case of one chain playing at a time: zynthian's presets of the
+whole Performance switched as the Setlist switches its slots, the last one ringing out beside the
+new one. Chains sounding together are parts, as above; the Setlist does not run two Performances
+at once.
+
 ## Implementation plan
 
 1. `Backend::Jack` in `hosts/audio/rust`, behind the feature `jack`; the engine's
@@ -261,7 +310,8 @@ leave it off (the products have no JACK), and the backend falls back to cpal at 
 - JACK transport: follow it, or leave tempo to MIDI clock and Ableton Link?
 - Latency: report the graph's latency on the JACK ports (`jack_port_set_latency_range`)?
 - A zynthian chain per Oscairn part, later: how chains and the Performance stay one structure
-  (who adds a part, what a snapshot restores).
+  (who adds a part, what a snapshot restores); proposed in
+  [Later: a zynthian chain per Oscairn part](#later-a-zynthian-chain-per-oscairn-part).
 
 ## Ruled out
 
