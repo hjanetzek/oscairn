@@ -327,9 +327,6 @@ impl Source {
         }
         (self.tries, self.retry_at) = (self.tries - 1, Instant::now() + Duration::from_millis(1500));
         let opened = match (backend, self.out) {
-            (Backend::System(_), false) => oscairn_audio_device::open_input(&self.name, rate as u32, frames, self.line.ring.clone(), realtime())
-                .map(|input| (f64::from(input.rate), input.frames, Input::System(input))),
-            (Backend::System(_), true) => open_output(&self.name, rate, frames, &self.line),
             (Backend::Null(backend), false) => {
                 let ring = self.line.ring.clone();
                 let receive = move |samples: &[f32]| {
@@ -342,6 +339,10 @@ impl Source {
                 let send = move |left: &mut [f32], right: &mut [f32], rate: f64| usb.play_out(left, right, rate);
                 backend.open_output(&self.name, rate, Box::new(send)).map(|output| (output.rate, output.frames, Input::NullOut(output)))
             }
+            // The system's, and under JACK too (RFC jack, draft): the USB gadget is an ALSA device either way.
+            (_, false) => oscairn_audio_device::open_input(&self.name, rate as u32, frames, self.line.ring.clone(), realtime())
+                .map(|input| (f64::from(input.rate), input.frames, Input::System(input))),
+            (_, true) => open_output(&self.name, rate, frames, &self.line),
         };
         match opened {
             Ok((rate, block, input)) => {

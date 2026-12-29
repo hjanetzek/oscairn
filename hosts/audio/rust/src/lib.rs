@@ -43,6 +43,8 @@ pub mod controller_surfaces;
 pub mod cpal_backend;
 pub mod device_selection;
 pub mod fifo;
+#[cfg(all(feature = "jack", target_os = "linux"))]
+pub mod jack_backend;
 pub mod json;
 pub mod midi_block;
 pub mod midi_monitor;

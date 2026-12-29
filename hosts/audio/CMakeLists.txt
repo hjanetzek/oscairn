@@ -4,13 +4,14 @@
 # OSCAIRN_TEST_PLUGINS: the plugins folder of this build, the startup Performance's synth for the tests that listen
 # (tests/audio_host_sound.rs, audio_host_rt.rs, usb_audio.rs); OSCAIRN_TEST_MEMORY: the fixture plugin of tests/panel_chain.rs (the FANTOM-0's
 # panel reader into a Session); audio-rust-workers runs the listening ones again with every plugin in a worker.
-# USB audio from a computer is tested whether or not OSCAIRN_USB_GADGET builds it into the engine.
+# USB audio from a computer is tested whether or not OSCAIRN_USB_GADGET builds it into the engine; JACK (RFC jack, draft) on
+# Linux whether or not OSCAIRN_JACK does, its tests against a server only where OSCAIRN_TEST_JACK=1 says one of their own runs.
 if(NOT OSCAIRN_POSIX_HOST)
     return()
 endif()
 add_test(NAME audio-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 OSCAIRN_TEST_PLUGINS=$<TARGET_FILE_DIR:oscairn_step_sequencer>
     OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal> ${SAMPLEPACK_CARGO} test --locked --offline
-    --features=usb-gadget$<$<BOOL:${OSCAIRN_ROLAND_FANTOM0}>:,roland-fantom0>
+    --features=usb-gadget$<$<BOOL:${OSCAIRN_ROLAND_FANTOM0}>:,roland-fantom0>$<$<PLATFORM_ID:Linux>:,jack>
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/audio-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust COMMAND_EXPAND_LISTS)
 set_tests_properties(audio-rust PROPERTIES TIMEOUT 900)
 add_test(NAME audio-rust-workers COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 OSCAIRN_TEST_PLUGINS=$<TARGET_FILE_DIR:oscairn_step_sequencer>

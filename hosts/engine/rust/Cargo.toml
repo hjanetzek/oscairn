@@ -43,6 +43,8 @@ web-rpc = []
 roland-fantom0 = ["shell", "oscairn-audio-host/roland-fantom0", "oscairn-hosts-common/roland-fantom0"]
 # CMake's OSCAIRN_USB_GADGET: the shell takes a computer's USB audio.
 usb-gadget = ["shell", "oscairn-audio-host/usb-gadget"]
+# CMake's OSCAIRN_JACK (RFC jack, draft): `--audio jack`, the shell as a JACK client.
+jack = ["shell", "oscairn-audio-host/jack"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] } # the stop event

@@ -105,7 +105,7 @@ impl AudioEngine {
             eprintln!("oscairn: control groups from the profile {}, until an app sends its own", config.profile);
         }
         let surfaces = ControllerSurfaces::default();
-        let raw = matches!(devices.backend, Backend::System(_)) && midi_ports;
+        let raw = !matches!(devices.backend, Backend::Null(_)) && midi_ports; // the system's MIDI, under JACK too (step 1)
         let midi = Midi::new(player.shared.clone(), session.controller_midi_input(), surfaces.input(), readers::keyboard_inputs(&config), raw)?;
         devices.start().map_err(|e| format!("the audio device did not start: {e}"))?;
         devices.settle(&mut session);

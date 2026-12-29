@@ -1,6 +1,6 @@
 # RFC jack (draft): JACK audio and MIDI
 
-Status: draft, 2026-12-29. Nothing built; nothing upstream.
+Status: draft, 2026-12-29. Step 1 built on branch `jack` (2026-12-29); nothing upstream.
 
 The engine as one JACK client on Linux: its external ports' channels as JACK audio ports and its
 MIDI endpoints as JACK MIDI ports, so a patchbay (qpwgraph, Carla, Patchage) connects other
@@ -23,7 +23,16 @@ Builds on:
 
 ## Progress
 
-- [ ] 1. The JACK backend: one client, its audio ports the logical channels of the external ports
+- [x] 1. The JACK backend: one client, its audio ports the logical channels of the external ports
+  - built 2026-12-29: `hosts/audio/rust/src/jack_backend.rs`, `Backend::Jack` beside cpal's and the null one (cargo
+    feature `jack`, CMake `OSCAIRN_JACK`), `--audio jack`, `--jack-name`, `--jack-connect physical|none`; MIDI stays the
+    system's. Tested in an Arch VM on `jackd -d dummy` (`tests/jack_backend.rs`, `OSCAIRN_TEST_JACK=1`; shown failing
+    with the block cutting and the exact name each taken out): two outputs and an input heard by a second client, a
+    doubled server period played in the stream's blocks, one client per name. The engine there: the startup
+    Performance's note on `out_1`/`out_2`; no server at the start plays on the system's device; a server killed and
+    started again is found again (the device watch's tries, at most 10 s apart).
+  - found: with four outputs the startup Performance is silent on main, with the null device too (only a first output
+    port of two channels counts as stereo in the Session's `compile`); a part on channels 3/4 waits for it.
 - [ ] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
 - [ ] 3. More named audio ports: what the host configures, listed by `ports.list` and the Routing screen
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
@@ -57,8 +66,8 @@ What is missing is a backend that shows those channels and the MIDI endpoints as
 - `oscairn-engine --audio jack` (or a setting) runs the engine as a JACK client named `oscairn`,
   or the name given (`--jack-name`): a fixed name, never one JACK makes unique, so a host that
   connects by name finds it.
-- Its JACK audio ports are the external ports' logical channels, named after the port and channel
-  (`Device outputs 1`, `Device outputs 2`, ...), and they keep their names across Performances.
+- Its JACK audio ports are the external ports' logical channels, `in_1`... and `out_1`... (as JACK's own
+  `system:playback_1`), and they keep their names across Performances.
 - A part routed to output channels 2/3 plays into JACK ports 3 and 4; a JACK input port is a
   device input to a part, a sidechain or a wire, as today.
 - JACK MIDI ports are MIDI endpoints: an input is a source the parts' device rules pick, an output
@@ -86,10 +95,11 @@ The backend:
   slices are the JACK port buffers; no ring between an input and an output stream, as cpal's
   input needs now (`hosts/audio-device/src/host.rs:421`).
 - **Ports registered on the control thread**, before the client activates; none in the callback.
-- **The rate and the period are the server's.** The Session's `max_frames` is fixed per graph, so
-  a buffer-size change from the server (its callback) makes the host build the Session again at the
-  new size. A period above the engine's maximum is refused with a
-  message.
+- **The server's thread** is left at its priority and cores: the engine raises and places a device's thread itself
+  (`EngineAudio::join`), not JACK's.
+- **The rate and the period are the server's.** The Session's `max_frames` is fixed per graph, so a
+  longer period from the server (its buffer-size callback) is played in blocks of the period the stream opened at,
+  and a shorter one fits them; the Session is not made again.
 - **Connections:** by default the main pair connects to the system playback ports, as the device
   does now; `--jack-connect none` leaves every port unconnected, for a patchbay or a host that owns
   the graph (zynthian's zynautoconnect) to do it.
@@ -98,8 +108,10 @@ The backend:
 - **Time:** the frame time is 64 bits wide (or `jack_get_time`): a 32-bit JACK frame time wraps
   after 2^31 frames, about 12 hours at 48 kHz, and froze the norns engine's clock on a
   long-running PipeWire.
-- **Faults:** a server that goes away (its shutdown callback) is a lost device: the host reopens,
-  JACK again once a server is there, else cpal. xruns count in the stream's statistics.
+- **Faults:** no server at the start: the system's devices play, and the engine says so once. A server that goes
+  away (its shutdown callback) is a lost device: the host's watch opens the client again once a server answers
+  (half a second apart, then every 10 s); it does not move to the system's devices meanwhile. xruns count in the
+  stream's statistics.
 - **Freewheel** (JACK's offline mode) is not followed: the engine plays in real time only.
 
 ## JACK MIDI (step 2)

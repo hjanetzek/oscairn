@@ -136,6 +136,8 @@ pub(super) struct Shared {
     output_mode: AtomicU8,
     /// Why the device's thread is not real-time (an errno), once per stream.
     pub not_realtime: AtomicI32,
+    /// The stream's thread is a server's (JACK's), real-time and placed by it: not raised or moved to the engine's cores.
+    pub server_thread: AtomicBool,
     incoming: Ring<2>,       // steady nanoseconds; the message and its source
     pushing: Mutex<()>,      // the MIDI threads', which are several; never the callback's
     overflow: AtomicBool,
@@ -158,6 +160,7 @@ impl Default for Shared {
             usb_output: AtomicU32::default(),
             output_mode: AtomicU8::new(OutputMode::Stereo as u8),
             not_realtime: AtomicI32::default(),
+            server_thread: AtomicBool::default(),
             incoming: Ring::new(1024),
             pushing: Mutex::default(),
             overflow: AtomicBool::default(),
@@ -334,8 +337,10 @@ impl Player {
         if state.stream != stream {
             state.stream = stream;
             state.last = 0;
-            if let Err(error) = self.thread.join() {
-                shared.not_realtime.store(error, Relaxed);
+            if !shared.server_thread.load(Acquire) {
+                if let Err(error) = self.thread.join() {
+                    shared.not_realtime.store(error, Relaxed);
+                }
             }
         }
         let start = steady_ns();
