@@ -14,7 +14,7 @@ pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock 
   [--device-profile ID|FILE] (the device's control groups, which its panel plays by, until an app sends its own)
   [--controller FILE]... (a controller's profile, beside the built-in ones)
   [--audio null] (a device that writes nowhere, at real-time pace, and no MIDI device: for tests)
-  [--audio jack [--jack-name NAME] [--jack-connect physical|none] [--jack-system-midi on|off]] (a JACK client: audio ports in_N, out_N, MIDI midi_in, midi_out; built with OSCAIRN_JACK)
+  [--audio jack [--jack-name NAME] [--jack-connect physical|none] [--jack-system-midi on|off] [--jack-parts N]] (a JACK client: audio ports in_N, out_N, MIDI midi_in, midi_out, and N part slots, 16 by default; built with OSCAIRN_JACK)
   [--startup-performance] (the startup Performance, not the one last open)
   [--new-performance] (an empty Performance, silent until one is loaded, not the one last open)
   [--play] (the startup Performance, its sequencer playing)

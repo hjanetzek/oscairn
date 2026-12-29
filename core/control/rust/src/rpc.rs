@@ -210,6 +210,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("parts.lane", EDIT),
     ("parts.input", EDIT),
     ("parts.output", EDIT),
+    ("parts.jack", EDIT),
     ("parts.send", EDIT),
     ("parts.level", EDIT),
     ("parts.name", EDIT),
@@ -517,7 +518,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.state","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.state","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.jack","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -840,7 +841,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         }
         "parts.meters" | "wires.meters" => Ok(meters(session, method)),
 
-        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send"
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.jack" | "parts.send"
         | "parts.level" | "parts.pan" | "parts.solo" | "parts.name" | "parts.input" | "parts.midiOut" | "parts.addLane" | "parts.removeLane" | "parts.lane" | "parts.group" | "parts.ungroup"
         | "parts.groupName" | "parts.groupKnob" | "parts.moveTo" | "parts.copyTo" | "parts.share" => {
             parts_edit(session, method, p)
@@ -1830,7 +1831,7 @@ fn graph_json(session: &mut Session) -> String {
         join(&nodes),
         join(&connections),
         join(&mappings),
-        join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
+        join(&session.parts().iter().map(|part| live_part_json(session, part)).collect::<Vec<_>>()),
         join(&wires),
         scenes::scenes_json(session)
     )
@@ -2168,6 +2169,36 @@ fn part_json(p: &Part) -> String {
         from
     )
 }
+/// A part as graph.get writes it now: with `jack`, its own ports (RFC jack, draft), when it holds a slot.
+fn live_part_json(session: &Session, p: &Part) -> String {
+    let mut out = part_json(p);
+    if let Some((names, opened)) = session.part_ports_of(p.id) {
+        out.pop(); // its closing brace
+        let names =
+            format!(r#"{{"midiIn":{},"outputs":[{},{}]}}"#, json::quote(&names.midi_in), json::quote(&names.outputs[0]), json::quote(&names.outputs[1]));
+        out.push_str(&format!(r#","jack":{}}}"#, opened_json(opened, Some(&names))));
+    }
+    out
+}
+/// What a part's own ports opened: its graph output `port` and its MIDI input's endpoint name (`midiIn`), null for none;
+/// `names`, the names they were given, for graph.get.
+fn opened_json(opened: &crate::session::OpenedPorts, names: Option<&str>) -> String {
+    let port = opened.output.map_or_else(|| "null".to_owned(), |p| p.to_string());
+    let midi = opened.midi_in.as_deref().map_or_else(|| "null".to_owned(), json::quote);
+    let names = names.map(|n| format!(r#","names":{n}"#)).unwrap_or_default();
+    format!(r#"{{"port":{port},"midiIn":{midi}{names}}}"#)
+}
+/// A `jack` object of parts.add and parts.jack: `midiIn` and the two `outputs`, an empty name a port not made.
+fn port_names_from(v: Option<&Value>) -> Result<crate::session::PartPortNames> {
+    let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
+    fields(v, &["midiIn", "outputs"])?;
+    let midi_in = string(v.member("midiIn"))?.to_owned();
+    let outputs = match v.member("outputs") {
+        Some(Value::Array(list)) if list.len() == 2 => [string(list.first())?.to_owned(), string(list.get(1))?.to_owned()],
+        _ => return Err(invalid("jack's outputs are two names")),
+    };
+    Ok(crate::session::PartPortNames { midi_in, outputs })
+}
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
 fn place(p: &Value) -> Result<crate::session::ChainPlace> {
     let mut place = crate::session::ChainPlace::default();
@@ -2294,7 +2325,16 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
     let refused = |e: String| Failure::new(-32003, e);
     match method {
         "parts.add" => {
-            fields(p, &["name", "input", "output"])?;
+            fields(p, &["name", "input", "output", "jack"])?;
+            if p.member("jack").is_some() {
+                if p.member("input").is_some() || p.member("output").is_some() {
+                    return Err(invalid("A part's own ports (jack) are its input and output: not with input or output"));
+                }
+                let names = port_names_from(p.member("jack"))?;
+                let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+                let (id, opened) = session.add_part_with_ports(name, &names).map_err(refused)?;
+                return Ok(format!(r#"{{"part":{id},"jack":{}}}"#, opened_json(&opened, None)));
+            }
             let input = match p.member("input") {
                 Some(v) => input_from(v)?,
                 None => PartInput::default(),
@@ -2328,6 +2368,15 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             }
             let port = if p.member("port").is_some() { Some(integer(p.member("port"), u32::MAX)?) } else { None };
             session.set_part_output(integer(p.member("part"), u32::MAX)?, bus, port).map_err(refused)?;
+        }
+        "parts.jack" => {
+            fields(p, &["part", "jack"])?;
+            let names = match p.member("jack") {
+                Some(Value::Null) => None,
+                v => Some(port_names_from(v)?),
+            };
+            let opened = session.set_part_ports_of(integer(p.member("part"), u32::MAX)?, names.as_ref()).map_err(refused)?;
+            return Ok(format!(r#"{{"jack":{}}}"#, opened.map_or_else(|| "null".to_owned(), |o| opened_json(&o, None))));
         }
         "parts.send" => {
             fields(p, &["part", "bus", "level"])?;
@@ -3359,8 +3408,10 @@ fn session_status_json(session: &Session) -> String {
         .collect();
     // Only while one opens: absent at rest, as in the C++ Session, which does not tell it.
     let loading = s.loading.as_ref().map(|l| format!(r#","loading":{}"#, l.json())).unwrap_or_default();
+    // A part's own ports (RFC jack, draft): absent on an engine with none.
+    let pool = session.part_ports_pool().map(|(slots, free)| format!(r#","partPorts":{{"slots":{slots},"free":{free}}}"#)).unwrap_or_default();
     format!(
-        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[{}],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}],"uiChannels":[{}]{loading}}}"#,
+        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[{}],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}],"uiChannels":[{}]{loading}{pool}}}"#,
         s.audio_ready,
         channels(&s.audio_inputs),
         channels(&s.audio_outputs),

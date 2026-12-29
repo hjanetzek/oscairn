@@ -13,8 +13,9 @@ use jack::{
     ProcessScope, RawMidi,
 };
 use std::sync::atomic::Ordering::*;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The one device a JACK server is: its name in the device lists and the stream's info.
 pub const DEVICE: &str = "JACK";
@@ -30,9 +31,54 @@ pub const MIDI_OUT: &str = "jack:midi_out";
 const MIDI_IN_PORT: &str = "midi_in";
 const MIDI_OUT_PORT: &str = "midi_out";
 
-/// Whether `identifier` is one of a JACK backend's own MIDI ports, and which: its index among `PortMidi`'s.
+/// A part slot's MIDI input among the engine's MIDI ports.
+pub fn part_midi_identifier(slot: usize) -> String {
+    format!("jack:part:{slot}")
+}
+
+/// Whether `identifier` is one of a JACK backend's own MIDI ports, and which: its index among `PortMidi`'s (0 the
+/// client's `midi_in`/`midi_out`, `1 + slot` a part slot's input).
 pub fn own_midi_port(identifier: &str) -> Option<usize> {
-    (identifier == MIDI_IN || identifier == MIDI_OUT).then_some(0)
+    if identifier == MIDI_IN || identifier == MIDI_OUT {
+        return Some(0);
+    }
+    let slot: usize = identifier.strip_prefix("jack:part:")?.parse().ok()?;
+    (1 + slot < crate::port_midi::PORTS).then_some(1 + slot)
+}
+
+/// A part slot's JACK ports, by their names in the client (RFC jack, draft: zynthian names them); an empty name: that
+/// port is not made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartNames {
+    pub midi_in: String,
+    pub outputs: [String; 2],
+}
+
+/// The part slots open, by name: the backend's, its streams' (a stream opened again registers them again) and the MIDI
+/// list's. The control thread's alone, never the process callback's.
+#[derive(Default)]
+pub struct PartRegistry {
+    names: Mutex<Vec<Option<PartNames>>>,
+    /// Changes whenever a slot opens or closes: the MIDI ports are looked at again.
+    generation: AtomicU64,
+}
+
+impl PartRegistry {
+    fn names(&self) -> std::sync::MutexGuard<'_, Vec<Option<PartNames>>> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn set(&self, slot: usize, names: Option<PartNames>) {
+        let mut all = self.names();
+        if all.len() <= slot {
+            all.resize(slot + 1, None);
+        }
+        all[slot] = names;
+        self.generation.fetch_add(1, Release);
+    }
+    /// The slots open and their names.
+    pub fn open(&self) -> Vec<(usize, PartNames)> {
+        self.names().iter().enumerate().filter_map(|(k, n)| n.clone().map(|n| (k, n))).collect()
+    }
 }
 
 #[derive(Clone)]
@@ -44,11 +90,15 @@ pub struct JackBackend {
     pub system_midi: bool,
     /// The client's MIDI ports, shared with the engine's callback.
     pub ports: Arc<PortMidi>,
+    /// The part slots (`--jack-parts`): their pairs are the stream's last output channels; their ports are made when a
+    /// part takes one (`JackStream::open_part`).
+    pub part_pairs: u32,
+    pub parts: Arc<PartRegistry>,
 }
 
 impl std::fmt::Debug for JackBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JackBackend").field("name", &self.name).field("connect", &self.connect).field("system_midi", &self.system_midi).finish()
+        f.debug_struct("JackBackend").field("name", &self.name).field("connect", &self.connect).field("system_midi", &self.system_midi).field("part_pairs", &self.part_pairs).finish()
     }
 }
 
@@ -67,7 +117,22 @@ impl JackBackend {
     /// open, so a message to them before goes nowhere.
     pub fn midi_ports(&self, input: bool) -> Vec<MidiPortInfo> {
         let (identifier, port) = if input { (MIDI_IN, MIDI_IN_PORT) } else { (MIDI_OUT, MIDI_OUT_PORT) };
-        vec![MidiPortInfo { identifier: identifier.to_owned(), name: format!("{}:{port}", self.name) }]
+        let mut ports = vec![MidiPortInfo { identifier: identifier.to_owned(), name: format!("{}:{port}", self.name) }];
+        if input {
+            let parts = self.parts.open().into_iter().filter(|(_, n)| !n.midi_in.is_empty());
+            ports.extend(parts.map(|(k, n)| MidiPortInfo { identifier: part_midi_identifier(k), name: self.part_midi_name(&n.midi_in) }));
+        }
+        ports
+    }
+
+    /// A part slot's MIDI input as the engine's MIDI endpoints name it: its full JACK name.
+    pub fn part_midi_name(&self, midi_in: &str) -> String {
+        format!("{}:{midi_in}", self.name)
+    }
+
+    /// Changes whenever the client's own MIDI ports come or go (a part slot opened or closed).
+    pub fn midi_generation(&self) -> u64 {
+        self.parts.generation.load(Acquire)
     }
 
     /// Changes whenever the devices come or go: never, the server being the one device; a server that goes away is a
@@ -90,7 +155,10 @@ impl JackBackend {
             .map(|i| client.register_port(&register("in", i), AudioIn::default()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("the JACK input ports: {e}"))?;
-        let outputs = (0..request.output_channels)
+        // The part slots' pairs are the last channels; their ports are made when a part takes a slot.
+        let pairs = self.part_pairs.min(request.output_channels / 2);
+        let main = request.output_channels - 2 * pairs;
+        let outputs = (0..main)
             .map(|i| client.register_port(&register("out", i), AudioOut::default()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("the JACK output ports: {e}"))?;
@@ -106,9 +174,12 @@ impl JackBackend {
             frames,
         };
         let stats = Arc::new(Stats::default());
-        let mut process = Process::new(inputs, outputs, frames, sink, stats.clone());
+        let exchanges: Arc<[Exchange]> = (0..pairs).map(|_| Exchange::default()).collect();
+        let mut process = Process::new(inputs, outputs, request.output_channels as usize, frames, sink, stats.clone());
         process.midi = Some((midi_in, midi_out, self.ports.clone()));
-        Ok(JackStream { state: Some(State::Ready(client, process)), info, stats, connect: self.connect, name: self.name.clone() })
+        process.parts = Parts { base: main as usize, exchanges: exchanges.clone(), held: (0..pairs).map(|_| None).collect() };
+        let name = self.name.clone();
+        Ok(JackStream { state: Some(State::Ready(client, Box::new(process))), info, stats, connect: self.connect, name, parts: self.parts.clone(), exchanges })
     }
 }
 
@@ -121,7 +192,7 @@ struct Stats {
 }
 
 enum State {
-    Ready(Client, Process),
+    Ready(Client, Box<Process>),
     Running(#[allow(dead_code)] jack::AsyncClient<Notifications, Process>),
 }
 
@@ -132,6 +203,40 @@ pub struct JackStream {
     stats: Arc<Stats>,
     connect: bool,
     name: String,
+    parts: Arc<PartRegistry>,
+    /// A part slot's ports to the process callback and back, one exchange a slot.
+    exchanges: Arc<[Exchange]>,
+}
+
+/// A part slot's ports, as the process callback holds them.
+struct Slot {
+    outs: [Option<Port<AudioOut>>; 2],
+    midi: Option<Port<MidiIn>>,
+}
+
+/// A slot's ports between the control thread and the process callback, without a lock: `give` holds ports made for
+/// the callback to take; `take_back` asks it to hand those it holds back through `back`, before they are unregistered.
+struct Exchange {
+    give: AtomicPtr<Slot>,
+    take_back: AtomicBool,
+    back: AtomicPtr<Slot>,
+}
+
+impl Default for Exchange {
+    fn default() -> Self {
+        Exchange { give: AtomicPtr::new(std::ptr::null_mut()), take_back: AtomicBool::new(false), back: AtomicPtr::new(std::ptr::null_mut()) }
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        for p in [self.give.swap(std::ptr::null_mut(), AcqRel), self.back.swap(std::ptr::null_mut(), AcqRel)] {
+            if !p.is_null() {
+                // SAFETY: a pointer in `give` or `back` is a Box::into_raw no one else holds once it is swapped out.
+                drop(unsafe { Box::from_raw(p) });
+            }
+        }
+    }
 }
 
 impl JackStream {
@@ -143,15 +248,94 @@ impl JackStream {
     /// Empty on success, like `CpalStream::start`.
     pub fn start(&mut self) -> String {
         let Some(State::Ready(client, process)) = self.state.take() else { return String::new() }; // running already
-        let client = match client.activate_async(Notifications { stats: self.stats.clone() }, process) {
+        let client = match client.activate_async(Notifications { stats: self.stats.clone() }, *process) {
             Ok(client) => client,
             Err(e) => return format!("the JACK client did not activate: {e}"),
         };
         if self.connect {
-            connect_physical(client.as_client(), &self.name, self.info.output_channels, self.info.input_channels);
+            let main = self.info.output_channels - 2 * self.exchanges.len() as u32;
+            connect_physical(client.as_client(), &self.name, main, self.info.input_channels);
         }
         self.state = Some(State::Running(client));
+        // The part slots open before a stream that opened again (the server back): their ports made again.
+        for (slot, names) in self.parts.open() {
+            if let Err(e) = self.register_part(slot, &names) {
+                eprintln!("oscairn: the JACK ports of part slot {} were not made again: {e}", slot + 1);
+            }
+        }
         String::new()
+    }
+
+    fn client(&self) -> Option<&Client> {
+        match self.state.as_ref()? {
+            State::Ready(client, _) => Some(client),
+            State::Running(client) => Some(client.as_client()),
+        }
+    }
+
+    /// RFC jack (draft): part slot `slot`'s ports made under `names`, there when this returns; a slot open is closed first.
+    pub fn open_part(&mut self, slot: usize, names: &PartNames) -> Result<(), String> {
+        if slot >= self.exchanges.len() {
+            return Err(format!("this engine has {} part slots", self.exchanges.len()));
+        }
+        self.close_part(slot);
+        self.register_part(slot, names)?;
+        self.parts.set(slot, Some(names.clone()));
+        Ok(())
+    }
+
+    fn register_part(&self, slot: usize, names: &PartNames) -> Result<(), String> {
+        let client = self.client().ok_or("no JACK client")?;
+        let audio = |name: &str| (!name.is_empty()).then(|| client.register_port(name, AudioOut::default()).map_err(|e| format!("the JACK port {name}: {e}"))).transpose();
+        let made = (|| -> Result<Slot, String> {
+            let outs = [audio(&names.outputs[0])?, audio(&names.outputs[1])?];
+            let midi = (!names.midi_in.is_empty()).then(|| client.register_port(&names.midi_in, MidiIn::default())).transpose();
+            Ok(Slot { outs, midi: midi.map_err(|e| format!("the JACK MIDI port {}: {e}", names.midi_in))? })
+        })();
+        let slot_ports = made?; // a port made before one that failed is unregistered as it drops with the client's ports
+        let previous = self.exchanges[slot].give.swap(Box::into_raw(Box::new(slot_ports)), AcqRel);
+        if !previous.is_null() {
+            // SAFETY: as in Exchange's drop: no one else holds what was swapped out.
+            self.unregister(unsafe { *Box::from_raw(previous) });
+        }
+        Ok(())
+    }
+
+    /// RFC jack (draft): part slot `slot`'s ports taken back from the process callback and unregistered.
+    pub fn close_part(&mut self, slot: usize) {
+        let Some(x) = self.exchanges.get(slot) else { return };
+        self.parts.set(slot, None);
+        let running = matches!(self.state, Some(State::Running(_))) && !self.stats.lost.load(Acquire);
+        let mut taken = Vec::new();
+        if running {
+            x.take_back.store(true, Release);
+            // A few periods at most: the callback hands back what it holds at its next cycle.
+            let until = Instant::now() + Duration::from_millis(500);
+            while x.take_back.load(Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            x.take_back.store(false, Release);
+        }
+        for p in [x.back.swap(std::ptr::null_mut(), AcqRel), x.give.swap(std::ptr::null_mut(), AcqRel)] {
+            if !p.is_null() {
+                // SAFETY: as in Exchange's drop.
+                taken.push(unsafe { *Box::from_raw(p) });
+            }
+        }
+        for slot_ports in taken {
+            self.unregister(slot_ports);
+        }
+    }
+
+    fn unregister(&self, slot: Slot) {
+        let Some(client) = self.client() else { return };
+        let Slot { outs: [a, b], midi } = slot;
+        for port in [a, b].into_iter().flatten() {
+            let _ = client.unregister_port(port);
+        }
+        if let Some(port) = midi {
+            let _ = client.unregister_port(port);
+        }
     }
 
     pub fn stats(&self) -> StreamStats {
@@ -220,21 +404,56 @@ struct Process {
     stats: Arc<Stats>,
     /// The MIDI ports and what they share with the engine's callback.
     midi: Option<(Port<MidiIn>, Port<MidiOut>, Arc<PortMidi>)>,
+    parts: Parts,
+}
+
+/// The part slots, as the process callback holds them.
+struct Parts {
+    /// The output channel their pairs begin at.
+    base: usize,
+    exchanges: Arc<[Exchange]>,
+    /// The ports each slot holds now.
+    held: Vec<Option<Box<Slot>>>,
 }
 
 impl Process {
-    fn new(ins: Vec<Port<AudioIn>>, outs: Vec<Port<AudioOut>>, frames: Frames, sink: Arc<dyn AudioSink>, stats: Arc<Stats>) -> Self {
+    fn new(ins: Vec<Port<AudioIn>>, outs: Vec<Port<AudioOut>>, channels: usize, frames: Frames, sink: Arc<dyn AudioSink>, stats: Arc<Stats>) -> Self {
         let block = (frames as usize).max(1);
         let made = |n: usize| (0..n).map(|_| Vec::with_capacity(block)).collect();
-        Process { inputs: made(ins.len()), outputs: made(outs.len()), ins, outs, block, sink, stats, midi: None }
+        let parts = Parts { base: outs.len(), exchanges: Arc::from(Vec::new()), held: Vec::new() };
+        Process { inputs: made(ins.len()), outputs: made(channels.max(outs.len())), ins, outs, block, sink, stats, midi: None, parts }
+    }
+
+    /// The slots' ports the control thread made, taken, and those it wants back handed back: no allocation, no lock.
+    fn exchange(&mut self) {
+        let Parts { exchanges, held, .. } = &mut self.parts;
+        for (x, held) in exchanges.iter().zip(held.iter_mut()) {
+            if x.take_back.load(Acquire) {
+                if let Some(slot) = held.take() {
+                    x.back.store(Box::into_raw(slot), Release);
+                }
+                x.take_back.store(false, Release);
+                continue; // what `give` holds now is the control thread's to take back too
+            }
+            let given = x.give.swap(std::ptr::null_mut(), AcqRel);
+            if !given.is_null() {
+                // SAFETY: `give` holds a Box::into_raw of the control thread's, which it no longer holds once swapped out.
+                let slot = unsafe { Box::from_raw(given) };
+                if let Some(old) = held.replace(slot) {
+                    x.back.store(Box::into_raw(old), Release); // open_part closes first, so none is expected
+                }
+            }
+        }
     }
 }
 
 impl ProcessHandler for Process {
     fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
         self.stats.callbacks.fetch_add(1, Relaxed);
+        self.exchange();
         let total = scope.n_frames() as usize;
-        let Process { ins, outs, inputs, outputs, block, sink, midi, .. } = self;
+        let Process { ins, outs, inputs, outputs, block, sink, midi, parts, .. } = self;
+        let Parts { base: part_base, held, .. } = parts;
         let (mut taken, mut writer, ports) = match midi {
             Some((midi_in, midi_out, ports)) => (Some(midi_in.iter(scope).peekable()), Some(midi_out.writer(scope)), Some(&**ports)),
             None => (None, None, None),
@@ -246,6 +465,14 @@ impl ProcessHandler for Process {
             if let (Some(taken), Some(ports)) = (taken.as_mut(), ports) {
                 while let Some(m) = taken.next_if(|m| (m.time as usize) < done + n) {
                     ports.received(0, (m.time as usize).saturating_sub(done) as u32, m.bytes);
+                }
+                // Each part slot's MIDI input, as its source (PortMidi's 1 + slot).
+                for (k, slot) in held.iter().enumerate() {
+                    for m in slot.iter().filter_map(|s| s.midi.as_ref()).flat_map(|p| p.iter(scope)) {
+                        if (done..done + n).contains(&(m.time as usize)) {
+                            ports.received(1 + k, (m.time as usize - done) as u32, m.bytes);
+                        }
+                    }
                 }
             }
             for (port, input) in ins.iter().zip(inputs.iter_mut()) {
@@ -273,6 +500,16 @@ impl ProcessHandler for Process {
             for (port, output) in outs.iter_mut().zip(outputs.iter()) {
                 if let Some(to) = port.as_mut_slice(scope).get_mut(done..done + n) {
                     to.copy_from_slice(output);
+                }
+            }
+            // Each part slot's pair, from its channels after the device's own.
+            for (k, slot) in held.iter_mut().enumerate() {
+                let Some(slot) = slot else { continue };
+                for (j, port) in slot.outs.iter_mut().enumerate() {
+                    let (Some(port), Some(output)) = (port.as_mut(), outputs.get(*part_base + 2 * k + j)) else { continue };
+                    if let Some(to) = port.as_mut_slice(scope).get_mut(done..done + n) {
+                        to.copy_from_slice(output);
+                    }
                 }
             }
             done += n;
