@@ -181,6 +181,9 @@ struct State {
     usb: Option<UsbAudio>,
     notes: MidiBlock,
     events: [Event; 128],
+    /// The events of one piece of a block the channel map cuts (a callback longer than the Session's block), their times
+    /// from the piece's start, and their sources (RFC jack, draft: a JACK period of 1024 frames played in two of 512).
+    piece: ([Event; 128], [u8; 128]),
     clocks: Box<[MidiClockEvent]>,
     stream: u32,            // `Shared::streams` when this one's first callback came
     last: i64,              // the last callback's start, steady nanoseconds; 0: none in this stream
@@ -227,6 +230,7 @@ impl Player {
             usb,
             notes: MidiBlock::new(),
             events: [Event::default(); 128],
+            piece: ([Event::default(); 128], [0; 128]),
             clocks: vec![MidiClockEvent::default(); MAX_CLOCK_EVENTS].into(),
             stream: 0,
             last: 0,
@@ -377,14 +381,27 @@ impl Player {
                 from[own..channels].iter_mut().zip(usb.read(frames as usize, callback, rate)).for_each(|(p, channel)| *p = channel.as_ptr());
             }
             let (from, to) = (&from[..channels], &to[..outs.len()]);
-            let (count, clocks) = if offset == 0 { (count, clock_count) } else { (0, 0) };
+            // Each event to the piece of the block its time falls in, timed from the piece's start: a backend's own ports'
+            // messages have their frames (RFC jack, draft), the rings' are at the block's start.
+            let (piece, piece_sources) = &mut state.piece;
+            let mut taken = 0;
+            for (event, &source) in state.events[..count].iter().zip(&notes.sources[..count]) {
+                let time = event.time();
+                if (offset..offset + frames).contains(&time) || (time >= offset + frames && offset + frames >= callback) {
+                    let mut event = *event;
+                    event.set_time((time - offset).min(frames - 1));
+                    (piece[taken], piece_sources[taken]) = (event, source);
+                    taken += 1;
+                }
+            }
+            let clocks = if offset == 0 { clock_count } else { 0 };
             if offset == 0 && panic {
                 session.panic_input();
             }
             session.set_heard_at(start.saturating_add((f64::from(offset) * 1e9 / rate + latency) as i64));
             // A panic in the graph costs its block, silent, never the device's thread.
             let played = catch_unwind(AssertUnwindSafe(|| {
-                session.process_with(from, to, frames, &state.events[..count], &state.clocks[..clocks], &notes.sources[..count])
+                session.process_with(from, to, frames, &piece[..taken], &state.clocks[..clocks], &piece_sources[..taken])
             }));
             let played = played.unwrap_or_else(|_| {
                 session.fail_block(to, frames);
@@ -515,6 +532,36 @@ mod tests {
         player.shared.set_output_mode(OutputMode::LeftOnly);
         player.process(&inputs, &mut stereo_out, 128);
         assert!((stereo_out[0][127] - 0.8).abs() < 1e-5 && (stereo_out[1][127] - 0.8).abs() < 1e-5, "2-ch LeftOnly: L={} R={}", stereo_out[0][127], stereo_out[1][127]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ports_note_late_in_a_long_callback_plays_in_its_piece() -> Result<(), String> {
+        // RFC jack (draft): a JACK period of 1024 frames is played in two pieces of 512; a note at frame 700 belongs to
+        // the second, at its frame 188: past the first piece's end the graph would route it to no plugin. With
+        // OSCAIRN_TEST_PLUGINS (the build's plugins folder; ctest audio-rust sets it), else skipped.
+        let Some(plugins) = std::env::var_os("OSCAIRN_TEST_PLUGINS").filter(|p| !p.is_empty()) else { return Ok(()) };
+        let synth = std::path::PathBuf::from(plugins).join("oscairn-basic-synth.clap");
+        let mut session = Session::with_layout(48000.0, 512, Vec::new(), vec![Port { id: 0, channels: 2 }])?;
+        let node = session.add("synth", &synth.to_string_lossy(), "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, Default::default())?;
+        session.commit()?;
+        let player = Player::new(ChannelMap::new(AudioConfiguration::default(), 512).map_err(|_| "no map")?);
+        assert!(player.set_session(session.take_audio()));
+        player.shared.rate.set(48000.0);
+        player.shared.started.store(true, Relaxed);
+        player.shared.ports.set_source(0, 5);
+        let mut outputs = [vec![0.0; 1024], vec![0.0; 1024]];
+        for _ in 0..20 {
+            player.process(&[], &mut outputs, 1024); // the part's level has risen by the last
+        }
+        assert!(outputs[0].iter().all(|&x| x == 0.0), "silent before the note");
+        assert!(player.shared.ports.received(0, 700, &[0x90, 60, 100]));
+        player.process(&[], &mut outputs, 1024);
+        let loud = |range: std::ops::Range<usize>| outputs[0][range].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loud(0..700) == 0.0, "nothing before its frame: {}", loud(0..700));
+        assert!(loud(700..1024) > 1e-3, "it sounds from its frame on: {}", loud(700..1024));
         Ok(())
     }
 
