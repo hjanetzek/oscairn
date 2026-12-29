@@ -1,0 +1,163 @@
+# RFC jack (draft): JACK audio and MIDI
+
+Status: draft, 2026-12-29. Nothing built; nothing upstream.
+
+The engine as one JACK client on Linux: its external ports' channels as JACK audio ports and its
+MIDI endpoints as JACK MIDI ports, so a patchbay (qpwgraph, Carla, Patchage) connects other
+programs to the graph. On a desktop with PipeWire the same client runs through `pipewire-jack`.
+
+Builds on:
+- **External ports and routes** ([architecture](../architecture.md#audio-ports-and-hardware-routing),
+  [control protocol](../control-protocol.md#audio-routing),
+  [audio device channels](../../hosts/README.md#audio-device-channels)).
+- **USB audio as a routable input** (#438): a port of its own and a direct path.
+- **Virtual App MIDI sources and audio inputs** (#985): `apps.registerSource`, `EndpointKind::App`,
+  `ports.list`; its slice 2, an App's audio input with a direct path to the main outputs.
+- **Sidechain sources** (#830) and **MIDI out from parts**
+  ([RFC 0012](0012-sync-external-midi-and-multi-device.md)).
+- **Hardware services and engine backends** ([RFC 0004](0004-hardware-services.md)).
+
+## Progress
+
+- [ ] 1. The JACK backend: one client, its audio ports the logical channels of the external ports
+- [ ] 2. JACK MIDI: ports as MIDI endpoints, in and out on the audio thread at their frames
+- [ ] 3. More named audio ports: what the host configures, listed by `ports.list` and the Routing screen
+- [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
+
+## Problem
+
+On Linux the engine opens its devices through cpal on ALSA and midir on the ALSA sequencer
+(`hosts/audio-device`). Other programs can't reach the graph:
+- A DAW, a looper or a recorder on the same computer can't take a part's sound, or give the
+  graph a sidechain or an effect's input, without a loopback device.
+- MIDI between programs goes through ALSA sequencer ports, timed by the wall clock on midir's
+  threads, not by the audio period.
+- With PipeWire the engine's stream shows as one ALSA client with the device's channels, not as
+  the graph's channels.
+
+Zynthian, MOD and most Linux audio setups connect programs through JACK. Upstream's routing model
+already has what is needed inside the graph:
+- one external input port and one external output port, each with the logical channels chosen
+  with `--audio-inputs` and `--audio-outputs`;
+- routes by channel ranges, so channels 2/3 can be a cue or a part's own output, apart from the
+  main 0/1;
+- USB audio as a second input port (#438), with a direct path while a Performance does not route
+  it.
+
+What is missing is a backend that shows those channels and the MIDI endpoints as JACK ports.
+
+## Outcome
+
+- `oscairn-engine --audio jack` (or a setting) runs the engine as a JACK client named `oscairn`.
+- Its JACK audio ports are the external ports' logical channels, named after the port and channel
+  (`Device outputs 1`, `Device outputs 2`, ...), and they keep their names across Performances.
+- A part routed to output channels 2/3 plays into JACK ports 3 and 4; a JACK input port is a
+  device input to a part, a sidechain or a wire, as today.
+- JACK MIDI ports are MIDI endpoints: an input is a source the parts' device rules pick, an output
+  a place `parts.midiOut` sends to.
+- Audio, MIDI in and MIDI out run in the JACK process callback, each MIDI message at its frame.
+- Without a JACK server the engine opens cpal as today and says so once; builds for devices
+  without JACK have the backend compiled out.
+
+## The backend (step 1)
+
+The host's backends are an enum (`Backend::System(CpalBackend)`, `Backend::Null(NullBackend)`,
+`hosts/audio/rust/src/audio_host/devices.rs:25`), chosen in `devices.rs:287`. A third,
+`Backend::Jack`, behind the cargo feature `jack` of `hosts/audio/rust`, on the `jack` crate (0.14,
+already in the dependency tree through cpal).
+
+Why not cpal's own JACK host (cpal 0.18, feature `jack`):
+- it opens two clients, `<name>_in` and `<name>_out` ("until we have duplex streams",
+  `cpal/src/host/jack/mod.rs:32`), so input and output are separate periods;
+- it connects itself to the system ports (`device.rs:249`, `332`);
+- its ports are numbered, not named, and it has no MIDI.
+
+The backend:
+- **One client, one process callback**, calling the same `AudioSink::process(inputs, outputs,
+  frames)` as cpal does (`hosts/audio/rust/src/null_backend.rs:88`). Its input and output
+  slices are the JACK port buffers; no ring between an input and an output stream, as cpal's
+  input needs now (`hosts/audio-device/src/host.rs:421`).
+- **Ports registered on the control thread**, before the client activates; none in the callback.
+- **The rate and the period are the server's.** The Session's `max_frames` is fixed per graph, so
+  a buffer-size change from the server (its callback) makes the host build the Session again at the
+  new size. A period above the engine's maximum is refused with a
+  message.
+- **Connections:** by default the main pair connects to the system playback ports, as the device
+  does now; `--jack-connect none` leaves every port unconnected for a patchbay to do it.
+- **Faults:** a server that goes away (its shutdown callback) is a lost device: the host reopens,
+  JACK again once a server is there, else cpal. xruns count in the stream's statistics.
+- **Freewheel** (JACK's offline mode) is not followed: the engine plays in real time only.
+
+## JACK MIDI (step 2)
+
+**In:** today a MIDI message goes through `Shared::incoming` (`audio_host/callback.rs:175`),
+which stamps it with the wall clock and takes a mutex for the ring. That is right for midir's
+threads, not for JACK's real-time thread. A JACK MIDI input instead hands its events to the block
+being processed, with their frame offsets and source numbers, through a path that takes no lock
+and allocates nothing. They are timed better than the wall clock gives.
+
+**Out:** the callback knows each outgoing message's frame (`m.time`, `callback.rs:423`), so a
+JACK MIDI output writes it at that frame, where the sender thread now waits for its time.
+
+**Endpoints:** each JACK MIDI input port is a MIDI endpoint with a source number of its own, as a
+USB keyboard or an App source is (`EndpointKind`, `core/control/rust/src/session/parts.rs:138`;
+#985 adds `App`). Open question: a kind of its own (`Jack`) with a device rule kind, or `Port` with
+the port's name to match. The limits stay: 64 sources and 63 MIDI outputs (the `u64` masks).
+By default one input and one output (`midi_in`, `midi_out`), more by configuration.
+
+## More named audio ports (step 3)
+
+Channels on the device ports are enough for part outputs and inputs: routes take channel ranges
+already. Named ports beyond them, for example a pair per program ("Looper in", "DAW return"),
+follow #438 and #985:
+- each is an external port of its own in the graph's layout (`ChannelMap::layout`,
+  `hosts/audio/rust/src/channel_map.rs:443`), as `USB audio` is, with a stable ID;
+- listed in `graph.get`'s `audioInputs`/`audioOutputs` and `ports.list`, and offered on the
+  Routing screen and in the part input and sidechain pickers;
+- an input port plays through a direct path to the main outputs while the playing Performance does
+  not route it, as USB audio and #985's App audio inputs do. Open question: whether a JACK port
+  wants that, or is silent until routed (a JACK input is often connected on purpose).
+
+The layout is fixed when the graph is built (`Graph::with_layout`,
+`core/engine/rust/src/graph.rs:484`; a replacement with another output count is refused,
+`graph.rs:1458`), so the ports are configured at startup. A Performance that names a port the
+layout lacks loads and routes nothing, as today (the test
+`a_file_naming_an_input_port_there_is_not_leaves_the_direct_path_and_a_broken_one_is_refused`,
+`hosts/audio/rust/tests/usb_audio.rs:319`). Ports that
+come and go at run time need a new layout at a Performance switch; not part of this RFC.
+
+Not checked yet: the routes to output channels other than the first port's main pair at run time.
+`compile` treats only wires into the first output port as the main output, with the master's
+gain (`core/control/rust/src/session/parts.rs:2232`); the others take no master gain.
+
+## Implementation plan
+
+1. `Backend::Jack` in `hosts/audio/rust`, behind the feature `jack`; the engine's
+   `--audio jack` and `--jack-connect`; audio only. Test: a server with the dummy driver started
+   by the test, a tone through the graph to a JACK port read back by a second client.
+2. JACK MIDI in and out on the audio thread. Tests: a message written at frame N reaches the
+   graph at frame N; a part's MIDI out leaves at its frame; the endpoints in `ports.list`.
+3. Named audio ports from the configuration; the direct path decided; the Routing screen lists
+   them.
+4. The desktop by hand with `pipewire-jack` and qpwgraph: another program through an effect and
+   back, a part's output recorded in a DAW.
+
+The CMake option `OSCAIRN_JACK` turns the feature on for Linux desktop builds; device builds
+leave it off (the products have no JACK), and the backend falls back to cpal at run time.
+
+## Open questions
+
+- MIDI endpoints: a kind `Jack`, or `Port` with the JACK port's name?
+- The direct path for JACK audio inputs: as USB audio and App audio, or silent until routed?
+- JACK transport: follow it, or leave tempo to MIDI clock and Ableton Link?
+- Latency: report the graph's latency on the JACK ports (`jack_port_set_latency_range`)?
+- One client per engine, or a client per Performance's routed ports? One is assumed here.
+
+## Ruled out
+
+- **JACK as the isolation layer between plugins** ([RFC 0010](0010-plugin-worker-isolation.md#ruled-out)):
+  separate programs per audio period lose the graph's sample-accurate routing. Here JACK is only
+  the engine's way to the outside; the graph stays in one process.
+- **cpal's JACK host:** two clients, numbered ports, no MIDI (above).
+- **Ports for every node's output:** a part's output and buses route to channels already; a tap on
+  any node's output is a route to an output channel, not a new kind of port.
