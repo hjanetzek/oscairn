@@ -282,7 +282,8 @@ What is missing, in the order a chain per part needs it:
    changing nothing open and nothing in the library; `parts.loadState {part,stateFile}` replaces a
    part's chain as `parts.loadSound` does (input, output, fader and slot kept), and `parts.add`'s
    `stateFile` adds a part from one, with `jack` too, so a chain is rebuilt in one call. A file
-   only, no text form: a request is at most 64 KiB over the socket. Tests:
+   only, no text form: a request is at most 64 KiB over the socket, and a reply larger than the
+   connection's 1 MiB output queue closes it, which a part's plugin states can pass. Tests:
    `core/control/rust/tests/part_state.rs`.
 4. **One owner of the part list.** zynthian adds, removes and orders the parts; Oscairn's own UI
    does not edit them meanwhile (a mode the engine class sets, or Oscairn's shell not run), and a
