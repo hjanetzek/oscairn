@@ -62,6 +62,11 @@ pub struct AudioConfiguration {
     pub profile: String,
     pub controllers: Vec<PathBuf>,
     pub null_device: bool,
+    /// RFC jack (draft): `--audio jack`, the engine as a JACK client named `jack_name`, its ports connected to the server's
+    /// physical ones unless `--jack-connect none`.
+    pub jack: bool,
+    pub jack_name: String,
+    pub jack_connect: bool,
     /// The input the computer's USB audio arrives on; empty: none.
     pub usb_audio: String,
     /// The output a computer's USB audio input is sent to (#435); empty: none.
@@ -88,6 +93,9 @@ impl Default for AudioConfiguration {
             profile: String::new(),
             controllers: Vec::new(),
             null_device: false,
+            jack: false,
+            jack_name: "oscairn".to_string(),
+            jack_connect: true,
             usb_audio: String::new(),
             usb_audio_out: String::new(),
         }
@@ -97,7 +105,9 @@ impl Default for AudioConfiguration {
 impl AudioConfiguration {
     /// Whether `name` is one of the audio options (`AudioConfiguration::isOption`).
     pub fn is_option(name: &str) -> bool {
-        matches!(
+        // RFC jack (draft): its options only where it is built, so a build without it answers as the C++ did.
+        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect"))
+            || matches!(
             name,
             "--audio-inputs"
                 | "--audio-outputs"
@@ -164,12 +174,25 @@ impl AudioConfiguration {
             "--buffer-frames" => self.buffer_frames = Self::number(value, 16, 8192, "--buffer-frames is 16 to 8192")?,
             "--device-channels" => self.device_channels = Self::number(value, 1, 256, "--device-channels is 1 to 256")?,
             "--sample-rate" => self.sample_rate = Self::number(value, 8000, 384000, "--sample-rate is 8000 to 384000")?,
-            "--audio" => {
-                if value != "null" {
-                    return Err(ConfigError::Invalid("--audio takes null"));
+            "--audio" => match value {
+                "null" => (self.null_device, self.jack) = (true, false),
+                "jack" if cfg!(feature = "jack") => (self.null_device, self.jack) = (false, true),
+                _ if cfg!(feature = "jack") => return Err(ConfigError::Invalid("--audio takes null or jack")),
+                _ => return Err(ConfigError::Invalid("--audio takes null")),
+            },
+            "--jack-name" if cfg!(feature = "jack") => {
+                // JACK's client names: at most 63 bytes (jack_client_name_size, 64 with its NUL), and no ':', which parts a
+                // port's full name.
+                if value.len() > 63 || value.contains(':') || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(ConfigError::Invalid("--jack-name is 1 to 63 bytes, without ':' or control characters"));
                 }
-                self.null_device = true;
+                self.jack_name = value.to_string();
             }
+            "--jack-connect" if cfg!(feature = "jack") => match value {
+                "physical" => self.jack_connect = true,
+                "none" => self.jack_connect = false,
+                _ => return Err(ConfigError::Invalid("--jack-connect takes physical or none")),
+            },
             _ => return Err(ConfigError::Invalid("Unknown audio option")),
         }
         Ok(())
@@ -228,6 +251,15 @@ impl AudioConfiguration {
         let mut args = Vec::new();
         if self.null_device {
             args.extend([OsString::from("--audio"), OsString::from("null")]);
+        }
+        if self.jack {
+            args.extend([OsString::from("--audio"), OsString::from("jack")]);
+            if self.jack_name != "oscairn" {
+                args.extend([OsString::from("--jack-name"), OsString::from(self.jack_name.clone())]);
+            }
+            if !self.jack_connect {
+                args.extend([OsString::from("--jack-connect"), OsString::from("none")]);
+            }
         }
         if !self.input_device.is_empty() {
             args.extend([OsString::from("--input-device"), OsString::from(self.input_device.clone())]);

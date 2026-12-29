@@ -385,6 +385,19 @@ a managed helper as its own `--audio null`, and the helper is identified by it, 
 attaches to an engine playing a real device. The `desktop-rust-ui` test and scripted release
 checks use it.
 
+`--audio jack` (Linux, built with `OSCAIRN_JACK`; [RFC jack, draft](../docs/rfcs/jack-audio-and-midi.md)) runs
+the engine as one JACK client (`jack_backend.rs`), named `oscairn` or as `--jack-name` says: exactly that name, so
+a host that connects by name finds it, and a second engine of the name does not open. Its ports are the stream's
+channels, `in_1`... and `out_1`..., as many as `--audio-inputs` and `--audio-outputs` ask for; input and output play
+in one process callback, at the server's rate and period. A longer period from the server is played in blocks of the
+one the stream opened at. By default the ports are connected to the server's physical ones in order; with
+`--jack-connect none` none is, for a patchbay or a host that owns the JACK graph (zynthian). The device names, the
+saved choice (`audio.json`) and `--buffer-frames` do not apply; the server's thread is left at its priority and cores.
+libjack is loaded when the engine starts: where it is missing, or no server answers, the engine says so and plays on
+the system's devices. MIDI stays the system's (JACK MIDI is the RFC's step 2). A server that goes away is a device
+gone: the engine opens its client again once one answers. The backend's test (`tests/jack_backend.rs`) runs against
+a server of its own where `OSCAIRN_TEST_JACK=1` says one plays (a VM's `jackd -d dummy`), and is skipped elsewhere.
+
 The `graph_audio_routing` test (in `control-rust`) checks independent master/cue/record
 buses, sidechains, explicit averaging, range/cycle rejection, live edits and mixed CLAP/LV2
 ports under the allocation guard. The audio host's `channel_map` test (`audio-rust`) covers reordered/sparse

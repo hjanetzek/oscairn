@@ -24,6 +24,8 @@ libc = { version = "0.2", optional = true } # poll, for raw MIDI
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa-sys = { version = "0.4", optional = true } # raw MIDI; cpal's and midir's own
+# RFC jack (draft): the JACK client; libjack loaded at run time, so a build runs without it (cpal's own version).
+jack = { version = "0.14", default-features = false, features = ["dynamic_loading"], optional = true }
 
 [features]
 default = ["host"]
@@ -38,6 +40,9 @@ usb-gadget = ["host"]
 drivenbymoss = ["host", "oscairn-control/drivenbymoss"]
 # CMake's OSCAIRN_ROLAND_FANTOM0: the engine reads a FANTOM-0's panel and keys.
 roland-fantom0 = ["host", "dep:oscairn-fantom-link"]
+# CMake's OSCAIRN_JACK (RFC jack, draft): `--audio jack`, the engine as a JACK client (Linux). Without it, `--audio jack`
+# plays on the system's devices and says so.
+jack = ["host", "dep:jack"]
 
 [workspace]
 

@@ -29,6 +29,9 @@ option(OSCAIRN_DAW_FORMATS "Build the DAW plugin and the SDK's examples as VST3 
 # panel of protocol roland-i2c-slave (the FANTOM-0), which the engine then reads; the reader is
 # built for its test either way, but linked into nothing else.
 option(OSCAIRN_ROLAND_FANTOM0 "Read a Roland FANTOM-0's panel and keys in the engine: the FANTOM-06, -07 and -08 (Linux)" OFF)
+# RFC jack (draft): `oscairn-engine --audio jack`, the engine as a JACK client (Linux desktops, zynthian); libjack is loaded at
+# run time, so the engine builds and runs without it. Off on the devices, which have no JACK.
+option(OSCAIRN_JACK "Build the engine's JACK backend (--audio jack), RFC jack (Linux)" OFF)
 # On for an image whose profile has midi.usbDevice.
 option(OSCAIRN_USB_GADGET "Take the sound a computer plays to this device over USB (#438), and send it this device's (#435)" OFF)
 # Everything that still needs POSIX (RFC 0041): the control tests that use the plugin worker or POSIX processes, the CLAP
