@@ -316,6 +316,24 @@ fn a_state_through_a_file_round_trips() -> Res {
     Ok(())
 }
 
+/// performance.info says a control just added at once (zynthian found it false until another request recorded the edit).
+#[test]
+fn performance_info_says_an_edit_without_a_commit_at_once() -> Res {
+    let home = Home::new("info-unsaved")?;
+    let _tmp = Temporary::new(&home)?;
+    let mut s = Session::new(48000.0, BLOCK as u32)?;
+    let mut rpc = JsonRpc::new();
+    let unsaved = |rpc: &mut JsonRpc, s: &mut Session| -> Res<bool> {
+        let r = reply(rpc, s, "performance.info", "{}")?;
+        Ok(matches!(r.member("result").and_then(|v| v.member("unsaved")), Some(Value::Bool(true))))
+    };
+    assert!(!unsaved(&mut rpc, &mut s)?, "nothing edited yet");
+    let added = reply(&mut rpc, &mut s, "controls.add", r#"{"name":"Tone"}"#)?;
+    assert!(added.member("result").is_some(), "{}", shown(&added));
+    assert!(unsaved(&mut rpc, &mut s)?, "the control added is an edit at once");
+    Ok(())
+}
+
 /// performance.load takes a directory or a state, one of the two; and an app neither takes a state out nor gives one.
 #[test]
 fn performance_load_takes_one_of_directory_and_state() -> Res {
