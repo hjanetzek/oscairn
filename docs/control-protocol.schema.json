@@ -238,7 +238,9 @@
                   "partLevel",
                   "partMute",
                   "sendLevel",
-                  "bypass"
+                  "bypass",
+                  "partPan",
+                  "roleOffset"
                 ]
               },
               "node": {
@@ -274,6 +276,18 @@
             ],
             "additionalProperties": false
           }
+        },
+        "octaveShift": {
+          "type": "integer",
+          "minimum": -36,
+          "maximum": 36,
+          "description": "Keyboard octave shift in semitones (multiples of 12, clamped to ±36)"
+        },
+        "transposeShift": {
+          "type": "integer",
+          "minimum": -12,
+          "maximum": 12,
+          "description": "Fine transpose shift in semitones (clamped to ±12)"
         }
       },
       "required": [
@@ -283,7 +297,9 @@
         "touched",
         "touches",
         "navigation",
-        "waiting"
+        "waiting",
+        "octaveShift",
+        "transposeShift"
       ],
       "additionalProperties": false
     },
@@ -4642,6 +4658,33 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
+              "const": "controllers.resetShift",
+              "description": "Resets octaveShift and transposeShift to 0, clears the LED lamps and pushes a controllers notification"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
               "const": "engine.attach",
               "description": "The open Performance as one archive file, with its samples and the Sounds of parts still those Sounds; editedSounds adds those of edited parts. Refuses a file that exists"
             },
@@ -8311,7 +8354,8 @@
                     "bypass",
                     "scene",
                     "transport",
-                    "panic"
+                    "panic",
+                    "partPan"
                   ]
                 },
                 "node": {
@@ -9605,7 +9649,8 @@
                           "partLevel",
                           "partMute",
                           "sendLevel",
-                          "control"
+                          "control",
+                          "partPan"
                         ]
                       },
                       "node": {
@@ -13531,6 +13576,30 @@
             ],
             "additionalProperties": false
           }
+        },
+        "master": {
+          "type": "object",
+          "description": "The post-master output peak, after master level and pan",
+          "properties": {
+            "peak": {
+              "type": "number",
+              "minimum": 0
+            },
+            "channels": {
+              "type": "array",
+              "description": "One value per output channel, after master level and pan",
+              "maxItems": 16,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          },
+          "required": [
+            "peak",
+            "channels"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
