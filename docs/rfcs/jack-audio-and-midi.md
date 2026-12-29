@@ -62,7 +62,8 @@ Builds on:
     Basic Synth's Level `SET` to 0, `RAMP` back, `MOD` down, `RELEASE` heard on its part's meter.
   - open: the base is in the plugin while a save writes it (audible for that moment); RFC 0002's lane modulation
     and a TPI offset on one parameter are not summed (the last wins); `params.get` does not learn automated values;
-    a `RAMP` replacing a glide mid-block drops that glide's earlier points; the descriptor over the socket.
+    the descriptor over the socket. (A `RAMP` replacing a glide mid-block now plays the old one up to its frame and
+    takes over from there: zynthian's chained segments had stood still at each joint.)
 
 ## Problem
 
