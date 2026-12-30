@@ -15,6 +15,8 @@ fail() { echo "installer/macos: $*" >&2; exit 1; }
 stage=$1 out=$2
 [ -d "$stage/Oscairn.app" ] || fail "$stage has no Oscairn.app"
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$stage/Oscairn.app/Contents/Info.plist") || fail "Oscairn.app has no version"
+bundle_id=$(plutil -extract CFBundleIdentifier raw -o - "$stage/Oscairn.app/Contents/Info.plist") || fail "Oscairn.app has no CFBundleIdentifier"
+case "$bundle_id" in ""|*[!A-Za-z0-9._-]*) fail "invalid CFBundleIdentifier: $bundle_id" ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 mkdir "$work/packages" "$work/resources"
@@ -49,7 +51,20 @@ choice() { # NAME TITLE DESCRIPTION ATTRIBUTES PACKAGE...
 	choices="$choices</choice>"
 }
 
-package app "$stage/Oscairn.app" /Applications
+mkdir "$work/app-scripts"
+cat > "$work/app-scripts/preinstall" << 'EOF'
+#!/bin/sh
+# Only touch running processes when installing onto the boot volume.
+[ "${3:-/}" = "/" ] || exit 0
+# Stop oscairn-ui first (prevents supervisor respawn on headless `installer -pkg`),
+# then any leftover engine/worker helpers executing from /Applications/Oscairn.app.
+for prog in oscairn-ui oscairn-engine oscairn-plugin-worker; do
+	pkill -TERM -f "^/Applications/Oscairn\.app/Contents/MacOS/$prog([[:space:]]|$)" 2> /dev/null || true
+done
+exit 0
+EOF
+chmod +x "$work/app-scripts/preinstall"
+package app "$stage/Oscairn.app" /Applications --scripts "$work/app-scripts"
 package uninstaller "$here/Uninstall Oscairn.command" "/Library/Application Support/Oscairn"
 choice app "Oscairn" "The Oscairn app, in Applications. Always installed." 'start_enabled="false"' app uninstaller
 
@@ -88,6 +103,7 @@ cat > "$work/distribution.xml" << EOF
 	<choices-outline>$lines</choices-outline>
 	$choices
 	$refs
+	<pkg-ref id="org.oscairn.installer.app"><must-close><app id="$bundle_id"/></must-close></pkg-ref>
 </installer-gui-script>
 EOF
 
