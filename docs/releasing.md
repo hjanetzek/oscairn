@@ -480,7 +480,7 @@ bin/oscairn-ui, oscairn-engine, oscairn-plugin-worker, oscairn-plugin-scan
 bin/plugins/       the bundled plugins (.clap)
 bin/themes/        the built-in themes
 daw-plugins/       the DAW plugin: Oscairn.clap and its oscairn-plugin-worker, Oscairn.vst3, README.txt
-share/applications/oscairn.desktop, share/icons/hicolor/1024x1024/apps/oscairn.png
+share/applications/oscairn.desktop and oscairn-single-window.desktop (`--single-window`), share/icons/hicolor/1024x1024/apps/oscairn.png
 Licenses/          as in the dmg
 LICENSE, README.txt  (README.txt names the packages it needs to run)
 ```

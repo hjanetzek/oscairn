@@ -25,6 +25,7 @@ main() {
 	link=$HOME/.local/bin/oscairn-ui
 	share=${XDG_DATA_HOME:-$HOME/.local/share}
 	entry=$share/applications/oscairn.desktop
+	single=$share/applications/oscairn-single-window.desktop # --single-window: every screen in one window
 	icon=icons/hicolor/1024x1024/apps/oscairn.png
 
 	remove=
@@ -51,8 +52,17 @@ main() {
 		mkdir -p "$(dirname "$link")" "$(dirname "$entry")" "$(dirname "$share/$icon")"
 		ln -sf "$app/bin/oscairn-ui" "$link"
 		cp "$app/share/$icon" "$share/$icon"
-		# By its full path: a desktop's PATH may not have ~/.local/bin.
-		{ grep -v '^Exec=' "$app/share/applications/oscairn.desktop"; echo "Exec=\"$app/bin/oscairn-ui\""; } > "$entry"
+		# By its full path: a desktop's PATH may not have ~/.local/bin. The program's arguments stay (--single-window).
+		for to in "$entry" "$single"; do
+			from=$app/share/applications/$(basename "$to")
+			[ -e "$from" ] || { rm -f "$to"; continue; } # a release before the one-window entry
+			while IFS= read -r line; do
+				case $line in
+					Exec=oscairn-ui*) echo "Exec=\"$app/bin/oscairn-ui\"${line#Exec=oscairn-ui}" ;;
+					*) echo "$line" ;;
+				esac
+			done < "$from" > "$to"
+		done
 		echo "Oscairn is in $app and in the desktop's menu; $link starts it."
 	fi
 	worker=$app/daw-plugins/oscairn-plugin-worker # Oscairn.clap's, a file, so beside it (the VST3 has its own inside)
@@ -69,7 +79,7 @@ main() {
 	done
 	if [ -n "$remove" ]; then
 		[ "$(readlink "$link" || true)" != "$app/bin/oscairn-ui" ] || rm "$link"
-		rm -f "$entry" "$share/$icon"
+		rm -f "$entry" "$single" "$share/$icon"
 		rm -rf "${app:?}"
 		echo "Removed Oscairn. Your Performances, libraries and settings stay in $share/oscairn and ~/.config/Oscairn."
 	fi
