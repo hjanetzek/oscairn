@@ -262,7 +262,8 @@ jobs:
       - name: Test
         env:
           # On Linux the simulated FANTOM starts, minutes of real waits, only for a change to what they run (tools/ci-skippable.sh --fantom).
-          EXCLUDE: ${{ matrix.os == 'macos-15' && format('^{0}$', env.LINUX_ONLY_TESTS) || needs.changes.outputs.fantom != 'true' && '^devices-fantom-start(-boot|-supervisor|-start)?$' || '' }}
+          # The fork hjanetzek/oscairn (its dev branch, RFC jack draft) runs no FANTOM tests at all.
+          EXCLUDE: ${{ matrix.os == 'macos-15' && format('^{0}$', env.LINUX_ONLY_TESTS) || github.repository == 'hjanetzek/oscairn' && '^devices-fantom' || needs.changes.outputs.fantom != 'true' && '^devices-fantom-start(-boot|-supervisor|-start)?$' || '' }}
         run: tools/ci-ctest-shard.sh build ${{ matrix.shards }} ${{ matrix.shard }} "$EXCLUDE" tools/ci-costs/release.txt
 
       # A root engine's plugins as users of their own: skipped above, where the runner is not root. With the profile above, else cargo
