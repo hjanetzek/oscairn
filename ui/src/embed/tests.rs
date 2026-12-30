@@ -191,6 +191,28 @@ fn events_reach_the_screens() {
     r.close();
 }
 
+/// A key accepted on Down always delivers its Up to Slint even if `typing` flips false while it is held, while unheld
+/// DAW keys still pass through.
+#[test]
+fn held_key_release_reaches_ui_after_typing_ends() {
+    let shared = Shared::default();
+    let (ui, rx) = channel::<Task>();
+    shared.typing.store(true, Relaxed);
+    assert!(key(&shared, &ui, "a".into(), Stroke::Down));
+    assert!(rx.try_recv().is_ok());
+
+    shared.typing.store(false, Relaxed);
+    assert!(key(&shared, &ui, "a".into(), Stroke::Again), "repeat of a held key stays with the UI");
+    assert!(rx.try_recv().is_ok());
+    assert!(key(&shared, &ui, "a".into(), Stroke::Up), "release of a held key reaches Slint");
+    assert!(rx.try_recv().is_ok());
+
+    assert!(!key(&shared, &ui, "a".into(), Stroke::Up), "a second release is no longer held");
+    assert!(rx.try_recv().is_err());
+    assert!(!key(&shared, &ui, " ".into(), Stroke::Up), "an unheld DAW key passes through");
+    assert!(rx.try_recv().is_err());
+}
+
 /// The first screen shows before the engine is found: what it lists is asked for once it is.
 #[test]
 fn the_library_is_asked_for_though_the_engine_comes_late() {
@@ -333,5 +355,37 @@ fn in_a_windows_window() {
             assert_eq!(IsWindow(child), 0);
             DestroyWindow(window);
         }
+    }
+}
+
+/// AUv2 via clap-wrapper calls `set_parent` without ever calling `gui->show` (#1005): attaching to a host NSView
+/// must unhide the view and render frames unless the host explicitly called `show(false)` beforehand.
+#[cfg(target_os = "macos")]
+#[test]
+fn attach_without_show_renders_for_auv2_hosts() {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    // SAFETY: AppKit NSView created and released on this thread for testing attach().
+    unsafe {
+        let parent: *mut AnyObject = msg_send![class!(NSView), alloc];
+        let parent: *mut AnyObject = msg_send![parent, init];
+        let mut r = Rig::new(false);
+        let (w, h) = r.editor.size();
+        r.editor.attach(parent.cast()).unwrap();
+        assert!(r.editor.shared.visible.load(Relaxed), "attach without explicit hide makes editor visible");
+        r.shows(w, h);
+        // Explicit show(false) before attach is still respected.
+        let mut hidden = Rig::new(false);
+        hidden.editor.show(false);
+        hidden.editor.attach(parent.cast()).unwrap();
+        assert!(!hidden.editor.shared.visible.load(Relaxed), "explicit show(false) is respected across attach");
+        let subviews: *mut AnyObject = msg_send![parent, subviews];
+        let last: *mut AnyObject = msg_send![subviews, lastObject];
+        let is_hidden: Bool = msg_send![last, isHidden];
+        assert!(is_hidden.as_bool(), "explicitly hidden view stays hidden");
+        hidden.close();
+        r.close();
+        let _: () = msg_send![parent, release];
     }
 }

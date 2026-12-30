@@ -5,7 +5,7 @@
 //! ```ignore
 //! slint::include_modules!();
 //! oscairn_elements::bind!(MyUi);
-//! const MODULE: oscairn_elements::Module = oscairn_elements::Module { params: &[1, 2], channels: &["level"] };
+//! const MODULE: oscairn_elements::Module = oscairn_elements::Module { params: &[1, 2], channels: &["level"], inputs: &[] };
 //! fn main() { std::process::exit(oscairn_elements::run(MyUi::new, MODULE)) }
 //! ```
 //!
@@ -20,6 +20,7 @@ pub mod tokens;
 
 pub use slint;
 
+pub use link::{Pedals, PerformanceNote, PerformanceUpdate, Transport, Wheels};
 use link::{Event, Info, Link};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -27,11 +28,139 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 /// What a module binds: slot i of `Params.slots` is the CLAP parameter `params[i]`, level i of `Params.levels` the
-/// latest message of its UI channel `channels[i]`.
+/// latest message of its UI channel `channels[i]`, and `inputs` the read-only `oscairn.performance` inputs it opts into
+/// (`notes`, `pedals`, `wheels`, `controls`, `transport`, matching its manifest's `ui.inputs`).
 #[derive(Clone, Copy)]
 pub struct Module {
     pub params: &'static [u32],
     pub channels: &'static [&'static str],
+    pub inputs: &'static [&'static str],
+}
+
+/// Accumulated read-only performance state delivered to a reactive UI (`Performance` global in Slint).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerformanceState {
+    pub held: [bool; 128],
+    pub last_note: Option<PerformanceNote>,
+    /// Pitch bend normalized to -1.0..=1.0 (0.0 at center 8192).
+    pub pitch_bend: f32,
+    /// Mod wheel normalized to 0.0..=1.0.
+    pub mod_wheel: f32,
+    /// Pedals normalized to 0.0..=1.0.
+    pub sustain: f32,
+    pub sostenuto: f32,
+    pub soft: f32,
+    pub expression: f32,
+    pub foot: f32,
+    pub controls: Vec<(u32, f32)>,
+    pub playing: bool,
+    pub tempo: f32,
+    pub beat: f32,
+    pub dropped: u64,
+    pub cursor: Option<u64>,
+}
+
+impl Default for PerformanceState {
+    fn default() -> Self {
+        Self {
+            held: [false; 128],
+            last_note: None,
+            pitch_bend: 0.,
+            mod_wheel: 0.,
+            sustain: 0.,
+            sostenuto: 0.,
+            soft: 0.,
+            expression: 0.,
+            foot: 0.,
+            controls: Vec::new(),
+            playing: false,
+            tempo: 120.,
+            beat: 0.,
+            dropped: 0,
+            cursor: None,
+        }
+    }
+}
+
+impl PerformanceState {
+    /// Applies one `ui.performance` update into the accumulated state. Returns `true` only when a
+    /// UI-visible field changed, so idle 30 Hz polls do not rebuild Slint models or trigger repaints.
+    pub fn apply(&mut self, u: PerformanceUpdate) -> bool {
+        if let Some(c) = u.cursor {
+            self.cursor = Some(c);
+        }
+        self.dropped = self.dropped.saturating_add(u.dropped);
+        let mut changed = false;
+        if let Some(held) = u.held {
+            let mut next = [false; 128];
+            for k in held {
+                if let Some(slot) = next.get_mut(usize::from(k)) {
+                    *slot = true;
+                }
+            }
+            if self.held != next {
+                self.held = next;
+                changed = true;
+            }
+        }
+        if let Some(last) = u.notes.last().copied() {
+            if self.last_note != Some(last) {
+                self.last_note = Some(last);
+                changed = true;
+            }
+        }
+        fn set_f32(dst: &mut f32, val: f32) -> bool {
+            if dst.to_bits() != val.to_bits() {
+                *dst = val;
+                true
+            } else {
+                false
+            }
+        }
+        if let Some(w) = u.wheels {
+            if let Some(pb) = w.pitch_bend {
+                changed |= set_f32(&mut self.pitch_bend, ((f32::from(pb) - 8192.) / 8192.).clamp(-1., 1.));
+            }
+            if let Some(mw) = w.mod_wheel {
+                changed |= set_f32(&mut self.mod_wheel, (f32::from(mw) / 127.).clamp(0., 1.));
+            }
+        }
+        if let Some(p) = u.pedals {
+            if let Some(v) = p.sustain {
+                changed |= set_f32(&mut self.sustain, (f32::from(v) / 127.).clamp(0., 1.));
+            }
+            if let Some(v) = p.sostenuto {
+                changed |= set_f32(&mut self.sostenuto, (f32::from(v) / 127.).clamp(0., 1.));
+            }
+            if let Some(v) = p.soft {
+                changed |= set_f32(&mut self.soft, (f32::from(v) / 127.).clamp(0., 1.));
+            }
+            if let Some(v) = p.expression {
+                changed |= set_f32(&mut self.expression, (f32::from(v) / 127.).clamp(0., 1.));
+            }
+            if let Some(v) = p.foot {
+                changed |= set_f32(&mut self.foot, (f32::from(v) / 127.).clamp(0., 1.));
+            }
+        }
+        if let Some(controls) = u.controls {
+            let next: Vec<(u32, f32)> = controls.into_iter().map(|(id, v)| (id, v as f32)).collect();
+            if self.controls.len() != next.len()
+                || self.controls.iter().zip(&next).any(|((a, av), (b, bv))| a != b || av.to_bits() != bv.to_bits())
+            {
+                self.controls = next;
+                changed = true;
+            }
+        }
+        if let Some(t) = u.transport {
+            if self.playing != t.playing {
+                self.playing = t.playing;
+                changed = true;
+            }
+            changed |= set_f32(&mut self.tempo, t.tempo as f32);
+            changed |= set_f32(&mut self.beat, t.beat as f32);
+        }
+        changed
+    }
 }
 
 /// A slot as the runner fills it (the Slint `Slot`).
@@ -51,16 +180,54 @@ pub trait Ui: slint::ComponentHandle + 'static {
     fn set_slots(&self, slots: &[ParamSlot]);
     fn set_slot(&self, index: usize, slot: &ParamSlot);
     fn set_levels(&self, levels: &[f32]);
+    fn set_title(&self, _title: &str) {}
     fn on_set(&self, f: Box<dyn Fn(i32, f32)>);
     fn on_gesture(&self, f: Box<dyn Fn(i32, bool)>);
     fn on_send(&self, f: Box<dyn Fn(i32, Vec<f32>)>);
+    /// Updates the Slint `Performance` global when the module opts into `oscairn.performance` (`bind!(MyUi, Performance)`).
+    fn set_performance(&self, _perf: &PerformanceState) {}
 }
 
 /// Implements [`Ui`] for a component of the module's own Slint, through its `Tokens`, `Params` and `Slot`.
+/// Use `bind!(MyUi, Performance)` when the module's Slint file also exports `Performance` and `PerfControl`.
 #[macro_export]
 macro_rules! bind {
     ($ui:ty) => {
         impl $crate::Ui for $ui {
+            $crate::bind!(@core);
+        }
+    };
+    ($ui:ty, Performance) => {
+        impl $crate::Ui for $ui {
+            $crate::bind!(@core);
+            fn set_performance(&self, p: &$crate::PerformanceState) {
+                let g = $crate::slint::ComponentHandle::global::<Performance>(self);
+                g.set_held_keys($crate::slint::ModelRc::new($crate::slint::VecModel::from(p.held.to_vec())));
+                if let Some(n) = p.last_note {
+                    g.set_last_note_key(i32::from(n.key));
+                    g.set_last_note_velocity(f32::from(n.velocity) / 127.0);
+                    g.set_last_note_on(n.on);
+                } else {
+                    g.set_last_note_key(-1);
+                    g.set_last_note_velocity(0.0);
+                    g.set_last_note_on(false);
+                }
+                g.set_pitch_bend(p.pitch_bend);
+                g.set_mod_wheel(p.mod_wheel);
+                g.set_sustain(p.sustain);
+                g.set_sostenuto(p.sostenuto);
+                g.set_soft(p.soft);
+                g.set_expression(p.expression);
+                g.set_foot(p.foot);
+                let controls: Vec<PerfControl> = p.controls.iter().map(|&(control, value)| PerfControl { control: control as i32, value }).collect();
+                g.set_controls($crate::slint::ModelRc::new($crate::slint::VecModel::from(controls)));
+                g.set_playing(p.playing);
+                g.set_tempo(p.tempo);
+                g.set_beat(p.beat);
+            }
+        }
+    };
+    (@core) => {
             fn set_tokens(&self, t: &$crate::tokens::Tokens) {
                 let g = $crate::slint::ComponentHandle::global::<Tokens>(self);
                 let c = |rgb: u32| $crate::slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
@@ -95,6 +262,9 @@ macro_rules! bind {
             fn set_levels(&self, levels: &[f32]) {
                 $crate::slint::ComponentHandle::global::<Params>(self).set_levels($crate::slint::ModelRc::new($crate::slint::VecModel::from(levels.to_vec())));
             }
+            fn set_title(&self, title: &str) {
+                $crate::slint::ComponentHandle::global::<Params>(self).set_title(title.into());
+            }
             fn on_set(&self, f: Box<dyn Fn(i32, f32)>) {
                 $crate::slint::ComponentHandle::global::<Params>(self).on_set(move |i, v| f(i, v));
             }
@@ -105,7 +275,6 @@ macro_rules! bind {
                 use $crate::slint::Model;
                 $crate::slint::ComponentHandle::global::<Params>(self).on_send(move |i, m| f(i, m.iter().collect()));
             }
-        }
     };
 }
 
@@ -116,12 +285,15 @@ pub struct Options {
     /// The node's id (0 over standard input and output, which reach one plugin).
     pub node: u32,
     pub theme: Option<PathBuf>,
+    /// Optional window title override (`--title <text>`).
+    pub title: Option<String>,
 }
 
 impl Options {
-    /// `--socket <path> --node <id> [--theme <file>]` or `--stdio [--theme <file>]`, after the program's name.
+    /// `--socket <path> --node <id> [--theme <file>] [--title <text>]` or `--stdio [--theme <file>] [--title <text>]`,
+    /// after the program's name.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
-        let (mut socket, mut node, mut theme, mut stdio) = (None, None, None, false);
+        let (mut socket, mut node, mut theme, mut title, mut stdio) = (None, None, None, None, false);
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -129,17 +301,18 @@ impl Options {
                 "--socket" => socket = Some(PathBuf::from(value()?)),
                 "--node" => node = Some(value()?.parse::<u32>().map_err(|_| "--node is a node's id, a whole number")?),
                 "--theme" => theme = Some(PathBuf::from(value()?)),
+                "--title" => title = Some(value()?.chars().take(256).collect()),
                 "--stdio" => stdio = true,
                 _ => return Err(format!("unknown argument {arg}")),
             }
         }
         if stdio {
             return match (socket, node) {
-                (None, None) => Ok(Options { socket: None, node: 0, theme }),
+                (None, None) => Ok(Options { socket: None, node: 0, theme, title }),
                 _ => Err("--stdio reaches its plugin alone: no --socket or --node".into()),
             };
         }
-        Ok(Options { socket: Some(socket.ok_or("--socket is needed")?), node: node.ok_or("--node is needed")?, theme })
+        Ok(Options { socket: Some(socket.ok_or("--socket is needed")?), node: node.ok_or("--node is needed")?, theme, title })
     }
 }
 
@@ -153,7 +326,9 @@ pub fn run<U: Ui>(make: impl FnOnce() -> Result<U, slint::PlatformError>, module
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: --socket <engine.sock> --node <id> [--theme <theme.json>], or --stdio [--theme <theme.json>]");
+            eprintln!(
+                "{e}\nusage: --socket <engine.sock> --node <id> [--theme <theme.json>] [--title <text>], or --stdio [--theme <theme.json>] [--title <text>]"
+            );
             return 2;
         }
     };
@@ -172,6 +347,7 @@ struct Driver {
     infos: Vec<Option<Info>>,
     slots: Vec<ParamSlot>,
     levels: Vec<f32>,
+    perf: PerformanceState,
     events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -234,8 +410,17 @@ impl Driver {
                     ui.set_levels(&self.levels);
                 }
             }
+            Event::Performance(update) => {
+                if self.perf.apply(update) {
+                    ui.set_performance(&self.perf);
+                }
+            }
+            Event::Title(title) => ui.set_title(&title),
             Event::Refused { method, message } => eprintln!("the engine refused {method}: {message}"),
-            Event::Resync => self.link.get(&self.known()),
+            Event::Resync => {
+                self.perf.cursor = None;
+                self.link.get(&self.known());
+            }
             Event::Closed => {
                 let _ = slint::quit_event_loop();
             }
@@ -282,10 +467,15 @@ pub fn run_with<U: Ui>(options: &Options, make: impl FnOnce() -> Result<U, slint
         infos: vec![None; module.params.len()],
         slots: vec![ParamSlot::default(); module.params.len()],
         levels: vec![0.; module.channels.len()],
+        perf: PerformanceState::default(),
         events,
     }));
     ui.set_slots(&driver.borrow().slots);
     ui.set_levels(&driver.borrow().levels);
+    ui.set_performance(&driver.borrow().perf);
+    if let Some(title) = &options.title {
+        ui.set_title(title);
+    }
 
     let weak = ui.as_weak();
     let d = driver.clone();
@@ -351,6 +541,14 @@ pub fn run_with<U: Ui>(options: &Options, make: impl FnOnce() -> Result<U, slint
         let link = link.clone();
         channel_timer.start(slint::TimerMode::Repeated, CHANNEL_POLL, move || link.read_channels(module.channels));
     }
+    let performance_timer = slint::Timer::default();
+    if !module.inputs.is_empty() {
+        let (link, d) = (link.clone(), driver.clone());
+        performance_timer.start(slint::TimerMode::Repeated, CHANNEL_POLL, move || {
+            let since = d.borrow().perf.cursor;
+            link.read_performance(module.inputs, since);
+        });
+    }
 
     ui.show().map_err(|e| format!("cannot show the window: {e}"))?;
     let ran = slint::run_event_loop().map_err(|e| format!("the event loop failed: {e}"));
@@ -369,9 +567,36 @@ mod tests {
     }
 
     #[test]
+    fn performance_apply_skips_unchanged_polls() {
+        let mut s = PerformanceState::default();
+        let idle = PerformanceUpdate {
+            cursor: Some(1),
+            held: Some(vec![]),
+            wheels: Some(Wheels::default()),
+            pedals: Some(Pedals::default()),
+            controls: Some(vec![]),
+            transport: Some(Transport { playing: false, tempo: 120., beat: 0. }),
+            ..PerformanceUpdate::default()
+        };
+        assert!(!s.apply(idle.clone()), "idle poll matching defaults should not repaint");
+        assert!(!s.apply(idle), "repeated idle poll should not repaint");
+        let active = PerformanceUpdate {
+            cursor: Some(2),
+            held: Some(vec![60]),
+            wheels: Some(Wheels { pitch_bend: Some(12288), mod_wheel: Some(64) }),
+            ..PerformanceUpdate::default()
+        };
+        assert!(s.apply(active.clone()), "changed held keys and wheels must repaint");
+        assert!(!s.apply(active), "identical active poll must not repaint");
+    }
+
+    #[test]
     fn arguments() {
-        assert_eq!(parse(&["--node", "3", "--socket", "/s"]).unwrap(), Options { socket: Some("/s".into()), node: 3, theme: None });
-        assert_eq!(parse(&["--stdio", "--theme", "/t"]).unwrap(), Options { socket: None, node: 0, theme: Some("/t".into()) });
+        assert_eq!(parse(&["--node", "3", "--socket", "/s"]).unwrap(), Options { socket: Some("/s".into()), node: 3, theme: None, title: None });
+        assert_eq!(
+            parse(&["--stdio", "--theme", "/t", "--title", "My Synth"]).unwrap(),
+            Options { socket: None, node: 0, theme: Some("/t".into()), title: Some("My Synth".into()) }
+        );
         assert_eq!(parse(&["--socket", "/s", "--node", "3", "--theme", "/t"]).unwrap().theme, Some("/t".into()));
         for wrong in [
             &["--socket", "/s"][..],
@@ -380,6 +605,7 @@ mod tests {
             &["--stdio", "--socket", "/s"],
             &["--socket", "/s", "--node", "-1"],
             &["--socket"],
+            &["--stdio", "--title"],
             &["--socket", "/s", "--node", "3", "--size", "2"],
         ] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
