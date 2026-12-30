@@ -21,11 +21,3 @@ debug = 1
 
 [profile.dev]
 panic = "abort"
-
-# RFC drivenbymoss (draft), local development: the library from the local drivenbymoss-rust repository's committed main
-# instead of the revision control/rust/Cargo.toml pins (`cargo update -p drivenbymoss` picks up its new commits). In the
-# workspace manifest, so every member's build sees it (hosts/engine/rust's included); as a git source, not a path, since
-# the library is a cdylib + staticlib + rlib whose files a path dependency builds without hashes. Machine-local: a
-# checkout elsewhere drops this patch and resolves the lock again.
-[patch."https://github.com/hjanetzek/drivenbymoss-rust"]
-drivenbymoss = { git = "file:///home/jeff/bastel/github/drivenbymoss-rust", branch = "main" }

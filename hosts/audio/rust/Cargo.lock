@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "drivenbymoss"
 version = "26.1.0"
-source = "git+file:///home/jeff/bastel/github/drivenbymoss-rust?branch=main#51ad48a7d3010a6f87e9569224a95f82e19180a7"
+source = "git+https://github.com/hjanetzek/drivenbymoss-rust?rev=51ad48a7d3010a6f87e9569224a95f82e19180a7#51ad48a7d3010a6f87e9569224a95f82e19180a7"
 dependencies = [
  "cbindgen",
 ]
