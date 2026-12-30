@@ -5,8 +5,8 @@
 #      a merge left that no longer compiles;
 #   2. the tests of dev's own work: the modulation interface (the graph's records, tests/automation.rs, the TPI reader),
 #      the plugin worker's wire (both readers, the hostile worker's description), a part's JACK ports and state, the
-#      Performance's state, the parts' wiring, JACK MIDI in pieces, DrivenByMoss (and its replays where
-#      OSCAIRN_DBM_REPLAY_DIR names them);
+#      Performance's state, the parts' wiring, JACK MIDI in pieces, DrivenByMoss and its recorded Maschine Mk2 sessions
+#      (from cargo's checkout of the pinned drivenbymoss-rust, or OSCAIRN_DBM_REPLAY_DIR);
 #   3. what an upstream change meets in dev's additions without a conflict: the engine's command line and status
 #      against the recorded parity, the UI's permission lists, its plugin scan and the JACK keyboard.
 #
@@ -67,9 +67,21 @@ for t in automation part_ports part_state performance_state parts_wiring; do
 done
 step "control: the hostile worker's description (worker_hostile parameters)" "$root/core" \
     "${cargo[@]}" test --locked -p oscairn-control --test worker_hostile -- --test-threads=1 --exact parameters
-if [ -n "${OSCAIRN_DBM_REPLAY_DIR:-}" ]; then
-    step "control: DrivenByMoss replays" "$root/core" \
+# The recorded Maschine Mk2 sessions of the drivenbymoss-rust revision control/rust/Cargo.toml pins: in cargo's own
+# checkout of it once the step before built it, unless OSCAIRN_DBM_REPLAY_DIR names another folder.
+if [ -z "${OSCAIRN_DBM_REPLAY_DIR:-}" ]; then
+    rev=$(sed -n 's/.*drivenbymoss-rust", rev = "\([0-9a-f]\{7\}\).*/\1/p' "$root/core/control/rust/Cargo.toml")
+    for dir in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/drivenbymoss-rust-*/"$rev"/tests/conformance/maschine_mk2/replay; do
+        [ -n "$rev" ] && [ -d "$dir" ] && export OSCAIRN_DBM_REPLAY_DIR=$dir && break
+    done
+fi
+# Not found is a failure, not a skip: drivenbymoss_replay.rs passes without a word when it has no folder.
+if [ -n "${OSCAIRN_DBM_REPLAY_DIR:-}" ] && [ -d "$OSCAIRN_DBM_REPLAY_DIR" ]; then
+    step "control: DrivenByMoss replays ($OSCAIRN_DBM_REPLAY_DIR)" "$root/core" \
         "${cargo[@]}" test --locked -p oscairn-control --features drivenbymoss --test drivenbymoss_replay -- --test-threads=1
+else
+    echo "== FAILED: DrivenByMoss replays: no folder (${OSCAIRN_DBM_REPLAY_DIR:-none in the cargo checkouts of drivenbymoss-rust ${rev:-?}}); set OSCAIRN_DBM_REPLAY_DIR"
+    failed+=("DrivenByMoss replays: no folder")
 fi
 step "audio host: TPI, JACK MIDI, the backend (jack; a server's tests skip)" "$root/hosts/audio/rust" \
     env OSCAIRN_TEST_PLUGINS="$build/plugins" OSCAIRN_TEST_MEMORY="$OSCAIRN_TEST_FIXTURE_V1" \
