@@ -97,7 +97,7 @@ fn join(values: &[String]) -> String {
 // App permissions (RFC 0022, RFC 0026's by namespace): bit i is PERMISSION_NAMES[i].
 const PERMISSION_NAMES: [&str; 10] = ["play", "edit", "library", "system", "controls", "midi", "audio", "background", "network", "files"];
 pub(crate) const PLAY: u32 = 1;
-const EDIT: u32 = 2;
+pub(crate) const EDIT: u32 = 2;
 const LIBRARY: u32 = 4;
 const SYSTEM: u32 = 8;
 
@@ -111,12 +111,16 @@ const GRANTS: &[(&str, u32)] = &[
     ("unsubscribe", 0),
     ("hardware.capabilities", 0),
     ("audio.devices", 0),
+    ("ports.list", 0),
     ("status", 0),
     ("apps.connect", 0),
     ("apps.request", 0),
     ("apps.answer", 0),
     ("apps.pong", 0),
     ("apps.registerSource", PLAY),
+    ("apps.registerAudio", PLAY),
+    ("apps.unregisterAudio", PLAY),
+    ("apps.setAudio", PLAY | EDIT),
     ("memory.reserve", 0),
     ("memory.unreserve", 0),
     ("notes.send", PLAY),
@@ -433,8 +437,9 @@ fn topics_permitted(granted: u32, method: &str, p: &Value) -> Result<()> {
 /// and UI channels. Its permissions still apply on top (`permitted`).
 const NODE_METHODS: [&str; 10] = ["params.list", "params.get", "params.set", "params.text", "params.gesture", "widgets.data", "ui.channels", "ui.read", "ui.send", "ui.performance"];
 
-/// A call on a connection bound to `scope`: one of NODE_METHODS, every node it names that one.
-fn scoped(session: &Session, scope: u32, method: &str, p: &Value) -> Result<()> {
+/// A call on a connection bound to `scope`: one of NODE_METHODS, every node it names that one, and for `ui.performance`
+/// only the performance inputs its manifest declared (`inputs` bitmask over `oscairn_package::ui::INPUTS`).
+fn scoped(session: &Session, scope: u32, inputs: u8, method: &str, p: &Value) -> Result<()> {
     let refused = || Failure::with_data(-32008, format!("{method} is not open to a plugin's UI: it reaches its own plugin only"), r#"{"permissions":[]}"#);
     if !NODE_METHODS.contains(&method) {
         return Err(refused());
@@ -449,6 +454,21 @@ fn scoped(session: &Session, scope: u32, method: &str, p: &Value) -> Result<()> 
         let id = if let Some(Value::String(_)) = v { node(session, v).map_err(|_| refused())? } else { integer(v, u32::MAX)? };
         if id != scope {
             return Err(refused());
+        }
+    }
+    if method == "ui.performance" {
+        for item in array(p.member("inputs"), oscairn_package::ui::INPUTS.len(), 1)? {
+            if let Value::String(name) = item {
+                if let Some(bit) = oscairn_package::ui::INPUTS.iter().position(|&n| n == name) {
+                    if inputs & (1u8 << bit) == 0 {
+                        return Err(Failure::with_data(
+                            -32008,
+                            format!("ui.performance {name} is not declared in this plugin UI's manifest"),
+                            r#"{"permissions":[]}"#,
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -511,7 +531,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","apps.registerAudio","apps.unregisterAudio","apps.setAudio","ports.list","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -531,7 +551,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         permitted(session, granted, method, p)?;
     }
     if let Some(scope) = client.node {
-        scoped(session, scope, method, p)?;
+        scoped(session, scope, client.inputs, method, p)?;
     }
     match method {
         "session.hello" => {
@@ -1529,8 +1549,14 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             }
             Ok(out)
         }
+        "ports.list" => {
+            fields(p, &[])?;
+            Ok(ports_list_json(session))
+        }
         "engine.attach" | "engine.release" | "engine.timing" | "apps.started" | "apps.failed" | "apps.removeData" | "apps.front" | "apps.connect"
-        | "apps.request" | "apps.answer" | "apps.pong" | "apps.registerSource" => apps::call(session, client, relay, method, p),
+        | "apps.request" | "apps.answer" | "apps.pong" | "apps.registerSource" | "apps.registerAudio" | "apps.unregisterAudio" | "apps.setAudio" => {
+            apps::call(session, client, relay, method, p)
+        }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
@@ -2874,8 +2900,9 @@ fn request_control_free(client: &mut JsonRpc, sequence: u64, relay: Option<&mut 
 #[derive(Debug, Default)]
 pub struct JsonRpc {
     permissions: Option<u32>,
-    /// A plugin UI's connection (RFC 0048): the one node it reaches.
+    /// A plugin UI's connection (RFC 0048): the one node it reaches, and the performance inputs its manifest declared.
     node: Option<u32>,
+    inputs: u8,
     app: String,
     attached: bool,
     released: bool,
@@ -2893,6 +2920,7 @@ pub struct JsonRpc {
     values: bool,
     last_values: Option<u64>,
     values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
+    values_revision: u64,                            // Session::revision when values_sent was recorded (#1006)
     controllers: bool,
     last_controllers: Option<u64>,
     last_controllers_value: String,
@@ -2909,6 +2937,8 @@ pub struct JsonRpc {
     gestures: Vec<(u32, u32)>,
     /// Virtual MIDI sources this client registered (`apps.registerSource`): unregistered when it disconnects.
     app_sources: Vec<String>,
+    /// Virtual App audio input ports `(port, seq)` this client registered (`apps.registerAudio`): unregistered when it disconnects.
+    app_audio_ports: Vec<(u32, u64)>,
 }
 
 impl JsonRpc {
@@ -2931,6 +2961,10 @@ impl JsonRpc {
         if !self.app_sources.is_empty() {
             session.unregister_app_sources(&self.app_sources);
             self.app_sources.clear();
+        }
+        if !self.app_audio_ports.is_empty() {
+            session.unregister_app_audio_ports(&self.app_audio_ports);
+            self.app_audio_ports.clear();
         }
     }
 
@@ -3033,9 +3067,10 @@ impl JsonRpc {
         self.permissions = Some(permissions);
     }
 
-    /// A plugin UI's connection (RFC 0048): only `NODE_METHODS`, each about `node` alone.
-    pub fn scope(&mut self, node: u32) {
+    /// A plugin UI's connection (RFC 0048): only `NODE_METHODS`, each about `node` alone, and only the declared `inputs`.
+    pub fn scope(&mut self, node: u32, inputs: u8) {
         self.node = Some(node);
+        self.inputs = inputs;
     }
 
     pub fn node(&self) -> Option<u32> {
@@ -3188,25 +3223,35 @@ impl JsonRpc {
         // second: what the views show and devices get back, with no graph read.
         if self.values && due(self.last_values) {
             let v = session.live_values();
-            let was = self.values_sent.as_ref();
-            let controls: Vec<String> =
-                v.0.iter()
-                    .filter(|c| was.is_none_or(|w| !w.0.contains(c)))
-                    .map(|(id, value)| format!(r#"{{"control":{id},"value":{}}}"#, encode(*value)))
-                    .collect();
-            let parts: Vec<String> =
-                v.1.iter()
-                    .filter(|f| was.is_none_or(|w| !w.1.contains(f)))
-                    .map(|(part, level, mute, pan)| format!(r#"{{"part":{part},"level":{},"mute":{mute},"pan":{}}}"#, encode(*level), encode(*pan)))
-                    .collect();
-            let master = was.is_none_or(|w| w.2 != v.2 || w.3 != v.3);
-            // The interval runs from the last one sent, so a move after a pause goes at the next poll.
-            if !controls.is_empty() || !parts.is_empty() || master {
-                let master = if master { format!(r#","master":{{"level":{},"pan":{}}}"#, encode(v.2), encode(v.3)) } else { String::new() };
-                send("controls.changed", &format!(r#"{{"controls":{},"parts":{}{master}}}"#, join(&controls), join(&parts)));
-                self.last_values = Some(now);
+            let rev = session.revision();
+            // A structural graph change (such as opening a new Performance, #1006) replaces controls and parts
+            // wholesale; `graph.changed` tells clients to re-read `graph.get`, so resync `values_sent` here
+            // without emitting a spurious `controls.changed` that pops up the knob HUD.
+            if self.graph && self.values_sent.is_some() && rev != self.values_revision {
+                self.values_sent = Some(v);
+                self.values_revision = rev;
+            } else {
+                let was = self.values_sent.as_ref();
+                let controls: Vec<String> =
+                    v.0.iter()
+                        .filter(|c| was.is_none_or(|w| !w.0.contains(c)))
+                        .map(|(id, value)| format!(r#"{{"control":{id},"value":{}}}"#, encode(*value)))
+                        .collect();
+                let parts: Vec<String> =
+                    v.1.iter()
+                        .filter(|f| was.is_none_or(|w| !w.1.contains(f)))
+                        .map(|(part, level, mute, pan)| format!(r#"{{"part":{part},"level":{},"mute":{mute},"pan":{}}}"#, encode(*level), encode(*pan)))
+                        .collect();
+                let master = was.is_none_or(|w| w.2 != v.2 || w.3 != v.3);
+                // The interval runs from the last one sent, so a move after a pause goes at the next poll.
+                if !controls.is_empty() || !parts.is_empty() || master {
+                    let master = if master { format!(r#","master":{{"level":{},"pan":{}}}"#, encode(v.2), encode(v.3)) } else { String::new() };
+                    send("controls.changed", &format!(r#"{{"controls":{},"parts":{}{master}}}"#, join(&controls), join(&parts)));
+                    self.last_values = Some(now);
+                }
+                self.values_sent = Some(v);
+                self.values_revision = rev;
             }
-            self.values_sent = Some(v);
         }
         // Controllers (RFC 0011's instant controls): positions and the control moved last, for learn.
         if self.controllers && due(self.last_controllers) {
@@ -3258,6 +3303,62 @@ impl JsonRpc {
         }
         result
     }
+}
+
+fn ports_list_json(session: &Session) -> String {
+    let graph = session.graph();
+    let audio_inputs: Vec<String> = graph
+        .input_ports()
+        .iter()
+        .map(|p| {
+            let name = session.input_port_name(p.id).unwrap_or_default();
+            if let Some(entry) = session.app_audio_entries().iter().find(|e| e.info.port == p.id) {
+                format!(
+                    r#"{{"id":{},"name":{},"channels":{},"kind":"app","level":{},"mute":{},"routed":{}}}"#,
+                    p.id,
+                    json::quote(name),
+                    p.channels,
+                    encode(f64::from(entry.info.level)),
+                    entry.info.mute,
+                    session.is_input_port_routed(p.id)
+                )
+            } else {
+                format!(r#"{{"id":{},"name":{},"channels":{},"kind":"device"}}"#, p.id, json::quote(name), p.channels)
+            }
+        })
+        .collect();
+    let audio_outputs: Vec<String> = graph
+        .output_ports()
+        .iter()
+        .map(|p| {
+            let name = session.output_port_name(p.id).unwrap_or_default();
+            format!(r#"{{"id":{},"name":{},"channels":{},"kind":"device"}}"#, p.id, json::quote(name), p.channels)
+        })
+        .collect();
+    let s = session.session_status();
+    let endpoints = |list: &[crate::session::MidiEndpoint]| {
+        let items: Vec<String> = list
+            .iter()
+            .map(|e| {
+                let kind = match e.kind {
+                    crate::session::EndpointKind::BuiltIn => "builtIn",
+                    crate::session::EndpointKind::Port => "port",
+                    crate::session::EndpointKind::Usb => "usb",
+                    crate::session::EndpointKind::Network => "network",
+                    crate::session::EndpointKind::App => "app",
+                };
+                format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    format!(
+        r#"{{"audioInputs":[{}],"audioOutputs":[{}],"midiInputs":{},"midiOutputs":{}}}"#,
+        audio_inputs.join(","),
+        audio_outputs.join(","),
+        endpoints(&s.midi_inputs),
+        endpoints(&s.midi_outputs),
+    )
 }
 
 fn session_status_json(session: &Session) -> String {
@@ -3654,5 +3755,37 @@ mod tests {
         let made = session.parts().last().unwrap();
         assert_eq!(loaded, format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"part":{}}}}}"#, made.id));
         assert_eq!((made.from.sound.as_str(), made.from.name.as_str()), (id.as_str(), "Check"), "the Sound asked for");
+    }
+
+    #[test]
+    fn performance_load_does_not_emit_spurious_controls_changed() {
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let mut rpc = JsonRpc::new();
+        let _ = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["graph.changed","controls.changed"]}}"#);
+        let first = rpc.notifications(&mut session, 1_000_000_000);
+        assert!(first.iter().any(|n| n.contains(r#""method":"controls.changed""#)), "initial snapshot on subscribe: {first:?}");
+
+        // Opening a new Performance (and adding a control) bumps session.revision(); graph.changed fires,
+        // NOT a spurious controls.changed that pops up the knob HUD (#1006).
+        let _ = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":2,"method":"performance.new","params":{}}"#);
+        let ctrl = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":3,"method":"controls.add","params":{"name":"Cutoff"}}"#).unwrap();
+        let id = json::parse(ctrl.as_bytes())
+            .unwrap()
+            .member("result")
+            .and_then(|r| r.member("control"))
+            .and_then(|v| match v {
+                Value::Number(n) => n.parse::<u64>().ok(),
+                _ => None,
+            })
+            .unwrap();
+        let after_load = rpc.notifications(&mut session, 2_000_000_000);
+        assert!(after_load.iter().any(|n| n.contains(r#""method":"graph.changed""#)), "graph.changed emitted: {after_load:?}");
+        assert!(!after_load.iter().any(|n| n.contains(r#""method":"controls.changed""#)), "no spurious controls.changed on load: {after_load:?}");
+
+        // The very next genuine knob move immediately emits controls.changed without being swallowed.
+        let set_req = format!(r#"{{"jsonrpc":"2.0","id":4,"method":"controls.set","params":{{"control":{id},"value":0.75}}}}"#);
+        let _ = rpc.dispatch(&mut session, set_req.as_bytes());
+        let after_move = rpc.notifications(&mut session, 3_000_000_000);
+        assert!(after_move.iter().any(|n| n.contains(r#""method":"controls.changed""#) && n.contains("0.75")), "real knob move emits controls.changed: {after_move:?}");
     }
 }

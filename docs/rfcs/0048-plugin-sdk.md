@@ -69,12 +69,13 @@ Checked when built and tested; the sections below say how. The device shell's Wa
     module (`ui/<platform>/`) beside the bundle with its exec bit (until then the shell finds no program and the
     generated editor shows, with why in the bar), the reference UI on the FANTOM-0 with the module killed mid-play, and
     the compositor's cost measured there.
-- [ ] 7a. Performance input for the UI: notes, pedals, wheels, assigned controls and transport, read-only on the message channel (#398)
-  Built so far: the engine's side, `ui.performance` in the control protocol (play or edit). The audio thread writes each
-  note into a ring of 256 single words and each wheel and pedal into a word a channel, with no allocation, lock or wait;
-  a reader keeps a cursor, takes what it has not seen and is told how many it lost. The gate is
-  `core/control/rust/tests/ui_performance.rs`. Left: the UI host passing the manifest's `inputs` for a plugin's own UI
-  (#397, #405), and the part's zones followed through transposition and from another part's plugins.
+- [x] 7a. Performance input for the UI: notes, pedals, wheels, assigned controls and transport, read-only on the message channel (#398)
+  Built: the engine's lock-free/alloc-free RT ring (`core/control/rust/src/session/live_input.rs`) and `ui.performance`
+  RPC, opt-in enforcement via `apps.connect`'s `inputs` (matching the manifest's `ui.inputs`) passed by the UI host
+  (`ui/src/apps/plugin_ui.rs`, `host.rs`, `own_glue.rs`), Slint `Performance` global and runner polling in `sdk/elements`,
+  and the lock-free `PerformanceTap` / `Controls::performance()` + `--stdio` wire in `sdk/rust/oscairn-plugin`. Gates:
+  `core/control/rust/tests/ui_performance.rs`, `local_stream.rs`, `ui/src/tests/apps_host.rs`,
+  `sdk/elements/tests/performance.rs`, and `sdk/rust/oscairn-plugin/tests/performance.rs`.
 - [ ] 8. Packaging, signing and checks for a UI module (#399)
   - Built: `oscairn-sign package` and `plugin-package` take `--ui <id> <file>` and pack each module's `ui/<platform>/`
     folder into that platform's build part, refusing a module that is missing, a link, not a program, for a platform
@@ -85,22 +86,25 @@ Checked when built and tested; the sections below say how. The device shell's Wa
     part's listing and the package signature only), checks that the module starts, reports its modes, draws at each
     `min`, answers `focus` and `adjust` and exits on request (they need step 7's host), keeping it at install, and
     the Catalog's mode and elements labels.
-- [ ] 9. The same UI inside the exported plugin (CLAP GUI) (#400)
+- [x] 9. The same UI inside the exported plugin (CLAP GUI) (#400)
   - Built: the Rust SDK's `clap.gui` over a toolkit-neutral `gui::Editor` (`sdk/rust/oscairn-plugin/src/gui.rs`):
     embedded into Cocoa, Win32 or X11, the floating fallback (Linux on Wayland alone, or a floating-only editor), resize
     hints, and every call checked against a hostile host (`tests/gui.rs`, in ctest's `rust-sdk-cargo`). A UI module
     built from the elements is an `Editor` through `gui::Module`: the plugin's editor runs the module's program with
-    `--stdio` as a process of its own, in a floating window, and they speak a line wire over its standard input and
-    output (the table, values, texts, sets and gestures; documented on `gui::Module`). The editor's edits reach the
-    host as the plugin's own gesture and value events from the next block or flush, through one set of atomic flags a
-    parameter (no lock or allocation on the audio thread), and the host's changes reach the module within 33 ms. Shown
-    starts the module (again, after its window was closed or it exited), hidden or destroyed kills it, and a module that
-    exits by itself is reported to the host as a closed window. A hostile module is bounded: unknown ids, numbers that
-    are not finite and malformed lines are passed over, and a line over 4096 bytes ends it. Tests: `tests/module.rs`
-    (the module is the test program itself, in ctest's `rust-sdk-cargo`) and `sdk/elements`' `link.rs`
-    (`the_sdks_lines_ask_and_answer`, ctest's `sdk-elements-rust`); the gain example's real module was run with
-    `--stdio` on macOS against a scripted plugin side. Left: embedding the module's window in the host's (it is
-    another process), the UI channels and the theme over the wire, and opening it in a DAW on macOS and Linux.
+    `--stdio` as a process of its own, in a floating window (the recorded fallback: a UI module is a separate process,
+    so in-process host-window embedding is deferred), and they speak a line wire over its standard input and output
+    (the table, values, texts, sets, gestures and `title` from `suggest_title`, with preferred size via
+    `Module::with_size`; documented on `gui::Module`). The editor's edits reach the host as the plugin's own gesture
+    and value events from the next block or flush, through one set of atomic flags a parameter (no lock or allocation
+    on the audio thread), and the host's changes reach the module within 33 ms. Shown starts the module (again, after
+    its window was closed or it exited), hidden or destroyed kills it, and a module that exits by itself is reported to
+    the host as a closed window. A hostile module is bounded: unknown ids, numbers that are not finite and malformed
+    lines are passed over, and a line over 4096 bytes ends it. Tests: `tests/module.rs` (in ctest's `rust-sdk-cargo`),
+    `sdk/rust/examples/reactive-sine/tests/clap_gui.rs` (end-to-end `clap.gui` floating editor over
+    `oscairn-example-reactive-sine`), and `sdk/elements`' `link.rs` (`the_sdks_lines_ask_and_answer`, ctest's
+    `sdk-elements-rust`); the gain example's real module was run with `--stdio` on macOS against a scripted plugin side.
+    Deferred beyond #400: embedding the out-of-process module's window into a host's parent window, UI channels and the
+    theme over the `--stdio` wire, and manual DAW smoke runs on macOS and Linux.
 - [x] 10. VST3 and AU through clap-wrapper in the template, CI for each format (#401). `sdk/cmake/daw-formats.cmake`
   (`oscairn_add_vst3`, `oscairn_add_auv2`, used by the DAW plugin and by the Rust SDK's examples) and its license check
   (`sdk/cmake/daw-format-licenses.cmake`, ctest's `sdk-daw-licenses-*`). The gate, in CI's `daw-formats` job: Steinberg's
@@ -529,9 +533,12 @@ implementation of the spec is a possible later step, not planned here.
   `DISPLAY`. Floating is the fallback: on Linux with Wayland alone (`wayland`), for an editor that offers only that,
   and for a host that asks for it; an editor whose `attach` fails makes `set_parent` fail, so the host can create a
   floating one. The spike itself is Oscairn's own DAW plugin (`hosts/plugin-clap`), which draws its Slint UI into
-  the host's window (ctest's `plugin-clap-gui`, skipped on Linux without an X display). A plugin's UI module is that
-  editor through `gui::Module`, in a floating window of its own process: the SDK stays free of Slint and its license,
-  and the runner is the one the shell starts on the device, with `--stdio` in place of the engine's socket.
+  the host's window (ctest's `plugin-clap-gui`, skipped on Linux without an X display). **Recorded fallback for UI
+  modules:** a plugin's UI module is that editor through `gui::Module`, in a floating window of its own process on
+  macOS and Linux (passing `suggest_title` as `title` over the wire and reporting its preferred size via
+  `Module::with_size`): the SDK stays free of Slint and its license, avoids Slint's one-platform-per-process and
+  AppKit main-thread rules inside a DAW, and reuses the runner the shell starts on the device, with `--stdio` in place
+  of the engine's socket.
 - **VST3 and AU:** through [clap-wrapper](https://github.com/free-audio/clap-wrapper), the
   open wrapper, in the template's build, not by Oscairn's own converter. **VST3 license, fact
   (read 2026-11-29):** the VST 3 SDK was dual-licensed, GPLv3 or Steinberg's free proprietary

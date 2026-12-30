@@ -14,7 +14,10 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -235,6 +238,171 @@ impl Edits {
     }
 }
 
+/// Read-only performance input snapshot for an editor (`oscairn.performance`, RFC 0048 step 7a):
+/// held keys, last note event, wheels, pedals, and transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Performance {
+    /// Bitmask of held MIDI keys 0..=63.
+    pub held_lo: u64,
+    /// Bitmask of held MIDI keys 64..=127.
+    pub held_hi: u64,
+    /// Most recent note event `(key, velocity 0..=127, on)`, or None if no note has played.
+    pub last_note: Option<(u8, u8, bool)>,
+    /// Pitch bend 0..=16383, or None until moved.
+    pub pitch_bend: Option<u16>,
+    /// Mod wheel (CC 1) 0..=127, or None until moved.
+    pub mod_wheel: Option<u8>,
+    /// Sustain pedal (CC 64) 0..=127, or None until moved.
+    pub sustain: Option<u8>,
+    /// Sostenuto pedal (CC 66) 0..=127, or None until moved.
+    pub sostenuto: Option<u8>,
+    /// Soft pedal (CC 67) 0..=127, or None until moved.
+    pub soft: Option<u8>,
+    /// Expression pedal (CC 11) 0..=127, or None until moved.
+    pub expression: Option<u8>,
+    /// Foot controller (CC 4) 0..=127, or None until moved.
+    pub foot: Option<u8>,
+    pub playing: bool,
+    pub tempo: f64,
+    pub beat: f64,
+}
+
+impl Performance {
+    /// Whether MIDI `key` (0..=127) is currently held.
+    pub fn is_held(&self, key: u8) -> bool {
+        if key < 64 {
+            self.held_lo >> key & 1 != 0
+        } else if key < 128 {
+            self.held_hi >> (key - 64) & 1 != 0
+        } else {
+            false
+        }
+    }
+}
+
+/// Lock-free, allocation-free tap updated on the audio thread and read by the UI thread.
+pub(crate) struct PerformanceTap {
+    held: [AtomicU64; 2],
+    last_note: AtomicU32, // u32::MAX when none, else (on << 16) | (vel << 8) | key
+    pitch_bend: AtomicI32,
+    ccs: [AtomicI32; 6], // mod(1), sustain(64), sostenuto(66), soft(67), expression(11), foot(4)
+    playing: AtomicBool,
+    tempo: AtomicU64,
+    beat: AtomicU64,
+}
+
+impl PerformanceTap {
+    pub(crate) fn new() -> PerformanceTap {
+        PerformanceTap {
+            held: [AtomicU64::new(0), AtomicU64::new(0)],
+            last_note: AtomicU32::new(u32::MAX),
+            pitch_bend: AtomicI32::new(-1),
+            ccs: [const { AtomicI32::new(-1) }; 6],
+            playing: AtomicBool::new(false),
+            tempo: AtomicU64::new(120.0_f64.to_bits()),
+            beat: AtomicU64::new(0.0_f64.to_bits()),
+        }
+    }
+
+    /// Clears all held-key bits (lock-free, allocation-free), called on CLAP `deactivate` and `reset`.
+    pub(crate) fn clear_held(&self) {
+        self.held[0].store(0, Relaxed);
+        self.held[1].store(0, Relaxed);
+    }
+
+    fn set_key(&self, key: u8, on: bool, velocity: u8) {
+        let word = usize::from(key >= 64);
+        let bit = 1u64 << (key & 63);
+        if on {
+            self.held[word].fetch_or(bit, Relaxed);
+        } else {
+            self.held[word].fetch_and(!bit, Relaxed);
+        }
+        self.last_note.store(u32::from(on) << 16 | u32::from(velocity & 127) << 8 | u32::from(key & 127), Relaxed);
+    }
+
+    /// Audio thread: records a decoded event using atomics only (no lock, no allocation).
+    pub(crate) fn record_event(&self, event: &Event) {
+        match *event {
+            Event::NoteOn { note, velocity } if (0..128).contains(&note.key) => {
+                let vel = if velocity.is_finite() { (velocity.clamp(0.0, 1.0) * 127.0).round() as u8 } else { 0 };
+                self.set_key(note.key as u8, true, vel);
+            }
+            Event::NoteOff { note, velocity, .. } if (0..128).contains(&note.key) => {
+                let vel = if velocity.is_finite() { (velocity.clamp(0.0, 1.0) * 127.0).round() as u8 } else { 0 };
+                self.set_key(note.key as u8, false, vel);
+            }
+            Event::Choke(note) => {
+                if (0..128).contains(&note.key) {
+                    self.set_key(note.key as u8, false, 0);
+                } else {
+                    self.held[0].store(0, Relaxed);
+                    self.held[1].store(0, Relaxed);
+                }
+            }
+            Event::Midi { data: [status, a, b], .. } => {
+                let (a, b) = (a & 127, b & 127);
+                match status & 0xf0 {
+                    0xb0 => match a {
+                        1 => self.ccs[0].store(i32::from(b), Relaxed),
+                        64 => self.ccs[1].store(i32::from(b), Relaxed),
+                        66 => self.ccs[2].store(i32::from(b), Relaxed),
+                        67 => self.ccs[3].store(i32::from(b), Relaxed),
+                        11 => self.ccs[4].store(i32::from(b), Relaxed),
+                        4 => self.ccs[5].store(i32::from(b), Relaxed),
+                        120 | 123 => {
+                            self.held[0].store(0, Relaxed);
+                            self.held[1].store(0, Relaxed);
+                        }
+                        _ => {}
+                    },
+                    0xe0 => self.pitch_bend.store(i32::from(a) | i32::from(b) << 7, Relaxed),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Audio thread: records transport state using atomics only (no lock, no allocation).
+    pub(crate) fn record_transport(&self, t: &clap_sys::events::clap_event_transport) {
+        use clap_sys::events::{CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_IS_PLAYING};
+        use clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR;
+        self.playing.store(t.flags & CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
+        if t.flags & CLAP_TRANSPORT_HAS_TEMPO != 0 && t.tempo.is_finite() && t.tempo > 0.0 {
+            self.tempo.store(t.tempo.to_bits(), Relaxed);
+        }
+        if t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 {
+            let beat = t.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64;
+            if beat.is_finite() {
+                self.beat.store(beat.to_bits(), Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Performance {
+        let opt7 = |v: i32| (0..128).contains(&v).then_some(v as u8);
+        let opt14 = |v: i32| (0..=16383).contains(&v).then_some(v as u16);
+        let last = self.last_note.load(Relaxed);
+        let last_note = (last != u32::MAX).then_some(((last & 127) as u8, ((last >> 8) & 127) as u8, (last >> 16) & 1 != 0));
+        Performance {
+            held_lo: self.held[0].load(Relaxed),
+            held_hi: self.held[1].load(Relaxed),
+            last_note,
+            pitch_bend: opt14(self.pitch_bend.load(Relaxed)),
+            mod_wheel: opt7(self.ccs[0].load(Relaxed)),
+            sustain: opt7(self.ccs[1].load(Relaxed)),
+            sostenuto: opt7(self.ccs[2].load(Relaxed)),
+            soft: opt7(self.ccs[3].load(Relaxed)),
+            expression: opt7(self.ccs[4].load(Relaxed)),
+            foot: opt7(self.ccs[5].load(Relaxed)),
+            playing: self.playing.load(Relaxed),
+            tempo: f64::from_bits(self.tempo.load(Relaxed)),
+            beat: f64::from_bits(self.beat.load(Relaxed)),
+        }
+    }
+}
+
 /// What an editor edits: this instance's parameters, told to the host as the plugin's own changes (CLAP's parameter
 /// values and gestures from the plugin), with their texts. Given to [`crate::MainThread::editor`]; any thread may
 /// use it while the editor lives, but not after it is dropped.
@@ -242,6 +410,7 @@ impl Edits {
 pub struct Controls {
     pub(crate) params: Arc<Params>,
     pub(crate) edits: Arc<Edits>,
+    pub(crate) perf: Arc<PerformanceTap>,
     pub(crate) host: Host,
     pub(crate) main: Option<Arc<dyn MainThread>>,
     pub(crate) text: fn(Option<&dyn MainThread>, u32, f64) -> Option<String>,
@@ -301,6 +470,10 @@ impl Controls {
         self.edits.closed.store(true, Relaxed);
         self.host.request_callback();
     }
+    /// Read-only snapshot of the performance input this instance has received (notes, wheels, pedals, transport).
+    pub fn performance(&self) -> Performance {
+        self.perf.snapshot()
+    }
 }
 
 /// The size a [`Module`] reports: its window is its own, so the host only reads it.
@@ -321,17 +494,21 @@ const MODULE_QUEUE: usize = 256;
 /// The wire, one line each way, numbers as Rust prints and parses an `f64`: the module asks `list` (answered with a
 /// `param <id> <min> <max> <0|1 stepped> <name>` line a parameter, then `end`), `get <id>...` (a `value <id> <value>`
 /// each), `set <id> <value>` (stored, then its `value`), `gesture <id> <0|1>` and `text <id> <value>` (`text <id>
-/// <text>`); `value` lines also come when a value changes. A line that is not one of these is passed over; one longer
-/// than 4096 bytes ends the module. What it writes to its standard error goes to the host's log.
+/// <text>`); `value` lines also come when a value changes, and `title <text>` when the host suggests a window title. A
+/// line that is not one of these is passed over; one longer than 4096 bytes ends the module. What it writes to its
+/// standard error goes to the host's log.
 pub struct Module {
     program: PathBuf,
     controls: Controls,
+    size: (u32, u32),
+    title: Option<String>,
     running: Option<Running>,
 }
 
 struct Running {
     child: Arc<Mutex<Child>>,
     stop: Arc<AtomicBool>,
+    to_tx: SyncSender<String>,
     serve: JoinHandle<()>,
 }
 
@@ -344,7 +521,13 @@ enum From {
 
 impl Module {
     pub fn new(program: impl Into<PathBuf>, controls: Controls) -> Module {
-        Module { program: program.into(), controls, running: None }
+        Module { program: program.into(), controls, size: MODULE_SIZE, title: None, running: None }
+    }
+
+    /// Sets the preferred size reported by [`Editor::size`] (clamped to `1..=MAX_SIDE` by the FFI layer).
+    pub fn with_size(mut self, width: u32, height: u32) -> Module {
+        self.size = (width, height);
+        self
     }
 
     fn start(&mut self) -> Result<(), String> {
@@ -364,9 +547,12 @@ impl Module {
         };
         let (from_tx, from_rx) = sync_channel(MODULE_QUEUE);
         let (to_tx, to_rx) = sync_channel::<String>(MODULE_QUEUE);
+        if let Some(title) = self.title.as_deref() {
+            let _ = to_tx.try_send(format!("title {title}\n"));
+        }
         let (stop, controls) = (Arc::new(AtomicBool::new(false)), self.controls.clone());
         let child = Arc::new(Mutex::new(child));
-        let (s, c) = (stop.clone(), child.clone());
+        let (s, c, serve_tx) = (stop.clone(), child.clone(), to_tx.clone());
         let started = (|| {
             // These three touch nothing of the plugin's, so they may outlive it (a module whose children keep its pipes).
             std::thread::Builder::new().name("oscairn-module-out".into()).spawn(read_lines(out, From::Out, from_tx.clone(), true))?;
@@ -380,7 +566,7 @@ impl Module {
                 }
             })?;
             std::thread::Builder::new().name("oscairn-module".into()).spawn(move || {
-                serve(&controls, &from_rx, &to_tx, &s);
+                serve(&controls, &from_rx, &serve_tx, &s);
                 end(&c);
                 controls.end_gestures();
                 if !s.load(Relaxed) {
@@ -390,7 +576,7 @@ impl Module {
         })();
         match started {
             Ok(serve) => {
-                self.running = Some(Running { child, stop, serve });
+                self.running = Some(Running { child, stop, to_tx, serve });
                 Ok(())
             }
             Err(e) => {
@@ -402,12 +588,12 @@ impl Module {
     }
 
     fn stop(&mut self) {
-        self.controls.edits.closed.store(false, Relaxed);
         if let Some(r) = self.running.take() {
             r.stop.store(true, Relaxed);
             end(&r.child);
             let _ = r.serve.join();
         }
+        self.controls.edits.closed.store(false, Relaxed);
         self.controls.end_gestures();
     }
 }
@@ -475,7 +661,7 @@ fn write_stdin_nosigpipe(stream: &mut ModuleStdin, bytes: &[u8]) -> bool {
 
 impl Editor for Module {
     fn size(&self) -> (u32, u32) {
-        MODULE_SIZE
+        self.size
     }
     fn attach(&mut self, _: Parent) -> Result<(), String> {
         Err("a UI module's window floats".into())
@@ -498,6 +684,13 @@ impl Editor for Module {
                 false
             }
         }
+    }
+    fn set_title(&mut self, title: &str) {
+        let clean = one_line(title, 256);
+        if let Some(r) = self.running.as_ref() {
+            let _ = r.to_tx.try_send(format!("title {clean}\n"));
+        }
+        self.title = if clean.is_empty() { None } else { Some(clean) };
     }
 }
 
@@ -545,9 +738,13 @@ fn serve(controls: &Controls, from: &Receiver<From>, to: &SyncSender<String>, st
         match from.recv_timeout(MODULE_POLL) {
             Ok(From::Out(line)) => {
                 answer.clear();
-                respond(controls, &line, &mut answer);
-                if !answer.is_empty() {
-                    let _ = to.try_send(std::mem::take(&mut answer));
+                let updated = respond(controls, &line, &mut answer);
+                if !answer.is_empty() && to.try_send(std::mem::take(&mut answer)).is_ok() {
+                    if let Some((i, bits)) = updated {
+                        if let Some(slot) = seen.get_mut(i) {
+                            *slot = Some(bits);
+                        }
+                    }
                 }
             }
             Ok(From::Err(line)) => controls.host.log(clap_sys::ext::log::CLAP_LOG_INFO, &line),
@@ -575,7 +772,8 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Writes the answer to the module's `line` to `out` (nothing for a line that is not a request).
-pub(crate) fn respond(controls: &Controls, line: &str, out: &mut String) {
+/// Returns `(index, bits)` when a `"set"` already emitted the parameter's latest value, so the caller can mark it seen.
+pub(crate) fn respond(controls: &Controls, line: &str, out: &mut String) -> Option<(usize, u64)> {
     let mut words = line.split_ascii_whitespace();
     let id = |w: Option<&str>| w.and_then(|w| w.parse::<u32>().ok()).filter(|id| controls.params.index(*id).is_some());
     let number = |w: Option<&str>| w.and_then(|w| w.parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -591,7 +789,9 @@ pub(crate) fn respond(controls: &Controls, line: &str, out: &mut String) {
         Some("set") => {
             if let (Some(id), Some(v)) = (id(words.next()), number(words.next())) {
                 controls.edit(id, v);
-                value(out, id);
+                let now = controls.params.get(id);
+                *out += &format!("value {id} {now}\n");
+                return controls.params.index(id).map(|i| (i, now.to_bits()));
             }
         }
         Some("gesture") => {
@@ -606,8 +806,33 @@ pub(crate) fn respond(controls: &Controls, line: &str, out: &mut String) {
                 }
             }
         }
+        Some("performance") => {
+            let p = controls.performance();
+            let opt = |v: Option<u8>| v.map_or(-1, i32::from);
+            let bend = p.pitch_bend.map_or(-1, i32::from);
+            let (last_key, last_vel, last_on) = p.last_note.map_or((-1, 0, 0), |(k, v, on)| (i32::from(k), v, u8::from(on)));
+            *out += &format!(
+                "perf {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                p.held_lo,
+                p.held_hi,
+                bend,
+                opt(p.mod_wheel),
+                opt(p.sustain),
+                opt(p.sostenuto),
+                opt(p.soft),
+                opt(p.expression),
+                opt(p.foot),
+                u8::from(p.playing),
+                p.tempo,
+                p.beat,
+                last_key,
+                last_vel,
+                last_on,
+            );
+        }
         _ => {}
     }
+    None
 }
 
 #[cfg(test)]

@@ -1007,6 +1007,11 @@ impl Screen {
         }
     }
 
+    /// Performance inputs declared in the plugin's `ui.inputs` manifest (RFC 0048 step 7a).
+    pub fn own_inputs(&self) -> &[String] {
+        self.own_ui.as_ref().map_or(&[], |u| u.inputs.as_slice())
+    }
+
     /// Back held, the module stopped or hung: the generated editor, as the bar's toggle gives it (RFC 0048 "Input on devices").
     pub fn own_generated(&mut self) {
         if self.own_module().is_some() {
@@ -2582,7 +2587,9 @@ impl Screen {
         }
         self.feed_out = false;
         self.feed_wait = if new || !self.laid.leds.is_empty() { FEED_SOON } else { (self.feed_wait * 2).min(FEED_LATE) };
-        self.data_later(self.feed_wait);
+        if !self.local && self.ui.upgrade().is_some_and(|ui| ui.get_screen() == crate::shell::Screen::Params as i32) {
+            self.data_later(self.feed_wait);
+        }
         if new {
             if let Some(ui) = self.ui.upgrade() {
                 let g = ui.global::<GridState>();
@@ -3481,6 +3488,8 @@ impl Screen {
     }
 
     pub fn hidden(&mut self) {
+        self.settle_timer.stop();
+        self.feed_timer.stop();
         self.end_gestures();
         self.edit = Edit::None;
         if self.pick_return.is_some() {

@@ -2,7 +2,8 @@
 //! App relay, app lifecycle, and engine lifetime/timing JSON-RPC handlers (`apps.*`,
 //! `engine.{attach,release,timing}`), matching `core/control/src/json_rpc.cpp`.
 
-use super::{array, boolean, fields, integer, invalid, string, Failure, JsonRpc, Result, PERMISSION_NAMES};
+use super::{array, boolean, encode, fields, integer, invalid, number, string, Failure, JsonRpc, Result, EDIT, PERMISSION_NAMES};
+use crate::app_audio::{DEFAULT_CAPACITY_FRAMES, HEADER_BYTES, MAX_APP_AUDIO_PER_CLIENT, MAX_CAPACITY_FRAMES, MIN_CAPACITY_FRAMES};
 use crate::json::{quote, Value};
 use crate::session::Session;
 
@@ -10,8 +11,9 @@ use crate::session::Session;
 /// Each method returns its JSON result object, or `Err(reason)` which maps to `-32602`
 /// (matching C++ `AppRelay` throwing `std::invalid_argument`).
 pub trait AppRelay {
-    /// `node`: the connection reaches that plugin node only (a plugin's UI, RFC 0048).
-    fn connect(&mut self, app: &str, permissions: Option<u32>, node: Option<u32>) -> std::result::Result<String, String>;
+    /// `node`: the connection reaches that plugin node only (a plugin's UI, RFC 0048), with `inputs` its manifest's
+    /// performance-input bitmask (`oscairn_package::ui::INPUTS`).
+    fn connect(&mut self, app: &str, permissions: Option<u32>, node: Option<u32>, inputs: u8) -> std::result::Result<String, String>;
     fn request(&mut self, app: &str, action: &str, argument: &str) -> std::result::Result<String, String>;
     fn answer(&mut self, request: u64, result: &str) -> std::result::Result<String, String>;
     fn pong(&mut self, ping: u64) -> std::result::Result<String, String>;
@@ -71,7 +73,7 @@ fn text<'a>(p: &'a Value, field: &str) -> Result<&'a str> {
 pub(super) fn call_control_free(relay: &mut (dyn AppRelay + '_), method: &str, p: &Value) -> Result<String> {
     match method {
         "apps.connect" => {
-            fields(p, &["app", "permissions", "node"])?;
+            fields(p, &["app", "permissions", "node", "inputs"])?;
             let permissions = if let Some(list) = p.member("permissions") {
                 let mut mask = 0u32;
                 for item in array(Some(list), PERMISSION_NAMES.len(), 0)? {
@@ -87,7 +89,26 @@ pub(super) fn call_control_free(relay: &mut (dyn AppRelay + '_), method: &str, p
             };
             let app = if p.member("app").is_some() { app_id(p)? } else { "" };
             let node = p.member("node").map(|v| integer(Some(v), u32::MAX)).transpose()?;
-            relay.connect(app, permissions, node).map_err(|e| Failure::new(-32602, e))
+            let inputs = if let Some(list) = p.member("inputs") {
+                if node.is_none() {
+                    return Err(invalid("inputs applies to a plugin UI connection (with node) only"));
+                }
+                let mut mask = 0u8;
+                for item in array(Some(list), oscairn_package::ui::INPUTS.len(), 0)? {
+                    let s = string(Some(item))?;
+                    let Some(bit) = oscairn_package::ui::INPUTS.iter().position(|&n| n == s) else {
+                        return Err(invalid("Expected each of notes, pedals, wheels, controls, transport at most once"));
+                    };
+                    if mask & (1u8 << bit) != 0 {
+                        return Err(invalid("Expected each of notes, pedals, wheels, controls, transport at most once"));
+                    }
+                    mask |= 1u8 << bit;
+                }
+                mask
+            } else {
+                0
+            };
+            relay.connect(app, permissions, node, inputs).map_err(|e| Failure::new(-32602, e))
         }
         "apps.request" => {
             fields(p, &["app", "action", "argument"])?;
@@ -160,6 +181,79 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
             let id = session.register_app_source(source_name).map_err(|e| Failure::new(-32005, e))?;
             client.app_sources.push(source_name.to_owned());
             Ok(format!(r#"{{"source":{id}}}"#))
+        }
+        "apps.registerAudio" => {
+            fields(p, &["name", "channels", "capacityFrames"])?;
+            let port_name = string(p.member("name"))?;
+            let channels = if let Some(v) = p.member("channels") {
+                let c = integer(Some(v), 2)?;
+                if c == 0 {
+                    return Err(invalid("channels must be 1 or 2"));
+                }
+                c
+            } else {
+                2
+            };
+            let capacity_frames = if let Some(v) = p.member("capacityFrames") {
+                let cap = integer(Some(v), MAX_CAPACITY_FRAMES)?;
+                if cap < MIN_CAPACITY_FRAMES || !cap.is_power_of_two() {
+                    return Err(invalid("capacityFrames must be a power of 2 from 256 to 65536"));
+                }
+                cap
+            } else {
+                DEFAULT_CAPACITY_FRAMES
+            };
+            if client.app_audio_ports.len() >= MAX_APP_AUDIO_PER_CLIENT {
+                return Err(Failure::new(-32005, format!("at most {MAX_APP_AUDIO_PER_CLIENT} audio inputs for one connection")));
+            }
+            let info = session.register_app_audio(port_name, channels, capacity_frames).map_err(|e| Failure::new(-32005, e))?;
+            client.app_audio_ports.push((info.port, info.seq));
+            Ok(format!(
+                r#"{{"port":{},"name":{},"channels":{},"capacityFrames":{},"sampleRate":{},"shmPath":{},"headerBytes":{HEADER_BYTES},"level":{},"mute":{}}}"#,
+                info.port,
+                quote(&info.name),
+                info.channels,
+                info.capacity_frames,
+                info.sample_rate,
+                quote(&info.shm_path.to_string_lossy()),
+                encode(f64::from(info.level)),
+                info.mute
+            ))
+        }
+        "apps.unregisterAudio" => {
+            fields(p, &["port"])?;
+            let port = integer(p.member("port"), u32::MAX)?;
+            if client.permissions.is_some() {
+                let owns = session.app_audio_seq(port).is_some_and(|seq| client.app_audio_ports.contains(&(port, seq)));
+                if !owns {
+                    return Err(invalid("cannot unregister another connection's audio port"));
+                }
+            }
+            session.unregister_app_audio(port).map_err(|e| Failure::new(-32005, e))?;
+            client.app_audio_ports.retain(|&(p, _)| p != port);
+            Ok(r#"{"unregistered":true}"#.to_owned())
+        }
+        "apps.setAudio" => {
+            fields(p, &["port", "level", "mute"])?;
+            let port = integer(p.member("port"), u32::MAX)?;
+            let level = if let Some(v) = p.member("level") {
+                let lvl = number(Some(v))?;
+                if !lvl.is_finite() || !(0.0..=1.0).contains(&lvl) {
+                    return Err(invalid("level must be between 0 and 1"));
+                }
+                Some(lvl as f32)
+            } else {
+                None
+            };
+            let mute = p.member("mute").map(|v| boolean(Some(v))).transpose()?;
+            if client.permissions.is_some_and(|m| m & EDIT == 0) {
+                let owns = session.app_audio_seq(port).is_some_and(|seq| client.app_audio_ports.contains(&(port, seq)));
+                if !owns {
+                    return Err(invalid("cannot change another connection's audio port"));
+                }
+            }
+            let (level, mute) = session.set_app_audio(port, level, mute).map_err(|e| Failure::new(-32005, e))?;
+            Ok(format!(r#"{{"port":{port},"level":{},"mute":{mute}}}"#, encode(f64::from(level))))
         }
         "apps.connect" | "apps.request" | "apps.answer" | "apps.pong" => {
             let Some(relay) = relay else { return Err(Failure::new(-32601, "Method not found")) };
