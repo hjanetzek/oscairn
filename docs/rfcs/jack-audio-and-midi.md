@@ -39,7 +39,10 @@ Builds on:
     callback, the engine's and the control thread); endpoints of the kind `jack`, the device rule kind `jack`
     (decided by the owner 2026-12-29; `EndpointKind::Jack`, saved in Performances, listed by `session.status`, in the
     UI's pickers as "JACK MIDI"); the system's MIDI ports beside them only with `--jack-system-midi on` (decided by the
-    owner 2026-12-29: off by default, so zynthian does not hear each note twice). Tested: `tests/jack_backend.rs` in
+    owner 2026-12-29: off by default, so zynthian does not hear each note twice). Since 2026-12-30 (the owner: "detect
+    whether pipewire-jack/jack is available and use it automatically") a JACK build takes JACK where no `--audio` is
+    given (the desktop app's engine), the system's MIDI ports then open beside it unless `--jack-system-midi off`, so
+    the desktop's keyboards play; `--audio system` keeps to the system's devices (`hosts/engine/rust/src/options.rs`). Tested: `tests/jack_backend.rs` in
     the VM (a note at frame 100 reaches the block at frame 100 under its source number; one sent at frame 10 leaves at
     frame 10; shown failing with each frame taken out), `core/control/rust/tests/jack_endpoints.rs` and the UI's
     tests (rules of the kind, saved and opened again). The engine there: `jack_midiseq`'s notes into `midi_in` play the

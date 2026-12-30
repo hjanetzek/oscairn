@@ -64,7 +64,7 @@ def refusals(engine):
         ):
             done = subprocess.run([engine, *arguments], env=environment(home), cwd=home, capture_output=True, text=True, timeout=60)
             # RFC jack (draft): a build with OSCAIRN_JACK names its second device; one without answers as the C++ did
-            refused = done.stderr.replace(home, "~").replace("--audio takes null or jack", "--audio takes null")
+            refused = done.stderr.replace(home, "~").replace("--audio takes null, jack or system", "--audio takes null")
             ended.append([" ".join(arguments).replace(home, "~"), done.returncode, done.stdout.replace(home, "~"), why(refused)])
     return ended
 

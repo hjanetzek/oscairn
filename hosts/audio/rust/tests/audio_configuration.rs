@@ -162,7 +162,7 @@ impl Script {
         let mut expected = run_oracle(input.as_bytes());
         if cfg!(feature = "jack") {
             // RFC jack (draft): a JACK build takes `--audio jack` too, and says so where the C++ said "--audio takes null".
-            let (cpp, jack) = (hex_encode(b"--audio takes null"), hex_encode(b"--audio takes null or jack"));
+            let (cpp, jack) = (hex_encode(b"--audio takes null"), hex_encode(b"--audio takes null, jack or system"));
             expected = expected.lines().map(|line| if line == format!("err {cpp}") { format!("err {jack}") } else { line.to_owned() } + "\n").collect();
         }
         assert!(expected == self.rust_output, "{name}:\n--- C++\n{expected}\n--- Rust\n{}", self.rust_output);
@@ -407,7 +407,10 @@ fn the_jack_options_are_there_only_where_jack_is_built() {
     config.set_option("--audio", "null").unwrap();
     assert!(!config.jack && config.null_device, "the last --audio holds");
     config.set_option("--audio", "jack").unwrap();
-    assert_eq!(config.set_option("--audio", "alsa").unwrap_err().message(), "--audio takes null or jack");
+    assert_eq!(config.set_option("--audio", "alsa").unwrap_err().message(), "--audio takes null, jack or system");
+    config.set_option("--audio", "system").unwrap();
+    assert!(!config.jack && !config.null_device, "--audio system: the system's devices");
+    config.set_option("--audio", "jack").unwrap();
     for bad in ["a:b".to_string(), "x".repeat(64), "tab\tname".to_string(), "del\u{7f}".to_string()] {
         assert!(config.set_option("--jack-name", &bad).is_err(), "{bad:?}");
     }

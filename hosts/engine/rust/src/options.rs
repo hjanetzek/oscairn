@@ -14,6 +14,7 @@ pub const HELP: &str = "oscairn-engine --socket /private/directory/control.sock 
   [--device-profile ID|FILE] (the device's control groups, which its panel plays by, until an app sends its own)
   [--controller FILE]... (a controller's profile, beside the built-in ones)
   [--audio null] (a device that writes nowhere, at real-time pace, and no MIDI device: for tests)
+  [--audio system] (the system's audio devices; a build with OSCAIRN_JACK takes a JACK server that answers, when no --audio is given)
   [--audio jack [--jack-name NAME] [--jack-connect physical|none] [--jack-system-midi on|off] [--jack-parts N]] (a JACK client: audio ports in_N, out_N, MIDI midi_in, midi_out, and N part slots, 16 by default; built with OSCAIRN_JACK)
   [--startup-performance] (the startup Performance, not the one last open)
   [--new-performance] (an empty Performance, silent until one is loaded, not the one last open)
@@ -36,12 +37,17 @@ pub struct Options {
     pub standalone: String,
     pub standalone_id: String,
     pub audio: AudioConfiguration,
+    /// RFC jack (draft): no `--audio` given, so a JACK build plays through a JACK server where one answers (else the
+    /// system's devices), the system's MIDI ports open beside it unless `--jack-system-midi off`: the desktop app's
+    /// keyboards play as before. `--audio jack` given keeps them off, as zynthian wants.
+    pub jack_by_default: bool,
 }
 
 impl Options {
     /// None: help was asked for.
     pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
         let mut o = Options::default();
+        let (mut audio, mut system_midi) = (false, false);
         let mut args = args.map(|a| a.into_string().map_err(|a| format!("Unknown or incomplete argument: {}", a.to_string_lossy())));
         while let Some(arg) = args.next().transpose()? {
             let mut value = || args.next().unwrap_or_else(|| Err(format!("Unknown or incomplete argument: {arg}")));
@@ -59,9 +65,17 @@ impl Options {
                 "--plugins" => o.plugins = value()?,
                 "--standalone" => o.standalone = value()?,
                 "--standalone-id" => o.standalone_id = value()?,
-                name if AudioConfiguration::is_option(name) => o.audio.set_option(name, &value()?).map_err(|e| e.message().to_owned())?,
+                name if AudioConfiguration::is_option(name) => {
+                    audio |= name == "--audio";
+                    system_midi |= name == "--jack-system-midi";
+                    o.audio.set_option(name, &value()?).map_err(|e| e.message().to_owned())?
+                }
                 _ => return Err(format!("Unknown or incomplete argument: {arg}")),
             }
+        }
+        if !audio && cfg!(all(feature = "jack", target_os = "linux")) {
+            (o.jack_by_default, o.audio.jack) = (true, true);
+            o.audio.jack_system_midi |= !system_midi;
         }
         if o.socket.is_empty() {
             return Err("--socket is required; its parent must be a private directory owned by this user".into());
@@ -97,6 +111,24 @@ mod tests {
         assert_eq!((o.standalone.as_str(), o.standalone_id.as_str()), ("/p/synth.clap", "org.x.synth"));
         let o = parse("--socket s --new-performance").unwrap().unwrap();
         assert!(o.new && !o.startup);
+    }
+
+    #[test]
+    fn a_jack_build_takes_a_jack_server_when_no_audio_is_given() {
+        let jack = cfg!(all(feature = "jack", target_os = "linux"));
+        let o = parse("--socket s").unwrap().unwrap();
+        assert_eq!((o.audio.jack, o.jack_by_default, o.audio.jack_system_midi), (jack, jack, jack), "no --audio: JACK, the system's MIDI kept");
+        if !jack {
+            return;
+        }
+        let o = parse("--socket s --jack-system-midi off").unwrap().unwrap();
+        assert!(o.audio.jack && !o.audio.jack_system_midi, "MIDI as asked");
+        let o = parse("--socket s --audio jack").unwrap().unwrap();
+        assert!(o.audio.jack && !o.jack_by_default && !o.audio.jack_system_midi, "--audio jack as before: JACK MIDI alone");
+        let o = parse("--socket s --audio system").unwrap().unwrap();
+        assert!(!o.audio.jack && !o.audio.null_device, "--audio system: the system's devices");
+        let o = parse("--socket s --audio null").unwrap().unwrap();
+        assert!(!o.audio.jack && o.audio.null_device);
     }
 
     #[test]
