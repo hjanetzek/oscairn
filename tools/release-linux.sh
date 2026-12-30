@@ -92,6 +92,7 @@ EOF
 
 mkdir -p "$root/share/applications" "$root/share/icons/hicolor/1024x1024/apps"
 cp tools/linux/oscairn.desktop "$root/share/applications/oscairn.desktop"
+cp tools/linux/oscairn-single-window.desktop "$root/share/applications/oscairn-single-window.desktop"
 cp branding/app-icon-1024.png "$root/share/icons/hicolor/1024x1024/apps/oscairn.png"
 cp tools/linux/README.txt "$root/README.txt"
 cp tools/installer/linux.sh "$root/install.sh"
