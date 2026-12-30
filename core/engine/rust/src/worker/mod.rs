@@ -916,6 +916,7 @@ fn describe<const H: u8>(w: &mut Writer, host: &Instance) -> Result<(), Failure>
             (0..11).for_each(|_| {
                 w.u32(0); // flags, widget to index, then no algorithms and no times
             });
+            w.u8(0); // not logarithmic: whole, as put_parameters writes one, so the count is what the engine refuses
         }
     } else {
         host.parameters(|p| put_parameters(w, p))?;
