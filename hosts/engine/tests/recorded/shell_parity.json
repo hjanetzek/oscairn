@@ -131,6 +131,13 @@
    ],
    "audioReady": true,
    "audioUnderruns": 0,
+   "automation": {
+    "attached": false,
+    "full": 0,
+    "invalid": 0,
+    "targets": 0,
+    "version": 1
+   },
    "badOutputBlocks": 0,
    "bufferSize": 128,
    "cpuLoad": 0.006737161178985502,
