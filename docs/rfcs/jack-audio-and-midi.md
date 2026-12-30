@@ -47,8 +47,19 @@ Builds on:
     frame 10; shown failing with each frame taken out), `core/control/rust/tests/jack_endpoints.rs` and the UI's
     tests (rules of the kind, saved and opened again). The engine there: `jack_midiseq`'s notes into `midi_in` play the
     startup Performance's synth.
+  - built 2026-12-30 (the owner: "show all the jack midi sources in the 'Midi Controller config', one midi_in input port
+    is probably not sufficient"): `--jack-midi-sources on` lists each other client's MIDI output as an input of its own
+    (`jack:from:<k>`, named by the source port, kind `jack`), at most 32, each keeping its number while it is there;
+    the engine opening one makes the client's port `from_<k+1>` and connects the source to it (the part slots'
+    lock-free exchange), and closing it, or the source going, unregisters it. The server's port and client notices
+    and a look each second keep the list current. With JACK taken for the engine (no `--audio`), sources are on and
+    the system's ports stay beside them only while the server lists no physical MIDI outputs (a plain jackd without
+    a2jmidid; with PipeWire's bridge each device is then a source, there once); `--audio jack` keeps both off, so
+    zynthian's routing is unchanged. Tested: `tests/jack_backend.rs` in the VM at periods 128, 256 and 1024 (listed,
+    opened, a note under its number, closed, opened again, gone; shown failing with the listing and with the reading
+    taken out), and the engine there: a keyboard client's note through its own input plays a part.
   - not yet: SysEx and MIDI clock over JACK; Mackie feedback and DrivenByMoss' messages go to the system's ports only;
-    one port a direction (more by configuration).
+    the other clients' MIDI inputs as outputs of their own (the sources' counterpart).
 - [ ] 3. More named audio ports: what the host configures, listed by `ports.list` and the Routing screen
 - [ ] 4. Tests on a JACK server of their own (the dummy driver), and the desktop checked by hand
 - [ ] 5. Oscairn as zynthian's main engine, the whole Performance as one chain (zynthian-ui),

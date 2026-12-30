@@ -46,8 +46,9 @@ pub(crate) fn unpack(word: u64) -> ([u8; 3], usize, u8) {
     ([a, b, c], usize::from(size.min(3)), number)
 }
 
-/// The most MIDI ports a backend has of its own, a direction.
-pub const PORTS: usize = 65; // the client's own and 64 part slots' inputs (RFC jack, draft)
+/// The most MIDI ports a backend has of its own, a direction: the client's own, 64 part slots' inputs and 32 other
+/// clients' MIDI outputs taken each by a port of its own (RFC jack, draft).
+pub const PORTS: usize = 1 + 64 + 32;
 
 /// A backend's own MIDI ports, shared by its process callback, the engine's and the control thread.
 pub struct PortMidi {
@@ -86,6 +87,11 @@ impl PortMidi {
         if let Some(s) = self.sources.get(port) {
             s.store(source, Release);
         }
+    }
+
+    /// Whether input `port` is open: its messages go somewhere.
+    pub fn is_open(&self, port: usize) -> bool {
+        self.sources.get(port).is_some_and(|s| s.load(Acquire) != 0)
     }
 
     /// The control thread's: output `port` opened as output number `number` (its bit), or closed (None).

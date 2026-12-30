@@ -76,6 +76,11 @@ pub struct AudioConfiguration {
     /// The system's MIDI ports beside the JACK client's own (`--jack-system-midi on`); off by default, so a host that owns
     /// the devices and feeds the engine through JACK (zynthian) does not hear each note twice.
     pub jack_system_midi: bool,
+    /// RFC jack (draft): JACK chosen for the engine (no `--audio`): the system's MIDI ports unless the server lists
+    /// physical MIDI outputs (`jack_backend::SystemMidi::UnlessPhysical`); `jack_system_midi` says on outright.
+    pub jack_midi_auto: bool,
+    /// RFC jack (draft): the other JACK clients' MIDI outputs as inputs of their own (`--jack-midi-sources on`).
+    pub jack_midi_sources: bool,
     /// The part slots under JACK (`--jack-parts N`, 16 by default): each a stereo output port of the graph of its own,
     /// whose JACK ports are made when a part takes it (RFC jack, draft: zynthian's chains).
     pub jack_parts: u32,
@@ -116,6 +121,8 @@ impl Default for AudioConfiguration {
             jack_name: "oscairn".to_string(),
             jack_connect: true,
             jack_system_midi: false,
+            jack_midi_auto: false,
+            jack_midi_sources: false,
             jack_parts: 16,
             part_pairs: 0,
             automation_fd: -1,
@@ -129,7 +136,7 @@ impl AudioConfiguration {
     /// Whether `name` is one of the audio options (`AudioConfiguration::isOption`).
     pub fn is_option(name: &str) -> bool {
         // RFC jack (draft): its options only where it is built, so a build without it answers as the C++ did.
-        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect" | "--jack-system-midi" | "--jack-parts"))
+        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect" | "--jack-system-midi" | "--jack-midi-sources" | "--jack-parts"))
             || matches!(
             name,
             "--audio-inputs"
@@ -223,6 +230,11 @@ impl AudioConfiguration {
                 "off" => self.jack_system_midi = false,
                 _ => return Err(ConfigError::Invalid("--jack-system-midi takes on or off")),
             },
+            "--jack-midi-sources" if cfg!(feature = "jack") => match value {
+                "on" => self.jack_midi_sources = true,
+                "off" => self.jack_midi_sources = false,
+                _ => return Err(ConfigError::Invalid("--jack-midi-sources takes on or off")),
+            },
             "--jack-connect" if cfg!(feature = "jack") => match value {
                 "physical" => self.jack_connect = true,
                 "none" => self.jack_connect = false,
@@ -312,6 +324,9 @@ impl AudioConfiguration {
             }
             if self.jack_system_midi {
                 args.extend([OsString::from("--jack-system-midi"), OsString::from("on")]);
+            }
+            if self.jack_midi_sources {
+                args.extend([OsString::from("--jack-midi-sources"), OsString::from("on")]);
             }
             if self.jack_parts != 16 {
                 args.extend([OsString::from("--jack-parts"), OsString::from(self.jack_parts.to_string())]);
