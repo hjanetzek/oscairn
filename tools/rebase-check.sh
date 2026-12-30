@@ -57,6 +57,9 @@ step "clippy: the audio host (jack, drivenbymoss, usb-gadget)" "$root/hosts/audi
     "${cargo[@]}" clippy --locked --no-deps --all-targets --features jack,drivenbymoss,usb-gadget -- -D warnings
 step "clippy: the engine shell (jack, drivenbymoss, shell)" "$root/core" \
     "${cargo[@]}" clippy --locked --no-deps --all-targets -p oscairn-engine-host --features jack,drivenbymoss,shell -- -D warnings
+# The UI as CI's ui-rust lints it: --all-targets builds the library as itself too, not only as the tests' (cfg(test) items
+# exist only there: a merge that leans on one passed `cargo test --lib` and broke every build of oscairn-ui).
+step "clippy: the UI" "$root/ui" "${cargo[@]}" clippy --locked --all-targets -- -D warnings
 
 # 2. dev's own work
 step "engine core: the graph's records, both worker readers" "$root/core" "${cargo[@]}" test --locked -p oscairn-engine-core --lib
