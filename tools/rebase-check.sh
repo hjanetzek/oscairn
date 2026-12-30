@@ -89,7 +89,7 @@ step "audio host: TPI, JACK MIDI, the backend (jack; a server's tests skip)" "$r
 
 # 3. what upstream's changes meet in dev's additions
 step "engine shell: parity of the command line, help and status" "$root" \
-    python3 hosts/engine/tests/shell_parity.py "$build/hosts/engine/oscairn-engine" hosts/common/profiles/fantom-07.json
+    python3 hosts/engine/tests/shell_parity.py "$build/hosts/engine/oscairn-engine" "$root/hosts/common/profiles/fantom-07.json" # the engine runs in a folder of its own
 step "UI: the apps' permission lists, the plugin scan, the JACK keyboard" "$root/ui" \
     "${cargo[@]}" test --locked --lib -- apps::prompt scan:: piano::
 
