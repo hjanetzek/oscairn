@@ -86,8 +86,19 @@ unsafe impl Send for Library {}
 // SAFETY: as Send.
 unsafe impl Sync for Library {}
 
-/// A macOS bundle's binary: Contents/MacOS/<its stem>, else the first file there.
+/// A macOS bundle's binary: Contents/MacOS/<its stem>, else the first file there. Elsewhere a folder named `.clap` is
+/// looked into as Linux packages lay them out: DPF's `<stem>.clap` inside it, and the bundle layout
+/// `Contents/<architecture>-linux/<stem>.clap`.
 fn executable(path: &Path) -> PathBuf {
+    if !cfg!(target_os = "macos") && !cfg!(windows) && path.is_dir() {
+        let name = path.file_name().unwrap_or_default();
+        let architecture = format!("Contents/{}-linux", std::env::consts::ARCH);
+        for inside in [path.join(name), path.join(architecture).join(name)] {
+            if inside.is_file() {
+                return inside;
+            }
+        }
+    }
     if cfg!(target_os = "macos") && path.is_dir() {
         let directory = path.join("Contents/MacOS");
         let conventional = directory.join(path.file_stem().unwrap_or_default());
@@ -264,6 +275,29 @@ mod tests {
     use std::ffi::{c_char, c_int};
     extern "C" {
         fn strerror(n: c_int) -> *const c_char;
+    }
+
+    /// Linux packages put a plugin in a folder named `.clap` (Arch's dpf-plugins-clap, firefly-synth): its binary is
+    /// the one inside, in either layout; a plain file, and a folder holding neither, stay as they are.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clap_folder_on_linux_names_the_binary_inside() {
+        let root = std::env::temp_dir().join(format!("oscairn-clap-folders-{}", std::process::id()));
+        let dpf = root.join("ProM.clap");
+        let bundle = root.join("firefly.clap");
+        let inner = bundle.join(format!("Contents/{}-linux", std::env::consts::ARCH));
+        let empty = root.join("empty.clap");
+        for folder in [&dpf, &inner, &empty] {
+            assert!(std::fs::create_dir_all(folder).is_ok());
+        }
+        for file in [dpf.join("ProM.clap"), inner.join("firefly.clap"), root.join("plain.clap")] {
+            assert!(std::fs::write(file, b"").is_ok());
+        }
+        assert_eq!(super::executable(&dpf), dpf.join("ProM.clap"));
+        assert_eq!(super::executable(&bundle), inner.join("firefly.clap"));
+        assert_eq!(super::executable(&root.join("plain.clap")), root.join("plain.clap"));
+        assert_eq!(super::executable(&empty), empty);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // std's strerror_r gives strerror's own words, unknown numbers included.

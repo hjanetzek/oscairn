@@ -4109,7 +4109,17 @@ impl App {
         let (dir, helper) = (crate::scan::plugin_dir(PLUGIN_DIR.with(|d| d.borrow().clone()).as_deref()), crate::scan::scanner());
         std::thread::spawn(move || {
             let found = crate::scan::scan(&dir, &helper, crate::scan::TIMEOUT);
-            post(Box::new(move || with_app(id, |a| { a.on_routing(|r| r.plugins(found.clone())); a.on_chain(|c| c.plugins(found)) })));
+            let first = found.clone();
+            post(Box::new(move || with_app(id, |a| { a.on_routing(|r| r.plugins(first.clone())); a.on_chain(|c| c.plugins(first)) })));
+            // Then the computer's own (CLAP_PATH, ~/.clap, /usr/lib/clap, the LV2 folders), after the program's: the
+            // program's build of a plugin wins. Hundreds of LV2 bundles take a while, so the list grows when they are in.
+            let folders: Vec<_> = crate::scan::system_folders().into_iter().filter(|f| !f.starts_with(&dir)).collect();
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+            let more = crate::scan::scan_more(&folders, &found, &helper, crate::scan::TIMEOUT, workers);
+            if !more.is_empty() {
+                let all: Vec<_> = found.into_iter().chain(more).collect();
+                post(Box::new(move || with_app(id, |a| { a.on_routing(|r| r.plugins(all.clone())); a.on_chain(|c| c.plugins(all)) })));
+            }
         });
     }
 

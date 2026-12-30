@@ -243,6 +243,81 @@ pub fn scan(folder: &Path, helper: &Path, timeout: Duration) -> Vec<Plugin> {
     plugins
 }
 
+/// The folders plugins are installed in on this computer, in the order core's `plugin_search_paths` (core/clap-host)
+/// has them: `CLAP_PATH`'s, `~/.clap`, the system's CLAP folders, `~/.lv2`, the system's LV2 folders, `LV2_PATH`'s.
+/// None on Android and iOS, whose apps bring their plugins.
+pub fn system_folders() -> Vec<PathBuf> {
+    system_folders_on(std::env::consts::OS, |variable| std::env::var_os(variable))
+}
+
+fn system_folders_on(os: &str, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    if os == "android" || os == "ios" {
+        return Vec::new();
+    }
+    let list = |variable: &str| var(variable).map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()).unwrap_or_default();
+    let mut folders = list("CLAP_PATH");
+    if os == "windows" {
+        let folder = |variable: &str, rest: &str| var(variable).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(rest));
+        folders.extend(folder("LOCALAPPDATA", "Programs/Common/CLAP"));
+        folders.extend(folder("COMMONPROGRAMFILES", "CLAP"));
+        return folders;
+    }
+    let home = var("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    if let Some(home) = &home {
+        folders.push(home.join(".clap"));
+        if os == "macos" {
+            folders.push(home.join("Library/Audio/Plug-Ins/CLAP"));
+        }
+    }
+    if os == "macos" {
+        folders.push("/Library/Audio/Plug-Ins/CLAP".into());
+    } else {
+        folders.extend(["/usr/lib/clap", "/usr/local/lib/clap", "/opt/kick/plugins/clap"].map(PathBuf::from));
+    }
+    if let Some(home) = &home {
+        folders.push(home.join(".lv2"));
+        if os == "macos" {
+            folders.push(home.join("Library/Audio/Plug-Ins/LV2"));
+        }
+    }
+    if os == "macos" {
+        folders.push("/Library/Audio/Plug-Ins/LV2".into());
+    } else {
+        folders.extend(["/usr/lib/lv2", "/usr/local/lib/lv2"].map(PathBuf::from));
+    }
+    folders.extend(list("LV2_PATH"));
+    folders
+}
+
+/// Every plugin in `folders` whose ID `known` does not have (the first of an ID wins), CLAP files then LV2 bundles,
+/// `workers` helpers at a time; blocks, so off the UI thread. A system holds hundreds of LV2 bundles, each a helper run.
+pub fn scan_more(folders: &[PathBuf], known: &[Plugin], helper: &Path, timeout: Duration, workers: usize) -> Vec<Plugin> {
+    let mut binaries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for extension in [".clap", ".lv2"] {
+        for folder in folders {
+            binaries.extend(find_binaries(folder, extension).into_iter().filter(|b| seen.insert(b.clone())));
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let answers: Vec<std::sync::Mutex<Vec<Plugin>>> = binaries.iter().map(|_| std::sync::Mutex::default()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, 16) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (Some(binary), Some(answer)) = (binaries.get(i), answers.get(i)) else { return };
+                if let Some(found) = run_helper(helper, binary, timeout).ok().and_then(|b| decode(&b)) {
+                    if let Ok(mut a) = answer.lock() {
+                        *a = found;
+                    }
+                }
+            });
+        }
+    });
+    let mut ids: BTreeSet<String> = known.iter().map(|p| p.id.clone()).collect();
+    answers.into_iter().flat_map(|a| a.into_inner().unwrap_or_default()).filter(|p| ids.insert(p.id.clone())).collect()
+}
+
 /// The same, each plugin's ID with its own version: what the Library's Catalog tells the plugins that come with the app by.
 pub fn scan_versions(folder: &Path, helper: &Path, timeout: Duration) -> Vec<(String, String)> {
     let mut found = Vec::new();
@@ -488,5 +563,41 @@ pub mod tests {
         assert!(start.elapsed() < Duration::from_secs(3), "killed at the timeout");
         assert!(scan(&dir.join("plugins"), Path::new("/no/such/helper"), TIMEOUT).is_empty());
         assert!(scan(&dir.join("none"), &helper, TIMEOUT).is_empty());
+    }
+
+    /// The computer's plugin folders, in core's order (core/clap-host plugin_discovery.rs), and none on Android.
+    #[test]
+    fn the_system_folders_are_cores() {
+        let env = |variable: &str| match variable {
+            "HOME" => Some("/h".into()),
+            "CLAP_PATH" => Some("/c1:/c2".into()),
+            "LV2_PATH" => Some("/l1".into()),
+            _ => None,
+        };
+        let linux: Vec<_> = system_folders_on("linux", env).into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let want = ["/c1", "/c2", "/h/.clap", "/usr/lib/clap", "/usr/local/lib/clap", "/opt/kick/plugins/clap", "/h/.lv2", "/usr/lib/lv2", "/usr/local/lib/lv2", "/l1"];
+        assert_eq!(linux, want);
+        assert!(system_folders_on("android", env).is_empty());
+    }
+
+    /// The system's plugins come after the program's: an ID the program has, or one found already, is left out; every
+    /// binary of every folder is asked, a folder named in two places once.
+    #[test]
+    #[cfg(unix)] // the helper is a shell script
+    fn more_plugins_leave_out_the_ids_known() {
+        let dir = scratch("scan-more");
+        for f in ["one/a.clap", "one/b.lv2", "two/c.clap"] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let blob = encode(&[("/p/a.clap", "org.a", "Synth", "", &["instrument"])]);
+        let counted = dir.join("asked");
+        let helper = fake_helper(&dir, &blob, &format!("echo x >> {}", counted.display()));
+        let folders = [dir.join("one"), dir.join("two"), dir.join("one")];
+        let found = scan_more(&folders, &[], &helper, TIMEOUT, 3);
+        assert_eq!(found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["org.a"], "one of an ID");
+        assert_eq!(std::fs::read_to_string(&counted).unwrap().lines().count(), 3, "each binary asked once");
+        let known = Plugin { id: "org.a".into(), ..Default::default() };
+        assert!(scan_more(&folders, &[known], &helper, TIMEOUT, 1).is_empty(), "the program's own wins");
     }
 }
