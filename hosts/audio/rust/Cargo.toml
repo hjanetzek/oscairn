@@ -51,8 +51,3 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
-
-# RFC drivenbymoss (draft), local development, as in core/Cargo.toml: this workspace resolves oscairn-control's optional
-# DrivenByMoss dependency from the local drivenbymoss-rust repository's committed main. Machine-local.
-[patch."https://github.com/hjanetzek/drivenbymoss-rust"]
-drivenbymoss = { git = "file:///home/jeff/bastel/github/drivenbymoss-rust", branch = "main" }

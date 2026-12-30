@@ -39,7 +39,7 @@ samplepack = { path = "vendor/samplepack" }
 # RFC drivenbymoss (draft): DrivenByMoss (LGPL-3.0-only, Jürgen Moßgraber's controllers ported to Rust) as a crate of the
 # Session's, its controllers run in the control thread (src/drivenbymoss.rs). Optional: the feature drivenbymoss. Its Lua
 # controllers (the crate's default feature lua) stay off.
-drivenbymoss = { git = "https://github.com/hjanetzek/drivenbymoss-rust", rev = "418a57cb6af59c7a320e5d7d77ee96dbbeb7c1ef", default-features = false, optional = true }
+drivenbymoss = { git = "https://github.com/hjanetzek/drivenbymoss-rust", rev = "51ad48a7d3010a6f87e9569224a95f82e19180a7", default-features = false, optional = true }
 
 # The engine core's features, and `sanitized`: a sanitizer's build (the package check accepts its runtime).
 [features]
