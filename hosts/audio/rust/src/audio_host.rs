@@ -246,7 +246,11 @@ impl AudioEngine {
         self.contained(worked);
         let _ = self.session.set_lamps(&[]); // none asked for: those the panel's link lost are sent again
         if self.midi_ports {
-            let generation = lock(&self.devices).backend.midi_generation();
+            let generation = {
+                let mut devices = lock(&self.devices);
+                devices.sync_jack_sources(); // RFC jack (draft): sources come and go with the server's graph
+                devices.backend.midi_generation()
+            };
             // RFC drivenbymoss (draft): a USB device claiming its port, or letting it go, opens the ports again.
             #[cfg(feature = "drivenbymoss")]
             let claimed = self.midi.set_claimed(self.session.drivenbymoss_claimed_ports());

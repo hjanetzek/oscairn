@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use jack::{AudioIn, AudioOut, Client, ClientOptions, Control, MidiIn, MidiOut, ProcessScope, RawMidi};
-use oscairn_audio_host::jack_backend::{part_midi_identifier, own_midi_port, JackBackend, PartNames, DEVICE, MIDI_IN, MIDI_OUT};
+use oscairn_audio_host::jack_backend::{part_midi_identifier, own_midi_port, source_identifier, JackBackend, PartNames, SystemMidi, DEVICE, MIDI_IN, MIDI_OUT};
 use oscairn_audio_host::null_backend::{AudioSink, StreamRequest};
 use oscairn_audio_host::port_midi::PortMidi;
 use std::sync::atomic::Ordering::*;
@@ -63,7 +63,7 @@ fn the_engines_channels_are_ports_of_one_client_that_another_client_hears() {
         return;
     }
     let name = "oscairn-test";
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: Arc::default(), part_pairs: 0, parts: Arc::default(), order_port: false };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: SystemMidi::Off, midi_sources: false, sources: Arc::default(), ports: Arc::default(), part_pairs: 0, parts: Arc::default(), order_port: false };
     assert!(backend.available(), "a JACK server answers");
     assert_eq!(backend.list(false), [DEVICE]);
     let sink = Arc::new(Sink::default());
@@ -150,7 +150,7 @@ fn a_note_reaches_the_block_at_its_frame_and_one_sent_leaves_at_its_frame() {
     }
     let name = "oscairn-midi";
     let ports = Arc::new(PortMidi::default());
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 0, parts: Arc::default(), order_port: false };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: SystemMidi::Off, midi_sources: false, sources: Arc::default(), ports: ports.clone(), part_pairs: 0, parts: Arc::default(), order_port: false };
     assert_eq!(backend.midi_ports(true)[0].identifier, MIDI_IN);
     assert_eq!((backend.midi_ports(false)[0].identifier.as_str(), backend.midi_ports(false)[0].name.as_str()), (MIDI_OUT, "oscairn-midi:midi_out"));
     let echo = Arc::new(Echo { ports: ports.clone(), frame: AtomicU32::new(u32::MAX), key: AtomicU32::default(), source: AtomicU32::default() });
@@ -224,7 +224,7 @@ fn a_part_slots_ports_are_made_under_their_names_and_go_when_it_closes() {
     // Two device outputs and two part slots: the stream's six channels, slot 0's pair channels 2 and 3.
     let name = "oscairn-parts";
     let ports = Arc::new(PortMidi::default());
-    let backend = JackBackend { name: name.into(), connect: false, system_midi: false, ports: ports.clone(), part_pairs: 2, parts: Arc::default(), order_port: true };
+    let backend = JackBackend { name: name.into(), connect: false, system_midi: SystemMidi::Off, midi_sources: false, sources: Arc::default(), ports: ports.clone(), part_pairs: 2, parts: Arc::default(), order_port: true };
     let sink = Arc::new(Levels { ports: ports.clone(), source: AtomicU32::default() });
     let mut stream = backend.open(&StreamRequest { output_channels: 6, ..Default::default() }, sink.clone()).expect("the client");
     assert_eq!(stream.start(), "");
@@ -277,5 +277,84 @@ fn a_part_slots_ports_are_made_under_their_names_and_go_when_it_closes() {
     stream.open_part(1, &other).unwrap();
     assert!(client.port_by_name(&format!("{name}:c2_l")).is_some(), "another slot, other names");
     assert!(stream.open_part(2, &names).is_err(), "no third slot");
+    drop(stream);
+}
+
+/// RFC jack (draft), `--jack-midi-sources on`: another client's MIDI output is an input of its own; opened, the client
+/// makes a port of its own for it, connected from it, and the source's notes come under that input's number; closed or
+/// gone, the port goes. The client's own ports are never listed as sources.
+#[test]
+fn another_clients_midi_output_is_an_input_of_its_own_while_it_is_open() {
+    if !server() {
+        return;
+    }
+    let name = "oscairn-sources";
+    let ports = Arc::new(PortMidi::default());
+    let backend = JackBackend {
+        name: name.into(),
+        connect: false,
+        system_midi: SystemMidi::UnlessPhysical,
+        midi_sources: true,
+        sources: Arc::default(),
+        ports: ports.clone(),
+        part_pairs: 0,
+        parts: Arc::default(),
+        order_port: false,
+    };
+    let levels = Arc::new(Levels { ports: ports.clone(), source: AtomicU32::default() });
+    let mut stream = backend.open(&StreamRequest { output_channels: 2, ..Default::default() }, levels.clone()).expect("the client");
+    assert_eq!(stream.start(), "");
+    // The test's client, a keyboard: a MIDI output that plays a note each time it is told to.
+    let (probe, _) = Client::new("oscairn-keys", ClientOptions::NO_START_SERVER).unwrap();
+    let mut send = probe.register_port("keys_out", MidiOut::default()).unwrap();
+    let go = Arc::new(AtomicBool::new(false));
+    let g = go.clone();
+    let handler = jack::contrib::ClosureProcessHandler::new(move |_: &Client, scope: &ProcessScope| {
+        if g.swap(false, Relaxed) {
+            send.writer(scope).write(&RawMidi { time: 0, bytes: &[0x90, 64, 90] }).unwrap();
+        }
+        Control::Continue
+    });
+    let probe = probe.activate_async((), handler).unwrap();
+    let listed = |backend: &JackBackend| backend.midi_ports(true).into_iter().find(|p| p.name == "oscairn-keys:keys_out");
+    let mut source = None;
+    until("the keyboard's output listed as a source", || {
+        stream.sync_sources();
+        source = listed(&backend);
+        source.is_some()
+    });
+    let source = source.unwrap();
+    assert!(source.identifier.starts_with("jack:from:"), "{source:?}");
+    assert!(backend.midi_ports(true).iter().all(|p| !p.name.starts_with(&format!("{name}:")) || !p.identifier.starts_with("jack:from:")), "its own ports are not sources");
+    assert!(backend.system_midi(), "a dummy server lists no physical MIDI outputs: the system's ports stay");
+    let port = own_midi_port(&source.identifier).expect("one of the client's own");
+    let k: usize = source.identifier.trim_start_matches("jack:from:").parse().unwrap();
+    assert_eq!(source.identifier, source_identifier(k));
+    let mine = format!("{name}:from_{}", k + 1);
+    let connected = || probe.as_client().port_by_name("oscairn-keys:keys_out").is_some_and(|p| p.is_connected_to(&mine).unwrap_or(false));
+
+    ports.set_source(port, 11); // as the engine opens an input
+    until("its port made and connected from the keyboard", || {
+        stream.sync_sources();
+        connected()
+    });
+    go.store(true, Relaxed);
+    until("the keyboard's note at the engine, under the input's number", || levels.source.load(Relaxed) == 11);
+
+    ports.set_source(port, 0); // closed
+    until("its port gone once the input is closed", || {
+        stream.sync_sources();
+        probe.as_client().port_by_name(&mine).is_none()
+    });
+    ports.set_source(port, 11);
+    until("made again when it opens again", || {
+        stream.sync_sources();
+        connected()
+    });
+    drop(probe); // the keyboard goes
+    until("a source gone is listed no more, its port gone", || {
+        stream.sync_sources();
+        listed(&backend).is_none() && Client::new("oscairn-look", ClientOptions::NO_START_SERVER).is_ok_and(|(c, _)| c.port_by_name(&mine).is_none())
+    });
     drop(stream);
 }

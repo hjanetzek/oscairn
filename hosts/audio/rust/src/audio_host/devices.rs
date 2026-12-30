@@ -9,7 +9,7 @@ use crate::controller_ports::{data_home, write_atomically};
 use crate::cpal_backend::{CpalBackend, CpalMidiInput, CpalMidiOutput, CpalStream};
 use crate::device_selection::{device_candidates, device_fixed, make_stream_request, validate_device_setting, AudioDevice, AudioDevices, AudioSetting, DeviceSettings};
 #[cfg(all(feature = "jack", target_os = "linux"))]
-use crate::jack_backend::{own_midi_port, JackBackend, JackStream};
+use crate::jack_backend::{own_midi_port, JackBackend, JackStream, SystemMidi};
 #[cfg(all(feature = "jack", target_os = "linux"))]
 use crate::port_midi::PortMidi;
 use crate::json::{self, Value};
@@ -133,7 +133,7 @@ impl Backend {
             Backend::System(b) => b.midi_ports(input),
             Backend::Null(b) => b.midi_ports(input),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(b) => [b.midi_ports(input), if b.system_midi { CpalBackend.midi_ports(input) } else { Vec::new() }].concat(),
+            Backend::Jack(b) => [b.midi_ports(input), if b.system_midi() { CpalBackend.midi_ports(input) } else { Vec::new() }].concat(),
         }
     }
     pub(super) fn midi_generation(&self) -> u64 {
@@ -141,7 +141,7 @@ impl Backend {
             Backend::System(b) => b.midi_generation(),
             Backend::Null(b) => b.midi_generation(),
             #[cfg(all(feature = "jack", target_os = "linux"))]
-            Backend::Jack(b) => b.midi_generation() + if b.system_midi { CpalBackend.midi_generation() } else { 0 },
+            Backend::Jack(b) => b.midi_generation() + if b.system_midi() { CpalBackend.midi_generation() } else { 0 },
         }
     }
     /// Whether a port opened is still connected: one unplugged and plugged in again between two looks is not.
@@ -305,7 +305,15 @@ fn jack_backend(config: &AudioConfiguration, player: &Player) -> Backend {
         let ports = player.shared.ports.clone();
         let (part_pairs, parts) = (config.part_pairs, Arc::default());
         let order_port = config.automation_fd >= 0;
-        let jack = JackBackend { name: config.jack_name.clone(), connect: config.jack_connect, system_midi: config.jack_system_midi, ports, part_pairs, parts, order_port };
+        let system_midi = if config.jack_system_midi {
+            SystemMidi::On
+        } else if config.jack_midi_auto {
+            SystemMidi::UnlessPhysical
+        } else {
+            SystemMidi::Off
+        };
+        let (connect, midi_sources, sources) = (config.jack_connect, config.jack_midi_sources, Arc::default());
+        let jack = JackBackend { name: config.jack_name.clone(), connect, system_midi, midi_sources, sources, ports, part_pairs, parts, order_port };
         if jack.available() {
             return Backend::Jack(jack);
         }
@@ -524,6 +532,15 @@ impl Devices {
             None => stream.close_part(slot),
         }
         Ok(midi)
+    }
+
+    /// RFC jack (draft): the JACK MIDI sources brought up to date (`JackStream::sync_sources`), before the MIDI ports are
+    /// looked at; nothing without a JACK stream.
+    pub fn sync_jack_sources(&mut self) {
+        #[cfg(all(feature = "jack", target_os = "linux"))]
+        if let Some((Stream::Jack(stream), _)) = self.stream.as_mut() {
+            stream.sync_sources();
+        }
     }
 
     /// Stops the callbacks: none runs once this returns.

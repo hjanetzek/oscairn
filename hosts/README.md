@@ -387,8 +387,9 @@ checks use it.
 
 `--audio jack` (Linux, built with `OSCAIRN_JACK`; [RFC jack, draft](../docs/rfcs/jack-audio-and-midi.md)) runs
 the engine as one JACK client. Such a build takes JACK too when no `--audio` is given at all (the desktop app starts
-its engine without one), and then also opens the system's MIDI ports beside JACK's unless `--jack-system-midi off`, so
-a keyboard plays as on the system's devices; `--audio system` keeps to the system's devices. The client (`jack_backend.rs`) is named `oscairn` or as `--jack-name` says: exactly that name, so
+its engine without one), and then takes the other JACK clients' MIDI outputs as inputs of their own (below), with the
+system's MIDI ports beside them while the server lists no physical MIDI outputs (a plain jackd without a2jmidid), so a
+keyboard plays as on the system's devices and is there once; `--audio system` keeps to the system's devices. The client (`jack_backend.rs`) is named `oscairn` or as `--jack-name` says: exactly that name, so
 a host that connects by name finds it, and a second engine of the name does not open. Its ports are the stream's
 channels, `in_1`... and `out_1`..., as many as `--audio-inputs` and `--audio-outputs` ask for; input and output play
 in one process callback, at the server's rate and period. A longer period from the server is played in blocks of the
@@ -402,7 +403,10 @@ sends to `midi_out` at the frame it was played at, without the sender thread; no
 controller mappings too. Messages of more than three bytes (SysEx) and MIDI clock are not carried yet. The system's
 MIDI ports are not opened beside them unless `--jack-system-midi on` says so, so a host that owns the devices and feeds
 the engine through JACK (zynthian) does not hear each note twice; Mackie feedback and DrivenByMoss' messages go to the
-system's ports only. A pool of part slots (`--jack-parts N`, 16 by default, 0 to 64) gives parts ports of their own
+system's ports only. With `--jack-midi-sources on` (on where JACK was taken for want of an `--audio`) each other
+client's MIDI output is an input of its own, `jack:from:<k>` named by the source port, at most 32: opened, the client
+makes a port `from_<k+1>` and connects the source to it; closed, or the source gone, the port goes. The list follows
+the server's notices of ports and clients, and a look each second. A pool of part slots (`--jack-parts N`, 16 by default, 0 to 64) gives parts ports of their own
 (`parts.add {jack}`, `parts.jack`): each slot is a stereo output port of the graph (`Part N`, after the device's own
 outputs), and its JACK ports, a MIDI input and two audio outputs, are made under the names asked for when a part takes
 it and removed when it lets go; the process callback takes them, and gives them back before they go, without a lock. A server that goes away is a device
