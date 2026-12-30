@@ -779,12 +779,46 @@ jobs:
           echo "oscairn-test $SHA: $conclusion"
           [ "$conclusion" = success ]
 
+  rebase-check:
+    # The fork hjanetzek/oscairn's rebase candidates (branches ci-*, rebase-dbm's): tools/rebase-check.sh, the parts a
+    # rebase onto upstream breaks first, in minutes, beside arch-test's full run.
+    name: rebase-check (ubuntu-24.04)
+    needs: changes
+    if: github.repository == 'hjanetzek/oscairn' && startsWith(github.ref_name, 'ci-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build's and the tests' packages
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema \
+            libjack-jackd2-dev liblilv-dev lv2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libxkbcommon-dev libinput-dev libudev-dev libgbm-dev xkb-data libegl-dev libegl-mesa0 libgl1-mesa-dri
+      - name: Install Rust (samplepack's pinned release)
+        run: tools/install-rust.sh
+      - name: Restore the crates
+        uses: ./.github/actions/cache-cargo
+        with:
+          phase: restore
+          enabled: ${{ github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
+          name: ci-rebase-check
+      - name: The rebase check
+        run: tools/rebase-check.sh build
+      - name: Save the crates
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/cache-cargo
+        with:
+          phase: save
+          enabled: ${{ github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
+          name: ci-rebase-check
+
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,
     # was cancelled or never ran for another reason. The one name a branch rule requires.
     name: CI result
     if: always()
-    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos, arch-test]
+    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos, arch-test, rebase-check]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed or was skipped
@@ -797,4 +831,4 @@ jobs:
           # skipped is right only for a change that skips the builds, or for a path-gated job whose paths did not change
           # the fork builds and tests on Arch (arch-test), upstream on Ubuntu (build, build-and-test): each skips the other's
           if [ "$GITHUB_REPOSITORY" = hjanetzek/oscairn ]; then other='.["build"], .["build-and-test"]'; else other='.["arch-test"]'; fi
-          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e "del(.[\"ui-rust\"], .[\"daw-formats\"], .[\"standalone-launch\"], .[\"rust-sanitizer\"], .[\"control-rust\"], .[\"windows\"], .[\"https-macos\"], $other) | [.[].result] | index(\"skipped\")" > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi
+          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e "del(.[\"ui-rust\"], .[\"daw-formats\"], .[\"standalone-launch\"], .[\"rust-sanitizer\"], .[\"control-rust\"], .[\"windows\"], .[\"https-macos\"], .[\"rebase-check\"], $other) | [.[].result] | index(\"skipped\")" > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi
