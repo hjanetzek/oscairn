@@ -107,6 +107,9 @@ struct Bound {
     raw: Vec<u8>,
     /// The velocity each played key sounds with, for the pads' lighting.
     velocity: [u8; 128],
+    /// The part each played key's note on went to (0: every part taking the input), so its release does too after the
+    /// selection moved.
+    parts: [u32; 128],
     sysex: VecDeque<Vec<u8>>,
     track_offset: u32,
     unhandled: BTreeSet<String>,
@@ -120,6 +123,34 @@ struct Bound {
     /// The cursor device's page shown, and the part it was chosen for (another part shows its first page).
     page: usize,
     page_part: u32,
+}
+
+impl Bound {
+    fn new(id: u32, input: String, output: String, notes_from: String) -> Bound {
+        Bound {
+            id,
+            input,
+            output,
+            notes_from,
+            failed: None,
+            created: Instant::now(),
+            next: Duration::ZERO,
+            note: NoteInput::default(),
+            held: vec![0; 16 * 128],
+            raw: vec![0; 16 * 128],
+            velocity: [0; 128],
+            parts: [0; 128],
+            sysex: VecDeque::new(),
+            track_offset: 0,
+            unhandled: BTreeSet::new(),
+            pattern: None,
+            grids: Vec::new(),
+            no_drum: false,
+            offsets: BTreeMap::new(),
+            page: 0,
+            page_part: 0,
+        }
+    }
 }
 
 /// What the control thread asks of the library's thread.
@@ -429,28 +460,7 @@ impl Host {
             library.send(ToLibrary::Start { id, uuid: controller.uuid.clone(), dir, usb: usb && self.device_transport });
             eprintln!("oscairn: DrivenByMoss {} {} on {input} (out: {output})", controller.vendor, controller.model);
             let notes_from = if usb { String::new() } else { input.clone() };
-            self.controllers.push(Bound {
-                id,
-                input,
-                output,
-                notes_from,
-                failed: None,
-                created: Instant::now(),
-                next: Duration::ZERO,
-                note: NoteInput::default(),
-                held: vec![0; 16 * 128],
-                raw: vec![0; 16 * 128],
-                velocity: [0; 128],
-                sysex: VecDeque::new(),
-                track_offset: 0,
-                unhandled: BTreeSet::new(),
-                pattern: None,
-                grids: Vec::new(),
-                no_drum: false,
-                offsets: BTreeMap::new(),
-                page: 0,
-                page_part: 0,
-            });
+            self.controllers.push(Bound::new(id, input, output, notes_from));
         }
         if self.controllers.is_empty() {
             self.library = None;
@@ -600,7 +610,7 @@ fn play_input(c: &mut Bound, session: &mut Session, m: [u8; 3]) {
         return; // blocked: plays nothing
     }
     let (to, velocity) = (to as u8, velocity as u8);
-    if session.note_from(true, i32::from(to), f64::from(velocity) / 127.0, i32::from(channel), &c.notes_from).unwrap_or(false) {
+    if note_on(c, session, to, velocity, channel) {
         if let Some(h) = c.held.get_mut(at) {
             *h = to + 1;
         }
@@ -610,12 +620,35 @@ fn play_input(c: &mut Bound, session: &mut Session, m: [u8; 3]) {
     }
 }
 
+/// A controller's note on, as Bitwig plays a controller's notes on the selected track: to the selected part (the
+/// cursor device's, `selected_part`), where it takes notes from the input; else to every part that does. Whether it played.
+fn note_on(c: &mut Bound, session: &mut Session, key: u8, velocity: u8, channel: u8) -> bool {
+    let (k, v, ch, part) = (i32::from(key), f64::from(velocity) / 127.0, i32::from(channel), selected_part(session));
+    let (played, to) = match session.note_to_part(true, k, v, ch, &c.notes_from, part) {
+        Ok(played) if part != 0 => (played, part),
+        _ => (session.note_from(true, k, v, ch, &c.notes_from).unwrap_or(false), 0),
+    };
+    if played {
+        if let Some(p) = c.parts.get_mut(usize::from(key)) {
+            *p = to;
+        }
+    }
+    played
+}
+
 fn release(c: &mut Bound, session: &mut Session, key: u8, channel: u8) {
-    let _ = session.note_from(false, i32::from(key), 0.0, i32::from(channel), &c.notes_from);
+    let part = c.parts.get(usize::from(key)).copied().unwrap_or(0);
+    // To the part its note on went to; one gone meanwhile (removed, or no longer taking notes): to every part.
+    if part == 0 || session.note_to_part(false, i32::from(key), 0.0, i32::from(channel), &c.notes_from, part).is_err() {
+        let _ = session.note_from(false, i32::from(key), 0.0, i32::from(channel), &c.notes_from);
+    }
     let still = c.held.iter().chain(&c.raw).any(|&h| h == key + 1);
     if !still {
         if let Some(v) = c.velocity.get_mut(usize::from(key)) {
             *v = 0;
+        }
+        if let Some(p) = c.parts.get_mut(usize::from(key)) {
+            *p = 0;
         }
     }
 }
@@ -695,10 +728,7 @@ fn carry(c: &mut Bound, library: &Library, session: &mut Session, output: &mut O
                     release(c, session, held - 1, channel);
                 }
             }
-            if kind == 0x90
-                && value > 0
-                && session.note_from(true, i32::from(key), f64::from(value) / 127.0, i32::from(channel), &c.notes_from).unwrap_or(false)
-            {
+            if kind == 0x90 && value > 0 && note_on(c, session, key, value, channel) {
                 if let Some(h) = c.raw.get_mut(at) {
                     *h = key + 1;
                 }
@@ -979,6 +1009,37 @@ mod tests {
         assert_eq!(absolute(&rest, d, 1.0, 1.0), Some(("pan", Some(0.75))), "right, a quarter back: {rest}");
         let (rest, v) = legacy(Cmd::ChannelVolume { ch, op: ValueOp::Set(0.3) });
         assert_eq!(absolute(&rest, v, 0.5, 0.0), Some(("volume", Some(0.3))), "absolute as it was: {rest}");
+    }
+
+    #[test]
+    fn a_controllers_notes_play_the_selected_part_and_their_release_follows_them() {
+        use crate::session::{ControlView, InputKind, PartInput};
+        let Some(path) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else { return };
+        let mut session = Session::new(48000.0, 256).expect("session");
+        let synth_part = |session: &mut Session, name: &str| {
+            let node = session.add(name, &path, "").expect("the synth");
+            let part = session.add_part(name, PartInput::default(), None).expect("part");
+            session.insert_into_part(part, 0, node, Default::default()).expect("in the part");
+            part
+        };
+        let (a, b) = (synth_part(&mut session, "A"), synth_part(&mut session, "B"));
+        let bus = session.add_part("Bus", PartInput { kind: InputKind::Bus, ..PartInput::default() }, None).expect("bus");
+        session.commit().expect("commit");
+        let select = |session: &mut Session, part: u32| session.set_control_view(ControlView { part: Some(part), ..Default::default() }).expect("selected");
+        let mut c = Bound::new(1, "usb:17cc:1500".into(), String::new(), String::new()); // as the built-in keys
+        select(&mut session, b);
+        assert!(note_on(&mut c, &mut session, 60, 100, 0), "played");
+        assert_eq!(c.parts[60], b, "to the selected part alone");
+        select(&mut session, a);
+        release(&mut c, &mut session, 60, 0);
+        assert_eq!((c.parts[60], c.velocity[60]), (0, 0), "released where it went, though A is selected now");
+        assert!(note_on(&mut c, &mut session, 62, 100, 0));
+        assert_eq!(c.parts[62], a, "the selection moved: A");
+        release(&mut c, &mut session, 62, 0);
+        select(&mut session, bus);
+        assert!(note_on(&mut c, &mut session, 64, 100, 0));
+        assert_eq!(c.parts[64], 0, "a bus takes no notes: every part taking the input plays it");
+        release(&mut c, &mut session, 64, 0);
     }
 
     #[test]
