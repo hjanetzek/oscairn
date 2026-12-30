@@ -386,7 +386,9 @@ attaches to an engine playing a real device. The `desktop-rust-ui` test and scri
 checks use it.
 
 `--audio jack` (Linux, built with `OSCAIRN_JACK`; [RFC jack, draft](../docs/rfcs/jack-audio-and-midi.md)) runs
-the engine as one JACK client (`jack_backend.rs`), named `oscairn` or as `--jack-name` says: exactly that name, so
+the engine as one JACK client. Such a build takes JACK too when no `--audio` is given at all (the desktop app starts
+its engine without one), and then also opens the system's MIDI ports beside JACK's unless `--jack-system-midi off`, so
+a keyboard plays as on the system's devices; `--audio system` keeps to the system's devices. The client (`jack_backend.rs`) is named `oscairn` or as `--jack-name` says: exactly that name, so
 a host that connects by name finds it, and a second engine of the name does not open. Its ports are the stream's
 channels, `in_1`... and `out_1`..., as many as `--audio-inputs` and `--audio-outputs` ask for; input and output play
 in one process callback, at the server's rate and period. A longer period from the server is played in blocks of the

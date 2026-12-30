@@ -204,7 +204,9 @@ impl AudioConfiguration {
             "--audio" => match value {
                 "null" => (self.null_device, self.jack) = (true, false),
                 "jack" if cfg!(feature = "jack") => (self.null_device, self.jack) = (false, true),
-                _ if cfg!(feature = "jack") => return Err(ConfigError::Invalid("--audio takes null or jack")),
+                // RFC jack (draft): the system's devices, where a JACK build would take a JACK server that answers.
+                "system" if cfg!(feature = "jack") => (self.null_device, self.jack) = (false, false),
+                _ if cfg!(feature = "jack") => return Err(ConfigError::Invalid("--audio takes null, jack or system")),
                 _ => return Err(ConfigError::Invalid("--audio takes null")),
             },
             "--jack-name" if cfg!(feature = "jack") => {
