@@ -117,7 +117,8 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     needs: [changes, choose-macos-runner]
-    if: needs.changes.outputs.build == 'true'
+    # The fork hjanetzek/oscairn builds and tests on Arch instead (arch-test below); build-and-test follows this job.
+    if: needs.changes.outputs.build == 'true' && github.repository != 'hjanetzek/oscairn'
     strategy:
       fail-fast: false
       matrix:
@@ -740,12 +741,50 @@ jobs:
       - name: Test fetching over HTTPS
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^engine-shell-repository-web$'
 
+  arch-test:
+    # The fork hjanetzek/oscairn only (RFC jack, draft): the build and the tests of build and build-and-test, on Arch with
+    # the dev branch's own options (LV2, JACK, DrivenByMoss), run by hjanetzek/arch-builds' oscairn-test.yml in its
+    # containers; this job asks for the commit and waits on that run, found by its title "oscairn-test <SHA>".
+    name: arch-test (x86_64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && github.repository == 'hjanetzek/oscairn'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Ask arch-builds to build and test the commit, and wait for its run
+        env:
+          GH_TOKEN: ${{ secrets.ARCH_DISPATCH_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::the secret ARCH_DISPATCH_TOKEN is not set"; exit 1; }
+          asked=$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ)
+          jq -n --arg ref "$SHA" --arg repo "$GITHUB_REPOSITORY" '{event_type: "oscairn-test", client_payload: {ref: $ref, repo: $repo}}' |
+            gh api --method POST repos/hjanetzek/arch-builds/dispatches --input -
+          run=""
+          for _ in $(seq 60); do # its run appears within minutes
+            run=$(gh api "repos/hjanetzek/arch-builds/actions/workflows/oscairn-test.yml/runs?per_page=20&created=>$asked" \
+              --jq "[.workflow_runs[] | select(.display_title == \"oscairn-test $SHA\")][0].id // empty")
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          [ -n "$run" ] || { echo "::error::no oscairn-test run for $SHA appeared in hjanetzek/arch-builds"; exit 1; }
+          echo "arch-builds run: https://github.com/hjanetzek/arch-builds/actions/runs/$run"
+          while :; do
+            read -r status conclusion < <(gh api "repos/hjanetzek/arch-builds/actions/runs/$run" --jq '"\(.status) \(.conclusion // "-")"')
+            [ "$status" = completed ] && break
+            sleep 60
+          done
+          gh api "repos/hjanetzek/arch-builds/actions/runs/$run/jobs?per_page=50" --jq '.jobs[] | "\(.conclusion // .status)\t\(.name)"'
+          echo "oscairn-test $SHA: $conclusion"
+          [ "$conclusion" = success ]
+
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,
     # was cancelled or never ran for another reason. The one name a branch rule requires.
     name: CI result
     if: always()
-    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos]
+    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos, arch-test]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed or was skipped
@@ -756,4 +795,6 @@ jobs:
           echo "$NEEDS" | grep '"result"'
           if echo "$NEEDS" | grep -q '"result": "\(failure\|cancelled\)"'; then echo "a job failed or was cancelled" >&2; exit 1; fi
           # skipped is right only for a change that skips the builds, or for a path-gated job whose paths did not change
-          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e 'del(.["ui-rust"], .["daw-formats"], .["standalone-launch"], .["rust-sanitizer"], .["control-rust"], .["windows"], .["https-macos"]) | [.[].result] | index("skipped")' > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi
+          # the fork builds and tests on Arch (arch-test), upstream on Ubuntu (build, build-and-test): each skips the other's
+          if [ "$GITHUB_REPOSITORY" = hjanetzek/oscairn ]; then other='.["build"], .["build-and-test"]'; else other='.["arch-test"]'; fi
+          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e "del(.[\"ui-rust\"], .[\"daw-formats\"], .[\"standalone-launch\"], .[\"rust-sanitizer\"], .[\"control-rust\"], .[\"windows\"], .[\"https-macos\"], $other) | [.[].result] | index(\"skipped\")" > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi
