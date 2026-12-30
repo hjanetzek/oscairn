@@ -686,7 +686,7 @@ jobs:
       - name: Clippy (the Rust engine shell and its audio host, with the devices the core workspace's step leaves out)
         run: |
           cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path core/Cargo.toml -p oscairn-engine-host --features roland-fantom0,usb-gadget -- -D warnings
-          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0,usb-gadget -- -D warnings
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0,usb-gadget,jack -- -D warnings # jack: audio-rust's tests take it on Linux, offline
       - name: Test
         run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|plugin-clap)'
       - name: Trust a test authority
