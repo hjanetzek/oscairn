@@ -30,7 +30,7 @@ pub mod sequencer;
 
 /// The commit of drivenbymoss-rust this crate is pinned to (`Cargo.toml`'s `rev`): its recorded
 /// sessions are the ones the replay test plays (tests/drivenbymoss_replay.rs).
-pub const LIBRARY_COMMIT: &str = "418a57cb6af59c7a320e5d7d77ee96dbbeb7c1ef";
+pub const LIBRARY_COMMIT: &str = "51ad48a7d3010a6f87e9569224a95f82e19180a7";
 
 /// How often an instance is ticked, in milliseconds: the library's device update rate, as the
 /// Bitwig host ticks it.
