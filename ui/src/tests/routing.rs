@@ -120,12 +120,13 @@ fn menu_of(r: &mut Routing, s: &Screen) -> crate::menu::Menu {
     crate::menu::Menu::open(&s.ui, &title, items)
 }
 
-// The page draws what the layout has: a box per plugin and end, a part box with its chips (collapsed), the wires
-// that cross parts, the control's pill and its lines; nothing is chosen, so everything is bright.
+// The page draws what the layout has: a box per plugin and end, a part box with its chips (collapsed), visible
+// color-coded ports on every box, the wires that cross parts; Mod is off by default (hiding control pills and
+// control lines until toggled on); nothing is chosen, so everything is bright.
 #[test]
 fn the_page_draws_boxes_wires_chips_and_control_lines() {
     let mut s = Screen::sized(1280, 720);
-    let r = routing_screen(&mut s, &graph());
+    let mut r = routing_screen(&mut s, &graph());
     let state = s.ui.global::<RoutingState>();
     assert_eq!(boxes(&s.ui), ["Keys & MIDI", "Line in", "Keys", "Bass", "Reverb", "Master FX", "LFO", "Main out"]);
     let keys = state.get_boxes().iter().find(|b| b.name == "Keys").unwrap();
@@ -134,19 +135,30 @@ fn the_page_draws_boxes_wires_chips_and_control_lines() {
     assert_eq!(state.get_boxes().iter().find(|b| b.name == "Reverb").unwrap().detail.as_str(), "bus");
     assert!(!state.get_boxes().iter().any(|b| b.name == "Master FX" && b.badge), "a loose plugin has no badge: only a part's plugin wired by hand");
     assert_eq!(state.get_frames().row_count(), 0, "collapsed: no frames");
-    assert_eq!(names(state.get_controls()), ["Wobble"]);
+    // Mod is off by default: control pills and control links are hidden.
+    assert!(names(state.get_controls()).is_empty(), "Mod off by default hides control pills");
+    assert_eq!(state.get_links().row_count(), 0, "Mod off by default hides control links");
     assert!(state.get_wires().row_count() >= 6);
-    assert_eq!(state.get_links().row_count(), 3, "the LFO's lane to a parameter, to its control and the control to the plugin it drives");
+    assert!(state.get_ports().row_count() >= 10, "visible ports on every box");
     let w = state.get_wires().row_data(0).unwrap();
     assert!(w.commands.starts_with("M "));
     assert!(w.alpha > 0.5 && w.width > 0.);
     assert!(state.get_scale() > 0.3 && state.get_scale() <= 1.);
-    assert_eq!(r.bar_tools().iter().map(|t| (t.label.to_string(), t.on)).collect::<Vec<_>>(), [("+ Plugin".into(), false), ("Parts collapsed".into(), true), ("Meters".into(), false)]);
+    assert_eq!(r.bar_tools().iter().map(|t| (t.label.to_string(), t.on)).collect::<Vec<_>>(), [("+ Plugin".into(), false), ("Collapse".into(), true), ("Meters".into(), false), ("Mod".into(), false)]);
     assert!(panel(&s.ui).is_empty(), "no placeholder panel when nothing is selected");
+    // Toggling Mod on reveals control pills and control lines; toggling off hides them again.
+    r.tap_tool(3);
+    assert!(r.bar_tools()[3].on, "Mod toggled on");
+    assert_eq!(names(state.get_controls()), ["Wobble"]);
+    assert_eq!(state.get_links().row_count(), 3, "the LFO's lane to a parameter, to its control and the control to the plugin it drives");
+    r.tap_tool(3);
+    assert!(!r.bar_tools()[3].on, "Mod toggled off");
+    assert!(names(state.get_controls()).is_empty());
+    assert_eq!(state.get_links().row_count(), 0);
 }
 
-// Choosing a plugin (a tap, or a press on the cursor) shows its panel and keeps what its wires reach bright, the
-// rest faint; a second tap lets go; a part is chosen the same way and shows Open part and Expand.
+// Choosing a plugin (a tap, or a press on the cursor) shows its slim single-row action bar and keeps what its wires
+// reach bright, the rest faint; a second tap lets go; a part is chosen the same way and shows Open part, Expand, Connect.
 #[test]
 fn choosing_a_plugin_or_a_part_shows_its_panel_and_dims_the_rest() {
     let mut s = Screen::sized(1280, 720);
@@ -158,27 +170,24 @@ fn choosing_a_plugin_or_a_part_shows_its_panel_and_dims_the_rest() {
     assert!(get("Master FX").chosen && get("Master FX").bright);
     assert!(get("Keys").bright && get("Bass").bright && get("Main out").bright && get("Line in").bright, "what its wires reach");
     assert!(!get("Reverb").bright && !get("LFO").bright, "what they do not");
-    assert_eq!(panel(&ui)[0], ("Master FX".to_string(), vec!["Connect audio to...".into(), "Turn off".into(), "Remove".into()]));
-    let titles: Vec<_> = panel(&ui).into_iter().filter(|r| r.1.is_empty()).map(|r| r.0).collect();
-    assert_eq!(titles, ["Main · mixed from 3 sources"]);
+    assert_eq!(panel(&ui), [("Master FX".to_string(), vec!["Connect".into(), "Turn off".into(), "Remove".into()])], "slim single-row action bar without incoming wire rows");
     // The wires that do not touch it are faint.
     let faint = state.get_wires().iter().filter(|w| w.alpha < 0.2).count();
     assert!(faint >= 2 && faint < state.get_wires().row_count());
     r.tap(1, at(&ui, "Master FX"));
     assert!(!get("Master FX").chosen && get("Reverb").bright, "a second tap lets go");
-    // A part: Open part and Expand; the rest of the parts' wires faint.
+    // A part: Open part, Expand, Connect; the rest of the parts' wires faint.
     r.tap(1, at(&ui, "Keys"));
     assert!(get("Keys").chosen);
-    assert_eq!(panel(&ui), [("Keys".to_string(), vec!["Open part".to_string(), "Expand".to_string()])]);
+    assert_eq!(panel(&ui), [("Keys".to_string(), vec!["Open part".to_string(), "Expand".to_string(), "Connect".to_string()])]);
     assert_eq!(press_cell(&mut r, &ui, "Keys", "Open part"), Outcome::OpenPart(10));
-    // The end: the keys and MIDI have notes only, an input of audio has audio.
+    // The ends: Keys & MIDI and Line in have Connect; Main out has Connect too.
     r.tap(1, at(&ui, "Keys & MIDI"));
-    assert_eq!(panel(&ui)[0].1, ["Connect notes to...", "Keyboard"].map(String::from).to_vec().into_iter().filter(|c| c != "Keyboard").collect::<Vec<_>>());
+    assert_eq!(panel(&ui)[0].1, ["Connect"]);
     r.tap(1, at(&ui, "Line in"));
-    assert_eq!(panel(&ui)[0].1, ["Connect audio to..."]);
-    // The output lists what feeds it, a row of its own for each source.
+    assert_eq!(panel(&ui)[0].1, ["Connect"]);
     r.tap(1, at(&ui, "Main out"));
-    assert_eq!(panel(&ui)[0], ("Main out".to_string(), vec![]));
+    assert_eq!(panel(&ui), [("Main out".to_string(), vec!["Connect".into()])]);
 }
 
 // The cursor goes over the boxes with the left knob and the dial, to the panel's cells with the right knob, and the
@@ -196,8 +205,18 @@ fn the_cursor_moves_over_boxes_and_the_panel() {
         mv(&mut r, Some(0), 1);
         seen.push(cursor(&ui).unwrap());
     }
-    assert!(seen.contains(&"Main out".to_string()) && seen.contains(&"control Wobble".to_string()), "all of them: {seen:?}");
+    assert!(seen.contains(&"Main out".to_string()) && !seen.contains(&"control Wobble".to_string()), "Mod off skips control pills: {seen:?}");
     assert_eq!(seen.last().unwrap(), "Main out", "held at the last place: the rightmost column");
+    // With Mod on, control pills are also in the canvas cursor order.
+    r.tap_tool(3);
+    mv(&mut r, Some(0), -20);
+    let mut seen_mod = vec![];
+    for _ in 0..10 {
+        mv(&mut r, Some(0), 1);
+        seen_mod.push(cursor(&ui).unwrap());
+    }
+    assert!(seen_mod.contains(&"control Wobble".to_string()), "Mod on includes control pills: {seen_mod:?}");
+    r.tap_tool(3);
     mv(&mut r, Some(0), -20);
     assert_eq!(cursor(&ui).as_deref(), Some("Keys & MIDI"));
     // Right across the columns: the nearest box in the next one.
@@ -336,7 +355,7 @@ fn zoom_holds_the_views_center() {
     assert!((after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5, "the center place held: {before:?} -> {after:?}");
 }
 
-// The zoom bar floats over the canvas's top-right, outside the scrolling view; nothing a touch could want is hidden
+// The zoom bar floats over the canvas's bottom-right, outside the scrolling view; nothing a touch could want is hidden
 // under it, so no drawn box's rectangle sits under the bar at the fit view (the whole graph visible, pan 0).
 #[test]
 fn the_zoom_bar_covers_no_box_at_fit() {
@@ -346,104 +365,110 @@ fn the_zoom_bar_covers_no_box_at_fit() {
     let state = ui.global::<RoutingState>();
     r.zoom_press(2); // Fit: the whole graph visible, centered, pan 0
     let t = ui.global::<crate::Theme>();
-    let bar_w = 3. * f64::from(t.get_touch()) + 2. * f64::from(t.get_gap()); // three buttons and the gaps between
+    let bar_w = 3. * f64::from(t.get_touch()) + f64::from(t.get_gap()); // linked +/- pill + gap + Fit
     let touch = f64::from(t.get_touch());
+    let pad = f64::from(t.get_pad_narrow());
     let (cx, cy) = (f64::from(state.get_canvas_x()), f64::from(state.get_canvas_y()));
     let cw = f64::from(state.get_canvas_width());
-    let bx = cx + cw - bar_w; // on a canvas wider than the bar it sits at the right edge
+    let bx = cx + cw - bar_w - pad; // top-right of canvas with pad-narrow inset
+    let by = cy + pad;
     for b in state.get_boxes().iter() {
         let (x0, y0) = (cx + f64::from(b.x), cy + f64::from(b.y));
         let (x1, y1) = (x0 + f64::from(b.w), y0 + f64::from(b.h));
-        let under = x0 < bx + bar_w && x1 > bx && y0 < cy + touch && y1 > cy;
-        assert!(!under, "{} sits under the zoom bar ({x0},{y0} to {x1},{y1}; bar at {bx} to {})", b.name, bx + bar_w);
+        let under = x0 < bx + bar_w && x1 > bx && y0 < by + touch && y1 > by;
+        assert!(!under, "{} sits under the zoom bar ({x0},{y0} to {x1},{y1}; bar at {bx},{by} to {},{})", b.name, bx + bar_w, by + touch);
     }
 }
 
-// Connect audio to... lists every node that takes audio, the output once (and not for notes), by part; choosing one is
-// `graph.connect` and a commit; notes likewise for what takes notes; nothing takes it, a disabled line says so.
+// Direct wiring via tap/encoder-to-wire: Connect (or tapping a port) highlights compatible target ports on the
+// canvas; confirming or tapping a highlighted target port connects via `graph.connect` + `graph.commit`; Cancel/Esc
+// exits wiring mode cleanly without leaving Routing.
 #[test]
 fn the_connect_menus_list_what_takes_the_kind_and_connect() {
     let mut s = Screen::sized(1280, 720);
     let mut r = routing_screen(&mut s, &graph());
     let ui = s.ui.clone_strong();
+    let state = ui.global::<RoutingState>();
+    // Trigger Connect on Master FX (audio output port): compatible audio input ports highlight.
     r.tap(1, at(&ui, "Master FX"));
-    assert_eq!(press_cell(&mut r, &ui, "Master FX", "Connect audio to..."), Outcome::Stay);
-    let mut m = menu_of(&mut r, &s);
-    assert_eq!(m.labels().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Chorus · Keys", "Hall · Reverb", "Main output"], "what takes audio, the output once, not itself");
+    assert_eq!(press_cell(&mut r, &ui, "Master FX", "Connect"), Outcome::Stay);
+    assert!(state.get_ports().iter().any(|p| p.target), "compatible audio input ports highlighted");
+    assert!(state.get_ports().iter().any(|p| p.cursor), "encoder cursor placed on first compatible target port");
+    // Cancel exits wiring mode cleanly without leaving Routing.
+    assert_eq!(r.act(Action::Cancel(None)), Outcome::Stay);
+    assert!(!state.get_ports().iter().any(|p| p.target), "Cancel cleared wiring mode");
+    // Tap-to-wire: tap Master FX output port, then tap Reverb (collapsed bus part) audio input port -> connects!
+    let master_out = r.port_index(8, false, false).expect("Master FX audio output port");
+    let reverb_in = r.part_port_index(12, true, false).expect("Reverb collapsed audio input port");
+    r.tap_port(master_out as i32);
+    assert!(state.get_ports().row_data(reverb_in).unwrap().target, "Reverb input highlighted as compatible");
     let _ = std::mem::take(&mut r.out);
-    choose(&mut m, &mut r, &["Hall · Reverb"]);
+    r.tap_port(reverb_in as i32);
     let sent = std::mem::take(&mut r.out);
     assert_eq!(sent.iter().map(|o| o.1).collect::<Vec<_>>(), ["graph.connect", "graph.commit"]);
     assert_eq!(sent[0].2, json!({"kind": "audio", "from": 8, "to": 4}));
-    // Notes from the keys: what has a note input.
-    r.tap(1, at(&ui, "Keys & MIDI"));
-    press_cell(&mut r, &ui, "Keys & MIDI", "Connect notes to...");
-    let mut m = menu_of(&mut r, &s);
-    assert_eq!(m.labels().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Rhodes · Keys", "Bass · Bass"]);
-    choose(&mut m, &mut r, &["Bass · Bass"]);
+    // Notes tap-to-wire: remove existing Keys -> Bass note wires first so Bass is not already connected,
+    // then tap Keys & MIDI output port -> Bass collapsed part entry Notes port -> connects!
+    let mut g_no_bass_notes = graph();
+    g_no_bass_notes["wires"].as_array_mut().unwrap().retain(|w| !(w["kind"] == "notes" && w["from"] == INPUT && w["to"] == 3));
+    r.graph(&g_no_bass_notes);
+    let keys_out = r.port_index(INPUT, false, true).expect("Keys & MIDI notes output port");
+    let bass_notes_in = r.part_port_index(11, true, true).expect("Bass collapsed notes input port");
+    let reverb_in = r.part_port_index(12, true, false).expect("Reverb collapsed audio input port");
+    r.tap_port(keys_out as i32);
+    assert!(state.get_ports().row_data(bass_notes_in).unwrap().target, "Bass notes input highlighted");
+    assert!(!state.get_ports().row_data(reverb_in).unwrap().target, "audio input NOT highlighted for notes source");
+    r.tap_port(bass_notes_in as i32);
     assert_eq!(edits(&mut r), [("graph.connect", json!({"kind": "notes", "from": INPUT, "to": 3}))]);
-    // Nothing takes notes from a plugin with no note input to send to... an output has no connect button at all.
-    r.tap(1, at(&ui, "Main out"));
-    assert!(panel(&ui)[0].1.is_empty());
 }
 
-// Each source into an input has a row: On, its level (a slider the dial changes a fortieth a click), M and S, and
-// Disconnect where the wire was drawn by hand; a lane's or split's wire is set in its lane (the slider is off); a
-// note wire from the keys has its channel. Every change commits.
+// Clicking a wire on the canvas selects it (highlights in accent) and opens the slim single-row wire context bar
+// with Source -> Dest, Level slider, Channels, On, M, S, + Insert Plugin, and Disconnect (for user wires).
 #[test]
 fn each_source_has_its_mix_a_channel_and_a_disconnect() {
     let mut s = Screen::sized(1280, 900);
     let mut r = routing_screen(&mut s, &graph());
     let ui = s.ui.clone_strong();
-    r.tap(1, at(&ui, "Master FX"));
+    let state = ui.global::<RoutingState>();
+    // Click user audio wire 9 (Line in -> Master FX).
+    let (wx, wy) = r.wire_point(9).expect("wire 9 midpoint");
+    r.canvas_tapped(wx, wy);
+    let accent = ui.global::<crate::Theme>().get_accent();
+    assert!(state.get_wires().iter().any(|w| w.color == accent), "selected wire highlighted in accent");
     let rows = panel(&ui);
-    assert!(rows.iter().any(|r| r.0 == "Chorus (Keys) · part" && r.1 == ["On", "", "M", "S"]), "{rows:?}");
-    assert!(rows.iter().any(|r| r.0 == "Audio in" && r.1 == ["On", "", "M", "S", "Disconnect"]), "a wire drawn by hand can be taken away");
-    // The slider of the hand-drawn wire: touch sets it, the dial steps it.
-    let row_of = |ui: &Shell, text: &str| ui.global::<RoutingState>().get_panel().iter().position(|r| r.text.as_str() == text).unwrap() as i32;
-    let audio = row_of(&ui, "Audio in");
+    assert_eq!(rows.len(), 1, "slim single-row wire context bar: {rows:?}");
+    assert_eq!(rows[0].0, "Line in → Master FX");
+    assert_eq!(rows[0].1, ["", "Ch 1–2", "On", "M", "S", "+ Insert Plugin", "Disconnect"]);
+    // Touch level slider on wire 9.
     let _ = std::mem::take(&mut r.out);
-    r.level(audio, 1, 0.5);
+    r.level(0, 0, 0.5);
     let sent = std::mem::take(&mut r.out);
     assert_eq!(sent.iter().map(|o| o.1).collect::<Vec<_>>(), ["wires.mix", "graph.commit"]);
     assert_eq!(sent[0].2, json!({"wire": 9, "level": 0.5, "pan": 0.0, "mute": false, "solo": false}));
+    // Dial steps level slider by 0.025 per click.
     let _ = std::mem::take(&mut r.out);
     r.act(Action::Move { pane: Some(1), by: 1 });
-    let mut found = false;
-    for _ in 0..12 {
-        if cursor(&ui).is_some_and(|c| c.starts_with("panel")) && ui.global::<RoutingState>().get_panel().iter().any(|row| row.cells.iter().any(|c| c.kind == 2 && c.cursor)) {
-            found = true;
-            break;
-        }
-        r.act(Action::Move { pane: Some(1), by: 1 });
-    }
-    assert!(found, "the cursor reached a level slider");
     r.act(Action::Confirm(None));
-    assert!(ui.global::<RoutingState>().get_panel().iter().any(|row| row.cells.iter().any(|c| c.editing)), "being changed");
+    assert!(state.get_panel().row_data(0).unwrap().cells.row_data(0).unwrap().editing);
     r.act(Action::Move { pane: None, by: -2 });
-    let sent = edits(&mut r);
-    assert_eq!(sent, [("wires.mix", json!({"wire": 3, "level": 0.95, "pan": 0.0, "mute": false, "solo": false}))], "two clicks of a fortieth down from full");
+    assert_eq!(edits(&mut r), [("wires.mix", json!({"wire": 9, "level": 0.45, "pan": 0.0, "mute": false, "solo": false}))]);
     r.act(Action::Cancel(None));
-    // M, S and On on the first source (a part's wire: set in its lane, but the buttons are there).
-    let chorus = row_of(&ui, "Chorus (Keys) · part");
-    r.tap_cell(chorus, 2);
-    assert_eq!(edits(&mut r), [("wires.mix", json!({"wire": 3, "level": 0.95, "pan": 0.0, "mute": true, "solo": false}))]);
-    r.tap_cell(chorus, 3);
+    // M, S, On, Disconnect on wire 9.
+    r.tap_cell(0, 3);
+    assert_eq!(edits(&mut r), [("wires.mix", json!({"wire": 9, "level": 0.45, "pan": 0.0, "mute": true, "solo": false}))]);
+    r.tap_cell(0, 4);
     assert_eq!(edits(&mut r)[0].1["solo"], json!(true));
-    r.tap_cell(chorus, 0);
-    assert_eq!(edits(&mut r), [("wires.enable", json!({"wire": 3, "enabled": false}))]);
-    r.tap_cell(audio, 4);
+    r.tap_cell(0, 2);
+    assert_eq!(edits(&mut r), [("wires.enable", json!({"wire": 9, "enabled": false}))]);
+    r.tap_cell(0, 6);
     assert_eq!(edits(&mut r), [("wires.disconnect", json!({"wire": 9}))]);
-    // A note wire from the keys: its channel, any, then 1 to 16 by the dial; a tap steps it round.
-    r.tap_chevron(1, at(&ui, "Bass")); // the Bass part open: its synth is a box
-    r.tap(1, at(&ui, "Bass"));
-    let rows = panel(&ui);
-    let notes = rows.iter().find(|r| r.0 == "Keys & MIDI").unwrap();
-    assert_eq!(notes.1, ["On", "Wire channel: any", "Disconnect"], "{rows:?}");
-    let note_row = row_of(&ui, "Keys & MIDI");
-    r.tap_cell(note_row, 1);
+    // Click user note wire 30 (Keys & MIDI -> Bass): shows Wire channel, On, + Insert Plugin, Disconnect.
+    let (nx, ny) = r.wire_point(30).expect("note wire 30 midpoint");
+    r.canvas_tapped(nx, ny);
+    assert_eq!(panel(&ui), [("Keys & MIDI → Bass".to_string(), vec!["Wire channel: any".into(), "On".into(), "+ Insert Plugin".into(), "Disconnect".into()])]);
+    r.tap_cell(0, 0);
     assert_eq!(edits(&mut r), [("wires.zones", json!({"wire": 30, "zones": [{"keys": [0, 127], "velocities": [0, 1], "channels": 1, "transpose": 0, "curve": 1, "fixedVelocity": 0}]}))]);
-    assert_eq!(panel(&ui).iter().find(|r| r.0 == "Keys & MIDI").unwrap().1[1], "Wire channel: 1");
+    assert_eq!(panel(&ui)[0].1[0], "Wire channel: 1");
 }
 
 // A plugin outside the parts can be turned off, and removed (its wires reconnected); a part's plugin is opened in
@@ -459,7 +484,7 @@ fn a_plugin_is_turned_off_removed_or_opened_in_its_part() {
     let mut g = graph();
     g["nodes"][4]["enabled"] = json!(false);
     r.graph(&g);
-    assert_eq!(panel(&ui)[0].1, ["Connect audio to...", "Turn on", "Remove"]);
+    assert_eq!(panel(&ui)[0].1, ["Connect", "Turn on", "Remove"]);
     assert!(s.ui.global::<RoutingState>().get_boxes().iter().find(|b| b.name == "Master FX").unwrap().off);
     press_cell(&mut r, &ui, "Master FX", "Turn on");
     assert_eq!(edits(&mut r), [("graph.enable", json!({"node": 8, "enabled": true}))]);
@@ -474,7 +499,7 @@ fn a_plugin_is_turned_off_removed_or_opened_in_its_part() {
     r.tap_tool(1);
     r.graph(&g);
     r.tap(1, at(&ui, "Chorus"));
-    assert_eq!(panel(&ui)[0], ("Chorus  ·  Keys".to_string(), vec!["Edit".to_string(), "Connect audio to...".into(), "Turn off".into(), "Part settings".into()]));
+    assert_eq!(panel(&ui)[0], ("Chorus  ·  Keys".to_string(), vec!["Edit".to_string(), "Connect".into(), "Turn off".into(), "Part settings".into()]));
     assert_eq!(press_cell(&mut r, &ui, "Chorus  ·  Keys", "Edit"), Outcome::EditNode(10, 2));
     assert_eq!(press_cell(&mut r, &ui, "Chorus  ·  Keys", "Part settings"), Outcome::OpenPart(10));
     r.tap_tool(1); // as it was
@@ -963,21 +988,21 @@ fn routing_opens_from_the_parts_list_and_its_actions_reach_the_engine() {
     assert_eq!((tools.row_data(2).unwrap().label.as_str(), tools.row_data(2).unwrap().enabled), ("Routing", true), "the button is on");
     ui.global::<PartsState>().invoke_tool(2);
     assert_eq!((ui.get_screen(), title(&ui)), (12, "Parts › Routing".to_string()));
-    assert_eq!(ui.global::<crate::Bar>().get_actions().iter().map(|a| a.label.to_string()).collect::<Vec<_>>(), ["+ Plugin", "Parts collapsed", "Meters", "Undo Volume of Keys", "Redo", "Save", "Play", "Record", "Capture"], "the screen's own actions first");
+    assert_eq!(ui.global::<crate::Bar>().get_actions().iter().map(|a| a.label.to_string()).collect::<Vec<_>>(), ["+ Plugin", "Collapse", "Meters", "Mod", "Undo Volume of Keys", "Redo", "Save", "Play", "Record", "Capture"], "the screen's own actions first");
     // The graph is asked and drawn; nothing is chosen.
     want(&mut f, "graph.get", &none, &shared);
     f.screen.frame();
     assert!(boxes(&ui).contains(&"Master FX".to_string()));
     assert!(panel(&ui).is_empty());
-    // A press with the cursor chooses a plugin and a connect reaches the engine (menus over the page take the keys).
+    // A press chooses a plugin and Connect enters encoder wiring-target mode; Confirm connects to the highlighted target!
     ui.global::<RoutingState>().invoke_tapped(1, at(&ui, "Master FX"));
     assert_eq!(panel(&ui)[0].0, "Master FX");
     ui.global::<RoutingState>().invoke_panel_press(0, 0);
-    assert!(ui.global::<MenuState>().get_open(), "Connect audio to... is a menu over the page");
-    crate::shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<RoutingState>().get_ports().iter().any(|p| p.target), "Connect enters wiring-target mode");
     crate::shell::act(Action::Confirm(None));
     let r = want(&mut f, "graph.connect", &none, &shared);
-    assert_eq!(r["params"], json!({"kind": "audio", "from": 8, "to": 4}));
+    assert_eq!(r["params"]["kind"], json!("audio"));
+    assert_eq!(r["params"]["from"], json!(8));
     let r = want(&mut f, "graph.commit", &none, &shared);
     f.reply(&r, json!({"result": {"accepted": true}}));
     // Meters on: the wires' peaks are asked on a timer, off: no more.
@@ -1001,20 +1026,21 @@ fn routing_opens_from_the_parts_list_and_its_actions_reach_the_engine() {
     assert_eq!(panel(&ui)[0].0, "Master FX");
     // Open part: a part's box chosen, Open part, its PART page; Cancel there goes back here.
     ui.global::<RoutingState>().invoke_tapped(1, at(&ui, "Keys"));
-    assert_eq!(panel(&ui)[0].1, ["Open part", "Expand"]);
+    assert_eq!(panel(&ui)[0].1, ["Open part", "Expand", "Connect"]);
     ui.global::<RoutingState>().invoke_panel_press(0, 0);
     assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()));
     crate::shell::act(Action::Cancel(None)); // to Part Edit's chain column (#531)
     crate::shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 12, "back to Routing, not the list");
-    // A control's pill goes to the Controls page; its Back returns to the list.
+    // Mod on shows the control pill, which goes to the Controls page; its Back returns to the list.
+    ui.global::<crate::Bar>().invoke_action(3); // Mod
     ui.global::<RoutingState>().invoke_tapped(2, 0);
     assert_eq!(ui.get_screen(), 11);
     // The bar's Back from Controls goes to the list; the bar's Play from Routing goes to Play.
     ui.global::<crate::Bar>().invoke_back_tapped();
     assert_eq!(ui.get_screen(), 9);
     ui.global::<PartsState>().invoke_tool(2);
-    ui.global::<crate::Bar>().invoke_action(6); // Play, after the page's own three
+    ui.global::<crate::Bar>().invoke_action(7); // Play, after the page's own four
     assert_eq!(ui.get_screen(), 3, "Play");
     f.screen.frame();
 }
@@ -1168,7 +1194,7 @@ fn the_keys_open_the_keyboard_and_a_plugins_own_view_opens_on_a_computer() {
     r.offer_keyboard(true);
     r.offer_windows(true);
     r.tap(1, at(&ui, "Keys & MIDI"));
-    assert_eq!(panel(&ui)[0].1, ["Connect notes to...", "Keyboard"]);
+    assert_eq!(panel(&ui)[0].1, ["Connect", "Keyboard"]);
     assert_eq!(press_cell(&mut r, &ui, "Keys & MIDI", "Keyboard"), Outcome::Keys(String::new()));
     r.tap(1, at(&ui, "Master FX"));
     assert!(std::mem::take(&mut r.out).iter().any(|o| o.0 == Request::Window(8)), "window.info is asked of the plugin chosen");
@@ -1632,7 +1658,10 @@ fn icon_only_buttons_have_accessible_labels() {
     let found = buttons(&ui);
     named("collapsed", &found);
     let labels: Vec<String> = found.iter().map(|(_, l)| l.as_deref().unwrap().to_string()).collect();
-    assert!(labels.iter().filter(|l| !["Back", "Home", "Open apps", "Panic", "Quick settings"].contains(&l.as_str())).all(|l| l == "Expand part"), "collapsed: the labels are {labels:?}");
+    for z in ["Zoom in", "Zoom out", "Fit to view"] {
+        assert!(labels.contains(&z.to_string()), "collapsed: missing {z} in {labels:?}");
+    }
+    assert!(labels.iter().filter(|l| !["Back", "Home", "Open apps", "Panic", "Quick settings", "Zoom in", "Zoom out", "Fit to view"].contains(&l.as_str())).all(|l| l == "Expand part"), "collapsed: the labels are {labels:?}");
     // Expanded: the part's frame offers collapsing it.
     r.tap_chevron(1, at(&ui, "Bass"));
     s.frame();
@@ -1705,4 +1734,193 @@ fn long_names_keep_the_boxes_apart_on_a_small_and_a_scaled_window() {
         }
         png(&s, &format!("routing-long-{w}x{h}{}", if scale > 1. { "@1.55" } else { "" }));
     }
+}
+
+// #1012: Port geometry & mono/stereo distinction: inputs on left edge, outputs on right edge;
+// notes = kind 0 (blue diamond), mono audio = kind 1 (single strand + MONO pill on mono->stereo),
+// stereo audio = kind 2 (twin strands); collapsed Part exposes entry Notes (left) and exit Audio (right).
+#[test]
+fn port_geometry_mono_stereo_and_collapsed_part_ports() {
+    let mut g = graph();
+    // Make Line in (audioInputs[0]) mono (1 channel) feeding stereo Master FX (2 channels) -> MONO pill!
+    g["audioInputs"][0]["channels"] = json!(1);
+    let mut s = Screen::sized(1280, 720);
+    let mut r = routing_screen(&mut s, &g);
+    let state = s.ui.global::<RoutingState>();
+    let ports = state.get_ports();
+    // Keys & MIDI has a Notes output port (kind 0) on its right edge.
+    let keys_box = state.get_boxes().iter().find(|b| b.name == "Keys & MIDI").unwrap();
+    let keys_port_idx = r.port_index(INPUT, false, true).expect("Keys & MIDI notes output");
+    let keys_port = ports.row_data(keys_port_idx).unwrap();
+    assert_eq!(keys_port.kind, 0, "Notes port is kind 0 (blue diamond)");
+    assert!(!keys_port.is_input);
+    assert!((keys_port.x - (keys_box.x + keys_box.w)).abs() < 0.5, "output port sits on right edge");
+    // Line in is 1-channel mono -> kind 1; its wire to stereo Master FX has single strand + MONO badge!
+    let line_in_idx = r.port_index(INPUT, false, false).expect("Line in mono audio output");
+    assert_eq!(ports.row_data(line_in_idx).unwrap().kind, 1, "Mono audio port is kind 1 (1-dot)");
+    assert!(state.get_wires().iter().any(|w| w.mono_badge), "mono-to-stereo wire shows MONO pill");
+    // Master FX is 2-channel stereo -> kind 2 on both left (input) and right (output) edges.
+    let mfx_box = state.get_boxes().iter().find(|b| b.name == "Master FX").unwrap();
+    let mfx_in = ports.row_data(r.port_index(8, true, false).unwrap()).unwrap();
+    let mfx_out = ports.row_data(r.port_index(8, false, false).unwrap()).unwrap();
+    assert_eq!((mfx_in.kind, mfx_out.kind), (2, 2), "Stereo audio ports are kind 2 (2-dot pill)");
+    assert!((mfx_in.x - mfx_box.x).abs() < 0.5, "input port sits on left edge");
+    assert!((mfx_out.x - (mfx_box.x + mfx_box.w)).abs() < 0.5, "output port sits on right edge");
+    // Collapsed Part "Keys" exposes entry Notes port (left) and final Stereo Audio output port (right).
+    let keys_part_in = ports.row_data(r.part_port_index(10, true, true).expect("collapsed Keys notes in")).unwrap();
+    let keys_part_out = ports.row_data(r.part_port_index(10, false, false).expect("collapsed Keys audio out")).unwrap();
+    assert_eq!((keys_part_in.kind, keys_part_in.is_input), (0, true));
+    assert_eq!((keys_part_out.kind, keys_part_out.is_input), (2, false));
+    // Expanding Keys reveals internal nodes (Rhodes, Chorus) with their own ports.
+    r.tap_chevron(1, at(&s.ui, "Keys"));
+    assert!(r.port_index(1, true, true).is_some(), "expanded Rhodes notes input port");
+    assert!(r.port_index(2, false, false).is_some(), "expanded Chorus audio output port");
+}
+
+// #1012: Drag-to-wire: pressing & dragging from a port draws a live dashed accent rubber-band wire,
+// highlights compatible target ports, and releasing on a compatible port connects via graph.connect + commit;
+// releasing on empty space cancels cleanly.
+#[test]
+fn drag_to_wire_draws_rubber_band_highlights_targets_and_connects() {
+    let mut g = graph();
+    g["audioInputs"][0]["channels"] = json!(1); // mono Line in -> stereo Reverb (mono->stereo auto-fan)
+    let mut s = Screen::sized(1280, 720);
+    let mut r = routing_screen(&mut s, &g);
+    let state = s.ui.global::<RoutingState>();
+    let line_in_out = r.port_index(INPUT, false, false).expect("Line in mono output");
+    let reverb_in = r.part_port_index(12, true, false).expect("Reverb stereo input");
+    let bass_notes_in = r.part_port_index(11, true, true).expect("Bass notes input");
+    let p_start = state.get_ports().row_data(line_in_out).unwrap();
+    let p_dst = state.get_ports().row_data(reverb_in).unwrap();
+    // Begin drag from Line in mono output port.
+    r.port_down(line_in_out as i32, p_start.x, p_start.y);
+    assert!(state.get_dragging_wire(), "Flickable panning locked while dragging wire");
+    r.port_move(line_in_out as i32, p_start.x + 40., p_start.y + 10.);
+    assert!(!state.get_drag_wire_commands().is_empty(), "live dashed rubber-band wire drawn");
+    assert!(state.get_ports().row_data(reverb_in).unwrap().target, "compatible audio input highlighted");
+    assert!(!state.get_ports().row_data(bass_notes_in).unwrap().target, "incompatible notes input not highlighted");
+    // Release over empty space: cancels cleanly, no edits sent.
+    r.port_up(line_in_out as i32, p_start.x + 40., p_start.y + 10.);
+    assert!(!state.get_dragging_wire());
+    assert!(state.get_drag_wire_commands().is_empty());
+    assert!(edits(&mut r).is_empty(), "releasing on empty space connects nothing");
+    // Drag again and release on Reverb's stereo audio input port -> connects!
+    r.port_down(line_in_out as i32, p_start.x, p_start.y);
+    r.port_move(line_in_out as i32, p_dst.x, p_dst.y);
+    assert!(state.get_ports().row_data(reverb_in).unwrap().hovered, "target port snaps/hovers");
+    r.port_up(line_in_out as i32, p_dst.x, p_dst.y);
+    assert!(!state.get_dragging_wire());
+    assert_eq!(edits(&mut r), [("graph.connect", json!({"kind": "audio", "from": INPUT, "to": 4}))]);
+}
+
+// #1012: + Insert Plugin on a selected wire opens the #1010 universal plugin picker and splices the chosen
+// plugin into that wire (graph.add -> wires.disconnect -> graph.connect source->new -> graph.connect new->dest -> graph.commit).
+#[test]
+fn insert_plugin_on_wire_opens_universal_picker_and_splices() {
+    let mut s = Screen::sized(1280, 720);
+    let mut r = routing_screen(&mut s, &graph());
+    let ui = s.ui.clone_strong();
+    // Click wire 9 (Line in -> Master FX).
+    let (wx, wy) = r.wire_point(9).expect("wire 9 midpoint");
+    r.canvas_tapped(wx, wy);
+    // Pressing + Insert Plugin asks the shell to open the universal plugin picker for audio wire 9.
+    assert_eq!(press_cell(&mut r, &ui, "Line in → Master FX", "+ Insert Plugin"), Outcome::InsertPluginOnWire(9, false));
+    // Picking a plugin sends graph.add (SpliceAdd), and on reply splices it into wire 9 and commits.
+    let delay = Plugin { path: "/p/Delay.clap".into(), id: "fx.delay".into(), name: "Delay".into(), vendor: "Oscairn".into(), features: vec!["audio-effect".into()] };
+    r.insert_plugin_on_wire(9, &delay);
+    let sent = std::mem::take(&mut r.out);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, Request::SpliceAdd);
+    assert_eq!((sent[0].1, sent[0].2.clone()), ("graph.add", json!({"name": "Delay", "path": "/p/Delay.clap", "pluginId": "fx.delay"})));
+    assert!(!r.reply(Request::SpliceAdd, Ok(json!({"node": 42}))));
+    let splice_sent = std::mem::take(&mut r.out);
+    assert_eq!(
+        splice_sent.iter().map(|o| (o.1, o.2.clone())).collect::<Vec<_>>(),
+        [
+            ("wires.disconnect", json!({"wire": 9})),
+            ("graph.connect", json!({"kind": "audio", "from": INPUT, "to": 42})),
+            ("graph.connect", json!({"kind": "audio", "from": 42, "to": 8})),
+            ("graph.commit", json!({})),
+        ],
+        "spliced Delay cleanly into wire 9"
+    );
+}
+
+// #1012 audit fixes: already-connected ports are filtered out of target highlights and cannot emit duplicate
+// connections; part-owned wires do not offer + Insert Plugin; and if a wire vanishes while the plugin picker
+// is open, SpliceAdd rolls back the newly added plugin with graph.remove + graph.commit.
+#[test]
+fn duplicate_wires_filtered_part_wires_gated_and_vanished_wire_splice_rolls_back() {
+    let mut s = Screen::sized(1280, 720);
+    let mut r = routing_screen(&mut s, &graph());
+    let ui = s.ui.clone_strong();
+    let state = ui.global::<RoutingState>();
+    // 1. Line in -> Master FX is already connected (wire 9): Master FX audio input must NOT highlight as a target
+    // when starting a wire from Line in, and dragging/tapping it must not emit a duplicate graph.connect.
+    let line_in_out = r.port_index(INPUT, false, false).expect("Line in audio output");
+    let mfx_in = r.port_index(8, true, false).expect("Master FX audio input");
+    let reverb_in = r.part_port_index(12, true, false).expect("Reverb audio input");
+    r.tap_port(line_in_out as i32);
+    assert!(!state.get_ports().row_data(mfx_in).unwrap().target, "already-connected port is NOT highlighted");
+    assert!(state.get_ports().row_data(reverb_in).unwrap().target, "unconnected compatible port IS highlighted");
+    let _ = std::mem::take(&mut r.out);
+    r.tap_port(mfx_in as i32);
+    assert!(edits(&mut r).is_empty(), "tapping already-connected port emits no duplicate graph.connect");
+    // 2. Part-owned wire (wire 3: Chorus -> Master FX, owner: "part") does NOT offer + Insert Plugin or Disconnect.
+    let (px, py) = r.wire_point(3).expect("part wire 3 midpoint");
+    r.canvas_tapped(px, py);
+    let cells = &panel(&ui)[0].1;
+    assert!(!cells.iter().any(|c| c == "+ Insert Plugin"), "part wire hides + Insert Plugin: {cells:?}");
+    assert!(!cells.iter().any(|c| c == "Disconnect"), "part wire hides Disconnect: {cells:?}");
+    // 3. Vanished-wire rollback: start splice on user wire 9, then wire 9 disappears from the graph before SpliceAdd replies.
+    let delay = Plugin { path: "/p/Delay.clap".into(), id: "fx.delay".into(), name: "Delay".into(), vendor: "Oscairn".into(), features: vec!["audio-effect".into()] };
+    r.insert_plugin_on_wire(9, &delay);
+    let _ = std::mem::take(&mut r.out);
+    let mut g_gone = graph();
+    g_gone["wires"].as_array_mut().unwrap().retain(|w| w["id"] != 9);
+    r.graph(&g_gone);
+    let _ = std::mem::take(&mut r.out);
+    assert!(!r.reply(Request::SpliceAdd, Ok(json!({"node": 77}))));
+    let rollback = std::mem::take(&mut r.out);
+    assert_eq!(
+        rollback.iter().map(|o| (o.1, o.2.clone())).collect::<Vec<_>>(),
+        [
+            ("graph.remove", json!({"node": 77, "userWires": "reconnect"})),
+            ("graph.commit", json!({})),
+        ],
+        "vanished wire rolls back the newly added plugin instead of leaving an orphan"
+    );
+}
+
+// #1012 polish: multi-port plugins (2+ ports on one side) grow box height so jacks have >= 28px pitch,
+// and show inline port labels (e.g. "Main", "SC") ONLY when 2+ ports of the same kind share a side;
+// normal single-port boxes keep empty port labels.
+#[test]
+fn multi_port_box_grows_height_and_labels_only_multi_ports() {
+    let mut g = graph();
+    // Give Master FX (id 8) a second stereo audio input ("Sidechain") so it has 2 audio inputs on its left edge.
+    let mfx = g["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == 8).unwrap();
+    mfx["audioInputs"] = json!([
+        {"id": 0, "name": "Main", "channels": 2},
+        {"id": 1, "name": "Sidechain", "channels": 2}
+    ]);
+    let mut s = Screen::sized(1280, 720);
+    let r = routing_screen(&mut s, &g);
+    let state = s.ui.global::<RoutingState>();
+    let scale = state.get_scale();
+    let mfx_box = state.get_boxes().iter().find(|b| b.name == "Master FX").unwrap();
+    let lfo_box = state.get_boxes().iter().find(|b| b.name == "LFO").unwrap();
+    assert!(mfx_box.h > lfo_box.h, "2-port box grows taller ({} > {})", mfx_box.h, lfo_box.h);
+    assert!(mfx_box.h >= 55.5 * scale, "2-port box height >= 56px * scale ({})", mfx_box.h);
+    // Its 2 left audio input ports get inline labels ("Main" and "SC"), while its single right audio output has no label.
+    let mfx_in_labels: Vec<String> = state.get_ports().iter()
+        .filter(|p| p.is_input && (p.x - mfx_box.x).abs() < 0.5 && p.y >= mfx_box.y && p.y <= mfx_box.y + mfx_box.h)
+        .map(|p| p.label.to_string())
+        .collect();
+    assert_eq!(mfx_in_labels, ["Main", "SC"], "2+ same-kind ports on one side get inline labels");
+    let mfx_out = state.get_ports().row_data(r.port_index(8, false, false).unwrap()).unwrap();
+    assert_eq!(mfx_out.label.as_str(), "", "single output port stays unlabeled");
+    // Normal single-port boxes (e.g. Keys & MIDI) stay unlabeled.
+    let keys_out = state.get_ports().row_data(r.port_index(INPUT, false, true).unwrap()).unwrap();
+    assert_eq!(keys_out.label.as_str(), "", "single-port box stays unlabeled");
 }

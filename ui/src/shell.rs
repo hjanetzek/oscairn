@@ -145,7 +145,7 @@ impl Request {
             Request::Reopen | Request::Reload => true,
             // A plugin loaded with its samples.
             Request::Chain(r) => r.waited(),
-            Request::Routing(routing::Request::Add) => true,
+            Request::Routing(routing::Request::Add | routing::Request::SpliceAdd) => true,
             Request::Setlist(r) => setlist::Screen::waits(r),
             Request::LibraryApp(r) => library::Screen::waits(r),
             Request::SettingsApp(c) => settings_app::Screen::waits(c),
@@ -266,6 +266,8 @@ pub struct App {
     /// Quick settings (quick_glue.rs): what each choice of its menu does while it is open, and the touch lock,
     /// which lasts until it is ended or the UI is.
     quick: Vec<quick_glue::Quick>,
+    /// True when Screen::Play's open menu is the Master strip Output Mode picker (#1013) rather than Play view.
+    play_output_menu: bool,
     locked: bool,
     /// The plugins that failed and that the Parts list has not been opened for, by node and name: the banner's.
     failed: Vec<(u64, String)>,
@@ -690,10 +692,15 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     play.on_learn_done(move || with_app(id, |a| a.on_play(|p| p.learn_button(crate::row::Stop::Done))));
     play.on_part_tapped(move |i| {
         with_app(id, |a| {
-            let mut id = None;
-            a.on_play(|p| id = p.tap_open(i));
-            if let Some(id) = id {
-                a.open_part(id);
+            let open_output = i < 0 && a.play.can_open_output_mode_menu();
+            let mut part_id = None;
+            a.on_play(|p| part_id = p.tap_open(i));
+            if let Some(part_id) = part_id {
+                a.open_part(part_id);
+            } else if open_output {
+                let items = a.play.output_mode_items();
+                a.play_output_menu = true;
+                a.open_menu(Screen::Play, "Output mode", items);
             }
         })
     });
@@ -736,6 +743,11 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ctl.on_resized(move || with_app(id, |a| a.on_controls(controls::Screen::resized)));
     let rt = ui.global::<RoutingState>();
     rt.on_tapped(move |kind, i| with_app(id, |a| a.routing_act(|r| r.tap(kind, i))));
+    rt.on_canvas_tapped(move |x, y| with_app(id, |a| a.on_routing(|r| r.canvas_tapped(x, y))));
+    rt.on_port_down(move |i, x, y| with_app(id, |a| a.on_routing(|r| r.port_down(i, x, y))));
+    rt.on_port_move(move |i, x, y| with_app(id, |a| a.on_routing(|r| r.port_move(i, x, y))));
+    rt.on_port_up(move |i, x, y| with_app(id, |a| a.on_routing(|r| r.port_up(i, x, y))));
+    rt.on_port_cancel(move || with_app(id, |a| a.on_routing(routing::Screen::port_cancel)));
     rt.on_chevron(move |kind, i| with_app(id, |a| a.on_routing(|r| r.tap_chevron(kind, i))));
     rt.on_panel_press(move |row, cell| with_app(id, |a| a.routing_act(|r| r.tap_cell(row, cell))));
     rt.on_panel_moved(move |row, cell, f| with_app(id, |a| a.on_routing(|r| r.level(row, cell, f))));
@@ -869,6 +881,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             playing: false,
             midi_clock: false,
             quick: vec![],
+            play_output_menu: false,
             locked: false,
             failed: vec![],
             clock_source: profile.clock,
@@ -1607,7 +1620,7 @@ impl App {
     /// that agree here change nothing anyone can see.
     fn status_key(status: &Value) -> Value {
         let mut key = serde_json::Map::new();
-        for field in ["audioDevice", "midiInputs", "midiOutputs", "midiPortList", "failures", "heldNotes"] {
+        for field in ["audioDevice", "outputMode", "midiInputs", "midiOutputs", "midiPortList", "failures", "heldNotes"] {
             if let Some(v) = status.get(field) {
                 key.insert(field.into(), v.clone());
             }
@@ -1724,7 +1737,7 @@ impl App {
             self.meters_answered(signal);
         }
         // A block added without its engine's init Sound says why, on whichever screen added it (#17).
-        if let (Request::Chain(chain::Request::Add(_) | chain::Request::Zone) | Request::Routing(routing::Request::Add), Ok(answer)) = (&request, &result) {
+        if let (Request::Chain(chain::Request::Add(_) | chain::Request::Zone) | Request::Routing(routing::Request::Add | routing::Request::SpliceAdd), Ok(answer)) = (&request, &result) {
             if let Some(notice) = answer["notice"].as_str() {
                 self.say(notice);
             }
@@ -3101,6 +3114,7 @@ impl App {
                 let graph = &self.last_graph;
                 let name = |node: u64| graph["nodes"].as_array()?.iter().find(|n| n["id"].as_u64() == Some(node))?["name"].as_str().map(String::from);
                 let items = self.play.view_items(&name);
+                self.play_output_menu = false;
                 self.open_menu(Screen::Play, "Play view", items);
             }
             topbar::Do::Edit => self.go(Screen::Parts),
@@ -3541,6 +3555,10 @@ impl App {
             routing::Outcome::Keys(input) => self.open_piano(&input),
             routing::Outcome::Controls => self.go(Screen::Controls),
             routing::Outcome::AddPlugin => self.open_plugin_picker(Screen::Routing, library_glue::PluginPickTarget::Routing, "Add a plugin outside the parts", library::PluginKind::All),
+            routing::Outcome::InsertPluginOnWire(wire_id, notes) => {
+                let kind = if notes { library::PluginKind::MidiEffect } else { library::PluginKind::Effect };
+                self.open_plugin_picker(Screen::Routing, library_glue::PluginPickTarget::RoutingWire(wire_id), "Insert plugin on wire", kind);
+            }
             routing::Outcome::Stay => {}
         }
     }
@@ -3564,6 +3582,7 @@ impl App {
 
     fn close_menu(&mut self) {
         self.bar_menu = false;
+        self.play_output_menu = false;
         self.quick.clear();
         if let Some((_, mut m)) = self.menu.take() {
             m.close();
@@ -3623,11 +3642,15 @@ impl App {
                     return self.edit_add(id);
                 }
                 if screen == Some(Screen::Play) {
-                    let mut page = None;
-                    self.on_play(|p| page = p.choose_view(id));
-                    if let Some((node, page)) = page {
-                        if self.play_open_node(node) {
-                            self.on_params(|p| p.want_page(&page));
+                    if std::mem::take(&mut self.play_output_menu) {
+                        self.on_play(|p| p.choose_output_mode(id));
+                    } else {
+                        let mut page = None;
+                        self.on_play(|p| page = p.choose_view(id));
+                        if let Some((node, page)) = page {
+                            if self.play_open_node(node) {
+                                self.on_params(|p| p.want_page(&page));
+                            }
                         }
                     }
                 }
@@ -3662,6 +3685,7 @@ impl App {
             Some(menu::Outcome::Close) => {
                 self.menu = None;
                 self.bar_menu = false;
+                self.play_output_menu = false;
                 self.quick.clear();
                 self.edit_adds.clear();
             }
