@@ -104,6 +104,22 @@ impl AudioEngine {
             eprintln!("oscairn: no USB audio to a computer: this build has no USB device mode (OSCAIRN_USB_GADGET is off)");
             config.usb_audio_out.clear();
         }
+        // RFC jack (draft): JACK asked for (or taken for want of an --audio) where no server answers, or where the backend
+        // given is another: the system's devices as without it, before the part slots' pairs (which would ask them for
+        // 32 more output channels and fix the device) and the user's choice (read only without JACK) are settled.
+        #[cfg(all(feature = "jack", target_os = "linux"))]
+        if config.jack {
+            let other = match &backend {
+                Some(given) => !matches!(given, Backend::Jack(_)),
+                None => !crate::jack_backend::server_answers(&config.jack_name),
+            };
+            if other {
+                if backend.is_none() {
+                    eprintln!("oscairn: no JACK server answers, so the system's audio devices play");
+                }
+                config.jack = false;
+            }
+        }
         // RFC jack (draft): the part slots' pairs after the device's own output channels.
         config.with_part_pairs();
         let map = ChannelMap::new(config.clone(), MAX_FRAMES).map_err(|e| match e {

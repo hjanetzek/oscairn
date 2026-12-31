@@ -149,6 +149,13 @@ fn a_device_is_listed_set_refused_and_restored() -> Result<(), String> {
     assert!(home.choice().is_file());
     let d = devices(&mut engine(config(&[]), Some(&backend))?);
     assert_eq!((d.output.as_str(), d.source.as_str(), d.sample_rate, d.buffer_size, d.notice.as_str()), ("Headphones", "user", 48000.0, 256, ""));
+    // RFC jack (draft): JACK asked for (or taken for want of an --audio) where no server answers, the system's devices
+    // open as the user chose them, as here, where the fake devices stand in for the system's.
+    #[cfg(all(feature = "jack", target_os = "linux"))]
+    {
+        let d = devices(&mut engine(config(&[("--audio", "jack")]), Some(&backend))?);
+        assert_eq!((d.output.as_str(), d.source.as_str(), d.sample_rate, d.buffer_size), ("Headphones", "user", 48000.0, 256), "the JACK fallback");
+    }
     let d = devices(&mut engine(config(&[("--output-device", "Studio")]), Some(&fakes(&["Studio"])))?);
     assert_eq!((d.output.as_str(), d.source.as_str()), ("Studio", "profile"));
     assert!(d.notice.starts_with("the device chosen Headphones did not open: "), "{}", d.notice);

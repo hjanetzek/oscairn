@@ -196,10 +196,15 @@ impl std::fmt::Debug for JackBackend {
     }
 }
 
+/// Whether a JACK server answers a client named after `name`: one opened and closed at once, never starting a server.
+pub fn server_answers(name: &str) -> bool {
+    Client::new(&format!("{name}-probe"), ClientOptions::NO_START_SERVER).is_ok()
+}
+
 impl JackBackend {
-    /// Whether a server answers: a client opened and closed at once, never starting a server.
+    /// Whether a server answers (`server_answers`).
     pub fn available(&self) -> bool {
-        Client::new(&format!("{}-probe", self.name), ClientOptions::NO_START_SERVER).is_ok()
+        server_answers(&self.name)
     }
 
     /// The one device either way, whether or not a server is there now (`open` says).
