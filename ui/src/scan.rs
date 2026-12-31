@@ -405,6 +405,26 @@ fn system_folders_on(os: &str, var: impl Fn(&str) -> Option<std::ffi::OsString>)
     folders
 }
 
+/// The second pass's plugins of the last scan (`scan_more`), kept for a rescan's first pass (after a package install,
+/// #1016), so the computer's plugins stay listed until its own second pass has looked again.
+static SYSTEM: std::sync::Mutex<Vec<Plugin>> = std::sync::Mutex::new(Vec::new());
+
+/// The kept second pass (`SYSTEM`).
+pub fn kept_system() -> Vec<Plugin> {
+    SYSTEM.lock().map(|s| s.clone()).unwrap_or_default()
+}
+/// A second pass's plugins kept, for the next scan's first pass.
+pub fn keep_system(plugins: &[Plugin]) {
+    if let Ok(mut s) = SYSTEM.lock() {
+        *s = plugins.to_vec();
+    }
+}
+/// `found` and the plugins of `more` whose ID it does not have: a first pass's plugin wins.
+pub fn merged(found: &[Plugin], more: &[Plugin]) -> Vec<Plugin> {
+    let ids: BTreeSet<&str> = found.iter().map(|p| p.id.as_str()).collect();
+    found.iter().chain(more.iter().filter(|p| !ids.contains(p.id.as_str()))).cloned().collect()
+}
+
 /// Every plugin in `folders` whose ID `known` does not have (the first of an ID wins), CLAP files then LV2 bundles,
 /// `workers` helpers at a time; blocks, so off the UI thread. A system holds hundreds of LV2 bundles, each a helper run.
 pub fn scan_more(folders: &[PathBuf], known: &[Plugin], helper: &Path, timeout: Duration, workers: usize) -> Vec<Plugin> {
@@ -795,6 +815,16 @@ pub mod tests {
 
         let from_versions = scan_versions(&plugins_dir, &helper, TIMEOUT);
         assert_eq!(from_versions.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["org.oscairn.basic-synth"]);
+    }
+
+    /// A rescan's first pass keeps the last second pass's plugins listed: those it found itself win, the rest stay.
+    #[test]
+    fn a_first_pass_keeps_the_last_second_pass_and_wins_over_it() {
+        let p = |id: &str, name: &str| Plugin { id: id.into(), name: name.into(), ..Default::default() };
+        let found = [p("org.a", "A new")];
+        let all = merged(&found, &[p("org.a", "A old"), p("org.lv2", "Amp")]);
+        assert_eq!(all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["A new", "Amp"]);
+        assert_eq!(merged(&found, &[]).len(), 1);
     }
 
     /// The computer's plugin folders, in core's order (core/clap-host plugin_discovery.rs), and none on Android.

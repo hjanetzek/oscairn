@@ -4170,14 +4170,16 @@ impl App {
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
         std::thread::spawn(move || {
             let found = crate::scan::scan_dirs(&dirs, &helper, crate::scan::TIMEOUT);
-            let first = found.clone();
+            // A rescan (after an install) lists the last second pass's plugins until its own has looked again.
+            let first = if folders.is_empty() { found.clone() } else { crate::scan::merged(&found, &crate::scan::kept_system()) };
             post(Box::new(move || deliver_scan(generation, first)));
             // Then the computer's other plugin folders (CLAP_PATH, /usr/local/lib/clap, the LV2 folders: core's
             // plugin_discovery order), where no --plugins keeps the list to one folder: a plugin found already wins.
             // Hundreds of LV2 bundles take a while, so the list grows when they are in; a newer scan's generation
             // (a rescan after an install) drops this one's.
             let more = crate::scan::scan_more(&folders, &found, &helper, crate::scan::TIMEOUT, workers);
-            if !more.is_empty() {
+            if !folders.is_empty() {
+                crate::scan::keep_system(&more);
                 let all: Vec<_> = found.into_iter().chain(more).collect();
                 post(Box::new(move || deliver_scan(generation, all)));
             }
