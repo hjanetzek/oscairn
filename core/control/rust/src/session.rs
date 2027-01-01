@@ -1200,6 +1200,8 @@ impl Session {
         session.performance.usb_output = performance::saved_usb_output();
         session.performance.output_mode = performance::saved_output_mode();
         session.graph.set_output_mode(session.performance.output_mode);
+        session.performance.output_mirrors = performance::saved_output_mirrors();
+        session.graph.set_output_mirrors(session.performance.output_mirrors);
         session.scene_select = assignments::saved_scene_select();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
@@ -3564,6 +3566,12 @@ impl SessionAudio {
     /// Whether what plays routes the layout's audio input port `port` anywhere, as of the last block.
     pub fn hears_input(&self, port: u32) -> bool {
         self.graph.hears_input(port)
+    }
+
+    /// Mirrors port 0 (`Main`) into any extra output ports configured as `MirrorMain` (#1032).
+    /// Real-time safe and idempotent; called after direct USB audio mixing and `OutputMode` folding.
+    pub fn mirror_outputs(&self, outputs: &[*mut f32], frames: u32) {
+        self.graph.mirror_outputs(outputs, frames);
     }
 
     pub fn midi_output(&self) -> &[MidiMessage] {
