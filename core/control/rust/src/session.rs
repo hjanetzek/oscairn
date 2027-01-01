@@ -57,6 +57,7 @@ pub use hosts::{
 mod packages_read;
 mod packages_uninstall;
 mod part_boxes;
+mod part_ports;
 mod parts;
 pub(crate) mod performance;
 mod plugins;
@@ -68,8 +69,13 @@ mod sharing;
 mod setlists;
 mod trust;
 mod undo;
+#[cfg(feature = "drivenbymoss")]
+mod drivenbymoss;
 mod versions;
 mod workers;
+mod automation;
+pub use automation::{AutomationAttached, AutomationDrops, AutomationStatus, AUTOMATION_VERSION};
+pub use oscairn_engine_core::graph::{AutomateResult, AutomationKind, AUTOMATION_TARGETS};
 pub use workers::{EngineTiming, InstanceTiming, Lost, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub(crate) use assets::store as asset_store;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
@@ -118,6 +124,7 @@ pub use packages_lookup::{Candidate, Found, LookedIn, Lookup, WantedPlugin, MAX_
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use part_boxes::Boxes;
+pub use part_ports::{OpenedPorts, PartPortNames, PartPorts, MAX_PORT_NAME, NO_PART_PORTS};
 pub use parts::{
     functions_from, nonzero, pedals_from, pedals_json, resolve_devices, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, PartSource, Send,
     Group, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
@@ -125,7 +132,7 @@ pub use parts::{
 pub(crate) use library::asset_items_of;
 pub use library::{AssetItems, LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{BlockEntry, BlockPlace, ImportedBlock, NewBlock};
-pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, Loading, LockEntry, Missing, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
+pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, Loading, LockEntry, Missing, MAX_STATE_BYTES, MAX_STATE_FILES, MAX_STATE_TEXT, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
@@ -763,6 +770,9 @@ pub struct Session {
     held_pads: [HeldPad; PADS],
     ignored_inputs: Vec<String>,
     host_ignored: Vec<String>,
+    /// RFC drivenbymoss (draft): the DrivenByMoss controllers, on the inputs they are bound to.
+    #[cfg(feature = "drivenbymoss")]
+    drivenbymoss: crate::drivenbymoss::host::Host,
     clock_outputs: Vec<DeviceRule>,
     /// Whether the panel's TEMPO lamp was last set lit; none before the first service.
     tempo_lamp: Option<bool>,
@@ -843,6 +853,8 @@ pub struct Session {
     versions: versions::State,
     hosts: hosts::Hosts,
     workers: workers::State, // plugins in workers: the load guard, engine.timing's counts at its last reset
+    part_ports: part_ports::State, // the host's pool of a part's own ports and who holds each (RFC jack, draft)
+    automation: automation::State, // the parameters registered as automation targets (RFC jack, draft)
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -1138,6 +1150,8 @@ impl Session {
             held_pads: [HeldPad::default(); PADS],
             ignored_inputs: Vec::new(),
             host_ignored: Vec::new(),
+            #[cfg(feature = "drivenbymoss")]
+            drivenbymoss: crate::drivenbymoss::host::Host::from_env(),
             clock_outputs: Vec::new(),
             tempo_lamp: None,
             link: link::State::default(),
@@ -1194,6 +1208,8 @@ impl Session {
             versions: versions::State::default(),
             hosts: hosts::Hosts::default(),
             workers: workers::State::new(),
+            part_ports: Default::default(),
+            automation: Default::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.performance.usb_level = performance::saved_usb_level();
@@ -1350,7 +1366,10 @@ impl Session {
         // Saved in a folder beside it, on the drive before it takes its name.
         let bundle = oscairn_clap_host::state::Bundle::new(directory)?;
         let whole = bundle.temporary.join("whole");
-        host.save_state(&whole.to_string_lossy())?;
+        let held = self.hold_bases(node); // automated parameters save their bases
+        let saved = host.save_state(&whole.to_string_lossy());
+        self.restore_bases(node, held);
+        saved?;
         crate::files::versions::sync_tree(&whole);
         bundle.publish_folder(&whole)?;
         crate::files::versions::sync_path(std::path::Path::new(directory).parent().unwrap_or(std::path::Path::new("")));
@@ -1984,6 +2003,8 @@ impl Session {
             self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         }
         self.record(); // the edits up to a commit are one step
+        self.reconcile_part_ports();
+        self.reconcile_automation();
         Ok(())
     }
     /// Whether there are edits since the last commit.
@@ -2015,6 +2036,8 @@ impl Session {
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
+        #[cfg(feature = "drivenbymoss")]
+        self.service_drivenbymoss(std::time::Instant::now());
         self.service_controllers();
         if self.shared.stopped.swap(false, Acquire) {
             self.stop_note_effects();
@@ -2032,6 +2055,8 @@ impl Session {
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
+        self.reconcile_part_ports(); // a part gone by any way lets its own ports go
+        self.reconcile_automation(); // and an automation target its node
         self.advance_scenes()?;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
@@ -2068,7 +2093,10 @@ impl Session {
                 if h.type_ == CLAP_EVENT_PARAM_VALUE {
                     let p: clap_event_param_value = event.get();
                     if p.note_id == -1 && p.port_index == -1 && p.channel == -1 && p.key == -1 && self.has_parameter(node, p.param_id) {
-                        self.publish(ChangeKind::Value, node, p.param_id, p.value, true);
+                        // A value automation drives is its records', no change for clients (RFC jack, draft: no echo).
+                        if !self.automation_echo(node, p.param_id) {
+                            self.publish(ChangeKind::Value, node, p.param_id, p.value, true);
+                        }
                         let before = self.observed.insert((node, p.param_id), p.value);
                         if self.glides.held.contains(&(node, p.param_id)) {
                             self.edited_in_window(node, p.param_id, before.unwrap_or(p.value), p.value)?;
@@ -2099,7 +2127,7 @@ impl Session {
                 if self.gliding_to(node, param).is_some() {
                     continue; // on its way
                 }
-                if self.observed.insert((node, param), value) != Some(value) {
+                if self.observed.insert((node, param), value) != Some(value) && !self.automation_echo(node, param) {
                     self.publish(ChangeKind::Value, node, param, value, true);
                 }
             }
@@ -2526,7 +2554,11 @@ impl Session {
     pub(super) fn apply_ignored(&self) {
         let mut mask = 0u64;
         for input in &self.midi_inputs {
-            if input.source < 64 && (self.ignored_inputs.iter().any(|n| n == &input.name) || self.host_ignored.iter().any(|n| n == &input.name)) {
+            #[cfg(feature = "drivenbymoss")]
+            let controller = self.drivenbymoss.inputs().contains(&input.name);
+            #[cfg(not(feature = "drivenbymoss"))]
+            let controller = false;
+            if input.source < 64 && (controller || self.ignored_inputs.iter().any(|n| n == &input.name) || self.host_ignored.iter().any(|n| n == &input.name)) {
                 mask |= 1u64 << input.source;
             }
         }

@@ -6,7 +6,8 @@ use super::usb::{Line, UsbAudio};
 use super::MAX_FRAMES;
 use crate::channel_map::{ChannelMap, MAX_AUDIO_CHANNELS, USB_PORT};
 use crate::controller_surfaces::SurfaceInput;
-use crate::fifo::Fifo;
+pub(super) use crate::port_midi::unpack;
+use crate::port_midi::{pack, PortMidi, Ring};
 use crate::midi_block::{midi_to_clap, Event as BlockEvent, MidiBlock};
 use crate::null_backend::AudioSink;
 use oscairn_control::session::{ControllerMidi, MidiClockEvent, SessionAudio, MAX_CLOCK_EVENTS};
@@ -77,43 +78,6 @@ impl Real {
     }
 }
 
-/// Messages of `W` words from one thread to another, in order (`Fifo` with its slots).
-pub(super) struct Ring<const W: usize> {
-    fifo: Fifo,
-    slots: Box<[[AtomicU64; W]]>,
-}
-impl<const W: usize> Ring<W> {
-    fn new(slots: u16) -> Self {
-        Ring { fifo: Fifo::new(i32::from(slots)), slots: (0..slots).map(|_| std::array::from_fn(|_| AtomicU64::new(0))).collect() }
-    }
-    /// The one producer's. False: full.
-    pub fn push(&self, words: [u64; W]) -> bool {
-        let room = self.fifo.write(1); // the slot is the reader's once this drops
-        let Some(slot) = self.slots.get(room.start_index1 as usize).filter(|_| room.count == 1) else { return false };
-        slot.iter().zip(words).for_each(|(to, word)| to.store(word, Relaxed));
-        true
-    }
-    /// The one consumer's: what was there when it began, so a producer that never stops cannot hold it.
-    pub fn drain(&self, mut each: impl FnMut([u64; W])) {
-        for _ in 0..self.fifo.get_num_ready() {
-            let ready = self.fifo.read(1);
-            if let Some(slot) = self.slots.get(ready.start_index1 as usize).filter(|_| ready.count == 1) {
-                each(std::array::from_fn(|i| slot[i].load(Relaxed)));
-            }
-        }
-    }
-}
-
-/// Up to three MIDI bytes, their count and a number beside them, in a word.
-fn pack(bytes: &[u8], number: u8) -> u64 {
-    let byte = |i: usize| bytes.get(i).copied().unwrap_or(0);
-    u64::from_le_bytes([byte(0), byte(1), byte(2), bytes.len().min(3) as u8, number, 0, 0, 0])
-}
-pub(super) fn unpack(word: u64) -> ([u8; 3], usize, u8) {
-    let [a, b, c, size, number, ..] = word.to_le_bytes();
-    ([a, b, c], usize::from(size.min(3)), number)
-}
-
 /// What the callback shares with the control, MIDI and sender threads: atomics.
 pub(super) struct Shared {
     /// The Session plays: the stream open has its channels and the Session its rate. Else the callback is silent.
@@ -136,11 +100,18 @@ pub(super) struct Shared {
     output_mode: AtomicU8,
     /// Why the device's thread is not real-time (an errno), once per stream.
     pub not_realtime: AtomicI32,
+    /// The stream's thread is a server's (JACK's), real-time and placed by it: not raised or moved to the engine's cores.
+    pub server_thread: AtomicBool,
     incoming: Ring<2>,       // steady nanoseconds; the message and its source
     pushing: Mutex<()>,      // the MIDI threads', which are several; never the callback's
     overflow: AtomicBool,
     pub outgoing: Ring<3>,   // steady nanoseconds it is due at; the outputs, a bit each; the message
     pub midi_drops: AtomicU64,
+    /// RFC jack (draft): the backend's own MIDI ports (JACK's), each message at its frame.
+    pub ports: Arc<PortMidi>,
+    /// RFC jack (draft), modulation from the host: the TPI area the callback reads each block, once attached.
+    #[cfg(unix)]
+    pub automation: std::sync::OnceLock<crate::tpi::Area>,
 }
 
 impl Default for Shared {
@@ -158,11 +129,15 @@ impl Default for Shared {
             usb_output: AtomicU32::default(),
             output_mode: AtomicU8::new(OutputMode::Stereo as u8),
             not_realtime: AtomicI32::default(),
+            server_thread: AtomicBool::default(),
             incoming: Ring::new(1024),
             pushing: Mutex::default(),
             overflow: AtomicBool::default(),
             outgoing: Ring::new(4096),
             midi_drops: AtomicU64::default(),
+            ports: Arc::default(),
+            #[cfg(unix)]
+            automation: std::sync::OnceLock::new(),
         }
     }
 }
@@ -205,12 +180,34 @@ impl Shared {
     }
 }
 
+/// A TPI record due in this callback, for `SessionAudio::automate`.
+#[derive(Clone, Copy)]
+struct Automated {
+    target: u32,
+    kind: oscairn_control::session::AutomationKind,
+    value: f64,
+    frame: u32,
+    dur_frames: u32,
+    log: bool,
+}
+
+impl Default for Automated {
+    fn default() -> Self {
+        Automated { target: 0, kind: oscairn_control::session::AutomationKind::Set, value: 0.0, frame: 0, dur_frames: 0, log: false }
+    }
+}
+
 struct State {
     session: Option<SessionAudio>, // none until the first stream's rate is known
     map: ChannelMap,
     usb: Option<UsbAudio>,
     notes: MidiBlock,
     events: [Event; 128],
+    /// The events of one piece of a block the channel map cuts (a callback longer than the Session's block), their times
+    /// from the piece's start, and their sources (RFC jack, draft: a JACK period of 1024 frames played in two of 512).
+    piece: ([Event; 128], [u8; 128]),
+    /// RFC jack (draft), modulation from the host: the TPI records due in this callback, by their frames in it.
+    automated: [Automated; 256],
     clocks: Box<[MidiClockEvent]>,
     stream: u32,            // `Shared::streams` when this one's first callback came
     last: i64,              // the last callback's start, steady nanoseconds; 0: none in this stream
@@ -257,6 +254,8 @@ impl Player {
             usb,
             notes: MidiBlock::new(),
             events: [Event::default(); 128],
+            piece: ([Event::default(); 128], [0; 128]),
+            automated: [Automated::default(); 256],
             clocks: vec![MidiClockEvent::default(); MAX_CLOCK_EVENTS].into(),
             stream: 0,
             last: 0,
@@ -339,8 +338,10 @@ impl Player {
         if state.stream != stream {
             state.stream = stream;
             state.last = 0;
-            if let Err(error) = self.thread.join() {
-                shared.not_realtime.store(error, Relaxed);
+            if !shared.server_thread.load(Acquire) {
+                if let Err(error) = self.thread.join() {
+                    shared.not_realtime.store(error, Relaxed);
+                }
             }
         }
         let start = steady_ns();
@@ -370,6 +371,32 @@ impl Player {
                 clock_count += 1;
             }
         });
+        // RFC jack (draft), modulation from the host: the TPI records due in this callback, by their frames (the backend's
+        // time of the block, else now), at most 256; the rest wait for the next.
+        let mut automated = 0;
+        #[cfg(unix)]
+        if let Some(area) = shared.automation.get() {
+            use crate::tpi::{TPI_LOG, TPI_MOD, TPI_RAMP, TPI_RELEASE, TPI_SET};
+            use oscairn_control::session::AutomationKind;
+            let cycle = shared.ports.clock.cycle(frames, rate);
+            let buffer = &mut state.automated;
+            area.read(&cycle, buffer.len(), |e, frame| {
+                let kind = match e.kind {
+                    TPI_SET => AutomationKind::Set,
+                    TPI_RAMP => AutomationKind::Ramp,
+                    TPI_MOD => AutomationKind::Mod,
+                    TPI_RELEASE => AutomationKind::Release,
+                    _ => return, // a kind of a later version
+                };
+                if let Some(slot) = buffer.get_mut(automated) {
+                    let dur_frames = (f64::from(e.dur_us) * rate / 1e6).round().min(f64::from(u32::MAX)) as u32;
+                    *slot = Automated { target: e.target, kind, value: f64::from(e.value), frame, dur_frames, log: e.flags & TPI_LOG != 0 };
+                    automated += 1;
+                }
+            });
+        }
+        // RFC jack (draft): a backend's own ports' messages, each at its frame of this block, after those of the rings.
+        shared.ports.take_block(|frame, bytes, source| notes.append_at(bytes, source, frame.min(frames.saturating_sub(1))));
         let panic = overflow || notes.dropped > 0;
         if panic {
             shared.midi_drops.fetch_add(u64::from(notes.dropped) + u64::from(notes.count), Relaxed);
@@ -393,6 +420,7 @@ impl Player {
         let (usb, own) = (&mut state.usb, state.map.configuration().inputs.len());
         let callback = frames;
         let (usb_out, usb_output) = (self.usb_out.as_deref(), shared.usb_output.load(Relaxed) as usize);
+        let own_ports = shared.ports.mask(); // RFC jack (draft): the outputs the backend sends itself, at their frames
         state.map.process(&ins[..ni], &mut outs[..no], frames, |ins, outs, frames, offset| {
             let mut from = [std::ptr::null::<f32>(); CHANNELS];
             from.iter_mut().zip(ins).for_each(|(p, channel)| *p = channel.as_ptr());
@@ -407,14 +435,31 @@ impl Player {
                 from[own..channels].iter_mut().zip(usb.read(frames as usize, callback, rate)).for_each(|(p, channel)| *p = channel.as_ptr());
             }
             let (from, to) = (&from[..channels], &to[..outs.len()]);
-            let (count, clocks) = if offset == 0 { (count, clock_count) } else { (0, 0) };
+            // Each event to the piece of the block its time falls in, timed from the piece's start: a backend's own ports'
+            // messages have their frames (RFC jack, draft), the rings' are at the block's start.
+            let (piece, piece_sources) = &mut state.piece;
+            let mut taken = 0;
+            for (event, &source) in state.events[..count].iter().zip(&notes.sources[..count]) {
+                let time = event.time();
+                if (offset..offset + frames).contains(&time) || (time >= offset + frames && offset + frames >= callback) {
+                    let mut event = *event;
+                    event.set_time((time - offset).min(frames - 1));
+                    (piece[taken], piece_sources[taken]) = (event, source);
+                    taken += 1;
+                }
+            }
+            let clocks = if offset == 0 { clock_count } else { 0 };
+            // The TPI records of this piece's frames, before it plays (a record past the callback's end: its last piece).
+            for a in state.automated[..automated].iter().filter(|a| (offset..offset + frames).contains(&a.frame) || (a.frame >= offset + frames && offset + frames >= callback)) {
+                let _ = session.automate(a.target, a.kind, a.value, (a.frame - offset).min(frames - 1), a.dur_frames, a.log); // refusals are counted there
+            }
             if offset == 0 && panic {
                 session.panic_input();
             }
             session.set_heard_at(start.saturating_add((f64::from(offset) * 1e9 / rate + latency) as i64));
             // A panic in the graph costs its block, silent, never the device's thread.
             let played = catch_unwind(AssertUnwindSafe(|| {
-                session.process_with(from, to, frames, &state.events[..count], &state.clocks[..clocks], &notes.sources[..count])
+                session.process_with(from, to, frames, &piece[..taken], &state.clocks[..clocks], &piece_sources[..taken])
             }));
             let played = played.unwrap_or_else(|_| {
                 session.fail_block(to, frames);
@@ -451,8 +496,15 @@ impl Player {
                 }
             }
             for m in session.midi_output() {
+                let bytes = &m.bytes[..usize::from(m.size.min(3))];
+                if m.ports & own_ports != 0 && !shared.ports.send(offset + m.time, m.ports & own_ports, bytes) {
+                    shared.midi_drops.fetch_add(1, Relaxed);
+                }
+                if m.ports & !own_ports == 0 {
+                    continue;
+                }
                 let due = start.saturating_add(((f64::from(offset) + f64::from(m.time)) * 1e9 / rate + latency) as i64);
-                if !shared.outgoing.push([due as u64, m.ports, pack(&m.bytes[..usize::from(m.size.min(3))], 0)]) {
+                if !shared.outgoing.push([due as u64, m.ports & !own_ports, pack(bytes, 0)]) {
                     shared.midi_drops.fetch_add(1, Relaxed);
                 }
             }
@@ -544,6 +596,36 @@ mod tests {
         player.shared.set_output_mode(OutputMode::LeftOnly);
         player.process(&inputs, &mut stereo_out, 128);
         assert!((stereo_out[0][127] - 0.8).abs() < 1e-5 && (stereo_out[1][127] - 0.8).abs() < 1e-5, "2-ch LeftOnly: L={} R={}", stereo_out[0][127], stereo_out[1][127]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ports_note_late_in_a_long_callback_plays_in_its_piece() -> Result<(), String> {
+        // RFC jack (draft): a JACK period of 1024 frames is played in two pieces of 512; a note at frame 700 belongs to
+        // the second, at its frame 188: past the first piece's end the graph would route it to no plugin. With
+        // OSCAIRN_TEST_PLUGINS (the build's plugins folder; ctest audio-rust sets it), else skipped.
+        let Some(plugins) = std::env::var_os("OSCAIRN_TEST_PLUGINS").filter(|p| !p.is_empty()) else { return Ok(()) };
+        let synth = std::path::PathBuf::from(plugins).join("oscairn-basic-synth.clap");
+        let mut session = Session::with_layout(48000.0, 512, Vec::new(), vec![Port { id: 0, channels: 2 }])?;
+        let node = session.add("synth", &synth.to_string_lossy(), "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, Default::default())?;
+        session.commit()?;
+        let player = Player::new(ChannelMap::new(AudioConfiguration::default(), 512).map_err(|_| "no map")?);
+        assert!(player.set_session(session.take_audio()));
+        player.shared.rate.set(48000.0);
+        player.shared.started.store(true, Relaxed);
+        player.shared.ports.set_source(0, 5);
+        let mut outputs = [vec![0.0; 1024], vec![0.0; 1024]];
+        for _ in 0..20 {
+            player.process(&[], &mut outputs, 1024); // the part's level has risen by the last
+        }
+        assert!(outputs[0].iter().all(|&x| x == 0.0), "silent before the note");
+        assert!(player.shared.ports.received(0, 700, &[0x90, 60, 100]));
+        player.process(&[], &mut outputs, 1024);
+        let loud = |range: std::ops::Range<usize>| outputs[0][range].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loud(0..700) == 0.0, "nothing before its frame: {}", loud(0..700));
+        assert!(loud(700..1024) > 1e-3, "it sounds from its frame on: {}", loud(700..1024));
         Ok(())
     }
 

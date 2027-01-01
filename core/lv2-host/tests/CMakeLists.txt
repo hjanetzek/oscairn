@@ -18,7 +18,7 @@ add_test(NAME lv2-host-state-bridge-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-state-bridge-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
 set_tests_properties(lv2-host-state-bridge-rust PROPERTIES TIMEOUT 300)
 
-add_test(NAME lv2-host-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" "OSCAIRN_LV2_TEST_BUNDLE=${bundle}" ${SAMPLEPACK_CARGO} test --offline --test host_differential
+add_test(NAME lv2-host-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" "OSCAIRN_LV2_TEST_BUNDLE=${bundle}" ${SAMPLEPACK_CARGO} test --offline --test host_differential --test port_properties
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-host-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
 set_tests_properties(lv2-host-rust PROPERTIES TIMEOUT 300)
 

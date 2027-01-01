@@ -38,6 +38,13 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 compile_error!("the engine contains a panic in its audio callback only if it unwinds: build it with CARGO_PROFILE_RELEASE_PANIC=unwind");
 
 fn main() -> ExitCode {
+    // RFC drivenbymoss (draft): a build with DrivenByMoss binds the controllers it knows unless OSCAIRN_DRIVENBYMOSS=0. Set
+    // here, before any thread, for the Session to read; the engine program's default, not the library's, so a test's Session
+    // looks for no controller.
+    #[cfg(feature = "drivenbymoss")]
+    if let Some(on) = drivenbymoss_default(std::env::var_os("OSCAIRN_DRIVENBYMOSS").as_deref()) {
+        std::env::set_var("OSCAIRN_DRIVENBYMOSS", on);
+    }
     contain_callback_panics();
     process::ignore_tick_signal();
     let mut options = match Options::parse(std::env::args_os().skip(1)) {
@@ -92,6 +99,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What OSCAIRN_DRIVENBYMOSS becomes where it is not set: on. Set, it stays as it is ("0" or empty: off).
+#[cfg_attr(not(feature = "drivenbymoss"), allow(dead_code))]
+fn drivenbymoss_default(set: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    set.is_none().then_some("1")
 }
 
 fn device_profile(options: &mut Options) -> Result<Option<Profile>, String> {
@@ -198,7 +211,7 @@ fn session(rate: f64, frames: u32, layout: &AudioLayout, plugins: &Path, profile
 }
 
 fn run(options: Options, profile: Option<&Profile>) -> Result<(), String> {
-    let Options { socket, plugins, managed, startup, play, standalone, standalone_id, audio } = options;
+    let Options { socket, plugins, managed, startup, new, play, standalone, standalone_id, audio, jack_by_default: _ } = options;
     let endpoint = Path::new(&socket);
     #[cfg(unix)]
     let _lease = managed.then(|| EngineLease::new(endpoint)).transpose()?;
@@ -210,13 +223,17 @@ fn run(options: Options, profile: Option<&Profile>) -> Result<(), String> {
     let mut engine = AudioEngine::new(audio, profile.map(|p| &p.base), None, |rate, frames, layout| session(rate, frames, layout, &plugins, profile))?;
     // RFC 0031: the packages that come with the release, installed once per release as jobs.
     engine.with_session(|session| session.preinstall(&preinstalled_folder(&executable_file()))).map_err(|e| format!("preinstalled packages: {e}"))?;
+    if new {
+        // Before the socket listens: no client sees the startup Performance, and nothing sounds until one is loaded.
+        engine.with_session(|session| session.new_performance(None)).map_err(|e| format!("the new Performance: {e}"))?;
+    }
     let mut server = LocalServer::new();
     server.listen(endpoint).map_err(|e| e.to_string())?;
     let waker = engine.control_loop();
     server.watch(move || waker.wake()).map_err(|e| format!("the control socket is not watched: {e}"))?;
     let _ = writeln!(std::io::stdout(), "oscairn-engine: listening on {socket}");
     // Open until the end: the server answers on it, though nothing reads the reply (the engine logs why one did not open).
-    let _asked = if managed || startup || play || !standalone.is_empty() { None } else { reopen_last(&mut server) };
+    let _asked = if managed || startup || new || play || !standalone.is_empty() { None } else { reopen_last(&mut server) };
     if !standalone.is_empty() {
         // A standalone that cannot open its one plugin has nothing to be.
         engine.with_session(|session| session.new_standalone(&standalone, &standalone_id)).map_err(|e| format!("the standalone's plugin {standalone}: {e}"))?;
@@ -259,6 +276,14 @@ fn reopen_last(server: &mut LocalServer) -> Option<UnixStream> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn drivenbymoss_is_on_unless_it_is_set() {
+        use std::ffi::OsStr;
+        assert_eq!(super::drivenbymoss_default(None), Some("1"), "unset: on");
+        assert_eq!(super::drivenbymoss_default(Some(OsStr::new("0"))), None, "0: left off");
+        assert_eq!(super::drivenbymoss_default(Some(OsStr::new("1"))), None, "set: as it is");
+    }
+
     use super::*;
     use oscairn_audio_host::audio_host::AudioEngine;
     use oscairn_control::session::{ControlInput, ControlInputKind};

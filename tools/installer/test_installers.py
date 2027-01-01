@@ -25,7 +25,8 @@ def write(path, text="x", mode=0o644):
 def linux(scratch):
     tree = scratch / "oscairn 0.1"  # a space on purpose, as in HOME
     write(tree / "bin/oscairn-ui", "#!/bin/sh\n", 0o755)
-    write(tree / "share/applications/oscairn.desktop", (HERE.parent / "linux/oscairn.desktop").read_text())
+    for name in ("oscairn", "oscairn-single-window"):
+        write(tree / f"share/applications/{name}.desktop", (HERE.parent / f"linux/{name}.desktop").read_text())
     write(tree / "share/icons/hicolor/1024x1024/apps/oscairn.png")
     shutil.copy(HERE / "linux.sh", tree / "install.sh")
     home = scratch / "a home"
@@ -36,6 +37,7 @@ def linux(scratch):
     app, clap, vst3 = home / ".local/opt/oscairn", home / ".clap/Oscairn.clap", home / ".vst3/Oscairn.vst3"
     worker = home / ".clap/oscairn-plugin-worker"
     entry, link = home / ".local/share/applications/oscairn.desktop", home / ".local/bin/oscairn-ui"
+    single = home / ".local/share/applications/oscairn-single-window.desktop"
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
 
     def run(folder, *args, ok=True):
@@ -51,6 +53,8 @@ def linux(scratch):
     assert clap.read_text() == "clap" and worker.read_text() == "worker" and (vst3 / "Contents/x86_64-linux/Oscairn.so").read_text() == "vst3"
     assert link.resolve() == (app / "bin/oscairn-ui").resolve() and (app / "bin/oscairn-ui").exists()
     assert re.findall("^Exec=.*", entry.read_text(), re.M) == [f'Exec="{app}/bin/oscairn-ui"']
+    assert re.findall("^Exec=.*", single.read_text(), re.M) == [f'Exec="{app}/bin/oscairn-ui" --single-window'], "its argument kept"
+    assert single.read_text().replace(f'"{app}/bin/oscairn-ui"', "oscairn-ui") == (HERE.parent / "linux/oscairn-single-window.desktop").read_text(), "the rest as it was"
 
     # An update replaces the app whole; later the formats change from the installed copy alone.
     write(app / "bin/left-over")
@@ -69,7 +73,7 @@ def linux(scratch):
 
     run(app)
     run(app, "--remove")
-    assert not any(p.exists() or p.is_symlink() for p in (app, clap, worker, vst3, entry, link))
+    assert not any(p.exists() or p.is_symlink() for p in (app, clap, worker, vst3, entry, single, link))
     assert data.exists() and other.exists()
 
 

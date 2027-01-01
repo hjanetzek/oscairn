@@ -1,0 +1,39 @@
+# RFC jack (draft), the fork's dev branch only: asks hjanetzek/arch-builds to build Oscairn's Arch packages (the engine
+# with JACK, LV2 and DrivenByMoss, its plugin worker and scan helper, the Rust UI, the bundled plugins) from one exact
+# commit, as drivenbymoss-rust asks it for drivenbymoss (arch-builds' oscairn-release.yml, docs/ci.md there).
+#
+#   git push git@github.com:hjanetzek/oscairn.git dev:refs/tags/arch-package-2026-12-30-1   # the commit dev is at
+#
+# A tag starts it, not workflow_dispatch: a fork offers that only for workflows on its default branch, and the fork's
+# main is upstream's. The tag's name is free after arch-package-; a new one each time (never moved or forced).
+#
+# The secret ARCH_DISPATCH_TOKEN (a token that may send repository_dispatch to hjanetzek/arch-builds) is the owner's to
+# add in this repository's settings. Never runs on its own: the packages are built when the UI is wanted on a machine.
+name: arch-package
+run-name: arch-package ${{ github.ref_name }} ${{ github.sha }}
+
+on:
+  push:
+    tags: ["arch-package-*"]
+
+permissions: { contents: read }
+
+jobs:
+  dispatch:
+    if: github.repository == 'hjanetzek/oscairn'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Ask arch-builds for the packages
+        env:
+          GH_TOKEN: ${{ secrets.ARCH_DISPATCH_TOKEN }}
+          REF: ${{ github.sha }}
+          BRANCH: dev
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then echo "::error::the secret ARCH_DISPATCH_TOKEN is not set"; exit 1; fi
+          if ! printf '%s' "$REF" | grep -Eqx '[0-9a-f]{40}'; then echo "::error::ref must be a full SHA: $REF"; exit 1; fi
+          jq -n --arg ref "$REF" --arg branch "$BRANCH" --arg repo "$GITHUB_REPOSITORY" \
+            '{event_type: "oscairn-release", client_payload: {ref: $ref, branch: $branch, repo: $repo}}' |
+            gh api --method POST repos/hjanetzek/arch-builds/dispatches --input -
+          echo "asked arch-builds for oscairn at $REF ($BRANCH): https://github.com/hjanetzek/arch-builds/actions/workflows/oscairn-release.yml"

@@ -385,6 +385,34 @@ a managed helper as its own `--audio null`, and the helper is identified by it, 
 attaches to an engine playing a real device. The `desktop-rust-ui` test and scripted release
 checks use it.
 
+`--audio jack` (Linux, built with `OSCAIRN_JACK`; [RFC jack, draft](../docs/rfcs/jack-audio-and-midi.md)) runs
+the engine as one JACK client. Such a build takes JACK too when no `--audio` is given at all (the desktop app starts
+its engine without one), and then takes the other JACK clients' MIDI outputs as inputs of their own (below), with the
+system's MIDI ports beside them while the server lists no physical MIDI outputs (a plain jackd without a2jmidid), so a
+keyboard plays as on the system's devices and is there once; `--audio system` keeps to the system's devices. The client (`jack_backend.rs`) is named `oscairn` or as `--jack-name` says: exactly that name, so
+a host that connects by name finds it, and a second engine of the name does not open. Its ports are the stream's
+channels, `in_1`... and `out_1`..., as many as `--audio-inputs` and `--audio-outputs` ask for; input and output play
+in one process callback, at the server's rate and period. A longer period from the server is played in blocks of the
+one the stream opened at. By default the ports are connected to the server's physical ones in order; with
+`--jack-connect none` none is, for a patchbay or a host that owns the JACK graph (zynthian). The device names, the
+saved choice (`audio.json`) and `--buffer-frames` do not apply; the server's thread is left at its priority and cores.
+libjack is loaded when the engine starts: where it is missing, or no server answers, the engine says so and plays on
+the system's devices. Its MIDI ports are `midi_in` and `midi_out`, MIDI endpoints of the kind `jack` (a part's device
+rule `jack` takes them): the process callback hands each message to the block at its frame, and writes what a part
+sends to `midi_out` at the frame it was played at, without the sender thread; notes and controllers reach the
+controller mappings too. Messages of more than three bytes (SysEx) and MIDI clock are not carried yet. The system's
+MIDI ports are not opened beside them unless `--jack-system-midi on` says so, so a host that owns the devices and feeds
+the engine through JACK (zynthian) does not hear each note twice; Mackie feedback and DrivenByMoss' messages go to the
+system's ports only. With `--jack-midi-sources on` (on where JACK was taken for want of an `--audio`) each other
+client's MIDI output is an input of its own, `jack:from:<k>` named by the source port, at most 32: opened, the client
+makes a port `from_<k+1>` and connects the source to it; closed, or the source gone, the port goes. The list follows
+the server's notices of ports and clients, and a look each second. A pool of part slots (`--jack-parts N`, 16 by default, 0 to 64) gives parts ports of their own
+(`parts.add {jack}`, `parts.jack`): each slot is a stereo output port of the graph (`Part N`, after the device's own
+outputs), and its JACK ports, a MIDI input and two audio outputs, are made under the names asked for when a part takes
+it and removed when it lets go; the process callback takes them, and gives them back before they go, without a lock. A server that goes away is a device
+gone: the engine opens its client again once one answers. The backend's test (`tests/jack_backend.rs`) runs against
+a server of its own where `OSCAIRN_TEST_JACK=1` says one plays (a VM's `jackd -d dummy`), and is skipped elsewhere.
+
 The `graph_audio_routing` test (in `control-rust`) checks independent master/cue/record
 buses, sidechains, explicit averaging, range/cycle rejection, live edits and mixed CLAP/LV2
 ports under the allocation guard. The audio host's `channel_map` test (`audio-rust`) covers reordered/sparse

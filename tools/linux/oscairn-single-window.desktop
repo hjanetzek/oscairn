@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Oscairn (one window)
+Comment=Oscairn with every screen in one window, as on a device
+Exec=oscairn-ui --single-window
+Icon=oscairn
+Categories=AudioVideo;Audio;Midi;Music;
+Terminal=false

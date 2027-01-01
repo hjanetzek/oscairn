@@ -1275,6 +1275,12 @@ impl Session {
         Ok(())
     }
 
+    /// The controls' modulation of `host`'s `param` as last sent (plain), 0 for none.
+    pub(super) fn sent_modulation(&self, host: &std::sync::Arc<Host>, param: u32) -> f64 {
+        let sent = |s: &&SentModulation| s.param == param && s.host.upgrade().is_some_and(|h| std::sync::Arc::ptr_eq(&h, host));
+        self.controls.modulation.iter().find(sent).map_or(0.0, |s| s.amount)
+    }
+
     /// Session::syncModulation: each parameter's modulation from the controls sent where it changed, through the graph
     /// at the next block; a parameter no longer modulated gets 0.
     pub(super) fn sync_modulation(&mut self) {

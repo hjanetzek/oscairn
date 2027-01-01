@@ -28,7 +28,7 @@ struct Open<T> {
 /// The ports open, put in the order of `ports`.
 fn listed<T>(open: &mut [Open<T>], ports: &[MidiPortInfo]) -> Vec<MidiEndpoint> {
     open.sort_by_key(|port| ports.iter().position(|info| *info == port.info));
-    open.iter().map(|port| endpoint(port.source, port.info.name.clone())).collect()
+    open.iter().map(|port| port_endpoint(port.source, &port.info)).collect()
 }
 
 type Outputs = Arc<Mutex<Vec<Open<MidiOutput>>>>;
@@ -61,6 +61,8 @@ pub(super) struct Midi {
     input_numbers: BTreeMap<String, u8>, // by identifier: a device keeps its number while the engine runs
     output_numbers: BTreeMap<String, u8>,
     outputs: Outputs,
+    /// Session's DrivenByMoss library drives the device over USB (the Mk2's: using it makes the device drop out).
+    claimed: Vec<String>,
     stopping: Arc<AtomicBool>,
     sender: Option<JoinHandle<()>>,
 }
@@ -93,6 +95,15 @@ fn endpoint(source: u8, name: String) -> MidiEndpoint {
     MidiEndpoint { kind: EndpointKind::Usb, source, name, port: 0 }
 }
 
+/// A listed port's endpoint: a JACK client's own MIDI port is of the kind `jack` (RFC jack, draft), the others USB.
+fn port_endpoint(source: u8, info: &MidiPortInfo) -> MidiEndpoint {
+    #[cfg(all(feature = "jack", target_os = "linux"))]
+    if crate::jack_backend::own_midi_port(&info.identifier).is_some() {
+        return MidiEndpoint { kind: EndpointKind::Jack, source, name: info.name.clone(), port: 0 };
+    }
+    endpoint(source, info.name.clone())
+}
+
 impl Midi {
     /// `keyboard`: the device's own keys. `system`: the inputs are the system's, not a test's.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
@@ -120,6 +131,7 @@ impl Midi {
             input_numbers,
             output_numbers,
             outputs,
+            claimed: Vec::new(),
             stopping,
             sender: Some(sender),
         })
@@ -153,6 +165,8 @@ impl Midi {
         #[cfg(not(target_os = "linux"))]
         let raw = false;
         let ports = if raw { self.raw_ports() } else { backend.map(|backend| backend.midi_ports(true)).unwrap_or_default() };
+        // RFC drivenbymoss (draft): a claimed port is not there for the engine; one open is closed as gone.
+        let ports: Vec<_> = ports.into_iter().filter(|port| !self.claimed(&port.name)).collect();
         let connected = |input: &Open<MidiInput>| match &input.port {
             #[cfg(target_os = "linux")]
             MidiInput::Raw(_, ended) => !ended.load(Relaxed),
@@ -200,7 +214,7 @@ impl Midi {
             );
             return reader.map(|reader| MidiInput::Raw(reader, ended)).map_err(|e| e.to_string());
         }
-        backend.ok_or("no MIDI")?.open_midi_input(&port.identifier, Arc::new(move |bytes| incoming.take(source, bytes)))
+        backend.ok_or("no MIDI")?.open_midi_input(&port.identifier, source, Arc::new(move |bytes| incoming.take(source, bytes)))
     }
 
     /// The raw MIDI inputs there now, and a thread that tells once these are no longer all of them.
@@ -227,6 +241,20 @@ impl Midi {
         Vec::new()
     }
 
+    /// RFC drivenbymoss (draft): the ports to leave closed from the next opening on, by the start of their names. True
+    /// when that differs from the last.
+    #[cfg(feature = "drivenbymoss")]
+    pub fn set_claimed(&mut self, names: Vec<String>) -> bool {
+        let changed = names != self.claimed;
+        self.claimed = names;
+        changed
+    }
+
+    /// Whether a port of this name is left closed.
+    fn claimed(&self, name: &str) -> bool {
+        self.claimed.iter().any(|c| name.starts_with(c.as_str()))
+    }
+
     /// The number of an input, `present` those there now; the keyboard's are always there.
     fn input_number(&mut self, identifier: &str, present: &[MidiPortInfo]) -> Option<u8> {
         let present: Vec<_> = present.iter().chain(self.keyboard.iter().map(|(port, _)| port)).cloned().collect();
@@ -237,6 +265,8 @@ impl Midi {
     // shortcut: past 63 outputs ever seen, new ones are not opened until the engine restarts (as the C++).
     pub fn open_outputs(&mut self, backend: Option<&Backend>) -> Vec<MidiEndpoint> {
         let ports = backend.map(|backend| backend.midi_ports(false)).unwrap_or_default();
+        // RFC drivenbymoss (draft): as for the inputs.
+        let ports: Vec<_> = ports.into_iter().filter(|port| !self.claimed(&port.name)).collect();
         // The system is asked, and ports closed and opened, while the sender goes on: it is held up only to change the list.
         let mut kept: Vec<_> = lock(&self.outputs).iter().map(|output| output.info.clone()).collect();
         kept.retain(|info| ports.contains(info) && backend.is_some_and(|backend| backend.midi_connected(&info.identifier, false)));
@@ -245,7 +275,7 @@ impl Midi {
         let mut opened = Vec::new();
         for (backend, port) in backend.into_iter().flat_map(|backend| ports.iter().filter(|port| !kept.contains(port)).map(move |port| (backend, port))) {
             let Some(source) = number(&mut self.output_numbers, &port.identifier, None) else { continue };
-            match backend.open_midi_output(&port.identifier) {
+            match backend.open_midi_output(&port.identifier, source) {
                 Ok(output) => opened.push(Open { info: port.clone(), source, port: output }),
                 Err(e) => eprintln!("oscairn: the MIDI output {} did not open: {e}", port.name),
             }
@@ -254,7 +284,30 @@ impl Midi {
         outputs.append(&mut opened);
         let endpoints = listed(&mut outputs, &ports);
         self.output_names = endpoints.iter().map(|e| e.name.clone()).collect();
+        drop(outputs);
         endpoints
+    }
+
+    /// RFC drivenbymoss (draft): what sends a message now to the open output of a name, its trailing spaces aside as
+    /// ALSA's port names have them; for the Session's DrivenByMoss controllers (their LEDs and displays).
+    #[cfg(feature = "drivenbymoss")]
+    pub fn sender_by_name(&self) -> impl FnMut(&str, &[u8]) + Send + 'static {
+        let outputs = self.outputs.clone();
+        move |name: &str, bytes: &[u8]| {
+            for output in lock(&outputs).iter_mut().filter(|o| o.info.name.trim_end_matches(' ') == name) {
+                output.port.send(bytes);
+            }
+        }
+    }
+
+    /// RFC jack (draft): the notes and controllers a JACK client's own ports took, which the process callback gave the
+    /// graph at their frames, for the controller mappings and surfaces (on this, the control thread).
+    pub fn take_port_controls(&self) {
+        let incoming = &self.incoming;
+        incoming.shared.ports.take_controls(|source, bytes| {
+            incoming.controllers.push(source, bytes);
+            incoming.surfaces.midi(source, bytes);
+        });
     }
 
     /// A message now, to the output at `index` of those open: a Mackie surface's feedback.

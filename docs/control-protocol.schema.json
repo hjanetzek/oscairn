@@ -520,6 +520,14 @@
         "stepped": {
           "type": "boolean"
         },
+        "logarithmic": {
+          "type": "boolean",
+          "description": "Its values best move along a logarithmic curve (an LV2 port's pprops:logarithmic); CLAP declares none"
+        },
+        "modulatable": {
+          "type": "boolean",
+          "description": "CLAP_PARAM_IS_MODULATABLE: it takes modulation, an offset around its value; false for LV2"
+        },
         "flags": {
           "type": "integer",
           "minimum": 0,
@@ -1040,6 +1048,54 @@
             "method",
             "params"
           ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.target" },
+            "params": {
+              "type": "object",
+              "properties": { "node": { "$ref": "#/$defs/Node" }, "param": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
+              "required": ["node", "param"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.release" },
+            "params": {
+              "type": "object",
+              "properties": { "target": { "type": "integer", "minimum": 0, "maximum": 4095 } },
+              "required": ["target"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "$ref": "#/$defs/Id" },
+            "method": { "const": "automation.base" },
+            "params": {
+              "type": "object",
+              "properties": { "target": { "type": "integer", "minimum": 0, "maximum": 4095 }, "value": { "type": "number" } },
+              "required": ["target", "value"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
           "additionalProperties": true
         },
         {
@@ -2861,7 +2917,41 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
-              "const": "performance.load"
+              "const": "performance.state",
+              "description": "The open Performance as one self-contained text, or with file its pack written into that new file, written as performance.save writes it; nothing of what is open changes"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A new file the pack (without base64) is written into, for a state larger than a reply may be; refused if it exists"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "performance.load",
+              "description": "Opens the Performance in a folder (directory), in a text performance.state gave (state) or in a file it wrote (stateFile), one of the three"
             },
             "params": {
               "type": "object",
@@ -2870,12 +2960,37 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "state": {
+                  "type": "string",
+                  "maxLength": 357913944,
+                  "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                  "description": "base64 (standard alphabet, padded) of an OSPF pack of a Performance's folder, at most 268435456 bytes decoded"
+                },
+                "stateFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A file performance.state's file wrote: an OSPF pack, at most 268435456 bytes"
+                },
                 "fresh": {
                   "type": "boolean"
                 }
               },
-              "required": [
-                "directory"
+              "oneOf": [
+                {
+                  "required": [
+                    "directory"
+                  ]
+                },
+                {
+                  "required": [
+                    "state"
+                  ]
+                },
+                {
+                  "required": [
+                    "stateFile"
+                  ]
+                }
               ],
               "additionalProperties": false
             }
@@ -6193,6 +6308,86 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
+              "const": "parts.state",
+              "description": "The part alone as a Sound, packed (OSPF) into a new file, in no library; nothing of what is open changes"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4294967295
+                },
+                "file": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "part",
+                "file"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "parts.loadState",
+              "description": "The Sound in a file parts.state wrote in place of the part's chain, as parts.loadSound loads a library Sound"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4294967295
+                },
+                "stateFile": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "part",
+                "stateFile"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
               "const": "parts.loadSound"
             },
             "params": {
@@ -6773,6 +6968,15 @@
               "properties": {
                 "name": {
                   "type": "string"
+                },
+                "jack": {
+                  "$ref": "#/$defs/PartPortNames",
+                  "description": "The part's own ports (RFC jack, draft), in place of input and output (refused with either)"
+                },
+                "stateFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A file parts.state wrote: the new part plays its Sound, named name or else the Sound's name; all or nothing"
                 },
                 "input": {
                   "type": "object",
@@ -8359,6 +8563,52 @@
               },
               "required": [
                 "part"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "parts.jack"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "part": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                "jack": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/PartPortNames"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The part's own ports set or changed; null: let go (the part plays to the main output and takes notes from every input). Refused on an engine with no pool (one not started with --audio jack)"
+                }
+              },
+              "required": [
+                "part",
+                "jack"
               ],
               "additionalProperties": false
             }
@@ -10409,7 +10659,16 @@
                   "$ref": "#/$defs/PerformanceReloaded"
                 },
                 {
+                  "$ref": "#/$defs/PerformanceState"
+                },
+                {
+                  "$ref": "#/$defs/PartState"
+                },
+                {
                   "$ref": "#/$defs/PartResult"
+                },
+                {
+                  "$ref": "#/$defs/PartPortsResult"
                 },
                 {
                   "$ref": "#/$defs/MetersResult"
@@ -11350,6 +11609,24 @@
         {
           "type": "object",
           "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "method": { "const": "automation.dropped", "description": "Automation targets dropped, their node or parameter gone (RFC jack, draft)" },
+            "params": {
+              "type": "object",
+              "properties": {
+                "targets": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 4095 }, "maxItems": 4096 },
+                "lost": { "const": true }
+              },
+              "required": ["targets"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "jsonrpc": {
               "const": "2.0"
             },
@@ -11401,6 +11678,39 @@
     "SessionStatus": {
       "type": "object",
       "properties": {
+        "automation": {
+          "type": "object",
+          "description": "The host's timed parameter input (RFC jack, draft): its TPI version, the targets registered, whether an area is attached, the records refused (invalid, past a block's room) and the JACK port a renderer connects its order output to",
+          "properties": {
+            "version": { "type": "integer", "minimum": 1 },
+            "targets": { "type": "integer", "minimum": 0, "maximum": 4096 },
+            "attached": { "type": "boolean" },
+            "invalid": { "type": "integer", "minimum": 0 },
+            "full": { "type": "integer", "minimum": 0 },
+            "orderPort": { "type": "string", "minLength": 1 }
+          },
+          "required": ["version", "targets", "attached", "invalid", "full"],
+          "additionalProperties": false
+        },
+        "partPorts": {
+          "type": "object",
+          "description": "The pool of a part's own ports (parts.jack): its slots and how many are free; absent on an engine with none",
+          "properties": {
+            "slots": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "free": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "slots",
+            "free"
+          ],
+          "additionalProperties": false
+        },
         "audioDevice": {
           "type": "string"
         },
@@ -12011,6 +12321,58 @@
       ],
       "additionalProperties": false
     },
+    "PartState": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "part": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "bytes",
+        "part",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "PerformanceState": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "description": "base64 (standard alphabet, padded) of an OSPF pack of the Performance's folder"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "unsaved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state",
+        "id",
+        "name",
+        "unsaved"
+      ],
+      "additionalProperties": false
+    },
     "PerformanceReloaded": {
       "type": "object",
       "properties": {
@@ -12303,6 +12665,43 @@
       "description": "An RFC 0011 part as graph.get reports it.",
       "type": "object",
       "properties": {
+        "jack": {
+          "type": "object",
+          "description": "The part's own ports (parts.jack), when it has them: what they opened and the names they were given",
+          "properties": {
+            "port": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "midiIn": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "names": {
+              "$ref": "#/$defs/PartPortNames"
+            }
+          },
+          "required": [
+            "port",
+            "midiIn",
+            "names"
+          ],
+          "additionalProperties": false
+        },
         "id": {
           "type": "integer",
           "minimum": 0,
@@ -12584,6 +12983,85 @@
       ],
       "additionalProperties": false
     },
+    "PartPortNames": {
+      "type": "object",
+      "description": "A part's own ports (RFC jack, draft; parts.jack): the names of its JACK MIDI input and two audio outputs, 1 to 64 bytes, no ':' and no control characters; an empty name: that port is not made (the outputs both named or neither, at least one name)",
+      "properties": {
+        "midiIn": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[^:\\u0000-\\u001f\\u007f]*$"
+        },
+        "outputs": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[^:\\u0000-\\u001f\\u007f]*$"
+          }
+        }
+      },
+      "required": [
+        "midiIn",
+        "outputs"
+      ],
+      "additionalProperties": false
+    },
+    "PartPortsOpened": {
+      "type": "object",
+      "description": "What a part's own ports opened: its slot's graph output port and its MIDI input's name as session.status midiInputs lists it (kind jack); null: that port not made",
+      "properties": {
+        "port": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "midiIn": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "port",
+        "midiIn"
+      ],
+      "additionalProperties": false
+    },
+    "PartPortsResult": {
+      "type": "object",
+      "description": "parts.jack's answer: the part's own ports, null when let go",
+      "properties": {
+        "jack": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PartPortsOpened"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "jack"
+      ],
+      "additionalProperties": false
+    },
     "PartResult": {
       "type": "object",
       "properties": {
@@ -12591,6 +13069,9 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 4294967295
+        },
+        "jack": {
+          "$ref": "#/$defs/PartPortsOpened"
         }
       },
       "required": [
@@ -13864,7 +14345,8 @@
             "usb",
             "usbNamed",
             "network",
-            "app"
+            "app",
+            "jack"
           ]
         },
         "port": {
@@ -13876,7 +14358,7 @@
         "pattern": {
           "type": "string",
           "maxLength": 256,
-          "description": "For usbNamed (required), network and app (optional): the name to match"
+          "description": "For usbNamed (required), network, app and jack (optional): the name to match"
         },
         "match": {
           "enum": [
@@ -13911,7 +14393,8 @@
             "port",
             "usb",
             "network",
-            "app"
+            "app",
+            "jack"
           ]
         },
         "port": {

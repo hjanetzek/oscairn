@@ -117,11 +117,13 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     needs: [changes, choose-macos-runner]
-    if: needs.changes.outputs.build == 'true'
+    # The fork hjanetzek/oscairn builds and tests on Arch instead (arch-test below); build-and-test follows this job.
+    if: needs.changes.outputs.build == 'true' && github.repository != 'hjanetzek/oscairn'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+      # The fork hjanetzek/oscairn (its dev branch, RFC jack draft) builds on Linux only: no macOS, no Windows.
+        os: ${{ fromJSON(github.repository == 'hjanetzek/oscairn' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -207,15 +209,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, shards: 4, shard: 0 }
-          - { os: ubuntu-24.04, shards: 4, shard: 1 }
-          - { os: ubuntu-24.04, shards: 4, shard: 2 }
-          - { os: ubuntu-24.04, shards: 4, shard: 3 }
-          - { os: macos-15, shards: 4, shard: 0 }
-          - { os: macos-15, shards: 4, shard: 1 }
-          - { os: macos-15, shards: 4, shard: 2 }
-          - { os: macos-15, shards: 4, shard: 3 }
+      # The fork hjanetzek/oscairn (its dev branch, RFC jack draft) builds on Linux only: no macOS, no Windows.
+        include: ${{ fromJSON(github.repository == 'hjanetzek/oscairn' && '[{"os":"ubuntu-24.04","shards":4,"shard":0},{"os":"ubuntu-24.04","shards":4,"shard":1},{"os":"ubuntu-24.04","shards":4,"shard":2},{"os":"ubuntu-24.04","shards":4,"shard":3}]' || '[{"os":"ubuntu-24.04","shards":4,"shard":0},{"os":"ubuntu-24.04","shards":4,"shard":1},{"os":"ubuntu-24.04","shards":4,"shard":2},{"os":"ubuntu-24.04","shards":4,"shard":3},{"os":"macos-15","shards":4,"shard":0},{"os":"macos-15","shards":4,"shard":1},{"os":"macos-15","shards":4,"shard":2},{"os":"macos-15","shards":4,"shard":3}]') }}
     runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -268,7 +263,8 @@ jobs:
       - name: Test
         env:
           # On Linux the simulated FANTOM starts, minutes of real waits, only for a change to what they run (tools/ci-skippable.sh --fantom).
-          EXCLUDE: ${{ matrix.os == 'macos-15' && format('^{0}$', env.LINUX_ONLY_TESTS) || needs.changes.outputs.fantom != 'true' && '^devices-fantom-start(-boot|-supervisor|-start)?$' || '' }}
+          # The fork hjanetzek/oscairn (its dev branch, RFC jack draft) runs no FANTOM tests at all.
+          EXCLUDE: ${{ matrix.os == 'macos-15' && format('^{0}$', env.LINUX_ONLY_TESTS) || github.repository == 'hjanetzek/oscairn' && '^devices-fantom' || needs.changes.outputs.fantom != 'true' && '^devices-fantom-start(-boot|-supervisor|-start)?$' || '' }}
         run: tools/ci-ctest-shard.sh build ${{ matrix.shards }} ${{ matrix.shard }} "$EXCLUDE" tools/ci-costs/release.txt
 
       # A root engine's plugins as users of their own: skipped above, where the runner is not root. With the profile above, else cargo
@@ -378,7 +374,8 @@ jobs:
         run: |
           cargo test --locked --target-dir ../target
           cargo clippy --locked --no-deps --all-targets --target-dir ../target -- -D warnings
-          cargo test --locked --features gpu --target-dir ../target
+          # the fork hjanetzek/oscairn skips the GPU tests: llvmpipe's start on the runners times out now and then
+          if [ "$GITHUB_REPOSITORY" != hjanetzek/oscairn ]; then cargo test --locked --features gpu --target-dir ../target; fi
           cargo clippy --locked --no-deps --all-targets --features gpu --target-dir ../target -- -D warnings
       - name: Save cargo
         if: ${{ !cancelled() && matrix.shard == 0 && steps.cargo.outputs.cache-hit != 'true' && github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
@@ -396,7 +393,7 @@ jobs:
     # and stop the engine. macOS only. The engine runs on the null audio device (--audio null), so the runner needs no
     # audio hardware.
     needs: [changes, choose-macos-runner]
-    if: needs.changes.outputs.standalone == 'true'
+    if: needs.changes.outputs.standalone == 'true' && github.repository != 'hjanetzek/oscairn' # the fork: Linux only
     runs-on: ${{ fromJSON(needs.choose-macos-runner.outputs.runner) }}
     steps:
       - uses: actions/checkout@v4
@@ -513,7 +510,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+      # The fork hjanetzek/oscairn (its dev branch, RFC jack draft) builds on Linux only: no macOS, no Windows.
+        os: ${{ fromJSON(github.repository == 'hjanetzek/oscairn' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -586,7 +584,7 @@ jobs:
     # Two shards, each with a build of its own; shard 0 also packages the app and its installer.
     name: windows (MSVC, partial, shard ${{ matrix.shard }} of 2)
     needs: changes
-    if: needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.windows == 'true' && github.repository != 'hjanetzek/oscairn' # the fork: Linux only
     strategy:
       fail-fast: false
       matrix:
@@ -675,7 +673,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema xvfb
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema xvfb libjack-jackd2-dev # libjack-jackd2-dev: jack-sys's build looks for it (RFC jack, draft: audio-rust's jack)
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
       - name: Restore the crates
@@ -691,7 +689,7 @@ jobs:
       - name: Clippy (the Rust engine shell and its audio host, with the devices the core workspace's step leaves out)
         run: |
           cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path core/Cargo.toml -p oscairn-engine-host --features roland-fantom0,usb-gadget -- -D warnings
-          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0,usb-gadget -- -D warnings
+          cargo +1.95.0 clippy --locked --no-deps --all-targets --manifest-path hosts/audio/rust/Cargo.toml --features roland-fantom0,usb-gadget,jack -- -D warnings # jack: audio-rust's tests take it on Linux, offline
       - name: Test
         run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|plugin-clap)'
       - name: Trust a test authority
@@ -717,7 +715,7 @@ jobs:
     # the system keychain, so always a hosted runner, thrown away after the job: never the Mac mini, never a developer's Mac.
     name: HTTPS with a trusted certificate (macos-15)
     needs: changes
-    if: needs.changes.outputs.https_macos == 'true'
+    if: needs.changes.outputs.https_macos == 'true' && github.repository != 'hjanetzek/oscairn' # the fork: Linux only
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -744,12 +742,84 @@ jobs:
       - name: Test fetching over HTTPS
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^engine-shell-repository-web$'
 
+  arch-test:
+    # The fork hjanetzek/oscairn only (RFC jack, draft): the build and the tests of build and build-and-test, on Arch with
+    # the dev branch's own options (LV2, JACK, DrivenByMoss), run by hjanetzek/arch-builds' oscairn-test.yml in its
+    # containers; this job asks for the commit and waits on that run, found by its title "oscairn-test <SHA>".
+    name: arch-test (x86_64)
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && github.repository == 'hjanetzek/oscairn'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Ask arch-builds to build and test the commit, and wait for its run
+        env:
+          GH_TOKEN: ${{ secrets.ARCH_DISPATCH_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::the secret ARCH_DISPATCH_TOKEN is not set"; exit 1; }
+          asked=$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ)
+          jq -n --arg ref "$SHA" --arg repo "$GITHUB_REPOSITORY" '{event_type: "oscairn-test", client_payload: {ref: $ref, repo: $repo}}' |
+            gh api --method POST repos/hjanetzek/arch-builds/dispatches --input -
+          run=""
+          for _ in $(seq 60); do # its run appears within minutes
+            run=$(gh api "repos/hjanetzek/arch-builds/actions/workflows/oscairn-test.yml/runs?per_page=20&created=>$asked" \
+              --jq "[.workflow_runs[] | select(.display_title == \"oscairn-test $SHA\")][0].id // empty")
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          [ -n "$run" ] || { echo "::error::no oscairn-test run for $SHA appeared in hjanetzek/arch-builds"; exit 1; }
+          echo "arch-builds run: https://github.com/hjanetzek/arch-builds/actions/runs/$run"
+          while :; do
+            read -r status conclusion < <(gh api "repos/hjanetzek/arch-builds/actions/runs/$run" --jq '"\(.status) \(.conclusion // "-")"')
+            [ "$status" = completed ] && break
+            sleep 60
+          done
+          gh api "repos/hjanetzek/arch-builds/actions/runs/$run/jobs?per_page=50" --jq '.jobs[] | "\(.conclusion // .status)\t\(.name)"'
+          echo "oscairn-test $SHA: $conclusion"
+          [ "$conclusion" = success ]
+
+  rebase-check:
+    # The fork hjanetzek/oscairn's rebase candidates (branches ci-*, rebase-dbm's): tools/rebase-check.sh, the parts a
+    # rebase onto upstream breaks first, in minutes, beside arch-test's full run.
+    name: rebase-check (ubuntu-24.04)
+    needs: changes
+    if: github.repository == 'hjanetzek/oscairn' && startsWith(github.ref_name, 'ci-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build's and the tests' packages
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema \
+            libjack-jackd2-dev liblilv-dev lv2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libxkbcommon-dev libinput-dev libudev-dev libgbm-dev xkb-data libegl-dev libegl-mesa0 libgl1-mesa-dri
+      - name: Install Rust (samplepack's pinned release)
+        run: tools/install-rust.sh
+      - name: Restore the crates
+        uses: ./.github/actions/cache-cargo
+        with:
+          phase: restore
+          enabled: ${{ github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
+          name: ci-rebase-check
+      - name: The rebase check
+        run: tools/rebase-check.sh build
+      - name: Save the crates
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/cache-cargo
+        with:
+          phase: save
+          enabled: ${{ github.event.inputs.cache != 'false' && vars.OSCAIRN_CI_CACHE != 'off' }}
+          name: ci-rebase-check
+
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,
     # was cancelled or never ran for another reason. The one name a branch rule requires.
     name: CI result
     if: always()
-    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos]
+    needs: [changes, choose-macos-runner, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, rust-sanitizer, control-rust, https-macos, arch-test, rebase-check]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed or was skipped
@@ -760,4 +830,6 @@ jobs:
           echo "$NEEDS" | grep '"result"'
           if echo "$NEEDS" | grep -q '"result": "\(failure\|cancelled\)"'; then echo "a job failed or was cancelled" >&2; exit 1; fi
           # skipped is right only for a change that skips the builds, or for a path-gated job whose paths did not change
-          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e 'del(.["ui-rust"], .["daw-formats"], .["standalone-launch"], .["rust-sanitizer"], .["control-rust"], .["windows"], .["https-macos"]) | [.[].result] | index("skipped")' > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi
+          # the fork builds and tests on Arch (arch-test), upstream on Ubuntu (build, build-and-test): each skips the other's
+          if [ "$GITHUB_REPOSITORY" = hjanetzek/oscairn ]; then other='.["build"], .["build-and-test"]'; else other='.["arch-test"]'; fi
+          if [ "$BUILD" = true ] && echo "$NEEDS" | jq -e "del(.[\"ui-rust\"], .[\"daw-formats\"], .[\"standalone-launch\"], .[\"rust-sanitizer\"], .[\"control-rust\"], .[\"windows\"], .[\"https-macos\"], .[\"rebase-check\"], $other) | [.[].result] | index(\"skipped\")" > /dev/null; then echo "a job was skipped though the change builds" >&2; exit 1; fi

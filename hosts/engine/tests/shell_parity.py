@@ -63,7 +63,9 @@ def refusals(engine):
                 serve,  # its parent folder is not there
         ):
             done = subprocess.run([engine, *arguments], env=environment(home), cwd=home, capture_output=True, text=True, timeout=60)
-            ended.append([" ".join(arguments).replace(home, "~"), done.returncode, done.stdout.replace(home, "~"), why(done.stderr.replace(home, "~"))])
+            # RFC jack (draft): a build with OSCAIRN_JACK names its second device; one without answers as the C++ did
+            refused = done.stderr.replace(home, "~").replace("--audio takes null, jack or system", "--audio takes null")
+            ended.append([" ".join(arguments).replace(home, "~"), done.returncode, done.stdout.replace(home, "~"), why(refused)])
     return ended
 
 

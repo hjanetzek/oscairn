@@ -6,6 +6,10 @@ pub const MAX_AUDIO_CHANNELS: u32 = 256;
 
 /// The graph input port of the computer's USB audio (`--usb-audio`), beside the device's own inputs, which are port 0.
 pub const USB_PORT: u32 = 1;
+/// RFC jack (draft): the graph output port of part slot 0; slot `k`'s is `PART_PORT + k`, two channels each.
+pub const PART_PORT: u32 = 100;
+/// The most part slots `--jack-parts` takes.
+pub const MAX_PART_SLOTS: u32 = 64;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -64,6 +68,27 @@ pub struct AudioConfiguration {
     pub profile: String,
     pub controllers: Vec<PathBuf>,
     pub null_device: bool,
+    /// RFC jack (draft): `--audio jack`, the engine as a JACK client named `jack_name`, its ports connected to the server's
+    /// physical ones unless `--jack-connect none`.
+    pub jack: bool,
+    pub jack_name: String,
+    pub jack_connect: bool,
+    /// The system's MIDI ports beside the JACK client's own (`--jack-system-midi on`); off by default, so a host that owns
+    /// the devices and feeds the engine through JACK (zynthian) does not hear each note twice.
+    pub jack_system_midi: bool,
+    /// RFC jack (draft): JACK chosen for the engine (no `--audio`): the system's MIDI ports unless the server lists
+    /// physical MIDI outputs (`jack_backend::SystemMidi::UnlessPhysical`); `jack_system_midi` says on outright.
+    pub jack_midi_auto: bool,
+    /// RFC jack (draft): the other JACK clients' MIDI outputs as inputs of their own (`--jack-midi-sources on`).
+    pub jack_midi_sources: bool,
+    /// The part slots under JACK (`--jack-parts N`, 16 by default): each a stereo output port of the graph of its own,
+    /// whose JACK ports are made when a part takes it (RFC jack, draft: zynthian's chains).
+    pub jack_parts: u32,
+    /// The part slots' pairs at the end of `outputs`, once `with_part_pairs` added them; 0 before.
+    pub part_pairs: u32,
+    /// RFC jack (draft), modulation from the host: the descriptor of a TPI area (`--automation-fd`, the engine's
+    /// option), -1 for none.
+    pub automation_fd: i32,
     /// The input the computer's USB audio arrives on; empty: none.
     pub usb_audio: String,
     /// The output a computer's USB audio input is sent to (#435); empty: none.
@@ -92,6 +117,15 @@ impl Default for AudioConfiguration {
             profile: String::new(),
             controllers: Vec::new(),
             null_device: false,
+            jack: false,
+            jack_name: "oscairn".to_string(),
+            jack_connect: true,
+            jack_system_midi: false,
+            jack_midi_auto: false,
+            jack_midi_sources: false,
+            jack_parts: 16,
+            part_pairs: 0,
+            automation_fd: -1,
             usb_audio: String::new(),
             usb_audio_out: String::new(),
         }
@@ -101,7 +135,9 @@ impl Default for AudioConfiguration {
 impl AudioConfiguration {
     /// Whether `name` is one of the audio options (`AudioConfiguration::isOption`).
     pub fn is_option(name: &str) -> bool {
-        matches!(
+        // RFC jack (draft): its options only where it is built, so a build without it answers as the C++ did.
+        (cfg!(feature = "jack") && matches!(name, "--jack-name" | "--jack-connect" | "--jack-system-midi" | "--jack-midi-sources" | "--jack-parts"))
+            || matches!(
             name,
             "--audio-inputs"
                 | "--audio-outputs"
@@ -172,15 +208,56 @@ impl AudioConfiguration {
             "--buffer-frames" => self.buffer_frames = Self::number(value, 16, 8192, "--buffer-frames is 16 to 8192")?,
             "--device-channels" => self.device_channels = Self::number(value, 1, 256, "--device-channels is 1 to 256")?,
             "--sample-rate" => self.sample_rate = Self::number(value, 8000, 384000, "--sample-rate is 8000 to 384000")?,
-            "--audio" => {
-                if value != "null" {
-                    return Err(ConfigError::Invalid("--audio takes null"));
+            "--audio" => match value {
+                "null" => (self.null_device, self.jack) = (true, false),
+                "jack" if cfg!(feature = "jack") => (self.null_device, self.jack) = (false, true),
+                // RFC jack (draft): the system's devices, where a JACK build would take a JACK server that answers.
+                "system" if cfg!(feature = "jack") => (self.null_device, self.jack) = (false, false),
+                _ if cfg!(feature = "jack") => return Err(ConfigError::Invalid("--audio takes null, jack or system")),
+                _ => return Err(ConfigError::Invalid("--audio takes null")),
+            },
+            "--jack-name" if cfg!(feature = "jack") => {
+                // JACK's client names: at most 63 bytes (jack_client_name_size, 64 with its NUL), and no ':', which parts a
+                // port's full name.
+                if value.len() > 63 || value.contains(':') || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(ConfigError::Invalid("--jack-name is 1 to 63 bytes, without ':' or control characters"));
                 }
-                self.null_device = true;
+                self.jack_name = value.to_string();
             }
+            "--jack-parts" if cfg!(feature = "jack") => self.jack_parts = Self::number(value, 0, MAX_PART_SLOTS, "--jack-parts is 0 to 64")?,
+            "--jack-system-midi" if cfg!(feature = "jack") => match value {
+                "on" => self.jack_system_midi = true,
+                "off" => self.jack_system_midi = false,
+                _ => return Err(ConfigError::Invalid("--jack-system-midi takes on or off")),
+            },
+            "--jack-midi-sources" if cfg!(feature = "jack") => match value {
+                "on" => self.jack_midi_sources = true,
+                "off" => self.jack_midi_sources = false,
+                _ => return Err(ConfigError::Invalid("--jack-midi-sources takes on or off")),
+            },
+            "--jack-connect" if cfg!(feature = "jack") => match value {
+                "physical" => self.jack_connect = true,
+                "none" => self.jack_connect = false,
+                _ => return Err(ConfigError::Invalid("--jack-connect takes physical or none")),
+            },
             _ => return Err(ConfigError::Invalid("Unknown audio option")),
         }
         Ok(())
+    }
+
+    /// RFC jack (draft): under `--audio jack`, the part slots' pairs added after the device's own output channels, so
+    /// the stream opens them and the layout makes a port of each (`ChannelMap::layout`). Once; where they would pass
+    /// the 256 channels, as many as fit.
+    pub fn with_part_pairs(&mut self) {
+        if !self.jack || self.jack_parts == 0 || self.part_pairs > 0 {
+            return;
+        }
+        let base = ChannelMap::required(&self.outputs).max(self.outputs.len() as u32);
+        let room = (MAX_AUDIO_CHANNELS.saturating_sub(base)) / 2;
+        let pairs = self.jack_parts.min(room);
+        self.outputs.extend(base..base + 2 * pairs);
+        self.explicit_outputs = true;
+        self.part_pairs = pairs;
     }
 
     /// Checks all configuration invariants (`AudioConfiguration::validate`).
@@ -236,6 +313,24 @@ impl AudioConfiguration {
         let mut args = Vec::new();
         if self.null_device {
             args.extend([OsString::from("--audio"), OsString::from("null")]);
+        }
+        if self.jack {
+            args.extend([OsString::from("--audio"), OsString::from("jack")]);
+            if self.jack_name != "oscairn" {
+                args.extend([OsString::from("--jack-name"), OsString::from(self.jack_name.clone())]);
+            }
+            if !self.jack_connect {
+                args.extend([OsString::from("--jack-connect"), OsString::from("none")]);
+            }
+            if self.jack_system_midi {
+                args.extend([OsString::from("--jack-system-midi"), OsString::from("on")]);
+            }
+            if self.jack_midi_sources {
+                args.extend([OsString::from("--jack-midi-sources"), OsString::from("on")]);
+            }
+            if self.jack_parts != 16 {
+                args.extend([OsString::from("--jack-parts"), OsString::from(self.jack_parts.to_string())]);
+            }
         }
         if !self.input_device.is_empty() {
             args.extend([OsString::from("--input-device"), OsString::from(self.input_device.clone())]);
@@ -462,7 +557,11 @@ impl ChannelMap {
         if !self.config.usb_audio.is_empty() {
             inputs.push(AudioPort { id: USB_PORT, name: "USB audio".to_string(), channels: 2, flags: 0 });
         }
-        let outputs = vec![AudioPort { id: 0, name: "Device outputs".to_string(), channels: self.config.outputs.len() as u32, flags: 0 }];
+        // RFC jack (draft): the part slots' pairs, at the end of the outputs, a port of two channels each.
+        let pairs = self.config.part_pairs.min(self.config.outputs.len() as u32 / 2);
+        let main = self.config.outputs.len() as u32 - 2 * pairs;
+        let mut outputs = vec![AudioPort { id: 0, name: "Device outputs".to_string(), channels: main, flags: 0 }];
+        outputs.extend((0..pairs).map(|k| AudioPort { id: PART_PORT + k, name: format!("Part {}", k + 1), channels: 2, flags: 0 }));
         AudioLayout { inputs, outputs }
     }
 

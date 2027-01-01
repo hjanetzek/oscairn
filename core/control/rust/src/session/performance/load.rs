@@ -1277,6 +1277,7 @@ pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reas
             index: 0,
             algorithms: Vec::new(),
             seconds: Vec::new(),
+            logarithmic: false,
         })
         .collect();
     let absent = !refused || (pinned.is_some() && Session::stored_plugin(text(plugin.member("format"))?, id, version).is_none());
@@ -1370,13 +1371,18 @@ impl Session {
         let result = self.while_loading(directory, |s| s.open_performance(directory));
         self.performance.fresh = false;
         if let Err(e) = &result {
-            self.performance.app_notices.clear();
-            self.performance.refused_loads += 1;
-            self.performance.refusal = e.clone();
+            self.refused_load(e);
         } else {
             self.reset_octave_transpose();
         }
         result
+    }
+
+    /// A load refused: counted and told (session.status's refusedLoads and refusal), the playing Performance as it was.
+    pub(super) fn refused_load(&mut self, e: &str) {
+        self.performance.app_notices.clear();
+        self.performance.refused_loads += 1;
+        self.performance.refusal = e.to_owned();
     }
 
     /// Session::reloadPerformance: the open Performance's saved files opened afresh.
@@ -1530,12 +1536,17 @@ impl Session {
             }
         }
         self.evict_opportunistic();
-        if self.performance.new.is_some() {
-            // Never saved: nothing to reload, and the next start opens the last one saved.
+        if self.performance.new.is_some() || self.performance.from_state.is_some() {
+            // Never saved, or opened from a state's folder of the moment: nothing to reload, and the next start opens the last
+            // one saved.
             (self.performance.opened, self.performance.open_root) = (true, None);
         } else if !keep {
             self.remember(&root);
             self.performance.open_root = Some(root.to_string_lossy().into_owned());
+        }
+        if !keep {
+            // A state's folder goes once another Performance is open; one opened from a state keeps its own while it is.
+            self.performance.state_folder = self.performance.from_state.take();
         }
         stats.total = began.elapsed().as_secs_f64() * 1000.0;
         self.performance.last_open = stats; // performance.cpp:1232

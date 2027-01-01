@@ -7,6 +7,11 @@ status: one box per build step or deliverable, checked in the same change that b
 tests it, with a note on what remains of a step that is partly done. The
 [roadmap](../roadmap.md) keeps the same boxes at a coarser grain.
 
+A draft written outside the main line (on a branch not merged yet) has no number: its file is
+named by its subject alone (`drivenbymoss-controllers.md`) and it is cited by that name ("RFC
+drivenbymoss (draft)"), so a number taken meanwhile cannot clash. It gets the next free number
+when it is merged, and its citations are changed then. Drafts are listed below the numbered RFCs.
+
 | RFC | Title | Status |
 | --- | --- | --- |
 | [0001](0001-license.md) | License | accepted; done, frozen |
@@ -61,3 +66,5 @@ tests it, with a note on what remains of a step that is partly done. The
 | [0050](0050-packages-with-multiple-part-types.md) | Repository packages with multiple part types | accepted 2026-12-06; built as RFC 0049 step 2 |
 | [0051](0051-layout-widgets-and-tabs.md) | Custom widgets in layout files, and tabs the host places | proposed; steps 1 to 5 built |
 | [0052](0052-models-as-library-items.md) | Models as library items: plugins list models by type | proposed; built but for slices 12 and 16 |
+| [draft](drivenbymoss-controllers.md) | Controllers with modes, through DrivenByMoss, in Rust | draft, 2026-12-17: steps 1 and 2 under way |
+| [draft](jack-audio-and-midi.md) | JACK audio and MIDI | draft, 2026-12-29: step 1 built |

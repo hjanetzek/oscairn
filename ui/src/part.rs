@@ -232,7 +232,9 @@ impl Screen {
         let rule = |kind: &str, port: i64, pattern: &str, matches: &str| json!({"kind": kind, "port": port, "pattern": pattern, "match": matches});
         let mut options: Vec<(String, Option<Value>)> = vec![(if menu == Menu::Devices { "Any device" } else { "Off" }.into(), None)];
         if menu == Menu::Devices {
-            for kind in ["builtIn", "external", "usb", "network"] {
+            // Every JACK MIDI input, where the engine has any (the JACK backend) or the part already takes them.
+            let jack = self.inputs.iter().any(|e| e["kind"] == "jack") || self.rules(menu).iter().any(|r| r["kind"] == "jack");
+            for kind in ["builtIn", "external", "usb", "network", "jack"].into_iter().filter(|k| *k != "jack" || jack) {
                 let r = rule(kind, 0, "", "contains");
                 options.push((devices_name(&json!([r.clone()])), Some(r)));
             }
@@ -245,6 +247,7 @@ impl Screen {
                 Some("port") => rule("port", e["port"].as_i64().unwrap_or(0), "", "contains"),
                 Some("network") => rule("network", 0, name, "equals"),
                 Some("app") => rule("app", 0, name, "equals"),
+                Some("jack") => rule("jack", 0, name, "equals"),
                 _ => rule("usbNamed", 0, name, "equals"),
             };
             if options.iter().any(|(_, o)| o.as_ref() == Some(&r)) {
@@ -753,6 +756,21 @@ mod tests {
         assert_eq!(out[1], default_zone());
         // A single zone in use: it is changed, never dropped.
         assert_eq!(edit_zones(vec![default_zone_ref(3)], changed), vec![default_zone_ref(3)]);
+    }
+
+    #[test]
+    fn the_devices_list_offers_jack_inputs_where_there_are_any() {
+        let labels = |s: &Screen| s.options(Menu::Devices).into_iter().map(|(label, _)| label).collect::<Vec<_>>();
+        let mut s = Screen { inputs: vec![json!({"name": "KeyLab", "source": 1, "kind": "usb", "port": 0})], ..Screen::default() };
+        assert_eq!(labels(&s), ["Any device", "Built in", "All external", "All USB", "Network", "KeyLab"], "no JACK input: no JACK kind");
+        s.inputs.push(json!({"name": "midi_in", "source": 2, "kind": "jack", "port": 0}));
+        let options = s.options(Menu::Devices);
+        assert_eq!(options.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["Any device", "Built in", "All external", "All USB", "Network", "JACK MIDI", "KeyLab", "midi_in"]);
+        assert_eq!(options[5].1, Some(json!({"kind": "jack", "port": 0, "pattern": "", "match": "contains"})), "every JACK MIDI input");
+        assert_eq!(options[7].1, Some(json!({"kind": "jack", "port": 0, "pattern": "midi_in", "match": "equals"})), "one, by name");
+        s.inputs.pop();
+        s.part = json!({"input": {"devices": [{"kind": "jack", "pattern": "", "match": "contains"}]}});
+        assert!(labels(&s).contains(&"JACK MIDI".to_string()), "a part already taking JACK inputs keeps the kind to untick");
     }
 
     fn default_zone_ref(transpose: i64) -> Value {

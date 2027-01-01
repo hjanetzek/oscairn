@@ -302,6 +302,8 @@ impl Session {
         (self.floor, self.saved) = (self.serial, self.serial);
         self.baseline = Some(Arc::new(self.model()));
         self.keep_saved_graph();
+        // The history cleared is another Performance opened (or the engine's start): its parts hold no slot of the last one's.
+        self.let_go_part_ports();
     }
 
     fn keep_saved_graph(&mut self) {

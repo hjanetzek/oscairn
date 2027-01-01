@@ -28,6 +28,8 @@ if(Python3_Interpreter_FOUND)
     if(DEFINED OSCAIRN_RUST_VERSION AND NOT "${OSCAIRN_RUST_VERSION}" STREQUAL "")
         list(APPEND oscairn_new_env "RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}")
     endif()
-    add_test(NAME sdk-oscairn-new COMMAND "${Python3_EXECUTABLE}" -m unittest -v "${PROJECT_SOURCE_DIR}/tools/test_oscairn_new.py")
+    # The file as a script (it ends in unittest.main()): `-m unittest <path>` takes a path that unittest cannot place
+    # under its working directory (a source tree reached through a link, as in arch-builds' container) for a module name.
+    add_test(NAME sdk-oscairn-new COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_oscairn_new.py" -v)
     set_tests_properties(sdk-oscairn-new PROPERTIES TIMEOUT 180 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" ENVIRONMENT "${oscairn_new_env}")
 endif()

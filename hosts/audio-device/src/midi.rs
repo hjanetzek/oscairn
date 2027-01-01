@@ -22,19 +22,28 @@ impl Output {
     }
 }
 
-/// Every port of a direction as (identifier, name).
+/// Every port of a direction as (identifier, name), but this engine's own: the ports `open_input` and `open_output`
+/// make. Listed, each opening of the outputs made new ports that the next listing of the inputs found, so the engine
+/// opened its own outputs as inputs, again on every change, until the ALSA sequencer ran out of queues (an Arch VM
+/// without a desktop session, 2026-12-26: 22 inputs, then midir's unwrap on snd_seq_alloc_named_queue).
 pub fn ports(input: bool) -> Vec<(String, String)> {
     // Without the sequencer there are none, and ALSA prints an error at each try, every second for `generation` (issue 902).
     if cfg!(target_os = "linux") && !std::path::Path::new("/dev/snd/seq").exists() {
         return Vec::new();
     }
-    if input {
+    let all: Vec<(String, String)> = if input {
         let Ok(midi) = MidiInput::new("oscairn") else { return Vec::new() };
         midi.ports().iter().filter_map(|p| Some((p.id(), midi.port_name(p).ok()?))).collect()
     } else {
         let Ok(midi) = MidiOutput::new("oscairn") else { return Vec::new() };
         midi.ports().iter().filter_map(|p| Some((p.id(), midi.port_name(p).ok()?))).collect()
-    }
+    };
+    all.into_iter().filter(|(_, name)| !own_port(name)).collect()
+}
+
+/// A port this engine made (ALSA's names: "<client>:<port> <client number>:<port number>").
+fn own_port(name: &str) -> bool {
+    name.starts_with("oscairn:oscairn input") || name.starts_with("oscairn:oscairn output")
 }
 
 /// `receive` gets each message, on the system's MIDI thread, with its time in microseconds since some start.
@@ -89,4 +98,15 @@ pub fn generation() -> u64 {
         });
     });
     GENERATION.load(Relaxed)
+}
+
+#[cfg(test)]
+mod own_port_tests {
+    #[test]
+    fn the_engines_own_ports_are_not_listed_and_others_are() {
+        assert!(super::own_port("oscairn:oscairn output 137:0"));
+        assert!(super::own_port("oscairn:oscairn input 140:0"));
+        assert!(!super::own_port("Midi Through:Midi Through Port-0 14:0"));
+        assert!(!super::own_port("Scarlett 18i20 USB:Scarlett 18i20 USB MIDI 1 20:0"));
+    }
 }

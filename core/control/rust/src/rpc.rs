@@ -183,6 +183,9 @@ const GRANTS: &[(&str, u32)] = &[
     ("harmony.set", EDIT),
     ("params.set", EDIT),
     ("params.gesture", EDIT),
+    ("automation.target", EDIT),
+    ("automation.release", EDIT),
+    ("automation.base", EDIT),
     ("properties.set", EDIT),
     ("properties.request", EDIT),
     ("state.save", EDIT),
@@ -214,6 +217,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("parts.lane", EDIT),
     ("parts.input", EDIT),
     ("parts.output", EDIT),
+    ("parts.jack", EDIT),
     ("parts.send", EDIT),
     ("parts.level", EDIT),
     ("parts.name", EDIT),
@@ -224,6 +228,8 @@ const GRANTS: &[(&str, u32)] = &[
     ("parts.saveSound", EDIT),
     ("parts.loadSound", EDIT),
     ("parts.fromSound", EDIT),
+    ("parts.state", EDIT),
+    ("parts.loadState", EDIT),
     ("wires.connect", EDIT),
     ("wires.disconnect", EDIT),
     ("wires.splice", EDIT),
@@ -274,6 +280,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("versions.undo", LIBRARY),
     ("versions.forget", LIBRARY),
     ("performance.save", LIBRARY),
+    ("performance.state", LIBRARY),
     ("performance.load", LIBRARY),
     ("performance.new", LIBRARY),
     ("performance.reload", LIBRARY),
@@ -493,6 +500,15 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
         return Err(Failure::with_data(-32008, format!("{method} takes no grant from an app: only the person confirms what an app may do"), r#"{"permissions":[]}"#));
     }
     topics_permitted(granted, method, p)?;
+    // A state is a whole Performance, or a part's Sound, as its folder holds it: an app neither reads one out nor opens one,
+    // as it gives no folder of its own to save to or load from.
+    let opens_state = |key: &str| p.member(key).is_some();
+    if method == "performance.state" || (method == "performance.load" && (opens_state("state") || opens_state("stateFile"))) {
+        return Err(Failure::with_data(-32008, format!("{method} takes or gives no Performance state to an app"), r#"{"permissions":[]}"#));
+    }
+    if matches!(method, "parts.state" | "parts.loadState") || (method == "parts.add" && opens_state("stateFile")) {
+        return Err(Failure::with_data(-32008, format!("{method} takes or gives no part's state to an app"), r#"{"permissions":[]}"#));
+    }
     let field = PATHS.iter().find(|(m, _)| *m == method).map(|&(_, f)| f);
     let v = field.and_then(|f| p.member(if method == "performance.prepare" && p.member("directories").is_some() { "directories" } else { f }));
     let text = match v {
@@ -535,7 +551,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.splice","wires.channels","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","audio.outputMode","audio.outputMirrors","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","apps.registerAudio","apps.unregisterAudio","apps.setAudio","ports.list","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.state","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","parts.exportSound","parts.state","parts.loadState","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","automation","automation.target","automation.release","automation.base","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","ui.channels","ui.read","ui.send","ui.performance","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.jack","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.splice","wires.channels","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","controllers.sceneSelect","controllers.resetShift","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","play.get","play.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.findItem","packages.install","packages.addPart","packages.removePart","packages.job","packages.cancel","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","audio.outputMode","audio.outputMirrors","panel.lamps","settings.keepTempo","settings.usbLevel","settings.usbOutput","apps.registerSource","apps.registerAudio","apps.unregisterAudio","apps.setAudio","ports.list","system.rolandNextBoot","system.reset"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn host_failure(e: HostError) -> Failure {
     match e {
@@ -925,7 +941,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         }
         "parts.meters" | "wires.meters" => Ok(meters(session, method)),
 
-        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send"
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.jack" | "parts.send"
         | "parts.level" | "parts.pan" | "parts.solo" | "parts.name" | "parts.input" | "parts.midiOut" | "parts.addLane" | "parts.removeLane" | "parts.lane" | "parts.group" | "parts.ungroup"
         | "parts.groupName" | "parts.groupKnob" | "parts.moveTo" | "parts.copyTo" | "parts.share" => {
             parts_edit(session, method, p)
@@ -1199,6 +1215,27 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             Ok(format!(r#"{{"node":{n},"parameters":{}{tabs}}}"#, join(&values)))
         }
         "params.get" | "params.set" => params_values(session, p, method == "params.set"),
+        // RFC jack (draft): parameters a host's timed parameter input drives, by target.
+        "automation.target" => {
+            fields(p, &["node", "param"])?;
+            let n = node(session, p.member("node"))?;
+            let id = parameter(session, n, p.member("param"))?;
+            let target = session.automation_target(n, id).map_err(|e| Failure::new(-32005, e))?;
+            Ok(format!(r#"{{"target":{target}}}"#))
+        }
+        "automation.release" | "automation.base" => {
+            fields(p, if method == "automation.base" { &["target", "value"] } else { &["target"] })?;
+            let target = integer(p.member("target"), u32::MAX)?;
+            if session.automation_address(target).is_none() {
+                return Err(invalid("Unknown automation target"));
+            }
+            match method {
+                "automation.base" => session.automation_base(target, number(p.member("value"))?),
+                _ => session.automation_release(target),
+            }
+            .map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "params.text" => {
             fields(p, &["node", "param", "value"])?;
             let n = node(session, p.member("node"))?;
@@ -1316,11 +1353,33 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.no_set_aside_playing().and_then(|()| session.save_performance(directory)).map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"saved":true}"#.to_owned())
         }
+        "performance.state" => {
+            fields(p, &["file"])?;
+            // In the reply, or written into a new file for a state larger than a reply may be (RFC jack, draft: zynthian).
+            let state = match p.member("file") {
+                Some(file) => {
+                    let file = string(Some(file))?;
+                    let bytes = session.no_set_aside_playing().and_then(|()| session.write_performance_state(file)).map_err(|e| Failure::new(-32005, e))?;
+                    format!(r#""file":{},"bytes":{bytes}"#, json::quote(file))
+                }
+                None => {
+                    let state = session.no_set_aside_playing().and_then(|()| session.performance_state()).map_err(|e| Failure::new(-32005, e))?;
+                    format!(r#""state":{}"#, json::quote(&state))
+                }
+            };
+            let i = session.performance_info();
+            Ok(format!(r#"{{{state},"id":{},"name":{},"unsaved":{}}}"#, json::quote(&i.id), json::quote(&i.name), i.unsaved))
+        }
         "performance.load" => {
-            fields(p, &["directory", "fresh"])?;
-            let directory = string(p.member("directory"))?;
+            fields(p, &["directory", "state", "stateFile", "fresh"])?;
             let fresh = p.member("fresh").is_some() && boolean(p.member("fresh"))?;
-            session.load_performance(directory, fresh).map_err(|e| Failure::new(-32005, e))?;
+            let loaded = match (p.member("directory"), p.member("state"), p.member("stateFile")) {
+                (directory @ Some(_), None, None) => session.load_performance(string(directory)?, fresh),
+                (None, state @ Some(_), None) => session.load_performance_state(string(state)?, fresh),
+                (None, None, file @ Some(_)) => session.load_performance_state_file(string(file)?, fresh),
+                _ => return Err(invalid("performance.load takes a directory, a state or a stateFile, one of the three")),
+            };
+            loaded.map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"loaded":true}"#.to_owned())
         }
         "parts.saveSound" => {
@@ -1349,6 +1408,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             };
             let sounds: Vec<(u32, &str)> = sounds.iter().map(|(part, id)| (*part, id.as_str())).collect();
             let flagged = session.load_sounds(&sounds).map_err(|e| Failure::new(-32005, e))?;
+            let flagged = flagged.iter().map(|f| json::quote(f)).collect::<Vec<_>>().join(",");
+            Ok(format!(r#"{{"accepted":true,"flagged":[{flagged}]}}"#))
+        }
+        "parts.state" => {
+            fields(p, &["part", "file"])?;
+            let part = integer(p.member("part"), u32::MAX)?;
+            let file = string(p.member("file"))?;
+            let (bytes, name) = session.write_part_state(part, file).map_err(|e| Failure::new(-32005, e))?;
+            Ok(format!(r#"{{"file":{},"bytes":{bytes},"part":{part},"name":{}}}"#, json::quote(file), json::quote(&name)))
+        }
+        "parts.loadState" => {
+            fields(p, &["part", "stateFile"])?;
+            let part = integer(p.member("part"), u32::MAX)?;
+            let file = string(p.member("stateFile"))?;
+            let flagged = session.load_part_state(part, file).map_err(|e| Failure::new(-32005, e))?;
             let flagged = flagged.iter().map(|f| json::quote(f)).collect::<Vec<_>>().join(",");
             Ok(format!(r#"{{"accepted":true,"flagged":[{flagged}]}}"#))
         }
@@ -1421,6 +1495,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             } else {
                 fields(p, &[])?;
             }
+            // An edit that needs no commit (a control added) is a step when the history is asked for: `unsaved` says it
+            // at once, as edit.history would.
+            session.record_edits();
             let i = session.performance_info();
             let tags: Vec<String> = i.tags.iter().map(|t| json::quote(t)).collect();
             Ok(format!(
@@ -1758,13 +1835,15 @@ fn param_json(v: &crate::session::ParamInfo, placed: &str) -> String {
         }
     }
     format!(
-        r#"{{"id":{},"name":{},"minimum":{},"maximum":{},"defaultValue":{},"stepped":{},"flags":{},"module":{},"widget":{},"priority":{},"group":{}{}{}{view}{placed}}}"#,
+        r#"{{"id":{},"name":{},"minimum":{},"maximum":{},"defaultValue":{},"stepped":{},"logarithmic":{},"modulatable":{},"flags":{},"module":{},"widget":{},"priority":{},"group":{}{}{}{view}{placed}}}"#,
         v.id,
         json::quote(&v.name.to_string_lossy()),
         encode(v.minimum),
         encode(v.maximum),
         encode(v.default_value),
         v.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0,
+        v.logarithmic,
+        v.flags & clap_sys::ext::params::CLAP_PARAM_IS_MODULATABLE != 0,
         v.flags,
         json::quote(&v.module.to_string_lossy()),
         json::quote(widget_name(v.widget)),
@@ -1911,7 +1990,7 @@ fn graph_json(session: &mut Session) -> String {
         join(&nodes),
         join(&connections),
         join(&mappings),
-        join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
+        join(&session.parts().iter().map(|part| live_part_json(session, part)).collect::<Vec<_>>()),
         join(&wires),
         scenes::scenes_json(session)
     )
@@ -2254,6 +2333,36 @@ fn part_json(p: &Part) -> String {
         from
     )
 }
+/// A part as graph.get writes it now: with `jack`, its own ports (RFC jack, draft), when it holds a slot.
+fn live_part_json(session: &Session, p: &Part) -> String {
+    let mut out = part_json(p);
+    if let Some((names, opened)) = session.part_ports_of(p.id) {
+        out.pop(); // its closing brace
+        let names =
+            format!(r#"{{"midiIn":{},"outputs":[{},{}]}}"#, json::quote(&names.midi_in), json::quote(&names.outputs[0]), json::quote(&names.outputs[1]));
+        out.push_str(&format!(r#","jack":{}}}"#, opened_json(opened, Some(&names))));
+    }
+    out
+}
+/// What a part's own ports opened: its graph output `port` and its MIDI input's endpoint name (`midiIn`), null for none;
+/// `names`, the names they were given, for graph.get.
+fn opened_json(opened: &crate::session::OpenedPorts, names: Option<&str>) -> String {
+    let port = opened.output.map_or_else(|| "null".to_owned(), |p| p.to_string());
+    let midi = opened.midi_in.as_deref().map_or_else(|| "null".to_owned(), json::quote);
+    let names = names.map(|n| format!(r#","names":{n}"#)).unwrap_or_default();
+    format!(r#"{{"port":{port},"midiIn":{midi}{names}}}"#)
+}
+/// A `jack` object of parts.add and parts.jack: `midiIn` and the two `outputs`, an empty name a port not made.
+fn port_names_from(v: Option<&Value>) -> Result<crate::session::PartPortNames> {
+    let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
+    fields(v, &["midiIn", "outputs"])?;
+    let midi_in = string(v.member("midiIn"))?.to_owned();
+    let outputs = match v.member("outputs") {
+        Some(Value::Array(list)) if list.len() == 2 => [string(list.first())?.to_owned(), string(list.get(1))?.to_owned()],
+        _ => return Err(invalid("jack's outputs are two names")),
+    };
+    Ok(crate::session::PartPortNames { midi_in, outputs })
+}
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
 fn place(p: &Value) -> Result<crate::session::ChainPlace> {
     let mut place = crate::session::ChainPlace::default();
@@ -2399,7 +2508,32 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
     let refused = |e: String| Failure::new(-32003, e);
     match method {
         "parts.add" => {
-            fields(p, &["name", "input", "output"])?;
+            fields(p, &["name", "input", "output", "jack", "stateFile"])?;
+            if p.member("jack").is_some() && (p.member("input").is_some() || p.member("output").is_some()) {
+                return Err(invalid("A part's own ports (jack) are its input and output: not with input or output"));
+            }
+            if let Some(file) = p.member("stateFile") {
+                // A part playing the Sound of a part's state (parts.state), with its own ports or not, in one call.
+                let file = string(Some(file))?;
+                let names = if p.member("jack").is_some() { Some(port_names_from(p.member("jack"))?) } else { None };
+                let input = match p.member("input") {
+                    Some(v) => input_from(v)?,
+                    None => PartInput::default(),
+                };
+                let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+                let output = if p.member("output").is_some() { Some(integer(p.member("output"), u32::MAX)?) } else { None };
+                let (id, opened) = session.add_part_from_state(name, input, output, names.as_ref(), file).map_err(|e| Failure::new(-32005, e))?;
+                return Ok(match opened {
+                    Some(opened) => format!(r#"{{"part":{id},"jack":{}}}"#, opened_json(&opened, None)),
+                    None => format!(r#"{{"part":{id}}}"#),
+                });
+            }
+            if p.member("jack").is_some() {
+                let names = port_names_from(p.member("jack"))?;
+                let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+                let (id, opened) = session.add_part_with_ports(name, &names).map_err(refused)?;
+                return Ok(format!(r#"{{"part":{id},"jack":{}}}"#, opened_json(&opened, None)));
+            }
             let input = match p.member("input") {
                 Some(v) => input_from(v)?,
                 None => PartInput::default(),
@@ -2433,6 +2567,15 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             }
             let port = if p.member("port").is_some() { Some(integer(p.member("port"), u32::MAX)?) } else { None };
             session.set_part_output(integer(p.member("part"), u32::MAX)?, bus, port).map_err(refused)?;
+        }
+        "parts.jack" => {
+            fields(p, &["part", "jack"])?;
+            let names = match p.member("jack") {
+                Some(Value::Null) => None,
+                v => Some(port_names_from(v)?),
+            };
+            let opened = session.set_part_ports_of(integer(p.member("part"), u32::MAX)?, names.as_ref()).map_err(refused)?;
+            return Ok(format!(r#"{{"jack":{}}}"#, opened.map_or_else(|| "null".to_owned(), |o| opened_json(&o, None))));
         }
         "parts.send" => {
             fields(p, &["part", "bus", "level"])?;
@@ -3027,6 +3170,7 @@ pub struct JsonRpc {
     last_transport_value: String,
     graph: bool,
     graph_cursor: u64,
+    automation_cursor: Option<u64>, // the automation targets' drops heard (none: not looked yet)
     values: bool,
     last_values: Option<u64>,
     values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
@@ -3404,6 +3548,16 @@ impl JsonRpc {
             self.record_states = states;
             self.last_record = Some(now);
         }
+        // Automation targets dropped (RFC jack, draft), to every client that may register them, as they go.
+        if self.permissions.is_none_or(|p| p & EDIT != 0) && self.node.is_none() {
+            let drops = session.automation_dropped_after(self.automation_cursor);
+            if self.automation_cursor.is_some() && (drops.lost || !drops.targets.is_empty()) {
+                let targets: Vec<String> = drops.targets.iter().map(u32::to_string).collect();
+                let lost = if drops.lost { r#","lost":true"# } else { "" };
+                send("automation.dropped", &format!(r#"{{"targets":{}{lost}}}"#, join(&targets)));
+            }
+            self.automation_cursor = Some(drops.latest);
+        }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);
             if changes.lost || changes.events.iter().any(|c| c.kind == ChangeKind::Graph) {
@@ -3456,6 +3610,7 @@ fn ports_list_json(session: &Session) -> String {
                     crate::session::EndpointKind::Usb => "usb",
                     crate::session::EndpointKind::Network => "network",
                     crate::session::EndpointKind::App => "app",
+                    crate::session::EndpointKind::Jack => "jack",
                 };
                 format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
             })
@@ -3488,6 +3643,7 @@ fn session_status_json(session: &Session) -> String {
                     crate::session::EndpointKind::Usb => "usb",
                     crate::session::EndpointKind::Network => "network",
                     crate::session::EndpointKind::App => "app",
+                    crate::session::EndpointKind::Jack => "jack",
                 };
                 format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
             })
@@ -3538,8 +3694,21 @@ fn session_status_json(session: &Session) -> String {
         .collect();
     // Only while one opens: absent at rest, as in the C++ Session, which does not tell it.
     let loading = s.loading.as_ref().map(|l| format!(r#","loading":{}"#, l.json())).unwrap_or_default();
+    // A part's own ports (RFC jack, draft): absent on an engine with none.
+    let pool = session.part_ports_pool().map(|(slots, free)| format!(r#","partPorts":{{"slots":{slots},"free":{free}}}"#)).unwrap_or_default();
+    // Automation from the host (RFC jack, draft): what a client checks before it claims the TPI's rings.
+    let a = session.automation_status();
+    let order = a.attached.as_ref().filter(|t| !t.order_port.is_empty()).map(|t| format!(r#","orderPort":{}"#, json::quote(&t.order_port))).unwrap_or_default();
+    let pool = format!(
+        r#"{pool},"automation":{{"version":{},"targets":{},"attached":{},"invalid":{},"full":{}{order}}}"#,
+        a.attached.as_ref().map_or(a.version, |t| t.version),
+        a.targets,
+        a.attached.is_some(),
+        a.invalid,
+        a.full
+    );
     format!(
-        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"outputMode":"{}","midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[{}],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}],"uiChannels":[{}]{loading}}}"#,
+        r#"{{"audioReady":{},"audioInputs":{},"audioOutputs":{},"audioDevice":{},"outputMode":"{}","midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[{}],"ringOut":{{"cut":{},"faded":{},"chokedOlder":{},"partial":{},"panicEnded":{},"limitEnded":{},"fadeEnded":{},"kept":{},"releasedSilent":{},"releasedFaded":{}}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}],"uiChannels":[{}]{loading}{pool}}}"#,
         s.audio_ready,
         channels(&s.audio_inputs),
         channels(&s.audio_outputs),

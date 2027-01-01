@@ -159,7 +159,12 @@ impl Script {
     fn compare(self, name: &str) {
         let mut input = self.oracle_input;
         input.push_str("exit\n");
-        let expected = run_oracle(input.as_bytes());
+        let mut expected = run_oracle(input.as_bytes());
+        if cfg!(feature = "jack") {
+            // RFC jack (draft): a JACK build takes `--audio jack` too, and says so where the C++ said "--audio takes null".
+            let (cpp, jack) = (hex_encode(b"--audio takes null"), hex_encode(b"--audio takes null, jack or system"));
+            expected = expected.lines().map(|line| if line == format!("err {cpp}") { format!("err {jack}") } else { line.to_owned() } + "\n").collect();
+        }
         assert!(expected == self.rust_output, "{name}:\n--- C++\n{expected}\n--- Rust\n{}", self.rust_output);
     }
 }
@@ -381,6 +386,62 @@ fn rust_only_hostile_configuration_is_an_error_not_a_panic() {
     assert!(AudioConfiguration::parse_key_map("").is_err());
     assert!(AudioConfiguration::parse_key_map("139=a,").is_err());
     assert!(AudioConfiguration::number("4294967296", 0, u32::MAX, "number error").is_err());
+}
+
+// RFC jack (draft): the JACK options are not the C++'s, so nothing is recorded for them; a build without the feature has
+// none, and answers as the C++ did.
+#[test]
+fn the_jack_options_are_there_only_where_jack_is_built() {
+    let mut config = AudioConfiguration::default();
+    assert!(!config.jack && config.jack_name == "oscairn" && config.jack_connect);
+    if !cfg!(feature = "jack") {
+        assert!(!AudioConfiguration::is_option("--jack-name") && !AudioConfiguration::is_option("--jack-connect"));
+        assert_eq!(config.set_option("--audio", "jack").unwrap_err().message(), "--audio takes null");
+        assert!(config.set_option("--jack-name", "oscairn-2").is_err());
+        assert!(!AudioConfiguration::is_option("--jack-system-midi") && config.set_option("--jack-system-midi", "on").is_err());
+        return;
+    }
+    assert!(AudioConfiguration::is_option("--jack-name") && AudioConfiguration::is_option("--jack-connect"));
+    config.set_option("--audio", "jack").unwrap();
+    assert!(config.jack && !config.null_device);
+    config.set_option("--audio", "null").unwrap();
+    assert!(!config.jack && config.null_device, "the last --audio holds");
+    config.set_option("--audio", "jack").unwrap();
+    assert_eq!(config.set_option("--audio", "alsa").unwrap_err().message(), "--audio takes null, jack or system");
+    config.set_option("--audio", "system").unwrap();
+    assert!(!config.jack && !config.null_device, "--audio system: the system's devices");
+    config.set_option("--audio", "jack").unwrap();
+    for bad in ["a:b".to_string(), "x".repeat(64), "tab\tname".to_string(), "del\u{7f}".to_string()] {
+        assert!(config.set_option("--jack-name", &bad).is_err(), "{bad:?}");
+    }
+    config.set_option("--jack-name", &"x".repeat(63)).unwrap();
+    config.set_option("--jack-name", "oscairn-2").unwrap();
+    assert!(config.set_option("--jack-connect", "all").is_err());
+    config.set_option("--jack-connect", "none").unwrap();
+    assert!(!config.jack_connect);
+    assert_eq!(config.arguments().unwrap(), ["--audio", "jack", "--jack-name", "oscairn-2", "--jack-connect", "none"].map(std::ffi::OsString::from));
+    assert!(!config.jack_system_midi, "the system's MIDI is off under JACK by default");
+    assert!(config.set_option("--jack-system-midi", "yes").is_err());
+    config.set_option("--jack-system-midi", "on").unwrap();
+    assert!(config.jack_system_midi && AudioConfiguration::is_option("--jack-system-midi"));
+    assert_eq!(config.arguments().unwrap(), ["--audio", "jack", "--jack-name", "oscairn-2", "--jack-connect", "none", "--jack-system-midi", "on"].map(std::ffi::OsString::from));
+    config.set_option("--jack-system-midi", "off").unwrap();
+    // The part slots: 16 by default, each a pair after the device's own outputs and a port of the layout.
+    assert_eq!(config.jack_parts, 16);
+    assert!(config.set_option("--jack-parts", "65").is_err());
+    config.set_option("--jack-parts", "2").unwrap();
+    let mut slots = config.clone();
+    slots.with_part_pairs();
+    assert_eq!((slots.outputs.as_slice(), slots.part_pairs), (&[0, 1, 2, 3, 4, 5][..], 2));
+    slots.with_part_pairs();
+    assert_eq!(slots.outputs.len(), 6, "once");
+    let layout = ChannelMap::new(slots, 128).unwrap().layout();
+    let ports: Vec<_> = layout.outputs.iter().map(|p| (p.id, p.channels)).collect();
+    assert_eq!(ports, [(0, 2), (oscairn_audio_host::channel_map::PART_PORT, 2), (oscairn_audio_host::channel_map::PART_PORT + 1, 2)]);
+    config.set_option("--jack-parts", "16").unwrap();
+    config.set_option("--jack-connect", "physical").unwrap();
+    config.set_option("--jack-name", "oscairn").unwrap();
+    assert_eq!(config.arguments().unwrap(), ["--audio", "jack"].map(std::ffi::OsString::from), "the defaults are not written");
 }
 
 // --usb-audio is not the C++'s, so nothing is recorded for it.

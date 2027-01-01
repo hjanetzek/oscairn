@@ -78,6 +78,8 @@ pub struct Parameter {
     pub index: u32,
     pub algorithms: Vec<[u8; 11]>,
     pub seconds: Vec<f64>,
+    /// Its values are best moved along a logarithmic curve (LV2's `pprops:logarithmic`; CLAP declares none).
+    pub logarithmic: bool,
 }
 impl Clone for Parameter {
     fn clone(&self) -> Self {
@@ -2109,6 +2111,7 @@ fn read_parameters(s: H) -> R<()> {
                     index: 0,
                     algorithms: Vec::new(),
                     seconds: Vec::new(),
+                    logarithmic: false,
                 },
                 cookie: q.cookie,
                 value,

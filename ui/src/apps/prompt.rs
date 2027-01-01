@@ -418,6 +418,10 @@ mod tests {
             "ui.performance", "ui.read", "ui.send", "widgets.data",
             "window.info", "window.show", "wires.channels", "wires.connect", "wires.disconnect",
             "wires.enable", "wires.meters", "wires.mix", "wires.splice", "wires.zones",
+            // RFC jack (draft) step 6: modulation from the host registers its targets and their bases
+            "automation.base", "automation.release", "automation.target",
+            // RFC jack (draft): a part's JACK ports and its state through a file
+            "parts.jack", "parts.loadState", "parts.state",
         ]),
         ("library", "read and change your library: Sounds, Performances, setlists and samples", &[
             "assets.chosen", "assets.collect", "assets.import", "assets.items", "assets.libraries", "assets.register",
@@ -435,6 +439,8 @@ mod tests {
             "record.start", "record.stop", "record.storage", "record.takes",
             "setlists.get", "setlists.save", "versions.forget", "versions.job",
             "versions.move", "versions.moves", "versions.plan", "versions.undo",
+            // RFC jack (draft): the open Performance as one state file
+            "performance.state",
         ]),
         ("system", "change the device itself: install and remove software, trust keys, and set up audio and controllers", &[
             "apps.failed", "apps.front", "apps.removeData", "apps.started",

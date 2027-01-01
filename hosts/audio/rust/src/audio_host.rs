@@ -43,6 +43,29 @@ use std::time::Duration;
 pub const MAX_FRAMES: u32 = 512;
 
 type Shared<T> = Arc<Mutex<T>>;
+
+/// RFC jack (draft): the Session's pool of a part's own ports (`parts.add {jack}`, `parts.jack`): slot `k`'s pair is
+/// the graph output port `PART_PORT + k`, its JACK ports made in the open stream under the names asked for.
+#[cfg(all(feature = "jack", target_os = "linux"))]
+struct JackPartPorts(Shared<Devices>, usize);
+
+#[cfg(all(feature = "jack", target_os = "linux"))]
+impl oscairn_control::session::PartPorts for JackPartPorts {
+    fn slots(&self) -> usize {
+        self.1
+    }
+
+    fn open(&mut self, slot: usize, names: &oscairn_control::session::PartPortNames) -> Result<oscairn_control::session::OpenedPorts, String> {
+        let names = crate::jack_backend::PartNames { midi_in: names.midi_in.clone(), outputs: names.outputs.clone() };
+        let midi_in = lock(&self.0).part_ports(slot, Some(&names))?;
+        let output = (!names.outputs[0].is_empty()).then_some(crate::channel_map::PART_PORT + slot as u32);
+        Ok(oscairn_control::session::OpenedPorts { output, midi_in })
+    }
+
+    fn close(&mut self, slot: usize) {
+        let _ = lock(&self.0).part_ports(slot, None);
+    }
+}
 fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -81,6 +104,24 @@ impl AudioEngine {
             eprintln!("oscairn: no USB audio to a computer: this build has no USB device mode (OSCAIRN_USB_GADGET is off)");
             config.usb_audio_out.clear();
         }
+        // RFC jack (draft): JACK asked for (or taken for want of an --audio) where no server answers, or where the backend
+        // given is another: the system's devices as without it, before the part slots' pairs (which would ask them for
+        // 32 more output channels and fix the device) and the user's choice (read only without JACK) are settled.
+        #[cfg(all(feature = "jack", target_os = "linux"))]
+        if config.jack {
+            let other = match &backend {
+                Some(given) => !matches!(given, Backend::Jack(_)),
+                None => !crate::jack_backend::server_answers(&config.jack_name),
+            };
+            if other {
+                if backend.is_none() {
+                    eprintln!("oscairn: no JACK server answers, so the system's audio devices play");
+                }
+                config.jack = false;
+            }
+        }
+        // RFC jack (draft): the part slots' pairs after the device's own output channels.
+        config.with_part_pairs();
         let map = ChannelMap::new(config.clone(), MAX_FRAMES).map_err(|e| match e {
             ChannelMapError::Configuration(e) => e.message(),
             ChannelMapError::ZeroMaxFrames | ChannelMapError::TooLarge => "Invalid audio channel map",
@@ -98,6 +139,22 @@ impl AudioEngine {
         }
         player.shared.usb_level.set(session.usb_level());
         session.set_usb_output_present(player.usb_out.is_some());
+        // RFC jack (draft), modulation from the host: the TPI area given (`--automation-fd`), read in the callback.
+        #[cfg(unix)]
+        if config.automation_fd >= 0 {
+            match crate::tpi::Area::attach(config.automation_fd, oscairn_control::session::AUTOMATION_TARGETS as u32) {
+                Ok(area) => {
+                    let _ = player.shared.automation.set(area);
+                    #[cfg(all(feature = "jack", target_os = "linux"))]
+                    let order_port = if matches!(devices.backend, Backend::Jack(_)) { format!("{}:{}", config.jack_name, crate::jack_backend::ORDER_PORT) } else { String::new() };
+                    #[cfg(not(all(feature = "jack", target_os = "linux")))]
+                    let order_port = String::new();
+                    session.set_automation_attached(Some(oscairn_control::session::AutomationAttached { version: crate::tpi::TPI_VERSION, order_port }));
+                    eprintln!("oscairn: automation: a TPI area attached ({} targets)", oscairn_control::session::AUTOMATION_TARGETS);
+                }
+                Err(e) => eprintln!("oscairn: no automation: {e}"),
+            }
+        }
         player.shared.set_usb_output(session.usb_output(), session.output_channels());
         player.shared.set_output_mode(session.output_mode());
         if let Some(profile) = profile {
@@ -105,6 +162,7 @@ impl AudioEngine {
             eprintln!("oscairn: control groups from the profile {}, until an app sends its own", config.profile);
         }
         let surfaces = ControllerSurfaces::default();
+        // Raw MIDI reads the system's devices itself: not under JACK, whose list has the client's own ports (RFC jack, draft).
         let raw = matches!(devices.backend, Backend::System(_)) && midi_ports;
         let midi = Midi::new(player.shared.clone(), session.controller_midi_input(), surfaces.input(), readers::keyboard_inputs(&config), raw)?;
         devices.start().map_err(|e| format!("the audio device did not start: {e}"))?;
@@ -118,6 +176,14 @@ impl AudioEngine {
         session.set_controller_wake(move || waker.wake()); // RFC 0011's instant controls
         session.set_audio_host(Some(Box::new(DeviceHost(devices.clone()))));
         session.set_controller_host(Some(Box::new(PortHost(controllers.clone()))));
+        // RFC jack (draft): a part's own JACK ports, from the slots' pool, where JACK plays (not on a fallback to cpal).
+        #[cfg(all(feature = "jack", target_os = "linux"))]
+        if config.part_pairs > 0 && matches!(lock(&devices).backend, Backend::Jack(_)) {
+            session.set_part_ports(Some(Box::new(JackPartPorts(devices.clone(), config.part_pairs as usize))));
+        }
+        // RFC drivenbymoss (draft): the DrivenByMoss controllers' MIDI (LEDs, displays) to the output of that name.
+        #[cfg(feature = "drivenbymoss")]
+        session.set_drivenbymoss_output(Some(Box::new(midi.sender_by_name())));
         // RFC 0045: on an instrument each worker is serviced at most every 20 ms of the 5 ms ticks.
         if std::env::var_os("OSCAIRN_RELIABILITY").is_some_and(|level| level == "instrument" || level == "pass-through") {
             set_worker_service_interval(20);
@@ -191,12 +257,22 @@ impl AudioEngine {
             eprintln!("{level}oscairn: an internal error in the audio callback at {at}: its block is silent and every note was let go; it plays on");
         }
         self.moves.play(&mut self.session);
+        self.midi.take_port_controls();
         let worked = self.session.service();
         self.contained(worked);
         let _ = self.session.set_lamps(&[]); // none asked for: those the panel's link lost are sent again
         if self.midi_ports {
-            let generation = lock(&self.devices).backend.midi_generation();
-            if std::mem::replace(&mut self.midi_generation, generation) != generation || self.midi.raw_changed() {
+            let generation = {
+                let mut devices = lock(&self.devices);
+                devices.sync_jack_sources(); // RFC jack (draft): sources come and go with the server's graph
+                devices.backend.midi_generation()
+            };
+            // RFC drivenbymoss (draft): a USB device claiming its port, or letting it go, opens the ports again.
+            #[cfg(feature = "drivenbymoss")]
+            let claimed = self.midi.set_claimed(self.session.drivenbymoss_claimed_ports());
+            #[cfg(not(feature = "drivenbymoss"))]
+            let claimed = false;
+            if std::mem::replace(&mut self.midi_generation, generation) != generation || self.midi.raw_changed() || claimed {
                 self.open_midi();
                 self.bind_surfaces();
             }
@@ -250,6 +326,9 @@ impl AudioEngine {
     }
 
     fn open_midi(&mut self) {
+        // RFC drivenbymoss (draft): the ports the Session's DrivenByMoss controllers' USB devices claim stay closed.
+        #[cfg(feature = "drivenbymoss")]
+        self.midi.set_claimed(self.session.drivenbymoss_claimed_ports());
         let ((inputs, again), outputs) = {
             let devices = lock(&self.devices);
             let backend = self.midi_ports.then_some(&devices.backend);
